@@ -1,0 +1,48 @@
+# Тестовый изолированный OpenCode Worker для проверки нового функционала.
+# Собирается отдельно от рабочего выпуска и запускается изолированно (не на текущий сокет/очередь).
+# Используется только для разработки и тестирования подзадач #603.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    NODE_VERSION=24.x \
+    OCW_USER=ocworker \
+    OCW_HOME=/home/ocworker \
+    OCW_CODE=/opt/opencode-worker \
+    OCW_CONTROL=/var/lib/ocworker/control \
+    OCW_PORT=8791
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl gnupg git openssh-client \
+    unzip zip tar gzip bzip2 xz-utils zstd \
+    ripgrep jq patch diffutils file rsync \
+    timeout flock gcc g++ make pkg-config \
+    python3 python3-pip python3-venv shellcheck \
+    && rm -rf /var/lib/apt/lists/*
+
+# Node 24 из официального источника
+RUN install -d -m 0755 /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# OpenCode CLI
+RUN npm install --global @opencode/cli@2.1.4
+
+# Пользователь воркера
+RUN groupadd -r "$OCW_USER" && useradd --create-home --home-dir "$OCW_HOME" --shell /bin/bash --gid "$OCW_USER" "$OCW_USER"
+
+# Код воркера (копируется из контекста сборки)
+WORKDIR "$OCW_CODE"
+COPY --chown="$OCW_USER:$OCW_USER" *.mjs *.sh *.json ./
+RUN chmod 755 *.sh ocw.mjs && chmod 644 *.mjs *.json
+
+USER "$OCW_USER"
+ENV HOME="$OCW_HOME" \
+    PATH="/opt/ocw-tools/bin:/usr/local/bin:/usr/bin:/bin:$PATH" \
+    OCW_CONFIG="$OCW_HOME/.config/ocw/config.json" \
+    PORT="$OCW_PORT"
+
+EXPOSE "$OCW_PORT"
+
+CMD ["node", "serve.mjs", "$OCW_CONFIG"]

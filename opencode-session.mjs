@@ -1,0 +1,307 @@
+/** Приватный сервер OpenCode по штатному stdio lease; CLI сохраняет выполнение и headless permissions. */
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { OpenCodeTree } from './opencode-tree.mjs';
+
+/** SSE с многострочным data и ограниченным кадром, без накопления сырого provider payload. */
+export async function readSSE(body, accept, overflow = () => {}) {
+  const decoder = new TextDecoder();
+  let buffer = '',
+    dropping = false;
+  for await (const chunk of body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let match;
+    while ((match = /\r?\n\r?\n/.exec(buffer))) {
+      const frame = buffer.slice(0, match.index);
+      buffer = buffer.slice(match.index + match[0].length);
+      if (dropping || frame.length > 2 * 1024 * 1024) {
+        dropping = false;
+        overflow();
+        continue;
+      }
+      const data = frame
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+        .join('\n');
+      if (data) {
+        try {
+          accept(JSON.parse(data));
+        } catch (e) {
+          if (!(e instanceof SyntaxError)) throw e;
+        }
+      }
+    }
+    if (buffer.length > 2 * 1024 * 1024) {
+      buffer = buffer.slice(-3);
+      dropping = true;
+    }
+  }
+}
+
+export async function startOpenCodeSession({
+  command,
+  cwd,
+  env,
+  title,
+  sessionId,
+  emit,
+  onUsage,
+  redact,
+  secrets,
+  identity,
+  delegation,
+  diagnostic,
+}) {
+  const password = randomBytes(32).toString('base64url');
+  const childEnv = { ...env, OPENCODE_PASSWORD: password };
+  const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+  const server = spawn(command, ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'], {
+    cwd,
+    env: childEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  // Пароль/Basic используются только в этом процессе, в журнал не передаются ни URL auth, ни окружение.
+  let exited = false;
+  server.on('exit', () => {
+    exited = true;
+  });
+  server.stdin.on('error', () => {});
+  server.stderr.resume();
+  const lines = readline.createInterface({ input: server.stdout, crlfDelay: Infinity });
+  let closed = false,
+    liveController,
+    replayController,
+    flushTimer,
+    replayTimer,
+    liveLoop;
+  let url,
+    projection,
+    replayBusy = false,
+    failure = null;
+  const interventions = new Set();
+  const headers = { Authorization: authorization, 'Content-Type': 'application/json' };
+  const stop = async () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(flushTimer);
+    clearInterval(replayTimer);
+    liveController?.abort();
+    replayController?.abort();
+    await Promise.allSettled([...interventions]);
+    projection?.flush();
+    projection?.close();
+    // EOF lease штатно останавливает сервер даже при внезапном завершении runner.
+    server.stdin.end();
+    if (!exited && server.pid) {
+      await Promise.race([
+        new Promise((resolve) => server.once('exit', resolve)),
+        delay(3000, undefined, { ref: false }),
+      ]);
+      if (!exited) {
+        server.kill('SIGTERM');
+        await Promise.race([
+          new Promise((resolve) => server.once('exit', resolve)),
+          delay(2000, undefined, { ref: false }),
+        ]);
+        if (!exited) server.kill('SIGKILL');
+      }
+    }
+    lines.close();
+    await liveLoop;
+  };
+  const request = async (endpoint, options = {}) => {
+    const response = await fetch(new URL(endpoint, url), {
+      ...options,
+      headers,
+      signal: options.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(20000)])
+        : AbortSignal.timeout(20000),
+    });
+    if (!response.ok) throw new Error(`OpenCode API: HTTP ${response.status}`);
+    return response.json();
+  };
+  const overflow = () => {
+    emit({
+      v: 2,
+      id: 'stream-overflow',
+      k: 'error',
+      t: Date.now(),
+      text: 'Часть вывода превышает лимит потока. Подробности — в журнале OpenCode.',
+      truncated: true,
+    });
+  };
+  const replay = async (apply = true) => {
+    if (closed || replayBusy) return;
+    replayBusy = true;
+    replayController = new AbortController();
+    const timeout = setTimeout(() => replayController.abort(), 20000);
+    try {
+      await projection.replay(apply, replayController.signal);
+      projection.flush();
+    } finally {
+      clearTimeout(timeout);
+      replayBusy = false;
+    }
+  };
+  try {
+    url = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => finish(new Error('OpenCode server не сообщил готовность за 30 секунд')), 30000);
+      const finish = (error, value) => {
+        clearTimeout(timeout);
+        server.off('error', onError);
+        server.off('exit', onExit);
+        lines.off('line', onLine);
+        if (error) reject(error);
+        else resolve(value);
+      };
+      const onError = () => finish(new Error('Не удалось запустить приватный сервер OpenCode'));
+      const onExit = () => finish(new Error('OpenCode server завершился до готовности'));
+      const onLine = (line) => {
+        try {
+          const value = new URL(JSON.parse(line).url);
+          if (value.protocol !== 'http:' || value.hostname !== '127.0.0.1' || value.username || value.password)
+            throw new Error();
+          finish(null, value.href);
+        } catch {
+          finish(new Error('OpenCode server вернул некорректный loopback endpoint'));
+        }
+      };
+      server.once('error', onError);
+      server.once('exit', onExit);
+      lines.on('line', onLine);
+    });
+    await request('/api/info');
+    const recovery = Boolean(sessionId);
+    if (!sessionId) {
+      const created = await request('/api/session', {
+        method: 'POST',
+        body: JSON.stringify({ title, location: { directory: cwd } }),
+      });
+      sessionId = created?.data?.id;
+      if (typeof sessionId !== 'string' || !sessionId.startsWith('ses'))
+        throw new Error('OpenCode server не создал сессию');
+    }
+    projection = new OpenCodeTree({
+      sessionId,
+      emit,
+      onUsage,
+      redact,
+      secrets,
+      identity: { ...identity, title },
+      delegation,
+      request,
+      onStalled: ({ sessionId: stalledId, parentId, count }) => {
+        const message = `Сессия ${stalledId}: ${count} ошибок модели подряд без успешного шага. Автопродолжение остановлено; файлы сохранены.`;
+        diagnostic(message);
+        emit({ v: 2, id: `${stalledId}:stalled`, k: 'error', sessionID: stalledId, t: Date.now(), text: message });
+        if (stalledId === sessionId) failure = new Error(message);
+        const action = (async () => {
+          try {
+            const result = await request(`/api/session/${encodeURIComponent(stalledId)}/interrupt`, { method: 'POST' });
+            if (!result.interrupted) return;
+            if (parentId)
+              await request(`/api/session/${encodeURIComponent(parentId)}/prompt`, {
+                method: 'POST',
+                body: JSON.stringify({
+                  text: `${message} Не повторяй то же поручение той же модели. Проверь сохранённые изменения и используй другого доступного исполнителя в рамках разрешённых назначений либо заверши работу с причиной блокировки.`,
+                }),
+              });
+          } catch {
+            // Если адресная остановка недоступна, закрываем приватный сервер и сохраняем ошибку попытки.
+            failure = new Error(message);
+            diagnostic('Не удалось остановить повтор через API OpenCode; приватный сервер остановлен');
+            server.stdin.end();
+          }
+        })();
+        interventions.add(action);
+        void action.finally(() => interventions.delete(action));
+      },
+      readLog: async (id, after, signal, accept) => {
+        const endpoint = `/api/experimental/session/${encodeURIComponent(id)}/log?after=${after}&follow=false`;
+        const response = await fetch(new URL(endpoint, url), { headers, signal });
+        if (!response.ok) throw new Error(`OpenCode replay: HTTP ${response.status}`);
+        await readSSE(response.body, accept, overflow);
+      },
+    });
+    // История предыдущей попытки не переносится в новую; дальше cursor принадлежит только durable log.
+    if (recovery) projection.boundary = Date.now();
+    // Расход восстанавливается за всю сессию; boundary оставляет транскрипт только новой попытки.
+    await replay(true);
+    let firstResolve, firstReject;
+    const ready = new Promise((resolve, reject) => {
+      firstResolve = resolve;
+      firstReject = reject;
+    });
+    liveLoop = (async () => {
+      let first = true;
+      while (!closed && !exited) {
+        liveController = new AbortController();
+        try {
+          const response = await fetch(new URL('/api/event', url), { headers, signal: liveController.signal });
+          if (!response.ok) throw new Error(`OpenCode live: HTTP ${response.status}`);
+          if (first) {
+            first = false;
+            firstResolve();
+          }
+          await readSSE(response.body, (event) => projection.accept(event), overflow);
+          if (!closed) throw new Error('Поток OpenCode закрыт');
+        } catch (e) {
+          if (closed) break;
+          if (first) {
+            firstReject(e);
+            break;
+          }
+          projection.liveLost();
+          projection.activity('reconnecting');
+          projection.flush();
+          diagnostic('Поток OpenCode переподключается; готовые блоки восстанавливаются из журнала');
+          await delay(1000);
+          try {
+            await replay();
+          } catch {
+            /* Следующая попытка или финальный replay восстановят durable данные. */
+          }
+        }
+      }
+    })();
+    if (exited) throw new Error('OpenCode server завершился перед открытием потока');
+    const readyTimeout = setTimeout(() => {
+      firstReject(new Error('OpenCode server не открыл поток за 20 секунд'));
+      liveController?.abort();
+    }, 20000);
+    const onEarlyExit = () => firstReject(new Error('OpenCode server завершился перед открытием потока'));
+    server.once('exit', onEarlyExit);
+    try {
+      await ready;
+    } finally {
+      clearTimeout(readyTimeout);
+      server.off('exit', onEarlyExit);
+    }
+    flushTimer = setInterval(() => projection.flush(), 150);
+    replayTimer = setInterval(() => {
+      void replay().catch(() => diagnostic('Восстановление потока OpenCode временно недоступно'));
+    }, 10000);
+    return {
+      url,
+      env: childEnv,
+      sessionId,
+      get failure() {
+        return failure;
+      },
+      stop,
+      async finish() {
+        clearInterval(replayTimer);
+        // Дожидаемся текущего replay, затем дочитываем durable границы перед остановкой сервера.
+        while (replayBusy && !closed) await delay(25);
+        await replay();
+        projection.flush();
+      },
+    };
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+}

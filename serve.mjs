@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+import { loadConfig, readEnvironment } from './config.mjs';
+import { Worker } from './worker.mjs';
+import { createApi } from './api.mjs';
+import { applyProxyEnv } from './model.mjs';
+import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
+import { Scheduler } from './scheduler.mjs';
+
+process.umask(0o077);
+const config = loadConfig(process.argv[2]);
+if (config.pullProject && !config.projects[config.pullProject]) throw new Error('Неизвестный pullProject');
+// Прокси из worker.env нужен до первого запроса worker: каталог NVIDIA иначе недоступен.
+let env = {};
+try {
+  env = readEnvironment(config.environmentFile);
+} catch {
+  console.error(`Нет файла окружения ${config.environmentFile}: очередь без трекера`);
+}
+// Если токенов нет в файле окружения — возьмём из переменных окружения процесса (запуск вручную без worker.env).
+if (!env.TFC_PACK_URL) env.TFC_PACK_URL = process.env.TFC_PACK_URL;
+if (!env.TFC_PACK_TOKEN) env.TFC_PACK_TOKEN = process.env.TFC_PACK_TOKEN;
+applyProxyEnv(env);
+// Очередь задач живёт в dev-трекере; без worker.env (TFC_PACK_URL/TFC_PACK_TOKEN) — только локальная очередь
+let tracker = null;
+try {
+  tracker = createTfcPlansTracker({
+    url: env.TFC_PACK_URL,
+    token: env.TFC_PACK_TOKEN,
+    agentName: config.agentName,
+    siteUrl: config.trackerSiteUrl,
+  });
+} catch {
+  console.error(`Не удалось подключить трекер: только локальная очередь`);
+}
+const worker = new Worker(config, undefined, undefined, tracker);
+worker.store.lock();
+const scheduler = new Scheduler(config);
+const server = createApi(worker, scheduler);
+await new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(config.port, config.host, resolve);
+});
+let timer;
+async function cycle() {
+  try {
+    await worker.tick();
+  } catch (e) {
+    worker.error = e.message;
+    console.error(`Ошибка цикла worker: ${e.message}`);
+  }
+  if (!worker.stopping) timer = setTimeout(cycle, config.pollMs);
+}
+await cycle();
+// Очередь трекера сверяется своим циклом: он медленный (сеть), тик ресурсов — быстрый и локальный
+let trackerTimer;
+function trackerCycle() {
+  worker
+    .syncTracker()
+    .catch((e) => {
+      worker.error = e.message;
+      console.error(`Ошибка сверки очереди: ${e.message}`);
+    })
+    .finally(() => {
+      if (!worker.stopping) trackerTimer = setTimeout(trackerCycle, config.trackerPollMs);
+    });
+}
+trackerCycle();
+// Живой снимок воркера для сайта — своим циклом: он сетевой, тик ресурсов — быстрый и локальный
+let snapshotTimer;
+function snapshotCycle() {
+  worker
+    .publishSnapshot()
+    .catch((e) => console.error(`Ошибка публикации снимка: ${e.message}`))
+    .finally(() => {
+      if (!worker.stopping) snapshotTimer = setTimeout(snapshotCycle, config.snapshotPollMs);
+    });
+}
+snapshotCycle();
+// Проверка обновления самого воркера: сравнение версий, без сети — свой цикл, тик ресурсов не ждёт
+let updateTimer;
+const updateCheckMs = config.workerUpdate?.checkMs ?? 3600000;
+function updateCycle() {
+  worker
+    .checkWorkerUpdate()
+    .catch((e) => console.error(`Ошибка проверки обновления воркера: ${e.message}`))
+    .finally(() => {
+      if (!worker.stopping) updateTimer = setTimeout(updateCycle, updateCheckMs);
+    });
+}
+updateCycle();
+// Планировщик заданий (ocw schedule): локальный цикл, без сети
+let scheduleTimer;
+function scheduleCycle() {
+  scheduler
+    .runDue()
+    .catch((e) => console.error(`Ошибка планировщика: ${e.message}`))
+    .finally(() => {
+      if (!worker.stopping) scheduleTimer = setTimeout(scheduleCycle, config.schedulePollMs);
+    });
+}
+scheduleCycle();
+// Канал сессий для сайта: соединение с сервером сборки и хвосты транскриптов смотрящих задач (session.mjs)
+worker.sessions?.start();
+console.log(`OpenCode Worker: http://${config.host}:${config.port}${tracker ? ', трекер подключён' : ''}`);
+let closing = false;
+async function shutdown() {
+  if (closing) return;
+  closing = true;
+  worker.stopping = true;
+  clearTimeout(timer);
+  clearTimeout(trackerTimer);
+  clearTimeout(snapshotTimer);
+  clearTimeout(scheduleTimer);
+  clearTimeout(updateTimer);
+  server.close();
+  server.closeIdleConnections();
+  await worker.shutdown();
+}
+process.on('SIGTERM', () =>
+  shutdown().catch(() => {
+    process.exitCode = 1;
+  }),
+);
+process.on('SIGINT', () =>
+  shutdown().catch(() => {
+    process.exitCode = 1;
+  }),
+);

@@ -1,0 +1,2888 @@
+import { ensureAdvisorAgents } from './advisor.mjs';
+import { subscriptionModels } from './model-tiers.mjs';
+import { assessTask, eligiblePairs, selectAssignment } from './assessment.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store, SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
+import { Executor, archiveAndRemove } from './executor.mjs';
+import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
+import { retryDelay } from './retry.mjs';
+import { commandVersion, git, run } from './process.mjs';
+import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
+import { readEnvironment, saveModelChoice } from './config.mjs';
+import { recoverAttempt } from './recovery.mjs';
+import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
+import { artifactList, diffSummary, exportAttempt, relatedWorktrees, restoreCancelledAttempt } from './artifacts.mjs';
+import { detectLoop } from './loop.mjs';
+import { failureText, probeNetwork, isNetworkFailure } from './net.mjs';
+import {
+  applyProxyEnv,
+  catalogId as nvidiaCatalogId,
+  controlRequest,
+  ensureOpencodeModel,
+  fetchCatalog,
+  provider,
+  providerModel as nvidiaProviderModel,
+  readProviderKey,
+  resolveModel,
+} from './model.mjs';
+import {
+  controlRequest as freellmControlRequest,
+  fetchCatalog as freellmFetchCatalog,
+  providerModel as freellmProviderModel,
+  readProviderKey as freellmReadProviderKey,
+  candidates as freellmCandidates,
+  freellmapiCooldownMs,
+} from './freellmapi.mjs';
+import {
+  PROVIDER_NVIDIA,
+  PROVIDER_FREELLM,
+  fullModel,
+  pickBest,
+  providerOfModel,
+  tierCandidatesMulti,
+} from './model-picker.mjs';
+import { TrackerClient } from './tracker-client.mjs';
+import { SessionChannel } from './session.mjs';
+import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs';
+import { withMainCloneLock } from './workspaces.mjs';
+
+/** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
+let versionCache;
+/** Прочитать версию из package.json рядом с этим файлом (null — файла нет или он битый). */
+function readVersion() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+    const version = typeof parsed.version === 'string' ? parsed.version.trim() : '';
+    return version || null;
+  } catch {
+    return null;
+  }
+}
+/**
+ * Версия воркера: семвер из package.json рядом с кодом (например, 0.4.1), без SHA.
+ * Читается в рантайме один раз и отдаётся в /status и в снимок.
+ */
+export function workerVersion() {
+  if (versionCache === undefined) versionCache = readVersion();
+  return versionCache;
+}
+
+/** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
+function readProgress(dir) {
+  const file = path.join(dir, 'progress.json');
+  try {
+    const p = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      ...p,
+      lastText: typeof p.lastText === 'string' ? p.lastText.slice(-1000) : undefined,
+      lastTools: Array.isArray(p.lastTools) ? p.lastTools.slice(-8) : undefined,
+      // План попытки: крупные подзадачи из чек-листа; сайт рисует по ним секции прогресса.
+      plan: Array.isArray(p.plan)
+        ? p.plan
+            .slice(0, 60)
+            .map((item) => ({
+              ...(Number.isInteger(item?.num) ? { num: item.num } : {}),
+              text: String(item?.text ?? '').slice(0, 300),
+              done: Boolean(item?.done),
+            }))
+            .filter((item) => item.text)
+        : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Файлы журналов попытки: поток — имя файла в каталоге попытки. */
+const STREAMS = { output: 'output.log', journal: 'journal.jsonl', tools: 'tools.jsonl', system: 'system.log' };
+
+/** Причины финализации — короткие коды, по ним видно, чем закончилась попытка. */
+export const REASONS = {
+  completed: 'completed',
+  failed: 'failed',
+  cancelled: 'cancelled',
+  timeout: 'timeout',
+  idle: 'idle',
+  memory: 'memory',
+  start: 'start-failure',
+};
+
+/** Dev-задача, куда уходит отчёт об анализе после обновления Open Code CLI. */
+export const OPENCODE_UPDATE_DEV_TASK = 611;
+
+/** Цель обновления подходит для установки: версия или тег latest. */
+function isUpdateTarget(value) {
+  const target = String(value ?? '').trim();
+  return target === LATEST_VERSION || VERSION_PATTERN.test(target);
+}
+
+export class Worker {
+  constructor(config, executor = new Executor(config), sensor = () => readResources(config), tracker = null) {
+    this.config = config;
+    this.executor = executor;
+    this.sensor = sensor;
+    this.tracker = tracker;
+    this.store = new Store(path.join(config.stateDir, 'queue.db'));
+    this.sample = { mode: 'unknown' };
+    this.error = null;
+    this.syncError = null;
+    this.stopping = false;
+    this.mutating = Promise.resolve();
+    /** Очередь подготовки выпуска: оба слота готовят release-пакет по очереди, не одновременно. */
+    this.releaseChain = Promise.resolve();
+    this.normalSince = 0;
+    this.criticalSince = 0;
+    this.environmentCache = null;
+    this.model = {
+      checkedAt: 0,
+      failed: false,
+      checking: false,
+      progress: null,
+      catalogCount: 0,
+      candidates: [],
+      error: null,
+      replaced: null,
+    };
+    /** Состояние провайдера FreeLLMAPI (второй слот, по умолчанию выключен). */
+    this.freellm = {
+      checkedAt: 0,
+      failed: false,
+      checking: false,
+      progress: null,
+      catalogCount: 0,
+      candidates: [],
+      model: null,
+      error: null,
+      /** До этого момента контрольный запрос не повторяют: пауза после неудачной пробы. */
+      cooldownUntil: null,
+    };
+    /** Последняя оценка задачи целиком (assessment): тир, признаки, причина и бюджет. */
+    this.lastEvaluation = null;
+    this.snapshotFingerprint = null;
+    this.snapshotPublishedAt = 0;
+    /** Планировщик заданий: в нём worker ставит задание обновления Open Code CLI */
+    this.scheduler = null;
+    /** Состояние проверки версии Open Code CLI: до первой проверки — «неизвестно» */
+    this.opencodeUpdate = {
+      enabled: Boolean(config.openCodeAutoUpdate?.enabled),
+      targetVersion: config.openCodeAutoUpdate?.targetVersion ?? null,
+      intervalMs: Number(config.openCodeAutoUpdate?.intervalMs) || 0,
+      checkedAt: null,
+      installedVersion: null,
+      status: 'unknown',
+      error: null,
+      noteError: null,
+      jobId: null,
+      checking: false,
+    };
+    /**
+     * Проверка обновления самого воркера: сравнение своей версии с целевой (semver) из конфига.
+     * Без сети и без root: версии берутся из package.json рядом с кодом и из workerUpdate.targetVersion.
+     */
+    this.workerUpdate = {
+      enabled: Boolean(config.workerUpdate?.enabled),
+      targetVersion: config.workerUpdate?.targetVersion ?? null,
+      checkedAt: null,
+      current: null,
+      latest: null,
+      available: false,
+      message: null,
+      error: null,
+    };
+    /** Кэш проверки сети (networkUp): связь после сбоя проверяется не чаще раза в 20 секунд */
+    this.networkCheckedAt = 0;
+    this.networkAvailable = true;
+    /** Канал сессий для сайта (session.mjs) — держит соединение с сервером сборки, если трекер настроен */
+    this.sessions = tracker
+      ? new SessionChannel({
+          tracker,
+          store: this.store,
+          unsubscribeMs: config.sessionUnsubscribeMs,
+          readLog: (id, number) => this.logs(id, number),
+        })
+      : null;
+  }
+  serial(operation) {
+    const result = this.mutating.then(operation);
+    this.mutating = result.catch(() => {});
+    return result;
+  }
+  /**
+   * Последовательная подготовка выпуска: два слота не пишут в общую основную копию одновременно.
+   * Своя очередь, а не serial(): тик уже идёт в serial() и ждал бы сам себя.
+   */
+  serialRelease(operation) {
+    const result = this.releaseChain.then(operation);
+    this.releaseChain = result.catch(() => {});
+    return result;
+  }
+  resources() {
+    return this.sample;
+  }
+  status() {
+    const tasks = this.store.list();
+    return {
+      version: workerVersion(),
+      update: this.workerUpdateState(),
+      paused: this.store.paused() || Boolean(this.model.waiting),
+      resources: this.sample,
+      error: this.error,
+      running: tasks.find((t) => t.status === 'running') ?? null,
+      waiting: tasks.filter((t) => ['pending', 'blocked'].includes(t.status)).length,
+      stopping: this.stopping,
+      model: this.modelState(),
+      activeByProvider: this.activeByProvider(tasks),
+      freellmapi: this.freellmapiQuotaState(),
+      opencode: this.opencodeUpdateState(),
+    };
+  }
+  /**
+   * Модели подписки для сайта (виджет «Модели воркера»): тиры из статической политики,
+   * доступность — по последней проверке тиров; выбранная модель тира включена всегда.
+   */
+  modelsSnapshot() {
+    return subscriptionModels({ delegation: this.model.delegation, current: this.config.model });
+  }
+  modelState() {
+    return {
+      requestedTier: this.config.modelTier || null,
+      selection: this.model.selection ?? null,
+      delegation: this.model.delegation ?? null,
+      waiting: Boolean(this.model.waiting),
+      checking: Boolean(this.model.checking),
+      progress: this.model.progress,
+      model: this.config.model,
+      provider: providerOfModel(this.config.model),
+      source: this.config.modelSource,
+      checkedAt: this.model.checkedAt || null,
+      catalogCount: this.model.catalogCount,
+      candidates: this.model.candidates.slice(0, 12),
+      error: this.model.error,
+      replaced: this.model.replaced,
+      freellmapi: this.freellmapiState(),
+    };
+  }
+  /** Состояние второго провайдера: своя модель, своя готовность, своя пауза после сбоя. */
+  freellmapiState() {
+    return {
+      enabled: Boolean(this.config.freellmapiEnabled),
+      model: this.freellm.model ?? null,
+      ready: Boolean(this.config.freellmapiEnabled) && !this.freellm.failed && Boolean(this.freellm.model),
+      failed: Boolean(this.freellm.failed),
+      checkedAt: this.freellm.checkedAt || null,
+      catalogCount: this.freellm.catalogCount || 0,
+      candidates: (this.freellm.candidates ?? []).slice(0, 12),
+      error: this.freellm.error ?? null,
+      cooldownUntil: this.freellm.cooldownUntil ?? null,
+    };
+  }
+  /** Квота FreeLLMAPI: резерв в локальном учёте, лимит из конфига, остаток — при известном лимите. */
+  freellmapiQuotaState() {
+    const limit = Number.isFinite(this.config.freellmapiQuotaLimit) ? this.config.freellmapiQuotaLimit : null;
+    const reservedTokens = this.store.freellmapiReservedTokens?.() ?? 0;
+    const remaining = limit === null ? null : Math.max(0, limit - reservedTokens);
+    return {
+      enabled: Boolean(this.config.freellmapiEnabled),
+      reservedTokens,
+      limit,
+      remaining,
+      unknownRemaining: remaining === null,
+      cooldownUntil: this.freellm.cooldownUntil ?? null,
+    };
+  }
+  /** Состояние FreeLLMAPI для снимка сайта: модель, готовность, тир слота и квота. */
+  freellmapiSnapshotState() {
+    const state = this.freellmapiState();
+    const quota = this.freellmapiQuotaState();
+    return {
+      enabled: state.enabled,
+      model: state.model,
+      ready: state.ready,
+      failed: state.failed,
+      checkedAt: state.checkedAt,
+      catalogCount: state.catalogCount,
+      candidates: state.candidates,
+      error: state.error,
+      cooldownUntil: state.cooldownUntil,
+      tier: this.config.freellmapiModelTier ?? null,
+      quota: {
+        limit: quota.limit,
+        reservedTokens: quota.reservedTokens,
+        remaining: quota.remaining,
+        unknownRemaining: quota.unknownRemaining,
+      },
+    };
+  }
+  /** Провайдер задачи: провайдер запущенной попытки, иначе слот из стора, иначе NVIDIA. */
+  taskProvider(task) {
+    const attempt = task?.attempts?.at(-1);
+    if (attempt?.provider === SLOT_FREELLM || task?.slot === SLOT_FREELLM) return SLOT_FREELLM;
+    if (attempt?.provider === SLOT_NVIDIA || task?.slot === SLOT_NVIDIA) return SLOT_NVIDIA;
+    return SLOT_NVIDIA;
+  }
+  /** Модель задачи: модель запущенной попытки, иначе модель её провайдера. */
+  taskModel(task) {
+    const attempt = task?.attempts?.at(-1);
+    if (attempt?.model) return attempt.model;
+    if (this.taskProvider(task) === SLOT_FREELLM) return this.freellm.model ?? null;
+    return this.config.model ?? null;
+  }
+  /**
+   * Оценка задачи целиком: тир, бюджет, признаки. Оценщик кэширует результат по тексту задачи,
+   * поэтому повторный показ статуса не пересчитывает оценку заново.
+   */
+  evaluateTask(task) {
+    if (!task) return null;
+    const evaluation = assessTask({
+      task,
+      // Ревизия — текст задачи: смена требований инвалидирует оценку.
+      revision: `${task.devId ?? task.id ?? ''}:${task.text ?? ''}`,
+    });
+    return {
+      ok: evaluation.ok,
+      devId: task.devId ?? null,
+      queueId: task.id ?? null,
+      tier: evaluation.tier ?? null,
+      requiresS: Boolean(evaluation.requiresS),
+      noCloseWatch: Boolean(evaluation.noCloseWatch),
+      reason: evaluation.reason ?? null,
+      confidence: evaluation.confidence ?? null,
+      budget: evaluation.budget ?? null,
+      components: evaluation.components ?? [],
+      complexity: evaluation.complexity ?? null,
+      assessedAt: evaluation.assessedAt ?? null,
+      cached: Boolean(evaluation.cached),
+      error: evaluation.error ?? null,
+    };
+  }
+  /** Последняя оценка задачи целиком — в снимок для сайта. */
+  rememberEvaluation(task) {
+    const evaluation = this.evaluateTask(task);
+    if (evaluation) this.lastEvaluation = evaluation;
+    return evaluation;
+  }
+  /** Провайдеры для подбора пар: каталог моделей, наличие ключа и готовность по последним проверкам. */
+  providerProfiles() {
+    const catalog = new Set();
+    // Идентификаторы каталога NVIDIA — как их отдаёт провайдер: с ними сравниваются тиры моделей.
+    for (const id of this.model.candidates ?? []) if (id) catalog.add(id);
+    if (this.config.model) catalog.add(nvidiaCatalogId(this.config.model));
+    for (const selection of Object.values(this.model.delegation ?? {}))
+      if (selection?.id) catalog.add(nvidiaCatalogId(selection.id));
+    const providers = [
+      {
+        name: SLOT_NVIDIA,
+        enabled: true,
+        key: true,
+        ready: this.providerAvailable ?? true,
+        slot: 0,
+        tier: null,
+        catalog: [...catalog],
+      },
+    ];
+    if (this.config.freellmapiEnabled) {
+      // FreeLLMAPI получает только модели своего тира слота (A/B/C) — обязательный S остаётся у NVIDIA.
+      const flCatalog = [];
+      const flTier = this.config.freellmapiModelTier;
+      for (const id of this.freellm.candidates ?? []) {
+        if (modelTiers[flTier]?.includes(id)) flCatalog.push(id);
+      }
+      providers.push({
+        name: SLOT_FREELLM,
+        enabled: true,
+        key: Boolean(this.config.freellmapiKey || this.environment().FREELLMAPI_API_KEY),
+        ready: Boolean(this.freellm.model) && !this.freellm.failed,
+        slot: 1,
+        tier: flTier,
+        catalog: flCatalog,
+      });
+    }
+    return providers;
+  }
+  /** Готовность провайдеров по последним проверкам. */
+  providerReadiness() {
+    return {
+      nvidia: this.providerAvailable ?? true,
+      freellmapi: Boolean(this.config.freellmapiEnabled) && !this.freellm.failed && Boolean(this.freellm.model),
+    };
+  }
+  /** Квоты для подбора пар: остаток FreeLLMAPI известен только при известном лимите. */
+  providerQuotas() {
+    const quota = this.freellmapiQuotaState();
+    return {
+      freellmapi: {
+        estimatedRemainingTokens: quota.remaining ?? undefined,
+        unknown: quota.unknownRemaining,
+      },
+    };
+  }
+  /** Допустимые пары задача–провайдер–модель: пусто, если подбор упал. */
+  taskPairs(task, assessment) {
+    try {
+      return eligiblePairs({
+        task,
+        assessment,
+        providers: this.providerProfiles(),
+        quotas: this.providerQuotas(),
+        readiness: this.providerReadiness(),
+      });
+    } catch {
+      return [];
+    }
+  }
+  /** Подходящий провайдер ждущей задачи: null, если ни один провайдер не подходит. */
+  waitingFit(task) {
+    const evaluation = this.evaluateTask(task);
+    const pairs = this.taskPairs(task, evaluation);
+    const { assignment, reason } = selectAssignment({ pairs });
+    return { provider: assignment?.provider ?? null, model: assignment?.model ?? null, reason: reason ?? null };
+  }
+  /** Активные задачи по провайдерам: у каждого провайдера свой слот, у задачи — попытка и модель. */
+  activeByProvider(tasks = this.store.list()) {
+    const byProvider = { [SLOT_NVIDIA]: null, [SLOT_FREELLM]: null };
+    for (const task of tasks.filter((t) => t.status === 'running')) {
+      const provider = this.taskProvider(task);
+      if (byProvider[provider]) continue;
+      const attempt = task.attempts.at(-1) ?? null;
+      const evaluation = this.evaluateTask(task);
+      const model = this.taskModel(task);
+      const pairs = this.taskPairs(task, evaluation);
+      const pair =
+        pairs.find((p) => p.provider === provider && p.model === model) ??
+        pairs.find((p) => p.provider === provider) ??
+        null;
+      const parts = [];
+      if (attempt?.assignmentReason) parts.push(attempt.assignmentReason);
+      else if (pair?.reason) parts.push(pair.reason);
+      if (evaluation?.reason) parts.push(evaluation.reason);
+      byProvider[provider] = {
+        devId: task.devId,
+        queueId: task.id,
+        provider,
+        slot: provider === SLOT_FREELLM ? 1 : 0,
+        status: task.status,
+        startedAt: task.startedAt ?? null,
+        attempt: attempt
+          ? { number: attempt.number, startedAt: attempt.startedAt ?? null, branch: attempt.branch ?? null }
+          : null,
+        model,
+        tier: evaluation?.tier ?? null,
+        reason: parts.length ? parts.join(' — ') : null,
+      };
+    }
+    return byProvider;
+  }
+  /** Окружение worker из worker.env: прокси нужен и собственным запросам к каталогу NVIDIA. */
+  environment() {
+    if (this.environmentCache) return this.environmentCache;
+    let env = {};
+    try {
+      env = readEnvironment(this.config.environmentFile);
+    } catch {
+      env = {};
+    }
+    applyProxyEnv(env);
+    this.environmentCache = env;
+    return env;
+  }
+  /**
+   * Живой снимок для сайта (dev #491): текущая задача с прогрессом попытки, ждущие записи, недавние попытки,
+   * ресурсы и пауза. Публикует publishSnapshot; сайт читает с сервера сборки, к воркеру напрямую не ходит.
+   */
+  async snapshot() {
+    const tasks = this.store.list();
+    const entry = (t) => ({ devId: t.devId, queueId: t.id, createdAt: t.createdAt, attempts: t.attempts.length });
+    const running = tasks.find((t) => t.status === 'running');
+    const attempt = running?.attempts.at(-1);
+    const journal = attempt ? readJournal(attempt.dir, { limit: 60 }) : [];
+    const useful = lastUsefulStep(journal);
+    // Оценка целиком — для текущей задачи, иначе для первой ждущей: её тир и бюджет видны сразу.
+    const evaluated = running ?? tasks.find((t) => ['pending', 'blocked'].includes(t.status)) ?? null;
+    if (evaluated) this.rememberEvaluation(evaluated);
+    const activeByProvider = this.activeByProvider(tasks);
+    return {
+      host: os.hostname(),
+      version: workerVersion(),
+      update: this.workerUpdateState(),
+      model: this.config.model || null,
+      provider: providerOfModel(this.config.model) || null,
+      modelReady: (await this.providerReady()) || false,
+      models: this.modelsSnapshot(),
+      paused: this.store.paused() || Boolean(this.model.waiting),
+      error: this.error,
+      syncError: this.syncError,
+      resources: {
+        reason: this.sample.reason,
+        memoryHighMiB: this.sample.memoryHighMiB,
+        memoryUsedMiB: this.sample.memoryUsedMiB,
+        mode: this.sample.mode,
+        availableMiB: this.sample.availableMiB,
+        swapFreeMiB: this.sample.swapFreeMiB,
+        memoryPsi: this.sample.memoryPsi,
+        minecraft: this.sample.minecraft,
+        checkedAt: this.sample.checkedAt,
+      },
+      current:
+        running && attempt
+          ? {
+              ...entry(running),
+              status: running.status,
+              startedAt: running.startedAt,
+              provider: this.taskProvider(running),
+              model: this.taskModel(running),
+              attempt: {
+                number: attempt.number,
+                startedAt: attempt.startedAt,
+                activeMs: Math.round(attempt.activeMs),
+                branch: attempt.branch,
+              },
+              lastUsefulStep: useful
+                ? { at: useful.at, stage: useful.stage, event: useful.event, detail: useful.detail }
+                : null,
+              progress: readProgress(attempt.dir),
+            }
+          : null,
+      activeByProvider,
+      freellmapi: this.freellmapiSnapshotState(),
+      evaluation: this.lastEvaluation ?? null,
+      waiting: tasks
+        .filter((t) => ['pending', 'blocked'].includes(t.status))
+        .map((t) => {
+          const fit = this.waitingFit(t);
+          return {
+            ...entry(t),
+            status: t.status,
+            reason: t.error ?? null,
+            provider: fit.provider,
+            providerReason: fit.reason,
+          };
+        }),
+      opencode: this.opencodeUpdateState(),
+      stats: this.store.modelStats(),
+      history: tasks
+        .flatMap((t) =>
+          t.attempts
+            .filter((a) => a.outcome)
+            .map((a) => ({
+              devId: t.devId,
+              queueId: t.id,
+              number: a.number,
+              startedAt: a.startedAt,
+              finishedAt: a.finishedAt ?? null,
+              durationMs: a.finishedAt ? a.finishedAt - a.startedAt : null,
+              outcome: a.outcome,
+              reason: a.reason ?? null,
+              error: a.outcome === 'completed' ? null : (a.error ?? t.error ?? '').slice(0, 300) || null,
+            })),
+        )
+        .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+        .slice(0, 30),
+      updatedAt: Date.now(),
+    };
+  }
+  /**
+   * Публикация снимка: цикл serve.mjs зовёт раз в snapshotPollMs; при смене состояния уходит сразу,
+   * без изменения — раз в snapshotHeartbeatMs, чтобы сайт видел, что воркер жив.
+   */
+  async publishSnapshot() {
+    if (!this.tracker || this.stopping) return;
+    const snapshot = await this.snapshot();
+    // Отпечаток без updatedAt: меняется только состояние, а не момент публикации
+    const fingerprint = JSON.stringify(snapshot, (key, value) => (key === 'updatedAt' ? undefined : value));
+    const heartbeat = Date.now() - this.snapshotPublishedAt > this.config.snapshotHeartbeatMs;
+    if (!heartbeat && fingerprint === this.snapshotFingerprint) return;
+    try {
+      await this.tracker.publish(snapshot);
+      this.syncError = null;
+      this.snapshotFingerprint = fingerprint;
+      this.snapshotPublishedAt = Date.now();
+    } catch (e) {
+      // Ошибка сети видна по адресу, статусу и коду причины — иначе «fetch failed» ничего не говорит
+      const failure = e.network ?? {
+        operation: 'publish',
+        endpoint: '',
+        status: null,
+        cause: { code: null, message: e.message },
+      };
+      this.syncError = `Публикация снимка воркера: ${failureText(failure)}`;
+      console.error(this.syncError);
+    }
+  }
+  /**
+   * Журнал потока с курсором: offset — байт, с которого читать, limit — сколько байт отдать.
+   * Строки не режутся: курсор всегда на границе строки, длинная строка добирается целиком.
+   */
+  logs(id, { attempt = null, offset = 0, limit = 262144, filter = null, stream = 'output' } = {}) {
+    const task = this.store.get(id);
+    const index = attempt === null || attempt === undefined ? task.attempts.length - 1 : Number(attempt) - 1;
+    const current = task.attempts[index];
+    const name = STREAMS[stream] ?? STREAMS.output;
+    const empty = {
+      text: '',
+      offset: 0,
+      next: null,
+      size: 0,
+      complete: true,
+      stream,
+      attempt: current?.number ?? null,
+    };
+    if (!current) return empty;
+    const file = path.join(current.dir, name);
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      return empty;
+    }
+    const size = stat.size;
+    let start = Math.max(0, Math.min(Number(offset) || 0, size));
+    if (start > 0 && start < size) {
+      // Курсор всегда на границе строки: начало с середины строки не читаем
+      const head = this.readBytes(file, start - 1, 1);
+      if (head !== '\n') {
+        const next = this.readBytes(file, start, 65536);
+        const nl = next.indexOf('\n');
+        start += nl >= 0 ? nl + 1 : next.length;
+        if (start >= size) return { ...empty, size, offset: Number(offset) || 0, next: size, complete: true };
+      }
+    }
+    const want = Math.max(1024, Math.min(Number(limit) || 262144, 8 * 1024 * 1024));
+    let chunk = this.readBytes(file, start, want);
+    let consumed = Buffer.byteLength(chunk, 'utf8');
+    let complete = start + consumed >= size;
+    if (!complete && !chunk.includes('\n')) {
+      // Строка длиннее лимита — дочитываем её целиком, чтобы не разрезать JSON пополам
+      const extra = this.readBytes(file, start + consumed, Math.min(4 * 1024 * 1024, size - start - consumed));
+      chunk += extra;
+      consumed = Buffer.byteLength(chunk, 'utf8');
+      complete = start + consumed >= size || chunk.includes('\n');
+    } else if (!complete) {
+      const cut = chunk.lastIndexOf('\n');
+      if (cut >= 0) {
+        chunk = chunk.slice(0, cut + 1);
+        consumed = Buffer.byteLength(chunk, 'utf8');
+      }
+    }
+    let text = chunk;
+    if (filter) {
+      const pattern =
+        filter.startsWith('/') && filter.endsWith('/') && filter.length > 2
+          ? new RegExp(filter.slice(1, -1), 'i')
+          : null;
+      text = text
+        .split('\n')
+        .filter((line) => (pattern ? pattern.test(line) : line.toLowerCase().includes(filter.toLowerCase())))
+        .join('\n');
+    }
+    return {
+      text,
+      offset: start,
+      next: start + consumed,
+      size,
+      complete,
+      stream,
+      attempt: current.number,
+      lines: text ? text.split('\n').filter(Boolean).length : 0,
+    };
+  }
+  /** Чтение куска файла как текст: границы многобайтовых символов не рвут строку. */
+  readBytes(file, position, length) {
+    if (length <= 0) return '';
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(length);
+      const read = fs.readSync(fd, buf, 0, length, position);
+      return buf.subarray(0, read).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  cancel(id) {
+    return this.serial(() => this.cancelTask(id));
+  }
+  /** Задача дошла до агента OpenCode: по файлу, который runner пишет перед запуском модели */
+  agentStarted(attempt, result = null) {
+    if (result && result.agentStarted !== undefined) return result.agentStarted === true;
+    const dir = attempt?.dir;
+    return !!dir && fs.existsSync(path.join(dir, 'agent-started'));
+  }
+  /**
+   * Единая финализация попытки: результат каждой попытки хранится один раз и больше не меняется,
+   * итог задачи ссылается на актуальную попытку. Причина — timeout, OOM, отмена, сбой запуска.
+   */
+  finalizeAttempt(task, attempt, { outcome, reason, result = null, error = null }) {
+    const stored = this.store.finalizeAttempt(task.id, attempt.number, { outcome, reason, result });
+    const finalized = stored ?? {
+      outcome,
+      reason,
+      result,
+      finalizedAt: Date.now(),
+    };
+    attempt.outcome = finalized.outcome;
+    attempt.reason = finalized.reason ?? reason;
+    attempt.finishedAt = finalized.finalizedAt;
+    attempt.error = error ?? finalized.result?.error ?? null;
+    const summary = {
+      attempt: attempt.number,
+      outcome: finalized.outcome,
+      reason: finalized.reason ?? reason,
+      ok: finalized.outcome === 'completed',
+      error: attempt.error,
+      finishedAt: finalized.finalizedAt,
+      ...(finalized.result?.commits ? { commits: finalized.result.commits } : {}),
+      ...(finalized.result?.branch ? { branch: finalized.result.branch } : {}),
+    };
+    task.result = summary;
+    task.error = summary.ok ? null : (attempt.error ?? summary.reason ?? null);
+    appendJournal(attempt.dir, {
+      stage: 'worker',
+      event: 'finalize',
+      status: outcome === 'completed' ? 'ok' : 'error',
+      detail: `${reason}`,
+      attempt: attempt.number,
+      ...(attempt.error ? { error: { message: attempt.error } } : {}),
+    });
+    return summary;
+  }
+  async cancelTask(id) {
+    let task = this.store.get(id);
+    if (task.status === 'cancelled' && !task.cleanupError) return task;
+    if (task.status === 'completed') throw new Error('Выполненная задача уже завершена; отмена не откатывает выпуск');
+    task = this.store.update(id, { cancelRequested: true });
+    const attempt = task.attempts.at(-1);
+    let stopped = !attempt;
+    try {
+      if (attempt) {
+        const state = await this.executor.inspect(attempt.unit);
+        if (state.LoadState !== 'not-found') await this.executor.stop(attempt.unit);
+        stopped = true;
+        const cleanup = await archiveAndRemove(this.config.projects[task.project], attempt);
+        task.attempts[task.attempts.length - 1] = { ...attempt, cleanup, finishedAt: Date.now(), outcome: 'cancelled' };
+        // Итог задачи — отменённая попытка, а не результат прошлой
+        this.finalizeAttempt(task, task.attempts[task.attempts.length - 1], {
+          outcome: 'cancelled',
+          reason: REASONS.cancelled,
+          error: 'Отменено владельцем',
+        });
+      }
+      const updated = this.store.update(id, {
+        status: 'cancelled',
+        finishedAt: Date.now(),
+        attempts: task.attempts,
+        cleanupError: null,
+        error: task.error ?? null,
+        result: task.result ?? null,
+      });
+      this.trackOutcome(updated, this.agentStarted(attempt));
+      if (attempt) this.sessions?.finished(id, attempt.number);
+      return updated;
+    } catch (e) {
+      this.store.update(id, {
+        status: stopped ? 'failed' : 'running',
+        error: 'Отмена не завершена',
+        cleanupError: e.message,
+      });
+      throw e;
+    }
+  }
+  retry(id, { resume = false, force = false } = {}) {
+    return this.serial(async () => {
+      const task = this.store.get(id);
+      if (!['failed', 'cancelled'].includes(task.status) || task.cleanupError)
+        throw new Error('Повтор доступен после завершённой ошибки или отмены');
+      if (task.loop?.detected && !force)
+        throw new Error(
+          `Обнаружен повтор одного шага без прогресса (${task.loop.reason ?? task.loop.signature ?? 'подробности в ocw diagnose'}). ` +
+            'Повтор без --force запрещён: неизвестные побочные эффекты повторять нельзя.',
+        );
+      let recovery = null;
+      if (resume) {
+        const attempt = task.attempts.at(-1);
+        const project = this.config.projects[task.project];
+        // Отменённая попытка: worktree снят, но архив есть — восстанавливаем до продолжения
+        if (attempt && !fs.existsSync(attempt.worktree) && attempt.cleanup?.archive) {
+          const restored = await restoreCancelledAttempt(project, attempt);
+          appendJournal(attempt.dir, {
+            stage: 'resume',
+            event: 'restore',
+            status: 'ok',
+            detail: `worktree восстановлен из архива отмены: ${restored.worktree}`,
+          });
+        }
+        recovery = await recoverAttempt(project, attempt, this.config);
+      }
+      if (this.tracker) {
+        // Повтор возможен, только если задача снова в очереди трекера; чужую в работе он не отдаст
+        const note = resume ? 'Повтор с продолжением сессии' : 'Повтор задачи';
+        try {
+          await this.tracker.queue(task.devId, note);
+        } catch (e) {
+          // Трекер ставит в очередь только todo/queued; своя задача в doing — вернуть её в todo и повторить.
+          // Чужую (другого исполнителя) и закрытую не трогаем.
+          const dev = await this.devState(task.devId).catch(() => null);
+          const own =
+            dev?.status === 'doing' &&
+            String(dev.assignee ?? '').toLowerCase() === String(this.config.agentName).toLowerCase();
+          if (!own)
+            throw Object.assign(new Error(`Трекер не вернул задачу в очередь: ${e.message}`), { statusCode: 409 });
+          await this.tracker.request('PATCH', `tasks/${task.devId}`, {
+            status: 'todo',
+            note: 'Возврат в «Надо» для повтора очереди воркера',
+          });
+          await this.tracker.queue(task.devId, note);
+        }
+      }
+      const previous = task.attempts.at(-1);
+      if (previous)
+        appendJournal(previous.dir, {
+          stage: 'retry',
+          event: 'schedule',
+          status: 'info',
+          detail: resume ? 'повтор с продолжением сессии' : 'повтор задачи',
+        });
+      return this.store.update(id, {
+        recovery,
+        status: 'pending',
+        error: null,
+        cancelRequested: false,
+        trackerOutcome: null,
+        finishedAt: null,
+        notBefore: 0,
+        retryCount: 0,
+        waitNetwork: false,
+      });
+    });
+  }
+  /** Проект, в который попадают задачи, забранные из очереди трекера */
+  pullProjectName() {
+    const names = Object.keys(this.config.projects);
+    const want = this.config.pullProject;
+    if (want && this.config.projects[want]) return want;
+    let workflow = this.config.workflowRepo;
+    try {
+      if (workflow) workflow = fs.realpathSync(workflow);
+    } catch {
+      /* workflowRepo может ещё не существовать */
+    }
+    return names.find((n) => this.config.projects[n].repo === workflow) ?? names[0];
+  }
+  /**
+   * Записать на задаче, что сообщить трекеру: release — задача возвращается в «Надо» (запуск не состоялся
+   * или дроп после ошибки, независимо от того, начал ли агент), note — запись в журнале без смены статуса
+   * (отмена владельцем после старта агента).
+   */
+  trackOutcome(task, started, { dropped = false } = {}) {
+    if (!this.tracker || task.status === 'completed') return;
+    this.store.update(task.id, { trackerOutcome: !started || dropped ? 'release' : 'note' });
+  }
+  /** Отдельное уведомление: повтор шага, восстановление, диагностика — уходит в трекер один раз. */
+  notice(task, text) {
+    this.store.update(task.id, { notice: text });
+  }
+  /** Доставить в трекер отложенные итоги (release/note) и уведомления; ошибка — повторим на следующем такте */
+  async flushTracker() {
+    if (!this.tracker) return;
+    for (const t of this.store.list().filter((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) {
+      const reason = t.error ?? 'причина не указана';
+      const attempts = t.attempts.length;
+      const text =
+        t.trackerOutcome === 'release'
+          ? `Очередь воркера: ${attempts ? `попытка ${attempts} остановлена, задача возвращена в «Надо»` : 'запуск не состоялся, задача возвращена в «Надо»'} — ${reason}`
+          : `Очередь воркера: попытка ${attempts} остановлена — ${reason}`;
+      try {
+        await (t.trackerOutcome === 'release'
+          ? this.tracker.release(t.devId, text, { unlessQueuedAfter: t.updatedAt ?? 0 })
+          : this.tracker.note(t.devId, text));
+        this.store.update(t.id, { trackerOutcome: 'done' });
+      } catch (e) {
+        this.error = `Отчёт трекеру (#${t.devId}): ${e.message}`;
+        return;
+      }
+    }
+    for (const t of this.store.list().filter((x) => x.notice)) {
+      try {
+        await this.tracker.note(t.devId, t.notice);
+        this.store.update(t.id, { notice: null });
+      } catch (e) {
+        this.error = `Уведомление трекеру (#${t.devId}): ${e.message}`;
+        return;
+      }
+    }
+  }
+  /**
+   * Сверка с очередью трекера: он — источник правды (задача в queued ждёт воркер).
+   * Новые queued забираем, исчезнувшие из queued снимаем, пока по ним не началась работа агента.
+   * Порядок трекера применяется ко всем ждущим записям: пересортировка на сайте доходит и до уже забранных.
+   * Активные записи и записи с недоставленным итогом (release/note) заново не берём. Запись, отработанную
+   * по текущей постановке (в очереди нет ничего свежее записи о задаче), тоже не берём. Постановка, сделанная
+   * позже записи (повтор с сайта после завершения или дропа), берётся снова: иначе она навсегда висит
+   * в очереди сайта и рассинхронизирует статус на /dev (#557).
+   */
+  syncTracker() {
+    return this.serial(async () => {
+      if (!this.tracker || this.stopping) return;
+      let queued;
+      try {
+        queued = await this.tracker.queued();
+      } catch (e) {
+        this.syncError = `Очередь трекера недоступна: ${e.message}`;
+        return;
+      }
+      this.syncError = null;
+      this.refreshQueueOrder(queued);
+      const ids = new Set(queued.map((t) => t.id));
+      for (const task of this.store
+        .list()
+        .filter((t) => ['pending', 'blocked'].includes(t.status) && !ids.has(t.devId))) {
+        try {
+          const cancelled = await this.cancelTask(task.id);
+          this.store.update(task.id, { error: 'Снята из очереди: задачи нет в статусе queued' });
+          this.trackOutcome(cancelled, this.agentStarted(task.attempts.at(-1)));
+        } catch (e) {
+          this.syncError = `Снятие ${task.id}: ${e.message}`;
+          return;
+        }
+      }
+      for (const t of queued) {
+        const mine = this.store.list().filter((x) => x.devId === t.id);
+        if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) continue;
+        const lastGeneration = Math.max(0, ...mine.map((x) => x.queueGeneration ?? 0));
+        // Повторная постановка с сайта (вырос queueGeneration) важнее отложенного итога прошлой попытки:
+        // даже если release/note ещё не доставлен в трекер, такую задачу берём снова (#557).
+        const requeued = mine.length && (t.queueGeneration ?? 0) > lastGeneration;
+        if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note') && !requeued) continue;
+        if (mine.length && (t.queueGeneration ?? 0) <= lastGeneration) continue;
+        try {
+          const created = this.store.add(
+            this.pullProjectName(),
+            TrackerClient.taskText(t, this.tracker.siteUrl),
+            t.queuedAt ?? null,
+            t.queueGeneration ?? null,
+          );
+          await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
+        } catch (e) {
+          this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;
+          return;
+        }
+      }
+    });
+  }
+  /** Порядок трекера (queued_at) — ждущим записям очереди; запоминаем момент, чтобы запуск брал свежий */
+  refreshQueueOrder(queued) {
+    for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
+    this.queueOrderAt = Date.now();
+  }
+  /**
+   * Доступность сети: короткий запрос к адресу проверки (пустой networkProbeUrl — адрес трекера).
+   * Сеть на стенде пропадает и возвращается: по сетевому сбою задача ждёт её возврата, попытки не сгорая.
+   * Проверять нечем (нет трекера и networkProbeUrl) — сеть считается доступной, ожидание не включается.
+   */
+  async networkUp() {
+    const now = Date.now();
+    if (now - this.networkCheckedAt < 20000) return this.networkAvailable;
+    const url = this.config.networkProbeUrl || this.tracker?.url || '';
+    this.networkAvailable = await probeNetwork(url, { timeoutMs: this.config.networkProbeTimeoutMs });
+    this.networkCheckedAt = now;
+    return this.networkAvailable;
+  }
+  /**
+   * Готовность провайдера: NVIDIA — ключ в окружении или в OpenCode; FreeLLMAPI — своя проверка
+   * (второй слот). Без аргумента — NVIDIA, как раньше.
+   */
+  async providerReady(name = SLOT_NVIDIA) {
+    if (name === SLOT_FREELLM) {
+      if (!this.config.freellmapiEnabled) return false;
+      return this.freellmapiReady();
+    }
+    if (Date.now() - (this.providerCheckedAt ?? 0) < 30000) return this.providerAvailable;
+    this.providerCheckedAt = Date.now();
+    try {
+      const extra = this.environment();
+      if (extra.NVIDIA_API_KEY) return (this.providerAvailable = true);
+      const { stdout } = await run(this.config.opencode, ['auth', 'list', '--standalone', '--format', 'json'], {
+        cwd: this.config.agentHome,
+        timeout: 20000,
+        env: {
+          ...process.env,
+          HOME: this.config.agentHome,
+          XDG_CONFIG_HOME: path.join(this.config.agentHome, '.config'),
+          XDG_DATA_HOME: path.join(this.config.agentHome, '.local/share'),
+        },
+      });
+      const entries = JSON.parse(stdout);
+      this.providerAvailable = entries.some(
+        (e) => e.id === provider && e.connections?.some((c) => c.type === 'credential'),
+      );
+    } catch {
+      this.providerAvailable = false;
+    }
+    return this.providerAvailable;
+  }
+  /** Готовность провайдера FreeLLMAPI: ключ + каталог + контрольный запрос. Кэшируется 30 с. */
+  async freellmapiReady() {
+    if (!this.config.freellmapiEnabled) return false;
+    if (Date.now() - (this.freellm.checkedAt ?? 0) < 30000) return !this.freellm.failed && Boolean(this.freellm.model);
+    // Пауза после неудачного контрольного запроса: не тратить бюджет повторными пробами.
+    if (this.freellm.cooldownUntil && Date.now() < this.freellm.cooldownUntil) return false;
+    this.freellm.checkedAt = Date.now();
+    try {
+      const env = this.environment();
+      const key = await freellmReadProviderKey({ env });
+      if (!key) {
+        this.freellm = {
+          ...this.freellm,
+          checkedAt: Date.now(),
+          failed: true,
+          error: 'Нет ключа FreeLLMAPI (FREELLMAPI_API_KEY)',
+        };
+        return false;
+      }
+      const catalog = await freellmFetchCatalog({
+        url: this.config.freellmapiUrl,
+        key,
+        timeoutMs: this.config.modelCatalogTimeoutMs,
+      });
+      const ordered = freellmCandidates(catalog).ordered;
+      if (!ordered.length) {
+        this.freellm = {
+          ...this.freellm,
+          checkedAt: Date.now(),
+          failed: true,
+          error: 'В каталоге FreeLLMAPI нет подходящих моделей',
+          catalogCount: catalog.length,
+        };
+        return false;
+      }
+      const model = freellmProviderModel(ordered[0]);
+      const control = await freellmControlRequest({
+        url: this.config.freellmapiUrl,
+        key,
+        model,
+        timeoutMs: this.config.modelControlTimeoutMs,
+      });
+      if (!control.ok) {
+        this.freellm = {
+          ...this.freellm,
+          checkedAt: Date.now(),
+          failed: true,
+          error: control.detail,
+          catalogCount: catalog.length,
+          // Контрольный запрос потратил бюджет: следующая проба не раньше паузы.
+          cooldownUntil: Date.now() + freellmapiCooldownMs,
+        };
+        return false;
+      }
+      this.freellm = {
+        ...this.freellm,
+        checkedAt: Date.now(),
+        checking: false,
+        failed: false,
+        catalogCount: catalog.length,
+        candidates: [...catalog],
+        model,
+        error: null,
+        cooldownUntil: null,
+      };
+      return true;
+    } catch (e) {
+      this.freellm = {
+        ...this.freellm,
+        checkedAt: Date.now(),
+        failed: true,
+        error: e.message || 'FreeLLMAPI недоступен',
+      };
+      return false;
+    }
+  }
+  /**
+   * Модель NVIDIA по актуальному каталогу провайдера: настроенная модель сохраняется, отсутствующая
+   * в каталоге заменяется доступной (auto) или требует решения владельца (manual). Каталог недоступен —
+   * настройка не трогается.
+   */
+  async ensureModel({ force = false } = {}) {
+    const now = Date.now();
+    const wait = this.model.failed ? 60000 : this.config.modelCheckMs;
+    // Проверка уже идёт — не запускать повторно, отдать текущее состояние с прогрессом.
+    if (!force && this.model.checking)
+      return { ok: true, model: this.config.model, checking: true, progress: this.model.progress };
+    if (!force && this.model.checkedAt && now - this.model.checkedAt < wait)
+      return this.model.failed ? { ok: false, error: this.model.error } : { ok: true, model: this.config.model };
+    const env = this.environment();
+    const nvidiaKey = await readProviderKey({ opencode: this.config.opencode, home: this.config.agentHome, env });
+    const freellmKey = this.config.freellmapiEnabled ? await freellmReadProviderKey({ env }) : null;
+    this.model = {
+      ...this.model,
+      checkedAt: now,
+      checking: true,
+      failed: false,
+      waiting: false,
+      progress: { phase: 'catalog', percent: 0 },
+      error: null,
+    };
+    let nvidiaCatalog;
+    let freellmCatalog;
+    try {
+      nvidiaCatalog = await fetchCatalog({
+        url: this.config.modelCatalogUrl,
+        key: nvidiaKey,
+        timeoutMs: this.config.modelCatalogTimeoutMs,
+      });
+    } catch (e) {
+      // Каталог NVIDIA недоступен: работающую настройку не меняем, ошибку показываем в состоянии.
+      const error = e.message || failureText(e.network ?? { operation: 'catalog', cause: { message: 'неизвестно' } });
+      this.model = { ...this.model, checkedAt: now, checking: false, failed: true, catalogCount: 0, error };
+      if (this.config.modelTier) {
+        this.model.waiting = true;
+        this.model.selection = null;
+        this.model.delegation = null;
+        // Фолбэк NVIDIA → FreeLLMAPI: каталог NVIDIA недоступен — пробуем второго провайдера.
+        if (this.config.freellmapiEnabled && freellmKey && freellmCatalog) {
+          const fallback = await this.tryFallback({
+            fromProvider: PROVIDER_NVIDIA,
+            modelTier: this.config.modelTier,
+            nvidiaKey: null,
+            nvidiaCatalog: null,
+            freellmKey,
+            freellmCatalog,
+            now,
+          });
+          if (fallback) return fallback;
+        }
+        return { ok: false, error };
+      }
+      if (this.config.model) return { ok: true, model: this.config.model, warning: error, unavailable: true };
+      // Фолбэк NVIDIA → FreeLLMAPI: каталог NVIDIA недоступен, нет своей модели — пробуем второго провайдера.
+      if (this.config.freellmapiEnabled && freellmKey) {
+        try {
+          freellmCatalog = await freellmFetchCatalog({
+            url: this.config.freellmapiUrl,
+            key: freellmKey,
+            timeoutMs: this.config.freellmapiCatalogTimeoutMs,
+          });
+        } catch {
+          freellmCatalog = null;
+        }
+        const fallback = await this.tryFallback({
+          fromProvider: PROVIDER_NVIDIA,
+          modelTier: null,
+          nvidiaKey: null,
+          nvidiaCatalog: null,
+          freellmKey,
+          freellmCatalog,
+          now,
+        });
+        if (fallback) return fallback;
+      }
+      return { ok: false, error: `${error}. Укажите model в config.json — выбрать модель без каталога нельзя.` };
+    }
+    if (this.config.freellmapiEnabled && freellmKey) {
+      try {
+        freellmCatalog = await freellmFetchCatalog({
+          url: this.config.freellmapiUrl,
+          key: freellmKey,
+          timeoutMs: this.config.freellmapiCatalogTimeoutMs,
+        });
+      } catch (e) {
+        freellmCatalog = null;
+        this.freellm = {
+          ...this.freellm,
+          checkedAt: now,
+          failed: true,
+          error: e.message || 'Каталог FreeLLMAPI недоступен',
+        };
+      }
+    }
+    if (this.config.modelTier) {
+      // Контрольные запросы candidates: ключ, URL и таймаут específicas провайдера.
+      const checks = new Map();
+      const checkFor = ({ providerName, model, key, controlTimeoutMs, chatUrl }) => {
+        const ck = `${providerName}:${model}`;
+        if (!checks.has(ck)) {
+          const started = Date.now();
+          checks.set(
+            ck,
+            (async () => {
+              const result = await (providerName === PROVIDER_FREELLM
+                ? freellmControlRequest({ url: chatUrl, key, model, timeoutMs: controlTimeoutMs })
+                : controlRequest({ url: chatUrl, key, model, timeoutMs: controlTimeoutMs }));
+              return { ...result, durationMs: result.durationMs ?? Date.now() - started };
+            })(),
+          );
+        }
+        return checks.get(ck);
+      };
+
+      // Кандидаты от обоих провайдеров: NVIDIA — все тиры S/A/B/C; FreeLLMAPI — только свой тир слота A/B/C.
+      const providers = [
+        {
+          name: PROVIDER_NVIDIA,
+          catalog: nvidiaCatalog,
+          key: nvidiaKey,
+          ready: Boolean(nvidiaKey),
+          tier: null,
+          chatUrl: this.config.modelChatUrl,
+          controlTimeoutMs: this.config.modelControlTimeoutMs,
+        },
+      ];
+      if (this.config.freellmapiEnabled && freellmCatalog) {
+        providers.push({
+          name: PROVIDER_FREELLM,
+          catalog: freellmCatalog,
+          key: freellmKey,
+          ready: Boolean(freellmKey),
+          tier: this.config.freellmapiModelTier,
+          chatUrl: `${this.config.freellmapiUrl.replace(/\/+$/, '')}/v1/chat/completions`,
+          controlTimeoutMs: this.config.freellmapiControlTimeoutMs,
+        });
+      }
+
+      const tierCandidates = tierCandidatesMulti({
+        requested: this.config.modelTier,
+        providers: providers.map((p) => ({
+          name: p.name,
+          catalog: p.catalog,
+          tier: p.tier,
+        })),
+      });
+      const delegation = {};
+      const failures = [];
+      let checked = 0;
+      const total = tierCandidates.length;
+      for (let i = 0; i < total; i++) {
+        const cand = tierCandidates[i];
+        const prov = providers.find((p) => p.name === cand.provider);
+        this.model.progress = {
+          phase: 'tiers',
+          tier: this.config.modelTier,
+          checked,
+          total,
+          percent: Math.round((i / total) * 100),
+        };
+        const result = await checkFor({
+          providerName: prov.name,
+          model: cand.id,
+          key: prov.key,
+          controlTimeoutMs: prov.controlTimeoutMs,
+          chatUrl: prov.chatUrl,
+        });
+        checked++;
+        const entry = {
+          id: cand.id,
+          tier: cand.tier,
+          ok: Boolean(result.ok),
+          detail: result.detail || '',
+          durationMs: result.durationMs ?? 0,
+        };
+        if (entry.ok) failures.push(`${cand.id}: ok`);
+        else failures.push(`${cand.id}: ${entry.detail}`);
+        delegation[cand.tier] = delegation[cand.tier] || [];
+        delegation[cand.tier].push({ ...entry, provider: prov.name, fullModel: cand.fullModel });
+      }
+
+      // Лучшая модель для запрошенного тира: качество (тир) → квота FreeLLMAPI → скорость (durationMs).
+      const quotaState = this.freellmapiQuotaState();
+      const quotaOk = quotaState.enabled && quotaState.remaining !== null ? quotaState.remaining > 0 : true;
+      const bestCandidates = tierCandidates.map((c) => {
+        const prov = providers.find((p) => p.name === c.provider);
+        const checkedEntry = delegation[c.tier]?.find((e) => e.id === c.id && e.provider === prov.name);
+        return {
+          id: c.id,
+          provider: c.provider,
+          tier: c.tier,
+          fullModel: c.fullModel,
+          durationMs: checkedEntry?.durationMs,
+          quotaOk: c.provider === PROVIDER_FREELLM ? quotaOk : true,
+          ok: checkedEntry?.ok ?? false,
+        };
+      });
+      const best = pickBest(bestCandidates.filter((c) => c.ok));
+      const selection = best
+        ? {
+            id: best.id,
+            provider: best.provider,
+            tier: best.tier,
+            fullModel: best.fullModel,
+            durationMs: best.durationMs,
+            detail: `Тир ${best.tier}: ${best.fullModel} (${best.provider}, ${best.durationMs ?? 0} мс)`,
+            failures,
+            checked: delegation,
+          }
+        : {
+            id: null,
+            tier: this.config.modelTier,
+            detail: 'Нет доступных моделей для тира',
+            failures,
+            checked: delegation,
+          };
+
+      this.model = {
+        ...this.model,
+        checkedAt: now,
+        checking: false,
+        failed: !selection.id,
+        waiting: !selection.id,
+        catalogCount: nvidiaCatalog.length + (freellmCatalog ? freellmCatalog.length : 0),
+        candidates: selection.id ? [selection.fullModel] : [],
+        selection,
+        delegation,
+        progress: { phase: 'done', percent: 100 },
+        error: selection.id ? null : `${selection.detail}. ${failures.filter((f) => !f.includes(': ok')).join('; ')}`,
+      };
+      if (!selection.id) return { ok: false, error: this.model.error };
+      const previous = this.config.model;
+      const model = fullModel(selection.provider, selection.id);
+      ensureOpencodeModel(this.config, model);
+      if (previous !== model) saveModelChoice(this.config, { model, source: 'auto' });
+      this.model.replaced =
+        previous !== model ? { from: previous, to: model, at: now, reason: selection.detail } : null;
+      return { ok: true, model, changed: previous !== model };
+    }
+    const decision = resolveModel({
+      catalog: nvidiaCatalog,
+      model: this.config.model,
+      source: this.config.modelSource,
+    });
+    if (decision.action === 'keep') {
+      this.model = {
+        ...this.model,
+        checkedAt: now,
+        checking: false,
+        failed: false,
+        catalogCount: nvidiaCatalog.length,
+        candidates: decision.candidates,
+        error: null,
+        progress: { phase: 'done', percent: 100 },
+      };
+      ensureOpencodeModel(this.config, this.config.model);
+      return { ok: true, model: this.config.model, changed: false };
+    }
+    if (decision.action === 'require') {
+      const list = decision.candidates.slice(0, 5).join(', ');
+      const error = `${decision.reason}. Доступные модели: ${list || 'нет'}. Укажите model в config.json.`;
+      // Фолбэк NVIDIA → FreeLLMAPI: настроенная модель отсутствует в каталоге NVIDIA — пробуем второго провайдера.
+      if (this.config.freellmapiEnabled && freellmKey && freellmCatalog) {
+        const fallback = await this.tryFallback({
+          fromProvider: PROVIDER_NVIDIA,
+          modelTier: null,
+          nvidiaKey,
+          nvidiaCatalog,
+          freellmKey,
+          freellmCatalog,
+          now,
+        });
+        if (fallback) return fallback;
+      }
+      this.model = {
+        ...this.model,
+        checkedAt: now,
+        checking: false,
+        failed: true,
+        catalogCount: nvidiaCatalog.length,
+        candidates: decision.candidates,
+        error,
+        progress: { phase: 'done', percent: 100 },
+      };
+      return { ok: false, error };
+    }
+    // Модель выбирается или заменяется: сначала контрольный запрос, молчаливая замена не годится.
+    const failures = [];
+    let chosen = '';
+    for (const id of decision.candidates.slice(0, 3)) {
+      const control = await controlRequest({
+        url: this.config.modelChatUrl,
+        key: nvidiaKey,
+        model: id,
+        timeoutMs: this.config.modelControlTimeoutMs,
+      });
+      if (control.ok) {
+        chosen = id;
+        break;
+      }
+      failures.push(`${id}: ${control.detail}`);
+    }
+    if (!chosen) {
+      // Фолбэк NVIDIA → FreeLLMAPI: все модели NVIDIA не прошли контрольный запрос — пробуем второго провайдера.
+      if (this.config.freellmapiEnabled && freellmKey && freellmCatalog) {
+        const fallback = await this.tryFallback({
+          fromProvider: PROVIDER_NVIDIA,
+          modelTier: null,
+          nvidiaKey,
+          nvidiaCatalog,
+          freellmKey,
+          freellmCatalog,
+          now,
+        });
+        if (fallback) return fallback;
+      }
+      const error = `Ни одна доступная модель не ответила. ${failures.join('; ')}`;
+      this.model = {
+        ...this.model,
+        checkedAt: now,
+        checking: false,
+        failed: true,
+        catalogCount: nvidiaCatalog.length,
+        candidates: decision.candidates,
+        error,
+        progress: { phase: 'done', percent: 100 },
+      };
+      return { ok: false, error };
+    }
+    const previous = this.config.model;
+    const model = nvidiaProviderModel(chosen);
+    saveModelChoice(this.config, { model, source: this.config.modelSource });
+    ensureOpencodeModel(this.config, model);
+    this.model = {
+      ...this.model,
+      checkedAt: now,
+      checking: false,
+      failed: false,
+      catalogCount: nvidiaCatalog.length,
+      candidates: decision.candidates,
+      error: null,
+      progress: { phase: 'done', percent: 100 },
+      replaced: previous ? { from: previous, to: model, at: now, reason: decision.reason } : null,
+    };
+    console.log(`Модель worker: ${previous ? `${previous} → ` : ''}${model} (${decision.reason})`);
+    return { ok: true, model, changed: true };
+  }
+  /**
+   * Записать выбор модели после автосмены провайдера: сохранить в config (source: 'auto'),
+   * зафиксировать replaced и сообщить в консоль. Молчаливая смена без kontrol'nogo zaprosa
+   * недопустима — вызывается только после успешного controlRequest кандидата.
+   */
+  applyModelChoice(model, provider, fromProvider, now, reason) {
+    const previous = this.config.model;
+    saveModelChoice(this.config, { model, source: 'auto' });
+    ensureOpencodeModel(this.config, model);
+    this.model.replaced = {
+      from: previous,
+      to: model,
+      at: now,
+      reason: `Автосмены провайдера ${fromProvider} → ${provider}: ${reason}`,
+    };
+    console.log(
+      `Модель worker: ${previous} → ${model} (автосмены провайдера ${fromProvider} → ${provider}: ${reason})`,
+    );
+    return { ok: true, model, changed: true, provider, replaced: this.model.replaced };
+  }
+  /**
+   * Автосмены провайдера с fallback: если основной провайдер недоступен (нет ключа,
+   * каталог недоступен, все его модели не прошли контрольный запрос), пробует второго
+   * провайдера с kontrol'nym zaprosom. Возвращает результат выбора или null.
+   */
+  async tryFallback({ fromProvider, modelTier, nvidiaKey, nvidiaCatalog, freellmKey, freellmCatalog, now }) {
+    const toProvider = fromProvider === PROVIDER_NVIDIA ? PROVIDER_FREELLM : PROVIDER_NVIDIA;
+    if (toProvider === PROVIDER_FREELLM) {
+      if (!this.config.freellmapiEnabled || !freellmKey || !freellmCatalog) return null;
+      let flCandidates;
+      if (modelTier) {
+        flCandidates = tierCandidatesMulti({
+          requested: modelTier,
+          providers: [
+            {
+              name: PROVIDER_FREELLM,
+              catalog: freellmCatalog,
+              tier: this.config.freellmapiModelTier,
+              enabled: true,
+              ready: true,
+              key: freellmKey,
+            },
+          ],
+        });
+      } else {
+        flCandidates = freellmCandidates(freellmCatalog).ordered.map((id) => ({
+          id,
+          provider: PROVIDER_FREELLM,
+          fullModel: freellmProviderModel(id),
+        }));
+      }
+      if (!flCandidates.length) return null;
+      const cand = flCandidates[0];
+      const model = cand.fullModel;
+      const control = await freellmControlRequest({
+        url: this.config.freellmapiUrl,
+        key: freellmKey,
+        model,
+        timeoutMs: this.config.freellmapiControlTimeoutMs,
+      });
+      if (!control.ok) return null;
+      return this.applyModelChoice(model, toProvider, fromProvider, now, 'контрольный запрос пройден');
+    }
+    // toProvider === PROVIDER_NVIDIA
+    if (!nvidiaKey || !nvidiaCatalog) return null;
+    const decision = resolveModel({ catalog: nvidiaCatalog, model: this.config.model, source: 'auto' });
+    if (decision.action !== 'replace' && decision.action !== 'select') return null;
+    const failures = [];
+    let chosen = '';
+    for (const id of decision.candidates.slice(0, 3)) {
+      const control = await controlRequest({
+        url: this.config.modelChatUrl,
+        key: nvidiaKey,
+        model: id,
+        timeoutMs: this.config.modelControlTimeoutMs,
+      });
+      if (control.ok) {
+        chosen = id;
+        break;
+      }
+      failures.push(`${id}: ${control.detail}`);
+    }
+    if (!chosen) return null;
+    const model = nvidiaProviderModel(chosen);
+    return this.applyModelChoice(model, toProvider, fromProvider, now, 'контрольный запрос пройден');
+  }
+  /**
+   * Планировщик заданий: worker ставит в него задание обновления Open Code CLI.
+   * Подключается при создании HTTP API — там же, где планировщик уже создан.
+   */
+  attachScheduler(scheduler) {
+    this.scheduler = scheduler ?? null;
+    return this.scheduler;
+  }
+
+  /** Состояние проверки версии Open Code CLI — для /status и снимка воркера. */
+  opencodeUpdateState() {
+    const state = this.opencodeUpdate;
+    return {
+      enabled: state.enabled,
+      targetVersion: state.targetVersion,
+      intervalMs: state.intervalMs,
+      checkedAt: state.checkedAt,
+      installedVersion: state.installedVersion,
+      status: state.status,
+      error: state.error,
+      noteError: state.noteError,
+      jobId: state.jobId,
+      checking: state.checking,
+      pending: this.scheduler ? this.scheduler.opencodeUpdates(OPENCODE_UPDATE_STATUSES.queued).length : 0,
+    };
+  }
+  /**
+   * Состояние проверки обновления самого воркера — для /status и снимка.
+   * Показывает, что воркер отстаёт от целевой версии: само обновление выполняет владелец установки.
+   */
+  workerUpdateState() {
+    const state = this.workerUpdate;
+    return {
+      enabled: state.enabled,
+      targetVersion: state.targetVersion,
+      checkedAt: state.checkedAt,
+      current: state.current,
+      latest: state.latest,
+      available: state.available,
+      message: state.message,
+      error: state.error,
+    };
+  }
+  /**
+   * Проверка обновления самого воркера: сравнение текущей версии с целевой (семвер) из конфига.
+   * Без сети и без root: версии берутся из package.json рядом с кодом и из workerUpdate.targetVersion.
+   * Ошибка не роняет воркер — она попадает в состояние (error), доступность обновления — false.
+   */
+  async checkWorkerUpdate() {
+    const state = this.workerUpdate;
+    if (!state.enabled) return { skipped: 'disabled' };
+    const now = Date.now();
+    try {
+      const current = workerVersion();
+      if (!current) throw new Error('Не удалось прочитать версию воркера');
+      const target = state.targetVersion ?? null;
+      const latest = target ? String(target).trim() : null;
+      const available = latest ? compareVersions(latest, current) > 0 : false;
+      this.workerUpdate = {
+        ...this.workerUpdate,
+        checkedAt: now,
+        current,
+        latest,
+        available,
+        message: available ? `Доступно обновление до ${latest}` : null,
+        error: null,
+      };
+      return { ok: true, available, current, latest };
+    } catch (e) {
+      this.workerUpdate = {
+        ...this.workerUpdate,
+        checkedAt: now,
+        available: false,
+        message: null,
+        error: e.message,
+      };
+      return { ok: false, error: e.message };
+    }
+  }
+  /** Каталог журнала и снимка обновления CLI: отдельный от каталогов попыток очереди. */
+  opencodeUpdateDir() {
+    const dir = path.join(this.config.stateDir, 'opencode-update');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+  /**
+   * Запись в журнал и снимок обновления CLI: что увидели, что поставили в очередь,
+   * что требует анализа. Журнал и снимок — наблюдение: их отсутствие не мешает работе.
+   */
+  recordOpencodeUpdate(entry) {
+    const dir = this.opencodeUpdateDir();
+    const at = Date.now();
+    appendJournal(dir, { stage: 'worker', event: 'opencode-update', at, ...entry });
+    const file = path.join(dir, 'state.json');
+    let history = [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      history = Array.isArray(raw?.history) ? raw.history : [];
+    } catch {
+      history = [];
+    }
+    const snapshot = {
+      ...this.opencodeUpdateState(),
+      updatedAt: at,
+      history: [...history, { at, ...entry }].slice(-50),
+    };
+    try {
+      fs.writeFileSync(file, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+    } catch {
+      /* Снимок — наблюдение: его отсутствие не меняет исход проверки. */
+    }
+    return file;
+  }
+  /** Версия установленного Open Code CLI: запуск `--version` и разбор семвера. */
+  async installedOpencodeVersion() {
+    const home = this.config.agentHome;
+    const env = home
+      ? {
+          ...process.env,
+          HOME: home,
+          XDG_CONFIG_HOME: path.join(home, '.config'),
+          XDG_DATA_HOME: path.join(home, '.local/share'),
+        }
+      : undefined;
+    return commandVersion(this.config.opencode, { cwd: home, env, timeout: 20000 });
+  }
+  /** Заметка в dev-задачу обновления CLI: туда уходит отчёт об анализе. */
+  async noteOpencodeUpdate(text) {
+    if (!this.tracker) return false;
+    try {
+      await this.tracker.note(OPENCODE_UPDATE_DEV_TASK, text);
+      this.opencodeUpdate = { ...this.opencodeUpdate, noteError: null };
+      return true;
+    } catch (e) {
+      this.opencodeUpdate = { ...this.opencodeUpdate, noteError: e.message };
+      this.recordOpencodeUpdate({
+        status: 'error',
+        detail: `Заметка в dev-задачу #${OPENCODE_UPDATE_DEV_TASK} не доставлена: ${e.message}`,
+      });
+      return false;
+    }
+  }
+  /**
+   * Задание обновления Open Code CLI в планировщике. Worker от имени ocworker не может
+   * поставить пакет в /opt/ocw-tools (нужен root) — поэтому задание ждёт владельца установки.
+   * Дубль не создаётся: то же задание уже в очереди — возвращаем его.
+   */
+  async queueOpencodeUpdate({ targetVersion, installedVersion = null, reason = 'auto', requestedBy = 'worker' }) {
+    if (!this.scheduler) {
+      this.recordOpencodeUpdate({
+        status: 'error',
+        detail: `Обновление Open Code CLI до ${targetVersion} не поставлено: планировщик не настроен`,
+        targetVersion,
+        installedVersion,
+      });
+      return null;
+    }
+    const existing = this.scheduler.findOpencodeUpdate(targetVersion);
+    if (existing) return existing;
+    const job = this.scheduler.addOpencodeUpdate({ targetVersion, installedVersion, reason, requestedBy });
+    this.recordOpencodeUpdate({
+      status: 'info',
+      detail: `Задание обновления Open Code CLI в очереди: ${job.ownerCommand}`,
+      jobId: job.id,
+      targetVersion: job.targetVersion,
+      installedVersion,
+      requiresRoot: true,
+    });
+    await this.noteOpencodeUpdate(
+      `Open Code CLI: установлена ${installedVersion ?? 'версия неизвестна'}, цель ${job.targetVersion}. ` +
+        `Задание обновления в очереди владельцу (${job.id}): ${job.ownerCommand}. Worker сам npm не запускает — нужен root. ` +
+        `После установки нужен анализ совместимости OCW и инфраструктуры: ${(job.analysis?.steps ?? []).join(' ')} ` +
+        `Отчёт — здесь, в #${OPENCODE_UPDATE_DEV_TASK}.`,
+    );
+    return job;
+  }
+  /**
+   * Задание обновления применено: версия изменилась — помечаем задание выполненным
+   * и просим в dev-задаче анализ совместимости (шаги задания).
+   */
+  async reconcileOpencodeUpdates(installedVersion) {
+    if (!this.scheduler || !installedVersion) return [];
+    const applied = [];
+    for (const job of this.scheduler.opencodeUpdates(OPENCODE_UPDATE_STATUSES.queued)) {
+      const target = String(job.targetVersion ?? '').trim();
+      const satisfied =
+        target && target !== LATEST_VERSION
+          ? compareVersions(installedVersion, target) >= 0
+          : !job.installedVersion || installedVersion !== job.installedVersion;
+      if (!satisfied) continue;
+      this.scheduler.markOpencodeUpdateApplied(job.id, { version: installedVersion });
+      applied.push(job);
+      this.recordOpencodeUpdate({
+        status: 'info',
+        detail: `Open Code CLI обновлён до ${installedVersion} — задание ${job.id} применено, требуется анализ совместимости`,
+        jobId: job.id,
+        targetVersion: job.targetVersion,
+        installedVersion,
+      });
+      await this.noteOpencodeUpdate(
+        `Open Code CLI обновлён до ${installedVersion} (задание ${job.id}). Нужен анализ агента: ` +
+          `${(job.analysis?.steps ?? []).join(' ')} Отчёт — здесь, в #${OPENCODE_UPDATE_DEV_TASK}.`,
+      );
+    }
+    return applied;
+  }
+  /**
+   * Проверка версии Open Code CLI: не чаще интервала из openCodeAutoUpdate.
+   * Устаревшая версия → задание обновления в планировщике (выполняет владелец установки).
+   * targetVersion null — «latest»: установленная версия считается актуальной.
+   */
+  async checkOpencodeVersion({ force = false } = {}) {
+    const auto = this.config.openCodeAutoUpdate ?? {};
+    if (!auto.enabled && !force) return { skipped: 'disabled' };
+    const interval = Math.max(60000, Number(auto.intervalMs) || 86400000);
+    const now = Date.now();
+    if (!force && this.opencodeUpdate.checkedAt && now - this.opencodeUpdate.checkedAt < interval)
+      return { skipped: 'interval' };
+    if (this.opencodeUpdate.checking) return { skipped: 'checking' };
+    this.opencodeUpdate = {
+      ...this.opencodeUpdate,
+      enabled: Boolean(auto.enabled),
+      targetVersion: auto.targetVersion ?? null,
+      intervalMs: interval,
+      checking: true,
+      error: null,
+    };
+    try {
+      const installed = await this.installedOpencodeVersion();
+      const target = String(auto.targetVersion ?? '').trim();
+      const goal = target || LATEST_VERSION;
+      if (!installed.version) {
+        // Версию прочитать не удалось — актуальной считать нечего: задание на установку цели.
+        const error = installed.error ?? installed.output ?? 'версия не определена';
+        const job = await this.queueOpencodeUpdate({
+          targetVersion: goal,
+          installedVersion: null,
+          reason: 'auto',
+          requestedBy: 'worker',
+        });
+        this.opencodeUpdate = {
+          ...this.opencodeUpdate,
+          checkedAt: Date.now(),
+          installedVersion: null,
+          status: job ? job.status : 'error',
+          error,
+          jobId: job?.id ?? null,
+          checking: false,
+        };
+        this.recordOpencodeUpdate({
+          status: 'error',
+          detail: `Версия Open Code CLI не определена (${error}) — задание на установку ${goal}`,
+          targetVersion: goal,
+          jobId: job?.id ?? null,
+        });
+        return { ok: false, error, status: 'outdated', jobId: job?.id ?? null };
+      }
+      this.opencodeUpdate = {
+        ...this.opencodeUpdate,
+        checkedAt: Date.now(),
+        installedVersion: installed.version,
+        checking: false,
+      };
+      // Применённое задание отмечается раньше сравнения: версия могла обновиться до целевой.
+      await this.reconcileOpencodeUpdates(installed.version);
+      if (!target) {
+        this.opencodeUpdate = { ...this.opencodeUpdate, status: 'current' };
+        this.recordOpencodeUpdate({
+          status: 'info',
+          detail: `Open Code CLI ${installed.version}: целевая версия не задана (latest) — установленная считается актуальной`,
+          installedVersion: installed.version,
+        });
+        return { ok: true, installedVersion: installed.version, status: 'current' };
+      }
+      if (compareVersions(installed.version, target) >= 0) {
+        this.opencodeUpdate = { ...this.opencodeUpdate, status: 'current' };
+        this.recordOpencodeUpdate({
+          status: 'info',
+          detail: `Open Code CLI ${installed.version}: цель ${target} — установленная версия актуальна`,
+          installedVersion: installed.version,
+          targetVersion: target,
+        });
+        return { ok: true, installedVersion: installed.version, status: 'current' };
+      }
+      const job = await this.queueOpencodeUpdate({
+        targetVersion: target,
+        installedVersion: installed.version,
+        reason: 'auto',
+        requestedBy: 'worker',
+      });
+      this.opencodeUpdate = { ...this.opencodeUpdate, status: job ? job.status : 'error', jobId: job?.id ?? null };
+      return { ok: true, installedVersion: installed.version, status: 'outdated', jobId: job?.id ?? null };
+    } catch (e) {
+      this.opencodeUpdate = { ...this.opencodeUpdate, status: 'error', error: e.message, checking: false };
+      this.recordOpencodeUpdate({ status: 'error', detail: `Проверка версии Open Code CLI не удалась: ${e.message}` });
+      return { ok: false, error: e.message };
+    }
+  }
+  /**
+   * Ручная постановка задания обновления Open Code CLI (HTTP POST /admin/opencode-update).
+   * Цель: версия из запроса, иначе целевая из openCodeAutoUpdate, иначе тег latest.
+   */
+  async requestOpencodeUpdate({ version = null, force = false } = {}) {
+    if (!this.scheduler) throw Object.assign(new Error('Планировщик не настроен'), { statusCode: 503 });
+    const auto = this.config.openCodeAutoUpdate ?? {};
+    const target = String(version ?? auto.targetVersion ?? '').trim() || LATEST_VERSION;
+    if (!isUpdateTarget(target))
+      throw Object.assign(new Error('version: нужна версия (например, 2.1.4) или тег latest'), { statusCode: 400 });
+    const installed = await this.installedOpencodeVersion();
+    const installedVersion = installed.version ?? null;
+    if (!force && target !== LATEST_VERSION && installedVersion && compareVersions(installedVersion, target) >= 0) {
+      this.opencodeUpdate = {
+        ...this.opencodeUpdate,
+        checkedAt: Date.now(),
+        installedVersion,
+        status: 'current',
+      };
+      this.recordOpencodeUpdate({
+        status: 'info',
+        detail: `Open Code CLI ${installedVersion}: обновление до ${target} не требуется`,
+        installedVersion,
+        targetVersion: target,
+      });
+      return {
+        status: 'current',
+        jobId: null,
+        kind: OPENCODE_UPDATE_KIND,
+        targetVersion: target,
+        installedVersion,
+        message: `Open Code CLI ${installedVersion} — обновление до ${target} не требуется`,
+      };
+    }
+    const job = await this.queueOpencodeUpdate({
+      targetVersion: target,
+      installedVersion,
+      reason: force ? 'manual-force' : 'manual',
+      requestedBy: 'api',
+    });
+    this.opencodeUpdate = {
+      ...this.opencodeUpdate,
+      checkedAt: Date.now(),
+      installedVersion,
+      status: job?.status ?? OPENCODE_UPDATE_STATUSES.queued,
+      jobId: job?.id ?? null,
+    };
+    return {
+      status: job?.status ?? OPENCODE_UPDATE_STATUSES.queued,
+      jobId: job?.id ?? null,
+      kind: OPENCODE_UPDATE_KIND,
+      targetVersion: target,
+      installedVersion,
+      requiresRoot: true,
+      ownerCommand: job?.ownerCommand ?? null,
+      devTaskId: OPENCODE_UPDATE_DEV_TASK,
+      message: 'Задание обновления в очереди: выполняет владелец установки (нужен root)',
+    };
+  }
+  async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
+    if (this.config.modelTier) {
+      for (const selection of Object.values(this.model.delegation)) {
+        const list = Array.isArray(selection) ? selection : [selection];
+        for (const sel of list) {
+          if (sel?.id && sel.provider !== 'freellmapi') ensureOpencodeModel(this.config, nvidiaProviderModel(sel.id));
+        }
+      }
+      ensureAdvisorAgents(this.config, this.model.delegation);
+    }
+    const project = this.config.projects[task.project];
+    const n = task.attempts.length + 1;
+    const short = task.id.replaceAll('-', '');
+    const unit = `ocw-${short}-${n}.service`;
+    const dir = path.join(this.config.stateDir, 'runs', task.id, String(n));
+    // Модель конкретного провайдера: строго из профиля исполнителя для его тира.
+    // NVIDIA — delegation[modelTier] с provider nvidia; FreeLLMAPI — delegation[freellmapiModelTier] с provider freellmapi.
+    let model = this.config.model;
+    let freellmapiKey = null;
+    if (this.config.modelTier) {
+      const tier = provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
+      const tierSelections = Array.isArray(this.model.delegation?.[tier]) ? this.model.delegation[tier] : [];
+      const selected = tierSelections.find((s) => s.provider === provider) ?? tierSelections[0];
+      if (selected?.fullModel) model = selected.fullModel;
+      else if (provider === SLOT_FREELLM) model = this.freellm.model ?? this.config.model;
+    } else if (provider === SLOT_FREELLM) {
+      model = this.freellm.model ?? this.config.model;
+      const env = this.environment();
+      freellmapiKey = env.FREELLMAPI_API_KEY ?? null;
+    }
+    if (provider === SLOT_FREELLM && !freellmapiKey) {
+      const env = this.environment();
+      freellmapiKey = env.FREELLMAPI_API_KEY ?? null;
+    }
+    const attempt = {
+      number: n,
+      unit,
+      dir,
+      worktree: task.recovery?.worktree ?? path.join(project.repo, '.claude/worktrees', `ocw-${short}-${n}`),
+      branch: task.recovery?.branch ?? `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`,
+      ...(task.recovery ? { recovery: task.recovery } : {}),
+      startedAt: Date.now(),
+      activeMs: 0,
+      resourceMode: null,
+      // Провайдер, модель и причина назначения — их видно в статусе и снимке после перезапуска.
+      provider,
+      model,
+      assignmentReason: reason ?? null,
+    };
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    appendJournal(dir, {
+      stage: 'worker',
+      event: task.recovery ? 'resume' : 'launch',
+      status: 'info',
+      detail: `unit ${unit}, ветка ${attempt.branch}, провайдер ${provider}`,
+      attempt: n,
+    });
+    task = this.store.update(task.id, {
+      status: 'running',
+      // Занятый слот: планировщик не запускает вторую задачу на того же провайдера.
+      slot: provider === SLOT_FREELLM ? 1 : 0,
+      recovery: null,
+      startedAt: Date.now(),
+      error: null,
+      attempts: [...task.attempts, attempt],
+      notBefore: 0,
+      waitNetwork: false,
+      // Итог задачи во время работы — текущая попытка, а не результат прошлой
+      result: { attempt: n, outcome: 'running', reason: null, ok: false, error: null, finishedAt: null },
+    });
+    if (this.config.modelTier)
+      appendJournal(dir, {
+        stage: 'model',
+        event: 'tier-selection',
+        status: 'info',
+        detail: this.model.selection?.detail ?? this.config.model,
+        selection: this.model.selection,
+        delegation: this.model.delegation,
+        attempt: n,
+      });
+    // Модель конкретного провайдера посчитана выше — она же попадает в попытку.
+    const config = {
+      ...this.config,
+      modelDelegation: this.model.delegation,
+      token: undefined,
+      projects: undefined,
+      provider,
+      model,
+    };
+    if (provider === SLOT_FREELLM) {
+      config.freellmapiUrl = this.config.freellmapiUrl;
+      config.freellmapiKey = freellmapiKey;
+    }
+    fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify({ task, attempt, project, config }), { mode: 0o600 });
+    try {
+      await this.executor.start(task, attempt, project);
+      appendJournal(dir, { stage: 'systemd', event: 'start', status: 'ok', detail: unit, attempt: n });
+    } catch (e) {
+      // Неудачный ответ systemd-run не доказывает, что unit не запустился.
+      const state = await this.executor.inspect(unit);
+      if (['active', 'activating', 'deactivating'].includes(state.ActiveState)) this.error = e.message;
+      else {
+        appendJournal(dir, {
+          stage: 'systemd',
+          event: 'start',
+          status: 'error',
+          detail: unit,
+          attempt: n,
+          error: { message: e.message },
+        });
+        const failed = this.store.update(task.id, {
+          status: 'failed',
+          error: e.message,
+          finishedAt: Date.now(),
+          attempts: task.attempts,
+        });
+        this.finalizeAttempt(failed, attempt, {
+          outcome: 'failed',
+          reason: REASONS.start,
+          error: `Запуск не состоялся: ${e.message}`,
+        });
+        this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
+        this.trackOutcome(failed, false);
+      }
+    }
+  }
+  /**
+   * Повтор одного проваленного шага без прогресса: снимок сохраняется, владельцу уходит уведомление,
+   * автоматический повтор запрещён — неизвестные побочные эффекты повторять нельзя.
+   */
+  detectLoop(task) {
+    const attempts = task.attempts.map((attempt) => ({
+      number: attempt.number,
+      journal: readJournal(attempt.dir, { limit: 0 }),
+      commits:
+        attempt.result?.commits?.length ??
+        this.store.attemptResult(task.id, attempt.number)?.result?.commits?.length ??
+        0,
+    }));
+    return detectLoop(attempts, { threshold: this.config.loopThreshold ?? 2 });
+  }
+  saveLoopSnapshot(task, attempt, loop) {
+    const snapshot = {
+      detectedAt: Date.now(),
+      task: { id: task.id, devId: task.devId, project: task.project },
+      loop,
+      journal: readJournal(attempt.dir, { limit: 100 }),
+      tools: readTools(attempt.dir, { limit: 50 }),
+      artifacts: artifactList(attempt.dir),
+    };
+    try {
+      fs.writeFileSync(path.join(attempt.dir, 'loop.json'), JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+    } catch {
+      /* Снимок — наблюдение: его отсутствие не меняет исход попытки. */
+    }
+    return path.join(attempt.dir, 'loop.json');
+  }
+  async reconcile(task) {
+    const attempt = task.attempts.at(-1);
+    if (!attempt) throw new Error('Running без попытки');
+    const state = await this.executor.inspect(attempt.unit);
+    if (['active', 'activating', 'deactivating'].includes(state.ActiveState)) {
+      const mode = this.sample.mode;
+      const now = Date.now();
+      attempt.activeMs +=
+        attempt.resourceMode === 'critical' ? 0 : Math.min(now - (attempt.lastTick ?? now), this.config.pollMs * 2);
+      attempt.lastTick = now;
+      const usedMiB = Number(state.MemoryCurrent) / 1048576;
+      const policy = memoryPolicy(this.sample, this.config, usedMiB);
+      this.sample.reason = policy.reason;
+      this.sample.memoryHighMiB = policy.highMiB;
+      this.sample.memoryUsedMiB = Number.isFinite(usedMiB) ? Math.round(usedMiB) : undefined;
+      if (mode !== attempt.resourceMode || policy.highMiB !== attempt.memoryHighMiB) {
+        await this.executor.mode(attempt.unit, mode, policy);
+        if (mode !== attempt.resourceMode)
+          appendJournal(attempt.dir, {
+            stage: 'resources',
+            event: mode,
+            status: 'info',
+            detail: policy.reason,
+          });
+        attempt.resourceMode = mode;
+        attempt.memoryHighMiB = policy.highMiB;
+      }
+      const log = path.join(attempt.dir, 'heartbeat');
+      const lastOutput = fs.existsSync(log) ? fs.statSync(log).mtimeMs : attempt.startedAt;
+      const idleLimit =
+        mode === 'pressure'
+          ? Math.min(this.config.idleTimeoutMs, this.config.memoryIdleTimeoutMs)
+          : this.config.idleTimeoutMs;
+      const idle = mode !== 'critical' && now - lastOutput > idleLimit;
+      const exhausted = attempt.activeMs > this.config.timeoutMs;
+      const critical = mode === 'critical' && now - this.criticalSince > this.config.criticalGraceMs;
+      if (idle || exhausted || critical) {
+        const reason = critical ? REASONS.memory : idle ? REASONS.idle : REASONS.timeout;
+        const message = critical
+          ? 'Задача остановлена для защиты памяти'
+          : idle
+            ? 'Нет вывода дольше разрешённого времени'
+            : 'Превышено время выполнения';
+        await this.executor.stop(attempt.unit);
+        appendJournal(attempt.dir, {
+          stage: 'systemd',
+          event: reason,
+          status: 'error',
+          detail: message,
+          attempt: attempt.number,
+          ...(state.Result ? { error: { message: `${message} (systemd: ${state.Result})` } } : {}),
+        });
+        const failed = this.store.update(task.id, {
+          status: 'failed',
+          finishedAt: now,
+          error: message,
+          attempts: task.attempts,
+        });
+        this.finalizeAttempt(failed, attempt, { outcome: 'failed', reason, error: message });
+        this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
+        // Упавшая задача возвращается в «Надо», даже если агент уже начал работу — иначе она остаётся «В работе»
+        this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
+        await this.afterFailure(failed, attempt);
+      } else this.store.update(task.id, { attempts: task.attempts });
+      return;
+    }
+    const file = path.join(attempt.dir, 'result.json');
+    let result;
+    try {
+      result = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      result = {
+        ok: false,
+        error: `Попытка прервана без результата (systemd: ${state.Result ?? 'неизвестно'})`,
+        retryable: false,
+      };
+    }
+    // Статистика модели, собранная обёрткой воркера за эту попытку (токены, ошибки, задержки, время).
+    const modelStats = result?.modelStats;
+    if (modelStats) {
+      this.store.recordModelStats({
+        model: `${attempt.provider}:${attempt.model}`,
+        tokens: modelStats.tokens,
+        toolCalls: modelStats.toolCalls,
+        errors: modelStats.errors,
+        toolErrors: modelStats.toolErrors,
+        delays: modelStats.delays,
+        durationMs: modelStats.durationMs,
+        outcome: result.ok ? 'completed' : 'failed',
+      });
+    }
+    const unitResult = state.Result ?? '';
+    const outcome = result.ok ? 'completed' : 'failed';
+    const reason = result.ok
+      ? REASONS.completed
+      : unitResult === 'oom-kill'
+        ? REASONS.memory
+        : unitResult === 'timeout'
+          ? REASONS.timeout
+          : REASONS.failed;
+    appendJournal(attempt.dir, {
+      stage: 'systemd',
+      event: 'exit',
+      status: result.ok ? 'ok' : 'error',
+      detail: `unit ${attempt.unit}: ${state.Result ?? state.ActiveState ?? 'завершён'}`,
+      attempt: attempt.number,
+      ...(result.error ? { error: { message: result.error, ...(result.network ?? {}) } } : {}),
+    });
+    const retries = task.retryCount ?? 0;
+    const updated = this.store.update(task.id, {
+      status: result.ok ? 'completed' : 'pending',
+      recovery: attempt.recovery ?? null,
+      attempts: task.attempts,
+      finishedAt: null,
+      retryCount: retries,
+      notBefore: 0,
+    });
+    this.finalizeAttempt(updated, attempt, {
+      outcome,
+      reason,
+      result,
+      error: result.ok ? null : (result.error ?? 'Попытка завершилась ошибкой'),
+    });
+    // Состояние общего clone сломает каждую следующую задачу. Сохраняем очередь до ручного resume.
+    if (!result.ok && result.setupBlocked && !this.agentStarted(attempt, result)) {
+      this.store.pause(true);
+      const waiting = this.store.update(task.id, {
+        status: 'pending',
+        attempts: updated.attempts,
+        result: updated.result,
+        error: `Очередь на паузе: подготовка Git требует внимания. ${result.error ?? ''}`,
+        waitNetwork: false,
+        finishedAt: null,
+        retryCount: retries,
+        notBefore: 0,
+      });
+      appendJournal(attempt.dir, { stage: 'git', event: 'pause', status: 'error', detail: waiting.error });
+      this.notice(waiting, `${waiting.error} После исправления выполните ocw resume; задачи сохранены в очереди.`);
+      this.sessions?.finished(task.id, attempt.number);
+      return;
+    }
+    // Автоповтор — только если повтор безопасен: без инструментов агента и без зацикливания
+    const loop = result.ok ? { detected: false } : this.detectLoop(updated);
+    // Сетевой сбой после старта агента — не повтор попытки, а продолжение той же сессии (как retry --resume):
+    // агент сверит уже сделанное и закончит оставшееся. Заграждения те же: maxAttempts и зацикливание.
+    let recovery = null;
+    if (
+      !result.ok &&
+      !loop.detected &&
+      result.resumeable === true &&
+      result.sessionId &&
+      retries + 1 < this.config.maxAttempts
+    ) {
+      try {
+        recovery = await recoverAttempt(this.config.projects[task.project], attempt, this.config);
+      } catch (e) {
+        appendJournal(attempt.dir, {
+          stage: 'resume',
+          event: 'schedule',
+          status: 'error',
+          detail: `продолжение невозможно — обычный повтор или финальный сбой: ${e.message}`,
+          attempt: attempt.number,
+          error: { message: e.message },
+        });
+      }
+    }
+    const resume = !!recovery;
+    const retry = !result.ok && !resume && result.retryable && !loop.detected && retries + 1 < this.config.maxAttempts;
+    // Сеть недоступна: повтор не назначается сразу — задача ждёт возврата сети, счётчик попыток не растёт.
+    // Сеть на стенде пропадает и возвращается: её надо дождаться, а не сжигать лимит попыток впустую.
+    // Сетевой сбой ждёт сеть даже когда продолжение сессии невозможно (нет сессии) и автоповтор не применим —
+    // иначе задача падает в failed вместо ожидания возврата сети. Но если попыток больше нет — окончательный сбой.
+    const networkError = !result.ok && result.network && isNetworkFailure(result.network);
+    const canAttemptMore = retries + 1 < this.config.maxAttempts;
+    const waitNetwork =
+      !result.ok &&
+      !loop.detected &&
+      (resume || retry || (networkError && canAttemptMore)) &&
+      !(await this.networkUp());
+    const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
+    // Ожидание сети: пауза растёт с числом погасших попыток (счётчик retryCount при ожидании заморожен)
+    const waitDelay = retryDelay(this.config, Math.min(task.attempts.length, 10), 0);
+    const final = this.store.update(task.id, {
+      status: result.ok ? 'completed' : waitNetwork ? 'blocked' : resume || retry ? 'pending' : 'failed',
+      attempts: updated.attempts,
+      result: updated.result,
+      ...(resume && { recovery }),
+      error: result.ok
+        ? null
+        : waitNetwork
+          ? `Ожидание сети: ${failureText(result.network) || String(result.error ?? '').slice(0, 200)}`
+          : (updated.error ?? 'Попытка завершилась ошибкой'),
+      finishedAt: result.ok || waitNetwork || resume || retry ? null : Date.now(),
+      retryCount: waitNetwork ? retries : resume || retry ? retries + 1 : retries,
+      notBefore: waitNetwork ? Date.now() + waitDelay : resume || retry ? Date.now() + delay : 0,
+      waitNetwork,
+      loop: loop.detected ? loop : null,
+    });
+    if (resume) {
+      appendJournal(attempt.dir, {
+        stage: 'resume',
+        event: 'schedule',
+        status: 'info',
+        detail: `сетевой сбой — продолжение сессии ${recovery.sessionId} в попытке ${attempt.number + 1}`,
+        attempt: attempt.number,
+      });
+    }
+    if (waitNetwork) {
+      appendJournal(attempt.dir, {
+        stage: 'network',
+        event: 'wait',
+        status: 'info',
+        detail: `сеть недоступна — повтор после возврата сети, лимит попыток не расходуется: ${
+          failureText(result.network) || String(result.error ?? '').slice(0, 120)
+        }`,
+        attempt: attempt.number,
+      });
+    }
+    if (loop.detected) {
+      const file = this.saveLoopSnapshot(final, attempt, loop);
+      this.notice(
+        final,
+        `Очередь воркера: обнаружен повтор одного шага без прогресса — ${loop.reason}. Снимок: ${file}. Повтор требует явного --force.`,
+      );
+    }
+    // Автоповтор, автопродолжение и ожидание сети остаются в очереди; окончательный сбой — дроп:
+    // задача возвращается в «Надо» (release), независимо от того, начал ли агент работу
+    if (!result.ok && !resume && !retry && !waitNetwork) {
+      this.trackOutcome(final, this.agentStarted(attempt, result), { dropped: true });
+      await this.afterFailure(final, attempt);
+    }
+    // Успешная попытка: очередь ничего не меняет в трекере сама, но молчание агента о книге учёта
+    // не должно остаться незамеченным
+    if (result.ok) {
+      await this.verifyTrackerClosure(final, attempt);
+      try {
+        const next = await this.queueNext(task.devId);
+        if (next) {
+          appendJournal(attempt.dir, {
+            stage: 'tracker',
+            event: 'queue-next',
+            status: 'info',
+            detail: `следующая задача #${next.devId} поставлена в очередь после успешного #${task.devId}`,
+            attempt: attempt.number,
+          });
+        }
+      } catch (e) {
+        // Не блокируем успешное завершение из-за ошибки постановки следующей задачи
+        this.error = `Постановка следующей задачи: ${e.message}`;
+      }
+      // Общая последовательная стадия выпуска (doc:90): подготовить release-пакет для ведущего.
+      try {
+        const release = await this.releaseStage({ task, attempt, provider: attempt.provider });
+        appendJournal(attempt.dir, {
+          stage: 'release',
+          event: release.ready ? 'ready' : 'blocked',
+          status: release.ready ? 'ok' : 'error',
+          detail: release.ready
+            ? `release-пакет готов: ветка ${release.branch}, коммитов ${release.commits.length}`
+            : (release.reason ?? 'выпуск заблокирован'),
+          attempt: attempt.number,
+          ...(release.ready ? { commits: release.commits, branch: release.branch, base: release.base } : {}),
+        });
+      } catch (e) {
+        appendJournal(attempt.dir, {
+          stage: 'release',
+          event: 'error',
+          status: 'error',
+          detail: `releaseStage: ${e.message}`,
+          attempt: attempt.number,
+        });
+      }
+    }
+    // Итоговый транскрипт — на сервер сборки (любой исход, включая отмену и kill: runner в них не успевает)
+    this.sessions?.finished(task.id, attempt.number);
+  }
+  /**
+   * После успешной попытки агент сам закрывает dev-задачу: отчёт, пункты чек-листа, статус. Если попытка
+   * завершилась, а задача в трекере всё ещё открытая, владельцу уходит заметка — очередь результат видела,
+   * а закрытия нет, вместе со счётчиком неотмеченных пунктов. Статус воркер не меняет: авто-«готово»
+   * при неотмеченном чек-листе — ложь (#467).
+   */
+  async verifyTrackerClosure(task, attempt) {
+    if (!this.tracker) return;
+    const dev = await this.devState(task.devId);
+    if (!dev || dev.error) return;
+    if (!['backlog', 'todo', 'queued', 'doing'].includes(dev.status)) return;
+    const items =
+      dev.checklist && dev.checklist.total > 0
+        ? `, пункты чек-листа: ${dev.checklist.done} из ${dev.checklist.total}`
+        : '';
+    this.notice(
+      task,
+      `Очередь воркера: попытка ${attempt.number} завершилась, но dev-задача не закрыта агентом (статус «${dev.status}»${items}). ` +
+        'Проверьте итог попытки (ocw diagnose, ocw diff), отметьте выполненное и закройте задачу или поставьте в очередь повторно.',
+    );
+  }
+  /**
+   * Поставить следующую задачу из списка трекера после указанной devId.
+   * Используется для автоматической цепочки задач (например, пакет задач под EE Extras):
+   * при успешном выполнении задачи ставится в очередь связанная или следующая по списку.
+   */
+  async queueNext(currentDevId) {
+    if (!this.tracker) throw new Error('Трекер не настроен');
+    const data = await this.tracker.request('GET', 'tasks?status=todo,queued,doing');
+    const list = Array.isArray(data?.tasks) ? data.tasks : [];
+    const idx = list.findIndex((t) => String(t.id ?? t.devId) === String(currentDevId));
+    if (idx < 0 || idx >= list.length - 1) return null;
+    const next = list[idx + 1];
+    const nextDevId = next.id ?? next.devId;
+    // Не ставим задачу, которая уже в очереди или выполняется воркером
+    const mine = this.store.list().filter((x) => x.devId === nextDevId);
+    if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) return null;
+    const created = this.store.add(
+      this.pullProjectName(),
+      TrackerClient.taskText(next, this.tracker.siteUrl),
+      next.queuedAt ?? null,
+      next.queueGeneration ?? null,
+    );
+    await this.tracker.queue(nextDevId, 'Следующая задача из цепочки');
+    appendJournal(this.store.get(created.id)?.attempts.at(-1)?.dir ?? '', {
+      stage: 'tracker',
+      event: 'queue-next',
+      status: 'info',
+      detail: `задача #${nextDevId} поставлена в очередь после #${currentDevId}`,
+    });
+    return { devId: nextDevId, queueId: created.id, title: next.title ?? null };
+  }
+  /**
+   * Создать задачу-продолжение после родительской, закрытой с оговоркой (действие должен выполнить хост
+   * или другой более уполномоченный исполнитель). Исходная задача считается выполненной; продолжение —
+   * без исполнителя, статус «Надо», высокий приоритет. Обязательно создаётся при закрытии с оговоркой,
+   * иначе работа считается недоделанной.
+   */
+  async createContinuation(parentDevId, followup) {
+    if (!this.tracker) throw new Error('Трекер не настроен');
+    const { task: parent } = await this.tracker.request('GET', `tasks/${parentDevId}`);
+    if (!parent) throw new Error(`Не удалось прочитать родительскую задачу #${parentDevId}`);
+    const title = `Продолжение #${parentDevId} «${parent.title || ''}»`;
+    const body =
+      (followup || 'Требуется действие хоста или другого более уполномоченного исполнителя.') +
+      `\n\nИсходная задача #${parentDevId} считается выполненной. Продолжение создано по инструкции #650 «Воркер: инструкции».`;
+    const created = await this.tracker.create({
+      title,
+      body,
+      kind: parent.kind ?? 'feature',
+      area: parent.area ?? null,
+      status: 'todo',
+      priority: 3,
+      assignee: null,
+      branch: null,
+      note: `Продолжение задачи #${parentDevId} — исполнитель пустой, статус «Надо», приоритет высокий`,
+      by: this.config.agentName,
+    });
+    const contId = created.task?.id ?? created.id ?? null;
+    if (contId) {
+      await this.tracker.note(parentDevId, `Создано продолжение задачи #${contId} — ${title}`);
+    }
+    return { parentDevId, continuation: contId, title };
+  }
+  /**
+   * Общая последовательная стадия выпуска (doc:90, «Изоляция, захват и выпуск»).
+   * Принимает результат попытки, сверяет свежий main, проверяет, что работа ведётся
+   * поверх свежего main, повторяет затронутые проверки в основном клоне и формирует
+   * release-пакет. Фактические merge/deploy/push выполняет ведущий через skill ship.
+   * Основная копия общая у обоих слотов, поэтому стадия идёт под тем же замком, что и
+   * подготовка запуска в раннере (workspaces.mjs): иначе npm ci одного слота выбивает
+   * node_modules под lint/prettier/tsc другого, а два git fetch делят один ref.
+   */
+  async releaseStage({ task, attempt, provider }) {
+    const result = attempt.result ?? {};
+    if (!result.ok) {
+      return { ready: false, reason: 'Попытка не завершена успешно' };
+    }
+    const project = this.config.projects[task.project];
+    const repo = project.repo;
+    const worktree = attempt.worktree;
+    const branch = attempt.branch ?? result.branch ?? null;
+    const commits = Array.isArray(result.commits) ? result.commits : [];
+    return this.serialRelease(() =>
+      withMainCloneLock(
+        repo,
+        async () => {
+          // Свежий main: обновить origin/main и взять его базовый SHA.
+          await git(repo, 'fetch', 'origin', 'main');
+          const base = (await git(repo, 'rev-parse', 'origin/main')).stdout.trim();
+          // Проверка, что основной клон находится на main.
+          const current = (await git(repo, 'branch', '--show-current')).stdout.trim();
+          if (current !== 'main') {
+            return { ready: false, reason: 'Основной клон не на main; ведущий должен привести к main' };
+          }
+          // Работа поверх свежего main: base должен быть предком HEAD worktree.
+          const isAncestor = await run('git', ['merge-base', '--is-ancestor', base, 'HEAD'], {
+            cwd: worktree,
+            allowFailure: true,
+          });
+          if (isAncestor.code !== 0) {
+            return {
+              ready: false,
+              reason: 'Работа не поверх свежего main: задача требует перебазирования',
+            };
+          }
+          // Изменённые файлы работы, выраженные относительно основного клона.
+          const changed = (await git(worktree, 'diff', '--name-only', base, 'HEAD')).stdout
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((f) => path.relative(repo, path.join(worktree, f)))
+            .filter(Boolean);
+          // Повтор затронутых проверок в основном клоне после merge (запуск через run с cwd проекта).
+          try {
+            await run('npm', ['run', 'lint'], { cwd: repo, timeout: 600000 });
+            if (changed.length) {
+              await run('npx', ['prettier', '--check', ...changed], { cwd: repo, timeout: 300000 });
+            }
+            await run('npx', ['tsc', '-b'], { cwd: repo, timeout: 600000 });
+          } catch (e) {
+            return { ready: false, reason: `Проверки не пройдены: ${e.message}` };
+          }
+          // Если в работе есть коммиты — влить ветку задачи в main, запушить и обновить сайт.
+          // Всё под тем же замком основной копии: другой слот не начнёт свой выпуск, пока этот не закончится.
+          if (commits.length) {
+            try {
+              await run('git', ['merge', '--no-ff', branch], { cwd: repo, timeout: 120000 });
+              await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
+              await run('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
+              appendJournal(attempt.dir, {
+                stage: 'release',
+                event: 'deploy',
+                status: 'ok',
+                detail: `ветка ${branch} влита в main и сайт обновлён`,
+              });
+            } catch (e) {
+              appendJournal(attempt.dir, {
+                stage: 'release',
+                event: 'deploy',
+                status: 'error',
+                detail: `авто-обновление сайта не удалось: ${e.message}`,
+              });
+            }
+          }
+          return {
+            ready: true,
+            commits,
+            branch,
+            base,
+            provider,
+            checkedAt: Date.now(),
+          };
+        },
+        {
+          // Ждать можно долго: под замком идёт npm ci или проверки выпуска.
+          timeoutMs: 3600000,
+          onWait: () =>
+            appendJournal(attempt.dir, {
+              stage: 'release',
+              event: 'lock',
+              status: 'info',
+              detail: 'основная копия занята другим слотом или подготовкой запуска — жду',
+              attempt: attempt.number,
+            }),
+        },
+      ),
+    );
+  }
+  /** Последствия сбоя: снимок зацикливания уже сохранён, уведомление уходит при следующем такте трекера. */
+  async afterFailure(task, attempt) {
+    if (!task.loop?.detected) return;
+    appendJournal(attempt.dir, {
+      stage: 'worker',
+      event: 'loop',
+      status: 'error',
+      detail: task.loop.reason ?? task.loop.signature ?? 'повтор шага без прогресса',
+      attempt: attempt.number,
+      error: { message: task.loop.reason ?? 'повтор шага без прогресса' },
+    });
+  }
+  /** Состояние dev-задачи трекера: статус, исполнитель, ветка, счётчик чек-листа. */
+  async devState(devId) {
+    if (!this.tracker) return null;
+    try {
+      const { task } = await this.tracker.request('GET', `tasks/${devId}`);
+      const items = Array.isArray(task?.checklist) ? task.checklist : null;
+      return {
+        id: task?.id ?? devId,
+        status: task?.status ?? null,
+        assignee: task?.assignee ?? null,
+        branch: task?.branch ?? null,
+        title: task?.title ?? null,
+        updatedAt: task?.updatedAt ?? null,
+        checklist: items ? { done: items.filter((i) => i?.done).length, total: items.length } : null,
+        url: `${this.tracker.siteUrl}?task=${devId}`,
+      };
+    } catch (e) {
+      return { id: devId, error: e.message };
+    }
+  }
+  /**
+   * Диагностика задачи: все попытки с причинами, последний полезный шаг, активная команда, длительность,
+   * проверяемые артефакты, состояние dev-задачи, повтор шага без прогресса и связанные worktree.
+   */
+  async diagnose(id) {
+    const task = this.store.get(id);
+    const stored = this.store.attemptResults(id);
+    const attempts = [];
+    for (const attempt of task.attempts) {
+      const journal = readJournal(attempt.dir, { limit: 0 });
+      const tools = readTools(attempt.dir, { limit: 50 });
+      const record = stored.find((r) => r.number === attempt.number) ?? null;
+      const progress = readProgress(attempt.dir);
+      const network = journal.filter((e) => e.stage === 'network' || e.error?.endpoint).at(-1) ?? null;
+      attempts.push({
+        number: attempt.number,
+        unit: attempt.unit,
+        branch: attempt.branch,
+        worktree: attempt.worktree,
+        startedAt: attempt.startedAt ?? null,
+        finishedAt: attempt.finishedAt ?? null,
+        durationMs: attempt.startedAt && attempt.finishedAt ? attempt.finishedAt - attempt.startedAt : null,
+        activeMs: Math.round(attempt.activeMs ?? 0),
+        outcome: attempt.outcome ?? record?.outcome ?? null,
+        reason: attempt.reason ?? record?.reason ?? null,
+        error: attempt.error ?? record?.result?.error ?? null,
+        result: record?.result ?? null,
+        steps: progress?.steps ?? null,
+        toolCalls: progress?.toolCalls ?? null,
+        sessionId: progress?.sessionId ?? record?.result?.sessionId ?? null,
+        lastUsefulStep: lastUsefulStep(journal),
+        lastTool: tools.at(-1) ?? null,
+        network: network?.error ?? record?.result?.network ?? null,
+        artifacts: artifactList(attempt.dir),
+        recovery: attempt.recovery ?? null,
+        cleanup: attempt.cleanup ?? null,
+        journal: journal.slice(-40),
+      });
+    }
+    const loop = this.detectLoop(task);
+    const running = attempts.find((a) => a.outcome === 'running' || a.outcome === null);
+    let command = null;
+    if (running) {
+      command = await this.activeCommand(running.unit);
+    }
+    const worktrees = await relatedWorktrees(this.config.projects);
+    return {
+      task: {
+        id: task.id,
+        devId: task.devId,
+        project: task.project,
+        status: task.status,
+        error: task.error ?? null,
+        result: task.result ?? null,
+        loop: task.loop ?? null,
+        createdAt: task.createdAt ?? null,
+        startedAt: task.startedAt ?? null,
+        finishedAt: task.finishedAt ?? null,
+        cleanupError: task.cleanupError ?? null,
+      },
+      dev: await this.devState(task.devId),
+      attempts,
+      current: running ? { ...running, command } : null,
+      loop,
+      worktrees,
+    };
+  }
+  /** Активная команда запущенной попытки: pid и командная строка из /proc. */
+  async activeCommand(unit) {
+    try {
+      const state = await this.executor.inspect(unit);
+      const pid = Number(state.ExecMainPID ?? 0);
+      if (!pid) return null;
+      let cmd = '';
+      try {
+        cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ').trim();
+      } catch {
+        cmd = '';
+      }
+      return { unit, pid, command: cmd, state: state.ActiveState ?? null, subState: state.SubState ?? null };
+    } catch {
+      return null;
+    }
+  }
+  /** Изменения попытки и связанные worktree: работа могла вестись в другом репозитории. */
+  async diff(id, number = null) {
+    const task = this.store.get(id);
+    const attempt = number ? task.attempts[Number(number) - 1] : task.attempts.at(-1);
+    const project = this.config.projects[task.project];
+    const own = attempt?.worktree && fs.existsSync(attempt.worktree) ? await diffSummary(attempt.worktree) : null;
+    return {
+      task: { id: task.id, devId: task.devId, status: task.status },
+      attempt: attempt ? { number: attempt.number, branch: attempt.branch, worktree: attempt.worktree } : null,
+      project: project?.repo ?? null,
+      summary: own,
+      worktrees: await relatedWorktrees(this.config.projects),
+    };
+  }
+  /** Экспорт артефактов попытки: файл отдаётся пользователю, закрытый каталог трогать не нужно. */
+  async export(id, number = null, { out = null, includeArchive = false } = {}) {
+    const task = this.store.get(id);
+    const attempt = number ? task.attempts[Number(number) - 1] : task.attempts.at(-1);
+    if (!attempt) throw new Error('Нет такой попытки');
+    const target = out ?? path.join(attempt.dir, `export-${attempt.number}.tar.gz`);
+    const file = await exportAttempt(attempt.dir, target, { includeArchive });
+    return { attempt: attempt.number, ...file };
+  }
+  /** Восстановление worktree отменённой попытки из её архива — тем же кодом, что и отмена. */
+  async restore(id, number = null) {
+    const task = this.store.get(id);
+    const index = number ? Number(number) - 1 : task.attempts.length - 1;
+    const attempt = task.attempts[index];
+    if (!attempt) throw new Error('Нет такой попытки');
+    const project = this.config.projects[task.project];
+    const restored = await restoreCancelledAttempt(project, attempt);
+    task.attempts[index] = { ...attempt, restored: { ...restored, at: Date.now() } };
+    this.store.update(id, { attempts: task.attempts });
+    appendJournal(attempt.dir, {
+      stage: 'resume',
+      event: 'restore',
+      status: 'ok',
+      detail: `worktree восстановлен из архива отмены: ${restored.worktree}`,
+    });
+    return { attempt: attempt.number, ...restored };
+  }
+  tick() {
+    // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
+    this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
+    return this.serial(async () => {
+      if (this.stopping) return;
+      try {
+        await this.flushTracker();
+      } catch (e) {
+        this.error = e.message;
+      }
+      try {
+        const snapshot = this.sensor();
+        let mode = classifyResources(snapshot, this.config, this.sample.mode);
+        // Восстановление должно держаться settleMs до снятия ограничений.
+        if (mode === 'normal' && ['pressure', 'critical'].includes(this.sample.mode)) {
+          this.recoverySince ||= Date.now();
+          if (Date.now() - this.recoverySince < this.config.settleMs) mode = 'pressure';
+        } else this.recoverySince = 0;
+        this.sample = { ...snapshot, mode, reason: memoryPolicy({ ...snapshot, mode }, this.config, 0).reason };
+        this.error = null;
+        if (mode === 'normal') this.normalSince ||= Date.now();
+        else this.normalSince = 0;
+        if (mode === 'critical') this.criticalSince ||= Date.now();
+        else this.criticalSince = 0;
+      } catch (e) {
+        this.recoverySince = 0;
+        this.sample = { ...this.sample, mode: 'critical', error: e.message, reason: e.message };
+        this.error = e.message;
+        this.normalSince = 0;
+        this.criticalSince ||= Date.now();
+      }
+      const tasks = this.store.list();
+      for (const task of tasks.filter(
+        (t) => t.cancelRequested && t.status !== 'cancelled' && (t.status === 'running' || !t.cleanupError),
+      )) {
+        try {
+          await this.cancelTask(task.id);
+        } catch (e) {
+          this.error = e.message;
+          return;
+        }
+      }
+      // Примирение живых running-задач, затем освобождение зависших назначений (без дублей).
+      for (const task of this.store.list().filter((t) => t.status === 'running')) await this.reconcile(task);
+      const running = this.store.list().filter((t) => t.status === 'running');
+      const liveUnits = running.map((t) => t.attempts.at(-1)?.unit).filter(Boolean);
+      this.store.reconcileAssignments({ liveUnits });
+      if (this.store.paused()) return;
+      // Готовность провайдеров: NVIDIA — всегда; FreeLLMAPI — только если включён второй слот.
+      const nvidiaReady = await this.providerReady();
+      let nvidiaModel = this.config.model;
+      if (nvidiaReady) {
+        const modelRes = await this.ensureModel();
+        if (modelRes.ok) nvidiaModel = modelRes.model;
+      }
+      const freellmapiEnabled = Boolean(this.config.freellmapiEnabled);
+      const freellmReady = freellmapiEnabled ? await this.freellmapiReady() : false;
+      const env = this.environment();
+      const freellmKey = Boolean(this.config.freellmapiKey || env.FREELLMAPI_API_KEY);
+      if (!freellmapiEnabled) {
+        // Старая логика: один NVIDIA-слот, обратная совместимость.
+        // Пока задача выполняется, следующую не берём: иначе каждый тик запускает ещё одну
+        // и очередь из нескольких задач уходит в параллельный запуск (слот здесь не проверялся).
+        if (this.store.list().some((t) => t.status === 'running')) return;
+        // Порядок берём свежий: пересортировка на сайте должна дойти до запуска.
+        if (this.tracker && Date.now() - (this.queueOrderAt ?? 0) >= this.config.queueOrderTtlMs) {
+          try {
+            this.refreshQueueOrder(await this.tracker.queued());
+          } catch (e) {
+            this.error = `Очередь трекера недоступна: ${e.message}`;
+          }
+        }
+        const next = this.store.next();
+        if (!next) return;
+        let reason = null;
+        if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
+          reason = 'Ожидание свободных ресурсов';
+        else if (next.waitNetwork && !(await this.networkUp())) reason = next.error ?? 'Ожидание возврата сети';
+        else if (!(await this.providerReady())) reason = 'Нужно настроить модель и ключ провайдера OpenCode';
+        else {
+          const model = await this.ensureModel();
+          if (!model.ok) reason = model.error;
+        }
+        if (reason) {
+          if (this.config.modelTier && this.model.waiting && this.tracker && next.devId) {
+            const detail = `Пауза выбора моделей тира ${this.config.modelTier}: ${this.model.selection?.detail ?? 'каталог недоступен'}`;
+            if (next.modelNotice !== detail) {
+              try {
+                await this.tracker.note(next.devId, detail);
+                this.store.update(next.id, { modelNotice: detail });
+              } catch (e) {
+                this.error = `Уведомление о паузе не доставлено: ${e.message}`;
+              }
+            }
+          }
+          if (next.status !== 'blocked' || next.error !== reason)
+            this.store.update(next.id, { status: 'blocked', error: reason });
+          return;
+        }
+        if (this.config.modelTier && this.tracker && next.devId) {
+          const detail = [
+            `Ведущий: ${this.model.selection?.detail ?? this.model.error}`,
+            ...Object.entries(this.model.delegation ?? {}).map(
+              ([tier, selection]) => `Исполнитель ${tier}: ${selection.detail}`,
+            ),
+          ].join('; ');
+          if (next.modelNotice !== detail) {
+            try {
+              await this.tracker.note(next.devId, `Выбор модели worker: ${detail}`);
+            } catch (e) {
+              this.store.update(next.id, {
+                status: 'blocked',
+                error: `Уведомление о модели не доставлено: ${e.message}`,
+              });
+              return;
+            }
+            this.store.update(next.id, { modelNotice: detail });
+          }
+        }
+        // Сеть вернулась к задаче, которая ждала её. Если задачу нельзя ни повторить,
+        // ни продолжить сессию — возвращаем в «Надо», иначе она застрянет в ожидании сети.
+        if (next.waitNetwork) {
+          const lastAttempt = next.attempts.at(-1);
+          const lastResult = lastAttempt ? (this.store.attemptResult(next.id, lastAttempt.number)?.result ?? {}) : {};
+          const canResume = lastResult.resumeable === true && lastResult.sessionId;
+          const canRetry = lastResult.retryable === true && next.retryCount < this.config.maxAttempts;
+          if (!canResume && !canRetry) {
+            const released = this.store.update(next.id, {
+              status: 'pending',
+              waitNetwork: false,
+              notBefore: 0,
+            });
+            this.trackOutcome(released, this.agentStarted(lastAttempt), { dropped: true });
+            return;
+          }
+        }
+        await this.launch(next);
+        return;
+      }
+      // Новая логика: до двух running-задач (по одной на провайдера).
+      const providers = [
+        {
+          name: SLOT_NVIDIA,
+          enabled: true,
+          key: true,
+          ready: nvidiaReady,
+          slot: 0,
+          catalog: nvidiaModel ? [nvidiaModel] : [],
+        },
+      ];
+      if (freellmapiEnabled) {
+        providers.push({
+          name: SLOT_FREELLM,
+          enabled: true,
+          key: freellmKey,
+          ready: freellmReady,
+          slot: 1,
+          catalog: [...(this.freellm.candidates ?? [])],
+        });
+      }
+      const busy = this.store._busyProviders();
+      // По одной задаче на свободный слот/провайдера.
+      for (const provider of providers) {
+        if (busy.has(provider.slot)) continue;
+        const next = this.store.next({ provider: provider.name, providers });
+        if (!next) continue;
+        let reason = null;
+        if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
+          reason = 'Ожидание свободных ресурсов';
+        else if (next.task.waitNetwork && !(await this.networkUp()))
+          reason = next.task.error ?? 'Ожидание возврата сети';
+        else if (provider.name === SLOT_NVIDIA) {
+          if (!nvidiaReady) reason = 'Нужно настроить модель и ключ провайдера OpenCode';
+          else {
+            const model = await this.ensureModel();
+            if (!model.ok) reason = model.error;
+          }
+        } else if (!freellmReady) {
+          reason = this.freellm.error ?? 'FreeLLMAPI не готов';
+        }
+        if (reason) {
+          if (next.task.status !== 'blocked' || next.task.error !== reason)
+            this.store.update(next.task.id, { status: 'blocked', error: reason });
+          continue;
+        }
+        // Сеть вернулась к задаче, которая ждала её. Если задачу нельзя ни повторить,
+        // ни продолжить сессию — возвращаем в «Надо», иначе она застрянет в ожидании сети.
+        if (next.task.waitNetwork) {
+          const lastAttempt = next.task.attempts.at(-1);
+          const lastResult = lastAttempt
+            ? (this.store.attemptResult(next.task.id, lastAttempt.number)?.result ?? {})
+            : {};
+          const canResume = lastResult.resumeable === true && lastResult.sessionId;
+          const canRetry = lastResult.retryable === true && next.task.retryCount < this.config.maxAttempts;
+          if (!canResume && !canRetry) {
+            const released = this.store.update(next.task.id, {
+              status: 'pending',
+              waitNetwork: false,
+              notBefore: 0,
+            });
+            this.trackOutcome(released, this.agentStarted(lastAttempt), { dropped: true });
+            continue;
+          }
+        }
+        await this.launch(next.task, provider.name, { reason: next.pair?.reason ?? null });
+      }
+    });
+  }
+  async shutdown() {
+    this.stopping = true;
+    this.sessions?.stop();
+    await this.mutating;
+    await this.releaseChain;
+    // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.
+    this.store.close();
+  }
+}

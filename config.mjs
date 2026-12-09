@@ -1,0 +1,228 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { catalogUrl, chatUrl } from './model.mjs';
+import { VERSION_PATTERN } from './version.mjs';
+
+export const defaultConfigPath = () => process.env.OCW_CONFIG ?? path.join(os.homedir(), '.config/ocw/config.json');
+export function loadConfig(file = defaultConfigPath()) {
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const config = {
+    host: '127.0.0.1',
+    port: 8790,
+    pollMs: 3000,
+    /** Попытка + до трёх автоповторов: повторяется любая ошибка до внешних действий агента */
+    maxAttempts: 4,
+    retryBaseMs: 30000,
+    retryMaxMs: 900000,
+    timeoutMs: 43200000,
+    idleTimeoutMs: 3600000,
+    logMaxBytes: 32 * 1024 * 1024,
+    // Старые memoryHigh/memoryMax больше не задают постоянный потолок исполнения.
+    memoryIdleTimeoutMs: 300000,
+    memorySwapMax: '256M',
+    cpuQuota: '400%',
+    busyCpuQuota: '100%',
+    ioReadMax: '20M',
+    ioWriteMax: '10M',
+    disk: '/dev/sda',
+    minAvailableMiB: 3072,
+    criticalAvailableMiB: 1536,
+    resumeAvailableMiB: 4096,
+    criticalGraceMs: 60000,
+    settleMs: 15000,
+    memoryPsiMax: 10,
+    swapFreeMinMiB: 512,
+    minecraftPattern: 'net\\.minecraft|neoforge.*(?:server|client)|minecraft.*(?:server|client)|@.*(?:unix|win)_args',
+    opencode: 'opencode',
+    model: '',
+    modelSource: 'auto',
+    modelTier: '',
+    modelCatalogUrl: catalogUrl,
+    modelChatUrl: chatUrl,
+    modelCheckMs: 900000,
+    modelCatalogTimeoutMs: 45000,
+    modelControlTimeoutMs: 120000,
+    /** Общий deadline на проверку модели (все тиры): должен укладываться в клиентский таймаут (120 000 мс). */
+    modelCheckDeadlineMs: 100000,
+    /** Сколько кандидатов одного тира проверяются параллельно. */
+    modelProbeConcurrency: 2,
+    /** Второй слот FreeLLMAPI: по умолчанию выключен — старый конфиг запускает только NVIDIA-поток. */
+    freellmapiEnabled: false,
+    /** Базовый URL FreeLLMAPI: https или http на loopback (по умолчанию локальный роутер). */
+    freellmapiUrl: 'http://127.0.0.1:3001',
+    /** Client-profile inference ключ исполнителя: секрет, в Git не попадает. */
+    freellmapiKey: '',
+    freellmapiCatalogTimeoutMs: 45000,
+    freellmapiControlTimeoutMs: 120000,
+    /** Период перепроверки каталога и модели FreeLLMAPI. */
+    freellmapiCheckMs: 900000,
+    /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
+    freellmapiCooldownMs: 60000,
+    /** Тир слота FreeLLMAPI: только A/B/C — обязательный S остаётся у NVIDIA. */
+    freellmapiModelTier: 'A',
+    agentName: 'OpenCode',
+    trackerPollMs: 15000,
+    /** Как часто планировщик проверяет наступившие задания (ocw schedule) */
+    schedulePollMs: 15000,
+    /** Таймаут запланированного задания по умолчанию */
+    scheduleJobTimeoutMs: 1800000,
+    /** Свежесть порядка очереди при выборе следующей задачи: старше — запрос к трекеру перед запуском */
+    queueOrderTtlMs: 5000,
+    trackerSiteUrl: '',
+    /** Ожидание сети: чем проверять связь (пусто — адрес трекера), и таймаут проверки */
+    networkProbeUrl: '',
+    networkProbeTimeoutMs: 10000,
+    /** Живой снимок для сайта: цикл публикации и как часто повторять снимок без изменений */
+    snapshotPollMs: 5000,
+    snapshotHeartbeatMs: 30000,
+    /** Сообщения сессии: сколько держать хвост попытки после того, как задачу перестали смотреть */
+    sessionUnsubscribeMs: 30000,
+    pullProject: '',
+    ...raw,
+  };
+  if (!['127.0.0.1', '::1'].includes(config.host) && !/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(config.host))
+    throw new Error('HTTP разрешён только на loopback или IPv4 Tailscale');
+  if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('Неверный порт');
+  if (typeof config.token !== 'string' || config.token.length < 32) throw new Error('Нужен token длиной не менее 32');
+  for (const key of ['stateDir', 'environmentFile'])
+    if (typeof config[key] !== 'string' || !path.isAbsolute(config[key])) throw new Error(`Нужен абсолютный ${key}`);
+  if (!config.projects || !Object.keys(config.projects).length) throw new Error('Нужен список projects');
+  for (const [name, project] of Object.entries(config.projects)) {
+    if (!/^[a-z][a-z0-9-]{0,40}$/.test(name) || !path.isAbsolute(project.repo ?? ''))
+      throw new Error('Неверный проект');
+    project.repo = fs.realpathSync(project.repo);
+  }
+  for (const key of [
+    'pollMs',
+    'maxAttempts',
+    'retryBaseMs',
+    'retryMaxMs',
+    'timeoutMs',
+    'idleTimeoutMs',
+    'memoryIdleTimeoutMs',
+    'logMaxBytes',
+    'minAvailableMiB',
+    'criticalAvailableMiB',
+    'resumeAvailableMiB',
+    'criticalGraceMs',
+    'settleMs',
+    'memoryPsiMax',
+    'swapFreeMinMiB',
+    'modelCheckMs',
+    'modelCatalogTimeoutMs',
+    'modelControlTimeoutMs',
+    'modelCheckDeadlineMs',
+    'modelProbeConcurrency',
+    'freellmapiCatalogTimeoutMs',
+    'freellmapiControlTimeoutMs',
+    'freellmapiCheckMs',
+    'freellmapiCooldownMs',
+    'trackerPollMs',
+    'schedulePollMs',
+    'scheduleJobTimeoutMs',
+    'queueOrderTtlMs',
+    'snapshotPollMs',
+    'snapshotHeartbeatMs',
+    'sessionUnsubscribeMs',
+    'networkProbeTimeoutMs',
+  ])
+    if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
+  if (!['auto', 'manual'].includes(config.modelSource)) throw new Error('modelSource: auto или manual');
+  if (config.modelTier && !['S', 'A', 'B', 'C'].includes(config.modelTier)) throw new Error('modelTier: S, A, B или C');
+  if (typeof config.model !== 'string') throw new Error('Нужна строка model');
+  for (const key of ['modelCatalogUrl', 'modelChatUrl']) {
+    const value = config[key];
+    if (/^https:\/\//.test(value)) continue;
+    if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value)) continue;
+    throw new Error(`${key}: нужен https или http на loopback`);
+  }
+  // Второй слот FreeLLMAPI: все поля опциональны, старый конфиг без них остаётся только-NVIDIA.
+  if (typeof config.freellmapiEnabled !== 'boolean') throw new Error('freellmapiEnabled: boolean');
+  if (!/^https:\/\//.test(config.freellmapiUrl)) {
+    if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(config.freellmapiUrl))
+      throw new Error('freellmapiUrl: нужен https или http на loopback');
+  }
+  if (typeof config.freellmapiKey !== 'string') throw new Error('freellmapiKey: строка');
+  if (config.freellmapiEnabled && config.freellmapiKey.length < 16)
+    throw new Error('freellmapiKey: нужен ключ не менее 16 символов');
+  if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
+  if (config.networkProbeUrl) {
+    const value = config.networkProbeUrl;
+    if (!/^https:\/\//.test(value) && !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value))
+      throw new Error('networkProbeUrl: нужен https или http на loopback');
+  }
+  if (!Number.isInteger(config.maxAttempts) || config.maxAttempts > 10 || config.pollMs < 250)
+    throw new Error('maxAttempts: 1–10, pollMs: от 250');
+  if (config.criticalAvailableMiB >= config.minAvailableMiB || config.minAvailableMiB > config.resumeAvailableMiB)
+    throw new Error('Пороги памяти: critical < min <= resume');
+  // Валидация openCodeAutoUpdate (если секция присутствует — проверяем поля; absent — старый config пропускаем)
+  if (config.openCodeAutoUpdate) {
+    const auto = config.openCodeAutoUpdate;
+    if (typeof auto.enabled !== 'boolean') throw new Error('openCodeAutoUpdate.enabled: boolean');
+    if (!Number.isInteger(auto.intervalMs) || auto.intervalMs <= 0)
+      throw new Error('openCodeAutoUpdate.intervalMs: целое число > 0');
+    if (auto.targetVersion !== null && typeof auto.targetVersion !== 'string')
+      throw new Error('openCodeAutoUpdate.targetVersion: string или null');
+  }
+  // Валидация workerUpdate (опциональная секция): без неё проверка обновлений выключена,
+  // старый конфиг работает как раньше. Поля с умолчаниями: enabled false, targetVersion null, checkMs 1 час.
+  const workerUpdateRaw = raw.workerUpdate;
+  if (workerUpdateRaw !== undefined) {
+    if (!workerUpdateRaw || typeof workerUpdateRaw !== 'object' || Array.isArray(workerUpdateRaw))
+      throw new Error('workerUpdate: объект');
+    if (workerUpdateRaw.enabled !== undefined && typeof workerUpdateRaw.enabled !== 'boolean')
+      throw new Error('workerUpdate.enabled: boolean');
+    if (
+      workerUpdateRaw.checkMs !== undefined &&
+      (!Number.isInteger(workerUpdateRaw.checkMs) || workerUpdateRaw.checkMs <= 0)
+    )
+      throw new Error('workerUpdate.checkMs: целое число > 0');
+    if (workerUpdateRaw.targetVersion !== undefined && workerUpdateRaw.targetVersion !== null) {
+      if (typeof workerUpdateRaw.targetVersion !== 'string')
+        throw new Error('workerUpdate.targetVersion: string или null');
+      if (!VERSION_PATTERN.test(workerUpdateRaw.targetVersion.trim()))
+        throw new Error('workerUpdate.targetVersion: semver (например, 0.5.0)');
+    }
+  }
+  config.workerUpdate = {
+    enabled: workerUpdateRaw?.enabled ?? false,
+    targetVersion: workerUpdateRaw?.targetVersion ?? null,
+    checkMs: workerUpdateRaw?.checkMs ?? 3600000,
+  };
+  new RegExp(config.minecraftPattern, 'i');
+  config.file = path.resolve(file);
+  config.stateDir = path.resolve(config.stateDir);
+  fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
+  return config;
+}
+
+export function readEnvironment(file) {
+  const result = {};
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const m = line.match(/^([A-Z_][A-Z_0-9]*)=(.*)$/);
+    if (!m) throw new Error('Файл окружения: ожидается KEY=value');
+    let value = m[2];
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+      value = value.slice(1, -1);
+    if (value.includes('\0')) throw new Error('Недопустимое значение окружения');
+    result[m[1]] = value;
+  }
+  return result;
+}
+
+/**
+ * Записать выбранную модель в конфиг worker: остальные поля сохраняются как есть, права — 0600.
+ * Настройку владельца (modelSource: manual) смена модели не трогает.
+ */
+export function saveModelChoice(config, { model, source }) {
+  const raw = JSON.parse(fs.readFileSync(config.file, 'utf8'));
+  raw.model = model;
+  if (source) raw.modelSource = source;
+  fs.writeFileSync(config.file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+  fs.chmodSync(config.file, 0o600);
+  config.model = raw.model;
+  if (raw.modelSource) config.modelSource = raw.modelSource;
+  return config.model;
+}

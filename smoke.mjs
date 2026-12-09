@@ -1,0 +1,337 @@
+#!/usr/bin/env node
+/**
+ * Проверка выбора модели NVIDIA для worker (dev #470): локальный каталог провайдера и локальный
+ * контрольный запрос. Сеть не используется, живой worker и очередь не затрагиваются.
+ *
+ *   node server/opencode-worker/smoke.mjs [--json]
+ *
+ * Проверяются три сценария задачи: модель отсутствует в каталоге, каталог недоступен,
+ * существующая настройка сохраняется.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { loadConfig } from './config.mjs';
+import { Worker } from './worker.mjs';
+import { providerFetch } from './model.mjs';
+
+const argv = process.argv.slice(2);
+const asJson = argv.includes('--json');
+
+const CATALOG = [
+  'minimaxai/minimax-m3.1-flash',
+  'moonshotai/kimi-k3.1-pro',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'bigcode/starcoder2-15b',
+  'poolside/laguna-xs-2.1',
+  'nvidia/embed-qa-4',
+  'nvidia/nvclip',
+  'fastino/gliner2-pii',
+];
+
+const results = [];
+async function step(group, name, fn) {
+  const started = Date.now();
+  try {
+    const detail = await fn();
+    results.push({ group, name, ok: true, ms: Date.now() - started, detail: detail ?? '' });
+  } catch (e) {
+    results.push({ group, name, ok: false, ms: Date.now() - started, detail: e?.message ?? String(e) });
+  }
+}
+
+/** Каталог и контрольный запрос провайдера на loopback: наружу не ходим. */
+function startProvider({ catalog = CATALOG, answering = new Set(CATALOG), failChat = false } = {}) {
+  const state = { requests: [] };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      state.requests.push({ url: req.url, method: req.method, auth: req.headers.authorization, body });
+      if (req.url.endsWith('/models')) {
+        if (catalog === null) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end('{"error":"недоступно"}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ object: 'list', data: catalog.map((id) => ({ id, object: 'model' })) }));
+        return;
+      }
+      if (req.url.endsWith('/chat/completions')) {
+        const model = JSON.parse(body || '{}').model;
+        if (failChat) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end('{"error":"провайдер недоступен"}');
+          return;
+        }
+        if (!answering.has(model)) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end('{"error":"model not found"}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        state,
+        base: `http://127.0.0.1:${port}/v1`,
+        stop: () => new Promise((done) => server.close(done)),
+      });
+    });
+  });
+}
+
+/** Прокси CONNECT на loopback: worker ходит к провайдеру тем же путём, что и OpenCode. */
+function startConnectProxy({ status = '200 Connection Established', close = true } = {}) {
+  const state = { requests: [] };
+  const server = net.createServer((socket) => {
+    let buffer = '';
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('latin1');
+      if (!buffer.includes('\r\n\r\n')) return;
+      state.requests.push(buffer);
+      socket.write(`HTTP/1.1 ${status}\r\n\r\n`);
+      if (close) setTimeout(() => socket.destroy(), 50);
+    });
+    socket.on('error', () => {});
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        state,
+        url: `http://user:secret@127.0.0.1:${port}`,
+        stop: () => new Promise((done) => server.close(done)),
+      });
+    });
+  });
+}
+
+/** Изолированный worker: своя очередь, свой конфиг, свой каталог OpenCode. */
+function makeWorker(temp, { base, model, source = 'auto' }) {
+  const stateDir = path.join(temp, 'control');
+  const agentHome = path.join(temp, 'agent');
+  fs.mkdirSync(path.join(agentHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
+  const environmentFile = path.join(temp, 'worker.env');
+  fs.writeFileSync(environmentFile, 'NVIDIA_API_KEY=smoke-key\n', { mode: 0o600 });
+  const file = path.join(temp, 'config.json');
+  fs.writeFileSync(
+    file,
+    JSON.stringify(
+      {
+        token: 'smoke-token-0000000000000000000000000000',
+        stateDir,
+        agentHome,
+        environmentFile,
+        opencode: 'opencode',
+        model,
+        modelSource: source,
+        modelCatalogUrl: `${base}/models`,
+        modelChatUrl: `${base}/chat/completions`,
+        modelCheckMs: 60000,
+        modelCatalogTimeoutMs: 5000,
+        modelControlTimeoutMs: 5000,
+        projects: { 'tfc-plans': { repo: temp } },
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  );
+  const config = loadConfig(file);
+  return new Worker(config);
+}
+
+const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-model-smoke-')));
+let provider;
+try {
+  provider = await startProvider();
+  const { base, stop } = provider;
+
+  await step('Каталог', 'Модель из каталога выбирается автоматически', async () => {
+    const worker = makeWorker(temp, { base, model: '' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.model, 'nvidia/minimaxai/minimax-m3.1-flash');
+    const saved = JSON.parse(fs.readFileSync(path.join(temp, 'config.json'), 'utf8'));
+    assert.equal(saved.model, 'nvidia/minimaxai/minimax-m3.1-flash');
+    assert.equal(saved.modelSource, 'auto');
+    const opencode = JSON.parse(
+      fs.readFileSync(path.join(temp, 'agent', '.config', 'opencode', 'opencode.json'), 'utf8'),
+    );
+    assert.ok(opencode.providers.nvidia.models['minimaxai/minimax-m3.1-flash'], 'модели нет в конфиге OpenCode');
+    return result.model;
+  });
+
+  await step('Каталог', 'Существующая настройка сохраняется', async () => {
+    const worker = makeWorker(temp, { base, model: 'nvidia/moonshotai/kimi-k3.1-pro' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.changed, false);
+    assert.equal(result.model, 'nvidia/moonshotai/kimi-k3.1-pro');
+    const saved = JSON.parse(fs.readFileSync(path.join(temp, 'config.json'), 'utf8'));
+    assert.equal(saved.model, 'nvidia/moonshotai/kimi-k3.1-pro');
+    return 'настройка не тронута';
+  });
+
+  await step('Каталог', 'Модель NVIDIA с префиксом nvidia/ не путается с провайдером', async () => {
+    const worker = makeWorker(temp, { base, model: 'nvidia/nvidia/nemotron-3-ultra-550b-a55b' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.changed, false);
+    assert.equal(result.model, 'nvidia/nvidia/nemotron-3-ultra-550b-a55b');
+    const opencode = JSON.parse(
+      fs.readFileSync(path.join(temp, 'agent', '.config', 'opencode', 'opencode.json'), 'utf8'),
+    );
+    assert.ok(opencode.providers.nvidia.models['nvidia/nemotron-3-ultra-550b-a55b'], 'модели нет в конфиге OpenCode');
+    return 'идентификатор каталога сохранён как есть';
+  });
+
+  await step('Каталог', 'Отсутствующая модель заменяется доступной', async () => {
+    const worker = makeWorker(temp, { base, model: 'nvidia/deepseek-ai/deepseek-v3.1' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.changed, true);
+    assert.equal(result.model, 'nvidia/minimaxai/minimax-m3.1-flash');
+    const saved = JSON.parse(fs.readFileSync(path.join(temp, 'config.json'), 'utf8'));
+    assert.equal(saved.model, 'nvidia/minimaxai/minimax-m3.1-flash');
+    return 'deepseek-v3.1 → minimax-m3.1-flash';
+  });
+
+  await step('Ручная модель', 'Закреплённая модель не заменяется молча', async () => {
+    const worker = makeWorker(temp, { base, model: 'nvidia/deepseek-ai/deepseek-v3.1', source: 'manual' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /отсутствует в каталоге/);
+    const saved = JSON.parse(fs.readFileSync(path.join(temp, 'config.json'), 'utf8'));
+    assert.equal(saved.model, 'nvidia/deepseek-ai/deepseek-v3.1');
+    return 'ошибка с перечнем доступных моделей';
+  });
+
+  await step('Недоступный каталог', 'Настройка сохраняется, ошибка понятна', async () => {
+    const broken = await startProvider({ catalog: null });
+    const worker = makeWorker(temp, { base: broken.base, model: 'nvidia/minimaxai/minimax-m3.1-flash' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    await broken.stop();
+    assert.equal(result.ok, true, 'работающая настройка должна сохраниться');
+    assert.equal(result.unavailable, true);
+    assert.match(result.warning, /Каталог NVIDIA/);
+    const saved = JSON.parse(fs.readFileSync(path.join(temp, 'config.json'), 'utf8'));
+    assert.equal(saved.model, 'nvidia/minimaxai/minimax-m3.1-flash');
+    return 'модель сохранена, каталог недоступен';
+  });
+
+  await step('Недоступный каталог', 'Без модели работа не запускается', async () => {
+    const broken = await startProvider({ catalog: null });
+    const worker = makeWorker(temp, { base: broken.base, model: '' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    await broken.stop();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Укажите model/);
+    return 'нужна явная модель';
+  });
+
+  await step('Контрольный запрос', 'Модель без ответа заменяется следующей', async () => {
+    const picky = await startProvider({ answering: new Set(['moonshotai/kimi-k3.1-pro']) });
+    const worker = makeWorker(temp, { base: picky.base, model: '' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    await picky.stop();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.model, 'nvidia/moonshotai/kimi-k3.1-pro');
+    const chat = picky.state.requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.ok(chat.length >= 2, 'первый кандидат должен быть проверен запросом');
+    assert.equal(chat[0].auth, 'Bearer smoke-key');
+    return `проверено кандидатов: ${chat.length}`;
+  });
+
+  await step('Контрольный запрос', 'Провайдер без ответов — работа не запускается', async () => {
+    const dead = await startProvider({ failChat: true });
+    const worker = makeWorker(temp, { base: dead.base, model: '' });
+    const result = await worker.ensureModel({ force: true });
+    worker.store.close();
+    await dead.stop();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /не ответила/);
+    return 'ошибка с причинами';
+  });
+
+  await step('Прокси', 'Отказ прокси — понятная ошибка', async () => {
+    const proxy = await startConnectProxy({ status: '407 Proxy Authentication Required' });
+    const saved = { https: process.env.HTTPS_PROXY, http: process.env.HTTP_PROXY, no: process.env.NO_PROXY };
+    process.env.HTTPS_PROXY = proxy.url;
+    process.env.HTTP_PROXY = proxy.url;
+    process.env.NO_PROXY = '';
+    let error = null;
+    try {
+      await providerFetch('https://integrate.api.nvidia.com/v1/models', { timeoutMs: 5000 });
+    } catch (e) {
+      error = e;
+    }
+    Object.assign(process.env, { HTTPS_PROXY: saved.https, HTTP_PROXY: saved.http, NO_PROXY: saved.no });
+    await proxy.stop();
+    assert.ok(error, 'ответ прокси без успеха должен быть ошибкой');
+    assert.match(error.message, /прокси/);
+    assert.match(proxy.state.requests[0], /^CONNECT integrate\.api\.nvidia\.com:443 HTTP\/1\.1/);
+    assert.match(proxy.state.requests[0], /Proxy-Authorization: Basic /);
+    return 'CONNECT с учётными данными, отказ понятен';
+  });
+
+  await step('Прокси', 'Туннель без TLS-сервера — не зависание', async () => {
+    const proxy = await startConnectProxy({});
+    const saved = { https: process.env.HTTPS_PROXY, http: process.env.HTTP_PROXY, no: process.env.NO_PROXY };
+    process.env.HTTPS_PROXY = proxy.url;
+    process.env.HTTP_PROXY = proxy.url;
+    process.env.NO_PROXY = '';
+    let error = null;
+    try {
+      await providerFetch('https://integrate.api.nvidia.com/v1/models', { timeoutMs: 5000 });
+    } catch (e) {
+      error = e;
+    }
+    Object.assign(process.env, { HTTPS_PROXY: saved.https, HTTP_PROXY: saved.http, NO_PROXY: saved.no });
+    await proxy.stop();
+    assert.ok(error, 'обрыв туннеля должен быть ошибкой');
+    assert.doesNotMatch(error.message, /таймаут/);
+    return 'обрыв туннеля без зависания';
+  });
+
+  await stop();
+} catch (e) {
+  results.push({ group: 'Окружение', name: 'Проверка', ok: false, ms: 0, detail: e?.message ?? String(e) });
+} finally {
+  fs.rmSync(temp, { recursive: true, force: true });
+}
+
+const failed = results.filter((r) => !r.ok).length;
+const passed = results.filter((r) => r.ok).length;
+if (asJson) console.log(JSON.stringify({ results, passed, failed }, null, 2));
+else {
+  for (const r of results)
+    console.log(`${r.ok ? 'OK  ' : 'ОШИБКА'} ${r.group} — ${r.name}${r.detail ? ` (${r.detail})` : ''}`);
+  console.log(
+    failed
+      ? `Проверка модели worker: ${passed} из ${results.length}, ошибок — ${failed}`
+      : 'Проверка модели worker: OK',
+  );
+}
+process.exit(failed ? 1 : 0);

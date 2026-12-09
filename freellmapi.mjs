@@ -1,0 +1,424 @@
+/**
+ * Модель FreeLLMAPI для worker: каталог провайдера, контрольный запрос и ключ исполнителя.
+ * Модуль без зависимостей — worker ставится копированием папки.
+ *
+ * Источник истины — каталог провайдера (GET /v1/models). URL берётся из конфига worker
+ * (loopback http://127.0.0.1:3001 по умолчанию) и передаётся в функции параметром.
+ * Живой приёмки нет: адаптер пишется как readiness-модуль (флаг freellmapiEnabled = false).
+ */
+import net from 'node:net';
+import tls from 'node:tls';
+import https from 'node:https';
+import { failureText, networkFailure } from './net.mjs';
+
+export const provider = 'freellmapi';
+export const catalogBaseUrl = 'http://127.0.0.1:3001/v1/models';
+export const chatBaseUrl = 'http://127.0.0.1:3001/v1/chat/completions';
+export const providerBaseUrl = 'http://127.0.0.1:3001/v1';
+/** Прокси поднимает туннель не мгновенно: на подключение и рукопожатие — отдельный запас времени. */
+const tunnelTimeoutMs = 45000;
+
+/** Пауза между проверками FreeLLMAPI, пока сервис не поднят. Вызывается из диспетчера. */
+export const freellmapiCooldownMs = 60000;
+
+/** Предпочтительные модели агента: порядок — приоритет. Проверяется по каталогу, не по списку. */
+export const preferredModels = ['nvidia/nemotron-3.5-super-vl-120b-a12b'];
+
+/** Модели без диалога: эмбеддинги, классификаторы, перевод, стражи, мультимодальные. */
+const nonChat = [
+  /embed/i,
+  /clip/i,
+  /guard/i,
+  /safety/i,
+  /nemoretriever/i,
+  /detect/i,
+  /translate/i,
+  /gliner/i,
+  /pii/i,
+  /calibration/i,
+  /ising/i,
+  /synthetic/i,
+  /omni/i,
+  /-vl\b/i,
+  /cosmos/i,
+  /video/i,
+];
+
+/** Явные признаки coding-модели: владелец каталога или имя. */
+const codingOwners = new Set(['bigcode', 'poolside']);
+const codingName = /(^|[-_/])(code|coder|coding)([-_/]|$)/i;
+
+/** Идентификатор каталога из полного имени модели OpenCode: freellmapi/x/y → x/y. */
+export function catalogId(model) {
+  const value = String(model ?? '').trim();
+  if (!value) return '';
+  const parts = value.split('/');
+  return parts.length > 1 && parts[0] === provider ? parts.slice(1).join('/') : value;
+}
+
+/** Полное имя модели для OpenCode: x/y → freellmapi/x/y. */
+export function providerModel(id) {
+  const value = String(id ?? '').trim();
+  return value ? `${provider}/${value}` : '';
+}
+
+/** Модель без диалогового интерфейса — агентом не годится. */
+export function isChatModel(id) {
+  return !nonChat.some((pattern) => pattern.test(id));
+}
+
+/** Модель, выпущенная для написания кода. */
+export function isCodingModel(id) {
+  const owner = id.split('/')[0]?.toLowerCase() ?? '';
+  return codingOwners.has(owner) || codingName.test(id);
+}
+
+/**
+ * Порядок кандидатов из каталога: настроенная модель (если она ещё доступна), затем предпочтения,
+ * затем coding-модели, затем остальные диалоговые. Модели без диалога отбрасываются.
+ */
+export function candidates(catalog, { previous, preferred = preferredModels } = {}) {
+  const available = (catalog ?? []).map((id) => String(id ?? '').trim()).filter(Boolean);
+  const chat = available.filter(isChatModel);
+  const current = catalogId(previous);
+  const ordered = [];
+  const push = (id) => {
+    if (id && chat.includes(id) && !ordered.includes(id)) ordered.push(id);
+  };
+  if (current && chat.includes(current)) push(current);
+  for (const id of preferred) push(id);
+  for (const id of [...chat].filter(isCodingModel).sort()) push(id);
+  for (const id of [...chat].sort()) push(id);
+  return { ordered, available, chat };
+}
+
+/**
+ * Решение по настроенной модели: оставить как есть или заменить.
+ * manual — владелец закрепил модель сам: молчаливая замена недопустима, только понятная ошибка.
+ */
+export function resolveModel({ catalog, model, source = 'auto', preferred = preferredModels }) {
+  const current = catalogId(model);
+  const { ordered, available } = candidates(catalog, { previous: current, preferred });
+  const present = current && available.includes(current);
+  if (present)
+    return { action: 'keep', model: current, candidates: ordered, reason: 'настроенная модель есть в каталоге' };
+  if (!ordered.length)
+    return {
+      action: 'require',
+      model: '',
+      candidates: [],
+      reason: current
+        ? `в каталоге нет диалоговых моделей, а настроенная ${current} отсутствует`
+        : 'в каталоге нет диалоговых моделей',
+    };
+  if (current && source === 'manual')
+    return {
+      action: 'require',
+      model: '',
+      candidates: ordered,
+      reason: `настроенная модель ${current} отсутствует в каталоге FreeLLMAPI`,
+    };
+  return {
+    action: current ? 'replace' : 'select',
+    model: ordered[0],
+    candidates: ordered,
+    reason: current ? `настроенная модель ${current} отсутствует в каталоге FreeLLMAPI` : 'модель ещё не выбрана',
+  };
+}
+
+/** Каталог провайдера: список идентификаторов. Ошибка с кодом — отдельно от пустого каталога. */
+export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
+  if (!url) {
+    const failure = networkFailure({ operation: 'catalog', url: '', endpoint: '' });
+    throw Object.assign(new Error('FreeLLMAPI: не задан URL каталога'), { code: 'unavailable', network: failure });
+  }
+  const base = url.endsWith('/') ? url.slice(0, -1) : url;
+  const catalogUrl = `${base}/v1/models?available=true&execution_status=ready`;
+  const headers = {};
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const started = Date.now();
+  let response;
+  try {
+    response = await providerFetch(catalogUrl, { headers, timeoutMs });
+  } catch (e) {
+    const failure = networkFailure({
+      operation: 'catalog',
+      url: catalogUrl,
+      error: e,
+      durationMs: Date.now() - started,
+    });
+    throw Object.assign(new Error(`Каталог FreeLLMAPI недоступен: ${failureText(failure)}`), {
+      code: 'unavailable',
+      network: failure,
+    });
+  }
+  if (response.status !== 200) {
+    const text = response.body ?? '';
+    let code;
+    if (response.status === 401 || response.status === 403) code = 'unauthorized';
+    else if (response.status === 404) code = 'notFound';
+    else if (response.status === 429 || response.status >= 500) code = 'retryable';
+    else code = 'http';
+    const failure = networkFailure({
+      operation: 'catalog',
+      url: catalogUrl,
+      status: response.status,
+      durationMs: Date.now() - started,
+    });
+    throw Object.assign(
+      new Error(`Каталог FreeLLMAPI: HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`),
+      {
+        code,
+        network: failure,
+      },
+    );
+  }
+  const data = JSON.parse(response.body || '{}');
+  const ids = Array.isArray(data?.data) ? data.data.map((item) => item?.id).filter((id) => typeof id === 'string') : [];
+  if (!ids.length) throw Object.assign(new Error('Каталог FreeLLMAPI: пустой ответ'), { code: 'empty' });
+  return ids;
+}
+
+/** Контрольный запрос: модель должна ответить. */
+export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {}) {
+  if (!key) return { ok: false, detail: 'нет ключа провайдера' };
+  const base = url.endsWith('/') ? url.slice(0, -1) : url;
+  const chatUrl = `${base}/v1/chat/completions`;
+  const started = Date.now();
+  let response;
+  try {
+    response = await providerFetch(chatUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: String(model ?? '').trim(),
+        messages: [{ role: 'user', content: 'Ответь одним словом: OK' }],
+        // Рассуждающие модели сначала пишут reasoning: короткий лимит обрывает ответ до content.
+        max_tokens: 256,
+        temperature: 0,
+      }),
+      timeoutMs,
+    });
+  } catch (e) {
+    const failure = networkFailure({ operation: 'control', url: chatUrl, error: e, durationMs: Date.now() - started });
+    return {
+      ok: false,
+      detail: `ответ не получен: ${failureText(failure)}`,
+      network: failure,
+      durationMs: Date.now() - started,
+    };
+  }
+  if (response.status !== 200) {
+    const text = response.body ?? '';
+    let code;
+    if (response.status === 401 || response.status === 403) code = 'unauthorized';
+    else if (response.status === 404) code = 'notFound';
+    else if (response.status === 429 || response.status >= 500) code = 'retryable';
+    else code = 'http';
+    const failure = networkFailure({
+      operation: 'control',
+      url: chatUrl,
+      status: response.status,
+      durationMs: Date.now() - started,
+    });
+    return {
+      ok: false,
+      detail: `HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`,
+      network: failure,
+      code,
+      durationMs: Date.now() - started,
+    };
+  }
+  const data = JSON.parse(response.body || '{}');
+  const message = data?.choices?.[0]?.message;
+  const answer = typeof message?.content === 'string' ? message.content.trim() : '';
+  if (answer) return { ok: true, detail: answer.slice(0, 80), durationMs: Date.now() - started };
+  const reasoning = typeof message?.reasoning_content === 'string' ? message.reasoning_content.trim() : '';
+  if (reasoning)
+    return { ok: true, detail: `ответ рассуждения: ${reasoning.slice(0, 60)}`, durationMs: Date.now() - started };
+  return { ok: false, detail: 'пустой ответ', durationMs: Date.now() - started };
+}
+
+/**
+ * Прокси из worker.env для собственных запросов worker: без него каталог и контрольный запрос
+ * не доходят до FreeLLMAPI. Переменные читаются один раз — до первого запроса в процессе.
+ */
+export function applyProxyEnv(env = {}) {
+  const proxy = env.HTTPS_PROXY ?? env.HTTP_PROXY;
+  if (proxy) {
+    process.env.HTTPS_PROXY = proxy;
+    process.env.HTTP_PROXY = env.HTTP_PROXY ?? proxy;
+    if (env.NO_PROXY) process.env.NO_PROXY = env.NO_PROXY;
+  }
+  return Boolean(proxy);
+}
+
+/** NO_PROXY: адрес, который идёт напрямую, мимо прокси. */
+export function bypassProxy(host, noProxy = '') {
+  const target = String(host).toLowerCase();
+  return String(noProxy)
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase().replace(/:\d+$/, ''))
+    .filter(Boolean)
+    .some((entry) => {
+      if (entry === '*') return true;
+      const bare = entry.startsWith('.') ? entry.slice(1) : entry;
+      return target === bare || target.endsWith(`.${bare}`);
+    });
+}
+
+/** Заголовки CONNECT-ответа прокси до конца. */
+async function readHead(socket, timeoutMs = 20000) {
+  let buffer = '';
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      socket.destroy();
+      reject(new Error('таймаут ответа прокси'));
+    }, timeoutMs);
+    const onData = (chunk) => {
+      buffer += chunk.toString('latin1');
+      const end = buffer.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      cleanup();
+      const rest = Buffer.from(buffer.slice(end + 4), 'latin1');
+      if (rest.length) socket.unshift(rest);
+      resolve(buffer.slice(0, end));
+    };
+    const onError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off('data', onData);
+      socket.off('error', onError);
+    };
+    socket.on('data', onData);
+    socket.once('error', onError);
+  });
+}
+
+/** Туннель до провайдера через HTTP CONNECT proxy: тот же путь, что и у дочерних процессов OpenCode. */
+async function connectThroughProxy(proxyUrl, host, port, timeoutMs = tunnelTimeoutMs) {
+  const proxy = new URL(proxyUrl);
+  const socket = net.connect({ host: proxy.hostname, port: Number(proxy.port || 80) });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('таймаут подключения к прокси'));
+    }, timeoutMs);
+    const done = (error) => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+    socket.once('connect', () => done());
+    socket.once('error', done);
+  });
+  const lines = [`CONNECT ${host}:${port} HTTP/1.1`, `Host: ${host}:${port}`];
+  if (proxy.username) {
+    const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+    lines.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
+  }
+  socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+  const head = await readHead(socket, timeoutMs);
+  const status = /^HTTP\/1\.[01] (\d+)/.exec(head);
+  if (!status || status[1] !== '200') {
+    socket.destroy();
+    throw new Error(`прокси ${proxy.hostname}:${proxy.port || 80} ответил «${head.split('\r\n')[0] || 'пусто'}»`);
+  }
+  const secure = tls.connect({ socket, servername: host });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      secure.destroy();
+      reject(new Error('таймаут TLS-рукопожатия'));
+    }, timeoutMs);
+    const done = (error) => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+    secure.once('secureConnect', () => done());
+    secure.once('error', done);
+  });
+  return secure;
+}
+
+/** Агент https, который открывает соединение через CONNECT proxy. Соединение переиспользуется. */
+const proxyAgents = new Map();
+function proxyAgent(proxyUrl) {
+  const cached = proxyAgents.get(proxyUrl);
+  if (cached) return cached;
+  const agent = new https.Agent({ keepAlive: true, maxSockets: 2, keepAliveMsecs: 30000 });
+  agent.createConnection = (options, callback) => {
+    const host = options.host ?? options.hostname;
+    const port = Number(options.port ?? 443);
+    connectThroughProxy(proxyUrl, host, port).then(
+      (socket) => callback(null, socket),
+      (error) => callback(error),
+    );
+  };
+  proxyAgents.set(proxyUrl, agent);
+  return agent;
+}
+
+/**
+ * Запрос к FreeLLMAPI: напрямую или через CONNECT proxy из worker.env.
+ * Собственная реализация нужна потому, что переменные прокси читаются Node при старте процесса,
+ * а очередь запускается без них намеренно. Поддерживает loopback (http://127.0.0.1:3001).
+ */
+export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000 } = {}) {
+  const target = new URL(url);
+  const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
+  if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
+    const response = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
+    return { status: response.status, body: await response.text() };
+  }
+  const port = Number(target.port || 443);
+  // Прокси изредка не поднимает туннель с первого раза: одна попытка повтора без ответа провайдера.
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await proxyRequest({ target, port, method, headers, body, timeoutMs });
+    } catch (e) {
+      lastError = e;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+  throw lastError;
+}
+
+/** Один запрос через туннель прокси. */
+function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
+  const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
+  return new Promise((resolve, reject) => {
+    const request = https.request({
+      host: target.hostname,
+      port,
+      path: `${target.pathname}${target.search}`,
+      method,
+      headers,
+      agent: proxyAgent(proxyUrl),
+    });
+    request.setTimeout(timeoutMs, () => request.destroy(new Error('таймаут запроса провайдера')));
+    request.on('response', (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        request.setTimeout(0);
+        resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') });
+      });
+      res.on('error', reject);
+    });
+    request.on('error', reject);
+    if (body) request.write(body);
+    request.end();
+  });
+}
+
+/** Ключ FreeLLMAPI: FREELLMAPI_API_KEY из worker.env (клиент-профиль исполнителя), не unified key. */
+export async function readProviderKey({ env = {} } = {}) {
+  if (env.FREELLMAPI_API_KEY) return env.FREELLMAPI_API_KEY;
+  return null;
+}

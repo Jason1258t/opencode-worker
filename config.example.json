@@ -1,0 +1,61 @@
+{
+  "host": "127.0.0.1",
+  "port": 8790,
+  "token": "replace-with-a-random-token-at-least-32-characters",
+  "stateDir": "/var/lib/ocworker/control",
+  "agentHome": "/var/lib/ocworker/agent",
+  "environmentFile": "/var/lib/ocworker/agent/.config/tfc/worker.env",
+  "opencode": "/opt/ocw-tools/bin/opencode",
+  "model": "",
+  "modelSource": "auto",
+  "modelCatalogUrl": "https://integrate.api.nvidia.com/v1/models",
+  "modelCheckMs": 900000,
+  "modelCatalogTimeoutMs": 45000,
+  "modelControlTimeoutMs": 120000,
+  "projects": {
+    "<проект>": {
+      "repo": "<путь к клону проекта, например /var/lib/ocworker/projects/<проект>>"
+    }
+  },
+  "memoryIdleTimeoutMs": 300000,
+  "memorySwapMax": "256M",
+  "cpuQuota": "400%",
+  "busyCpuQuota": "100%",
+  "disk": "/dev/sda",
+  "ioReadMax": "20M",
+  "ioWriteMax": "10M",
+  "minAvailableMiB": 3072,
+  "criticalAvailableMiB": 1536,
+  "resumeAvailableMiB": 4096,
+  "criticalGraceMs": 60000,
+  "maxAttempts": 4,
+  "retryBaseMs": 30000,
+  "retryMaxMs": 900000,
+  "networkProbeUrl": "",
+  "networkProbeTimeoutMs": 10000,
+  "workflowRepo": "<путь к клону workflow-проекта, например /var/lib/ocworker/projects/<проект>>",
+  "trackerPollMs": 15000,
+  "pullProject": "<имя проекта из списка projects, если нужен>",
+  "hostContext": "",
+  "timeoutMs": 43200000,
+  "idleTimeoutMs": 3600000,
+  "modelTier": "S",
+  "freellmapiEnabled": false,
+  "freellmapiUrl": "http://127.0.0.1:3001",
+  "freellmapiKey": "",
+  "freellmapiCatalogTimeoutMs": 45000,
+  "freellmapiControlTimeoutMs": 120000,
+  "freellmapiCheckMs": 900000,
+  "freellmapiCooldownMs": 60000,
+  "freellmapiModelTier": "A",
+  "openCodeAutoUpdate": {
+    "enabled": false,
+    "intervalMs": 86400000,
+    "targetVersion": null
+  },
+  "workerUpdate": {
+    "enabled": false,
+    "targetVersion": null,
+    "checkMs": 3600000
+  }
+}

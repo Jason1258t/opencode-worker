@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "description": "Пути, в которых воркеру запрещены деструктивные действия: удаление, перезапись, изменение владельца/прав, изменение unit-файлов systemd, закрытие портов. Относительные пути считаются от корня репозитория. Файл читает protected-paths.mjs; менять только осознанно.",
+  "paths": [
+    { "path": "/opt/minecraft-stand", "reason": "SDK Minecraft Stand (пользователь master)" },
+    { "path": "/var/lib/minecraft-stand", "reason": "данные Minecraft Stand (пользователь master)" },
+    { "path": "/etc/systemd/system", "reason": "системные unit-файлы systemd" },
+    { "path": "/usr/lib/systemd/system", "reason": "unit-файлы, поставляемые пакетами systemd" },
+    { "path": "/etc/systemd/user", "reason": "системные drop-in для пользовательских unit-файлов" },
+    { "path": "/opt/opencode-worker", "reason": "установленный код и конфигурация воркера" },
+    { "path": "/opt/ocw-updater", "reason": "root-код службы обновления" },
+    { "path": "/var/lib/ocw-updater", "reason": "root-состояние, блокировки и резервные копии обновлений" },
+    { "path": "/run/ocw-updater", "reason": "сокет службы обновления" },
+    { "path": "server/opencode-worker/updater-install.sh", "reason": "root-установщик службы обновления" },
+    { "path": "server/opencode-worker/install.sh", "reason": "скрипт установки воркера" },
+    { "path": "server/opencode-worker/update.sh", "reason": "скрипт безопасного обновления воркера" },
+    { "path": "server/opencode-worker/self-update.sh", "reason": "скрипт самостоятельного обновления воркера" }
+  ]
+}
