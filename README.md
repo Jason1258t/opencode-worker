@@ -70,7 +70,7 @@ sudo -u ocworker env XDG_RUNTIME_DIR=/run/user/$worker_uid \
 HTTP слушает только `127.0.0.1:8790`; можно настроить IPv4 Tailscale. Не публиковать API в интернет.
 Авторизация Bearer, браузерные Origin запросы отклоняются. Открытый CORS отсутствует. CLI по SSH использует
 `/home/master/.config/ocw/client.json`; удалённый клиент — свой файл с url/token (0600) или `OCW_URL`/`OCW_TOKEN`.
-Для доступа с компьютера по умолчанию нужен SSH tunnel `ssh -L 8790:127.0.0.1:8790 master@test1a`.
+Для доступа с компьютера по умолчанию нужен SSH tunnel `ssh -L 8790:127.0.0.1:8790 master@home-server`.
 
 ## Доступ к GitHub
 
@@ -106,8 +106,8 @@ git@github-addons`, затем `git -C <клон>/tools push --dry-run origin HE
 
 ## Обновление
 
-На `test1a` обновление выполняется установщиком воркера из репозитория opencode-worker, закреплённого на нужном
-коммите. Подключиться: `ssh master@test1a`. Нужны sudo и доступ к GitHub/npm. В команде ниже заменить
+На `home-server` обновление выполняется установщиком воркера из репозитория opencode-worker, закреплённого на нужном
+коммите. Подключиться: `ssh master@home-server`. Нужны sudo и доступ к GitHub/npm. В команде ниже заменить
 `<полный SHA коммита>` на SHA выпуска, уже влитого в `main` репозитория opencode-worker:
 
 ```bash
@@ -566,7 +566,7 @@ SQLite lock запрещает второй daemon с той же БД даже 
 
 Docker требует доступа к `/var/run/docker.sock` (группа docker или sudo). Если недоступен — скрипт только
 подготовит артефакты и укажет, что требуется админ-установка. Живая приёмка через Docker недоступна от
-пользователя `ocworker` на test1a (нет прав на Docker socket); артефакты сохранены, блокировка зафиксирована
+пользователя `ocworker` на home-server (нет прав на Docker socket); артефакты сохранены, блокировка зафиксирована
 в dev-задаче #603.
 
 ## Ресурсы и обслуживание
@@ -697,7 +697,7 @@ S-задачи (см. [MODEL-TIERS.md](MODEL-TIERS.md)).
 ## Задачи по стенду на этом же сервере
 
 Параметры `hostContext`, `workflowRepo` и `standRepo` передаются каждому агенту вместе с фактическим hostname.
-На test1a worker знает о существующем Minecraft Stand под пользователем master, его read-only SDK и отдельной очереди.
+На home-server worker знает о существующем Minecraft Stand под пользователем master, его read-only SDK и отдельной очереди.
 Клон исходников ядра — `/var/lib/ocworker/agent/projects/minecraft-stand`, отдельный allowlist-проект `minecraft-stand`.
 Задачи SDK выполняются в его собственном worktree по его AGENTS.md. Общие TFC навыки и dev tracker доступны из
 TFC clone; его MCP Git-команды не применяются к внешнему репозиторию.
