@@ -33,11 +33,11 @@ cmd_build() {
   if ! docker_available; then
     log "Docker недоступен для текущего пользователя (нужен socket /var/run/docker.sock или sudo)."
     log "Образ не собран. Dockerfile.test готов к сборке администратором:"
-    log "  docker build -t $IMAGE_NAME -f $SCRIPT_DIR/Dockerfile.test $SCRIPT_DIR/.."
+    log "  docker build -t $IMAGE_NAME -f $SCRIPT_DIR/Dockerfile.test $SCRIPT_DIR"
     exit 0
   fi
   log "Собираю образ $IMAGE_NAME..."
-  docker build -t "$IMAGE_NAME" -f "$SCRIPT_DIR/Dockerfile.test" "$SCRIPT_DIR/.."
+  docker build -t "$IMAGE_NAME" -f "$SCRIPT_DIR/Dockerfile.test" "$SCRIPT_DIR"
   log "Образ собран: $IMAGE_NAME"
 }
 

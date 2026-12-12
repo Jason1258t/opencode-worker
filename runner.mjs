@@ -5,7 +5,14 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { prepareMain, prepareTools, prepareWorkspaces, withMainCloneLock } from './workspaces.mjs';
+import {
+  checkWriteAccess,
+  prepareMain,
+  prepareTools,
+  prepareWorkspaces,
+  setAsideUntracked,
+  withMainCloneLock,
+} from './workspaces.mjs';
 import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
@@ -13,6 +20,9 @@ import { startOpenCodeSession } from './opencode-session.mjs';
 import { compactEvents } from './opencode-events.mjs';
 let nativeSession;
 let preparingGit = false;
+/** Незакоммиченные файлы, перенесённые перед запуском из основной копии в каталог попытки (setAsideUntracked). */
+let strayFiles = [],
+  strayDir = '';
 import { verifyRecovery, confirmSession, slotAgentHome, SLOT_FREELLM } from './recovery.mjs';
 import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
 import { appendJournal, appendTool } from './journal.mjs';
@@ -469,6 +479,36 @@ async function main() {
           status: 'ok',
           detail: 'tools (основной clone)',
         });
+        // Чужой незакоммиченный файл не должен останавливать всю очередь: агент после сдачи мог записать его прямо
+        // в основную копию. Переносим такие файлы в каталог попытки (ничего не удаляем) и пишем об этом в журнал
+        // и в задачу. Изменённые отслеживаемые файлы — чужая работа: их не трогаем, проверка ниже ставит паузу.
+        strayDir = path.join(attempt.dir, 'main-clone-stray');
+        const { moved, failed } = await setAsideUntracked(project.repo, strayDir);
+        strayFiles = moved;
+        const names = (files) =>
+          files.length > 20 ? `${files.slice(0, 20).join(', ')} и ещё ${files.length - 20}` : files.join(', ');
+        if (failed.length)
+          appendJournal(attempt.dir, {
+            stage: 'git',
+            event: 'stray',
+            status: 'error',
+            detail: `не перенесены из основной копии: ${names(failed.map(([file]) => file))}`,
+          });
+        if (moved.length) {
+          appendJournal(attempt.dir, {
+            stage: 'git',
+            event: 'stray',
+            status: 'ok',
+            detail: `незакоммиченные файлы основной копии → ${strayDir}: ${names(moved)}`,
+          });
+          try {
+            await dev('POST', `tasks/${task.devId}/notes`, {
+              text: `Основная копия воркера: перед запуском из неё перенесены незакоммиченные файлы — иначе очередь встала бы на паузу: ${names(moved)}. Сохранены в ${strayDir} с теми же относительными путями; нужный возвращается в основную копию командой mv.`,
+            });
+          } catch {
+            /* Запись в задаче — наблюдение: недоступность трекера не мешает запуску, журнал уже содержит перечень. */
+          }
+        }
         const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
         if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
         preparingGit = false;
@@ -489,6 +529,36 @@ async function main() {
       },
     );
   }
+  // Запись в origin — до запуска агента, теми же опциями ssh, что и сдача: чтение публичного репозитория
+  // проходит с любым ключом, а отказ всплывает только на сдаче — после часов работы агента.
+  appendJournal(attempt.dir, {
+    stage: 'git',
+    event: 'write-access',
+    status: 'info',
+    detail: 'dry-run push из основной копии и tools',
+  });
+  const access = await checkWriteAccess(project.repo, { env });
+  if (!access.ok) {
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'write-access',
+      status: 'error',
+      detail: redact(access.message).slice(0, 300),
+      error: { message: redact(access.message), ...access.failure },
+      pre: true,
+    });
+    // Отказ записи ломает каждую следующую задачу, как и сломанная основная копия: очередь — на паузу.
+    throw Object.assign(
+      new Error(access.message),
+      access.kind === 'denied' ? { setupBlocked: true } : { network: access.failure, networkLike: true },
+    );
+  }
+  appendJournal(attempt.dir, {
+    stage: 'git',
+    event: 'write-access',
+    status: 'ok',
+    detail: access.targets.map((target) => `${target.name}: ${target.url || 'запись есть'}`).join(', '),
+  });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   await dev('POST', `tasks/${task.devId}/start`, {
     branch: attempt.branch,
@@ -558,8 +628,13 @@ ${config.hostContext ?? ''}
 Пользователь явно разрешил стандартный выпуск для задач этой очереди. Соблюдай ограничения и отдельные подтверждения, которые требуют навыки.
 Dev-задача уже взята от имени ${config.agentName}; отдельный worktree уже создан: ${attempt.worktree}, ветка ${attempt.branch}.
 Абсолютные пути Mac из примеров навыков заменяй фактическими путями этого сервера.
-Не создавай ещё один worktree. Основной clone ${project.repo} остаётся на main. Не бери другие dev-задачи.
-Для dev tracker используй shell MCP: node ${workflowRepo}/scripts/mcp-call.mjs tfc-plans-dev <tool> '<json>'.
+Не создавай ещё один worktree. Основной clone ${project.repo} остаётся на main и открыт только для чтения: не создавай и не меняй в нём файлы — ни во время работы, ни после ship; всё новое, включая документацию, вноси в свой worktree до ship. Не бери другие dev-задачи.
+${
+  strayFiles.length
+    ? `Перед запуском из основной копии в ${strayDir} перенесены чужие незакоммиченные файлы: ${strayFiles.slice(0, 20).join(', ')}${strayFiles.length > 20 ? ', …' : ''}. Если они нужны этой задаче — скопируй их к себе в worktree; обратно в основную копию не возвращай.
+`
+    : ''
+}Для dev tracker используй shell MCP: node ${workflowRepo}/scripts/mcp-call.mjs tfc-plans-dev <tool> '<json>'.
 План работы — пункты чек-листа dev-задачи: до делегирования зафиксируй крупные подзадачи пунктами
 (dev_check add/edit), отмечай пункт (dev_check done) сразу после приёмки. По этим пунктам сайт показывает прогресс.
 Git-инструменты этого MCP относятся только к TFC clone ${workflowRepo}. Для другого репозитория выполняй Git по его AGENTS.md
@@ -824,6 +899,7 @@ main().catch(async (e) => {
   // Сбой сети узнаётся и по тексту: ssh и провайдер не всегда отдают структурированную ошибку
   // («Could not resolve hostname…», «ENETUNREACH: …» без поля code).
   const networkLike =
+    e.networkLike === true ||
     isNetworkFailure(failure) ||
     isNetworkFailure({ cause: { message } }) ||
     (preparingGit && /^git: таймаут \d+ мс/.test(message));
@@ -843,7 +919,7 @@ main().catch(async (e) => {
   save({
     ok: false,
     error: message,
-    ...(preparingGit && !networkLike ? { setupBlocked: true } : {}),
+    ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
     retryable,
     resumeable,
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,

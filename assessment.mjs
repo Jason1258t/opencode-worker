@@ -1,5 +1,5 @@
 /**
- * server/opencode-worker/assessment.mjs
+ * assessment.mjs
  *
  * Изолированный модуль оценки whole-task для задачи #530 «FreeLLMAPI».
  * НЕ меняет store.mjs/worker.mjs — предоставляет функции для них:

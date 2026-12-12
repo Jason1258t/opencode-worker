@@ -71,11 +71,12 @@ export function createUpdater({ stateDir = stateDirectory, performUpdate = selfU
             job.status = 'running';
             job.startedAt = new Date().toISOString();
             save(job);
+            // Адрес API не задаём: update.mjs берёт его из клиентского файла воркера — демон может слушать
+            // не loopback (например, адрес Tailscale), и тогда константа не находит работающий API.
             job.result = await performUpdate({
               revision: request.revision,
               timeout: request.timeout,
               sudo: false,
-              apiUrl: 'http://127.0.0.1:8790',
             });
             job.status = job.result?.ok ? 'succeeded' : 'failed';
           } catch (error) {

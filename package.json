@@ -1,6 +1,6 @@
 {
   "name": "opencode-worker",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,6 +10,17 @@
     "ocw": "./ocw.mjs"
   },
   "scripts": {
-    "start": "node serve.mjs"
+    "start": "node serve.mjs",
+    "lint": "oxlint . --max-warnings 9",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "smoke": "node smoke.mjs",
+    "contracts": "node contracts.mjs",
+    "distribution:check": "node check-distribution.mjs .",
+    "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run distribution:check"
+  },
+  "devDependencies": {
+    "oxlint": "^1.81.0",
+    "prettier": "^3.9.9"
   }
 }

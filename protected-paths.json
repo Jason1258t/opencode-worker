@@ -11,9 +11,9 @@
     { "path": "/opt/ocw-updater", "reason": "root-код службы обновления" },
     { "path": "/var/lib/ocw-updater", "reason": "root-состояние, блокировки и резервные копии обновлений" },
     { "path": "/run/ocw-updater", "reason": "сокет службы обновления" },
-    { "path": "server/opencode-worker/updater-install.sh", "reason": "root-установщик службы обновления" },
-    { "path": "server/opencode-worker/install.sh", "reason": "скрипт установки воркера" },
-    { "path": "server/opencode-worker/update.sh", "reason": "скрипт безопасного обновления воркера" },
-    { "path": "server/opencode-worker/self-update.sh", "reason": "скрипт самостоятельного обновления воркера" }
+    { "path": "updater-install.sh", "reason": "root-установщик службы обновления" },
+    { "path": "install.sh", "reason": "скрипт установки воркера" },
+    { "path": "update.sh", "reason": "скрипт безопасного обновления воркера" },
+    { "path": "self-update.sh", "reason": "скрипт самостоятельного обновления воркера" }
   ]
 }
