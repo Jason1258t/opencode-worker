@@ -23,6 +23,7 @@ import { createTrackerClient } from './tracker.mjs';
 import { restoreCancelledAttempt } from './artifacts.mjs';
 import { createUpdater } from './updater.mjs';
 import { updateApiUrl } from './update.mjs';
+import { runScoped } from './process.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -1740,6 +1741,38 @@ export function linkWorkspaces(wt) {
     }
     assert.equal(left, 0, 'в cgroup не должно остаться дочерних процессов');
     return `unit ${unit} остановлен, процессов в cgroup: ${left}`;
+  });
+
+  await step('Очистка', 'Изолированный запуск снимает переживший команду потомка (dev #751)', async () => {
+    // Проверка только там, где доступен пользовательский systemd: без него runScoped возвращается
+    // к обычному запуску (scoped: false), изоляцию проверить нечем.
+    try {
+      execFileSync('systemctl', ['--user', 'is-active', '--quiet', 'default.target'], { stdio: 'ignore' });
+    } catch {
+      results.push({
+        group: 'Очистка',
+        name: 'Изолированный запуск снимает переживший команду потомка (dev #751)',
+        ok: true,
+        skipped: true,
+        ms: 0,
+        detail: 'пропущено: нет доступа к systemd user manager из текущего окружения',
+      });
+      return '';
+    }
+    const pidFile = path.join(temp, 'scope-daemon.pid');
+    const script = path.join(temp, 'scope-leak.sh');
+    fs.writeFileSync(
+      script,
+      `#!/bin/sh\nsetsid sh -c 'echo $$ > ${pidFile}; exec sleep 120' >/dev/null 2>&1 &\nsleep 1\n`,
+      { mode: 0o755 },
+    );
+    const result = await runScoped('/bin/sh', [script], { timeout: 20000 });
+    assert.equal(result.scoped, true, 'запуск должен идти во временном scope');
+    const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(pid > 0, 'потомок должен успеть записать свой pid');
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(fs.existsSync(`/proc/${pid}`), false, 'переживший команду потомок должен быть снят вместе со scope');
+    return `потомок ${pid} снят вместе со scope`;
   });
 
   await step('Очистка', 'Каталог вне worktree не удаляется', async () => {

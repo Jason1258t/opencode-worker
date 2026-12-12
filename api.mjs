@@ -8,7 +8,7 @@ import { parseTaskText } from './store.mjs';
 import { updaterRequest, validateUpdateRequest } from './updater-client.mjs';
 import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
 import { checkCommand } from './protected-paths.mjs';
-import { run } from './process.mjs';
+import { runScoped } from './process.mjs';
 
 function authorised(header, token) {
   const actual = Buffer.from(header ?? '');
@@ -119,7 +119,9 @@ export function createApi(worker, scheduler = null) {
           // Долгие команды не должны упираться в серверный таймаут сокета.
           req.socket.setTimeout((timeoutSec + 30) * 1000);
           try {
-            const result = await run(data.command, args, {
+            // Команда живёт во временном scope: её потомки (демоны, MCP-серверы) не остаются в
+            // ограниченном cgroup API (dev #751).
+            const result = await runScoped(data.command, args, {
               timeout: timeoutSec * 1000,
               cwd,
               allowFailure: true,
@@ -128,6 +130,7 @@ export function createApi(worker, scheduler = null) {
               code: result.code,
               signal: result.signal ?? null,
               timedOut: result.timedOut === true,
+              scoped: result.scoped === true,
               stdout: result.stdout,
               stderr: result.stderr,
             });

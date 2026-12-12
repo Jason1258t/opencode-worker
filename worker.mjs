@@ -8,7 +8,7 @@ import { Store, SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
 import { retryDelay } from './retry.mjs';
-import { commandVersion, git, run } from './process.mjs';
+import { commandVersion, git, run, runScoped } from './process.mjs';
 import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
 import { readEnvironment, saveModelChoice } from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
@@ -1005,7 +1005,7 @@ export class Worker {
     try {
       const extra = this.environment();
       if (extra.NVIDIA_API_KEY) return (this.providerAvailable = true);
-      const { stdout } = await run(this.config.opencode, ['auth', 'list', '--standalone', '--format', 'json'], {
+      const { stdout } = await runScoped(this.config.opencode, ['auth', 'list', '--standalone', '--format', 'json'], {
         cwd: this.config.agentHome,
         timeout: 20000,
         env: {
@@ -1661,7 +1661,8 @@ export class Worker {
           XDG_DATA_HOME: path.join(home, '.local/share'),
         }
       : undefined;
-    return commandVersion(this.config.opencode, { cwd: home, env, timeout: 20000 });
+    // Версия CLI поднимает фоновый сервис opencode — во временном scope, не в cgroup API (dev #751).
+    return commandVersion(this.config.opencode, { cwd: home, env, timeout: 20000, scoped: true });
   }
   /** Заметка в dev-задачу обновления CLI: туда уходит отчёт об анализе. */
   async noteOpencodeUpdate(text) {
@@ -2462,12 +2463,14 @@ export class Worker {
             .map((f) => path.relative(repo, path.join(worktree, f)))
             .filter(Boolean);
           // Повтор затронутых проверок в основном клоне после merge (запуск через run с cwd проекта).
+          // Тяжёлые проверки (tsc, деплой) — во временном scope: их процессы и потомки не должны
+          // оставаться в ограниченном cgroup API (dev #751).
           try {
-            await run('npm', ['run', 'lint'], { cwd: repo, timeout: 600000 });
+            await runScoped('npm', ['run', 'lint'], { cwd: repo, timeout: 600000 });
             if (changed.length) {
-              await run('npx', ['prettier', '--check', ...changed], { cwd: repo, timeout: 300000 });
+              await runScoped('npx', ['prettier', '--check', ...changed], { cwd: repo, timeout: 300000 });
             }
-            await run('npx', ['tsc', '-b'], { cwd: repo, timeout: 600000 });
+            await runScoped('npx', ['tsc', '-b'], { cwd: repo, timeout: 600000 });
           } catch (e) {
             return { ready: false, reason: `Проверки не пройдены: ${e.message}` };
           }
@@ -2477,7 +2480,7 @@ export class Worker {
             try {
               await run('git', ['merge', '--no-ff', branch], { cwd: repo, timeout: 120000 });
               await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
-              await run('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
+              await runScoped('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
               appendJournal(attempt.dir, {
                 stage: 'release',
                 event: 'deploy',

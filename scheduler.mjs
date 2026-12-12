@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { run } from './process.mjs';
+import { runScoped } from './process.mjs';
 import { checkCommand } from './protected-paths.mjs';
 import { LATEST_VERSION, VERSION_PATTERN } from './version.mjs';
 
@@ -257,7 +257,8 @@ export class Scheduler {
       return;
     }
     try {
-      const result = await run(job.command, job.args, {
+      // Задание — во временном scope: потомки не остаются в cgroup API (dev #751).
+      const result = await runScoped(job.command, job.args, {
         timeout: job.timeoutMs,
         cwd: job.cwd,
         allowFailure: true,
