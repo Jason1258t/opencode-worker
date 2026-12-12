@@ -61,7 +61,7 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiCooldownMs: 60000,
     /** Тир слота FreeLLMAPI: только A/B/C — обязательный S остаётся у NVIDIA. */
     freellmapiModelTier: 'A',
-    agentName: 'OpenCode',
+    agentName: 'OCWorker',
     trackerPollMs: 15000,
     /** Как часто планировщик проверяет наступившие задания (ocw schedule) */
     schedulePollMs: 15000,
