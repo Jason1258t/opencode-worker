@@ -425,7 +425,11 @@ ocw check
 побочные эффекты без явного решения нельзя.
 
 `ocw run` выполняет команду от имени воркера (через API, не от имени вызывающего): вывод возвращается в stdout/stderr,
-код выхода пробрасывается. `ocw schedule` создаёт разовое (`--at 2026-12-08T10:00`, `+30m` или мс epoch) или
+код выхода пробрасывается. Команда (как и задания `ocw schedule` и запуски `opencode` самим воркером) живёт во
+временном scope-юните systemd, а не в cgroup API: потомки команды (демоны, MCP-серверы) переживают саму команду,
+но снимаются вместе со scope сразу после её выхода или таймаута — в ограниченном cgroup API они не остаются
+(инцидент dev #751: `opencode serve --service` и MCP-процессы в cgroup `ocw.service` довели его до OOM-килла).
+`ocw schedule` создаёт разовое (`--at 2026-12-08T10:00`, `+30m` или мс epoch) или
 повторяющееся (`--every 15m`; минимум 1 минута) задание; задания хранятся в `schedule.json` в каталоге состояния
 и запускаются циклом самого воркера (по умолчанию раз в `schedulePollMs`, 15 с), переживают перезапуск службы.
 `schedule` без `--at`/`--every` ставит задание «как можно скорее». Вывод последнего запуска хранится в записи задания.
@@ -455,7 +459,8 @@ HTTP: `POST /tasks {project,text}`, `GET /tasks?status=pending,blocked,running`,
 `GET /status` отдаёт `version` — семвер воркера из `package.json` рядом с кодом (без SHA) — и `update`:
 состояние проверки обновления самого воркера (см. «Проверка обновления воркера»).
 `POST /run {command, args?, cwd?, timeout?}` — выполнить команду от имени воркера (проверка `protected-paths.json`,
-иначе 403); `POST /schedule {command, args?, cwd?, at?, everyMs?, timeoutMs?}` — создать задание (201),
+иначе 403); ответ содержит `scoped` — шла ли команда во временном scope systemd (вне Linux или без
+пользовательского systemd — `false`); `POST /schedule {command, args?, cwd?, at?, everyMs?, timeoutMs?}` — создать задание (201),
 `GET /schedule`, `GET /schedule/:id`, `POST /schedule/:id/cancel`.
 Прогресс выполняющейся попытки runner пишет в `progress.json` каталога попытки: sessionId, шаги, токены
 из нативных `session.step.ended`/`session.step.failed`, счётчик и последние вызовы инструментов, последний текст и `plan` — пункты

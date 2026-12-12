@@ -10,7 +10,7 @@ import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
 import https from 'node:https';
-import { run } from './process.mjs';
+import { runScoped } from './process.mjs';
 import { failureText, networkFailure } from './net.mjs';
 
 export const provider = 'nvidia';
@@ -403,7 +403,8 @@ export async function readProviderKey({ opencode, home, env = {}, timeoutMs = 20
   if (env.NVIDIA_API_KEY) return env.NVIDIA_API_KEY;
   if (!opencode) return null;
   try {
-    const { stdout } = await run(opencode, ['auth', 'export', '--standalone'], {
+    // Приватный сервер opencode — во временном scope, не в cgroup API (dev #751).
+    const { stdout } = await runScoped(opencode, ['auth', 'export', '--standalone'], {
       cwd: home,
       timeout: timeoutMs,
       env: {
