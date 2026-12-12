@@ -312,6 +312,7 @@ async function main() {
     ...process.env,
     ...readEnvironment(config.environmentFile),
     TFC_AGENT_NICK: config.agentName,
+    OCW_AGENT_NAME: config.agentName,
     HOME: agentHome,
     XDG_CONFIG_HOME: path.join(agentHome, '.config'),
     XDG_DATA_HOME: path.join(agentHome, '.local/share'),

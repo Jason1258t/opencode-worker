@@ -4,6 +4,7 @@
   "token": "replace-with-a-random-token-at-least-32-characters",
   "stateDir": "/var/lib/ocworker/control",
   "agentHome": "/var/lib/ocworker/agent",
+  "agentName": "OCWorker",
   "environmentFile": "/var/lib/ocworker/agent/.config/tfc/worker.env",
   "opencode": "/opt/ocw-tools/bin/opencode",
   "model": "",
