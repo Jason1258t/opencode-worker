@@ -561,8 +561,13 @@ async function main() {
     detail: access.targets.map((target) => `${target.name}: ${target.url || 'запись есть'}`).join(', '),
   });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
+  // Старые локальные записи без поколения дополняем один раз; известное поколение не освежаем:
+  // оно должно отклонить попытку из предыдущей постановки задачи в очередь.
+  const generation =
+    task.queueGeneration > 0 ? task.queueGeneration : (await dev('GET', `tasks/${task.devId}`)).task?.queueGeneration;
   await dev('POST', `tasks/${task.devId}/start`, {
     branch: attempt.branch,
+    ...(config.agentName.toLowerCase() === 'ocworker' && { queueClaim: { id: task.id, generation } }),
     note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
   });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'ok', detail: `dev #${task.devId}` });

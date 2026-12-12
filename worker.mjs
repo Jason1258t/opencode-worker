@@ -813,11 +813,12 @@ export class Worker {
         }
         recovery = await recoverAttempt(project, attempt, this.config);
       }
+      let queuedCard = null;
       if (this.tracker) {
         // Повтор возможен, только если задача снова в очереди трекера; чужую в работе он не отдаст
         const note = resume ? 'Повтор с продолжением сессии' : 'Повтор задачи';
         try {
-          await this.tracker.queue(task.devId, note);
+          queuedCard = await this.tracker.queue(task.devId, note);
         } catch (e) {
           // Трекер ставит в очередь только todo/queued; своя задача в doing — вернуть её в todo и повторить.
           // Чужую (другого исполнителя) и закрытую не трогаем.
@@ -831,7 +832,7 @@ export class Worker {
             status: 'todo',
             note: 'Возврат в «Надо» для повтора очереди воркера',
           });
-          await this.tracker.queue(task.devId, note);
+          queuedCard = await this.tracker.queue(task.devId, note);
         }
       }
       const previous = task.attempts.at(-1);
@@ -843,6 +844,9 @@ export class Worker {
           detail: resume ? 'повтор с продолжением сессии' : 'повтор задачи',
         });
       return this.store.update(id, {
+        ...(queuedCard?.task && {
+          queueGeneration: queuedCard.task.queueGeneration,
+        }),
         recovery,
         status: 'pending',
         error: null,
@@ -2360,13 +2364,14 @@ export class Worker {
     // Не ставим задачу, которая уже в очереди или выполняется воркером
     const mine = this.store.list().filter((x) => x.devId === nextDevId);
     if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) return null;
+    const queued = await this.tracker.queue(nextDevId, 'Следующая задача из цепочки');
+    const card = queued?.task ?? next;
     const created = this.store.add(
       this.pullProjectName(),
       TrackerClient.taskText(next, this.tracker.siteUrl),
-      next.queuedAt ?? null,
-      next.queueGeneration ?? null,
+      card.queuedAt ?? null,
+      card.queueGeneration ?? null,
     );
-    await this.tracker.queue(nextDevId, 'Следующая задача из цепочки');
     appendJournal(this.store.get(created.id)?.attempts.at(-1)?.dir ?? '', {
       stage: 'tracker',
       event: 'queue-next',
