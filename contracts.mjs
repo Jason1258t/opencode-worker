@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 /**
- * Проверки контрактов worker (dev #486): попытка, журнал, диагностика, восстановление.
+ * Проверки контрактов worker (dev #486): попытка, журнал, диагностика, восстановление, запись в origin.
  * Проверки изолированные: своя очередь, свои каталоги, настоящий git в temp, настоящий systemd user unit
- * для очистки дерева дочерних процессов. Ни сеть, ни живая очередь worker не затрагиваются.
+ * для очистки дерева дочерних процессов. Ни сеть, ни живая очередь worker не затрагиваются: вместо GitHub —
+ * поддельный ssh, вместо OpenCode — пустышка.
  *
- *   node server/opencode-worker/contracts.mjs [--json]
+ *   node contracts.mjs [--json]
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { loadConfig } from './config.mjs';
-import { prepareMain, prepareWorkspaces } from './workspaces.mjs';
+import { checkWriteAccess, prepareMain, prepareWorkspaces, setAsideUntracked } from './workspaces.mjs';
 import { fileURLToPath } from 'node:url';
 import { Worker, workerVersion } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
@@ -20,6 +21,8 @@ import { detectLoop } from './loop.mjs';
 import { safeEndpoint, networkFailure, isNetworkFailure, probeNetwork, retrySafety } from './net.mjs';
 import { createTrackerClient } from './tracker.mjs';
 import { restoreCancelledAttempt } from './artifacts.mjs';
+import { createUpdater } from './updater.mjs';
+import { updateApiUrl } from './update.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -172,7 +175,255 @@ function crashAttempt(worker, executor, repo, temp, taskId, { resumeable = true 
   return attempt;
 }
 
+/** Репозиторий проверки: настоящий git, коммитчик Contracts. */
+function gitDir(dir, { bare = false } = {}) {
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, 'init', '-q', '-b', 'main', ...(bare ? ['--bare'] : []));
+  git(dir, 'config', 'user.email', 'contracts@example.com');
+  git(dir, 'config', 'user.name', 'Contracts');
+  return dir;
+}
+
+/** «GitHub» без сети: bare-репозитории plans (ключ основной копии) и addons (ключ tools). */
+const REMOTES = ['plans', 'addons'];
+function makeRemotes(root) {
+  const remotes = path.join(root, 'remotes');
+  for (const name of REMOTES) gitDir(path.join(remotes, `${name}.git`), { bare: true });
+  return remotes;
+}
+
+/** Ссылки в обоих «дальних» репозиториях: dry-run не должен добавить ни одной. */
+const remoteRefs = (remotes) =>
+  REMOTES.flatMap((name) =>
+    git(path.join(remotes, `${name}.git`), 'for-each-ref', '--format=%(refname)')
+      .split('\n')
+      .filter(Boolean),
+  );
+
+/** «Кто-то ещё слил» в репозиторий name: его main уходит вперёд, проверяемые клоны отстают. */
+function advanceRemote(root, remotes, name) {
+  const other = path.join(root, `${name}-other`);
+  // stderr — подальше: пустой bare-репозиторий git сопровождает предупреждением в каждую проверку
+  execFileSync('git', ['clone', '-q', path.join(remotes, `${name}.git`), other], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  git(other, 'config', 'user.email', 'contracts@example.com');
+  git(other, 'config', 'user.name', 'Contracts');
+  fs.writeFileSync(path.join(other, 'later.txt'), 'later\n');
+  git(other, 'add', '.');
+  git(other, 'commit', '-q', '-m', 'later');
+  git(other, 'push', '-q', path.join(remotes, `${name}.git`), 'HEAD:refs/heads/main');
+}
+
+/**
+ * Поддельный ssh вместо GitHub: git настоящий, ответы транспорта задаёт FAKE_SSH — JSON { deny, stderr, exit, hang }.
+ * upload-pack обслуживает локальные bare-репозитории; deny (all | origin | tools) отвечает на receive-pack отказом.
+ * Каждый вызов записывается в log: по нему видны опции ssh и команды git.
+ */
+function makeFakeSsh(file, remotes, log) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+const cfg = JSON.parse(process.env.FAKE_SSH ?? '{}');
+if (args.includes('-G')) console.log('port 22');
+else if (cfg.hang) spawnSync('sleep', ['20'], { stdio: 'ignore' });
+else {
+  const positional = args.filter(
+    (arg, i) => !arg.startsWith('-') && !['-F', '-o', '-i', '-p', '-l'].includes(args[i - 1]),
+  );
+  const command = positional[1] ?? '';
+  const kind = /^git-(upload|receive)-pack/.exec(command)?.[1];
+  const target = /owner\\/(plans|addons)\\.git/.exec(command)?.[1];
+  // Ключ не даёт записи: origin — plans, tools — addons
+  const denied =
+    kind === 'receive' &&
+    (cfg.deny === 'all' || (cfg.deny === 'tools' && target === 'addons') || (cfg.deny === 'origin' && target === 'plans'));
+  if (denied) {
+    process.stderr.write(cfg.stderr ?? '');
+    process.exit(cfg.exit ?? 128);
+  }
+  if (!kind || !target) {
+    process.stderr.write('unexpected ssh command ' + command);
+    process.exit(127);
+  }
+  process.exit(
+    spawnSync('git', [kind + '-pack', ${JSON.stringify(remotes)} + '/' + target + '.git'], { stdio: 'inherit' }).status ?? 1,
+  );
+}
+`,
+    { mode: 0o755 },
+  );
+}
+const sshCalls = (log) =>
+  fs.existsSync(log)
+    ? fs
+        .readFileSync(log, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    : [];
+
+/**
+ * Основная копия с origin и tools: два клона с разными remote, у tools HEAD отсоединён, как у сабмодуля.
+ * Хук pre-push в обоих падает и оставляет след — проверка записи его запускать не должна.
+ */
+function makeWriteFixture(root) {
+  const remotes = makeRemotes(root);
+  const repo = gitDir(path.join(root, 'repo'));
+  const tools = gitDir(path.join(repo, 'tools'));
+  const hookMarker = path.join(root, 'pre-push-ran');
+  const hooks = path.join(root, 'hooks');
+  fs.mkdirSync(hooks);
+  fs.writeFileSync(path.join(hooks, 'pre-push'), `#!/bin/sh\ntouch '${hookMarker}'\nexit 1\n`, { mode: 0o755 });
+  for (const [dir, file, url] of [
+    [repo, 'README.md', 'git@github.com:owner/plans.git'],
+    [tools, 'addon.txt', 'git@github-addons:owner/addons.git'],
+  ]) {
+    fs.writeFileSync(path.join(dir, file), 'base\n');
+    git(dir, 'add', file);
+    git(dir, 'commit', '-q', '-m', 'base');
+    git(dir, 'remote', 'add', 'origin', url);
+    git(dir, 'config', 'core.hooksPath', hooks);
+  }
+  git(tools, 'checkout', '-q', '--detach');
+  const ssh = path.join(root, 'fake-ssh.mjs');
+  const sshLog = path.join(root, 'ssh.jsonl');
+  const sshConfig = path.join(root, 'ssh-config');
+  fs.writeFileSync(sshConfig, '', { mode: 0o600 });
+  makeFakeSsh(ssh, remotes, sshLog);
+  return {
+    root,
+    repo,
+    remotes,
+    hookMarker,
+    sshConfig,
+    /** Окружение попытки: та же команда ssh, что задаёт runner (GIT_SSH_COMMAND). */
+    env(fake = {}) {
+      return {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_SSH_COMMAND: `'${ssh}' -F '${sshConfig}' -o BatchMode=yes -o StrictHostKeyChecking=yes`,
+        FAKE_SSH: JSON.stringify(fake),
+      };
+    },
+    calls: () => sshCalls(sshLog),
+  };
+}
+
+/**
+ * Попытка runner.mjs целиком — без агента, трекера и сети: проект с сабмодулем tools (его remote — алиас
+ * с другим ключом), поддельный ssh первым в PATH под именем ssh (его вызывает GIT_SSH_COMMAND раннера),
+ * opencode — пустышка. run() готовит каталог попытки и запускает runner так же, как демон.
+ */
+function makeRunnerFixture(root) {
+  const remotes = makeRemotes(root);
+  const addons = gitDir(path.join(root, 'addons'));
+  fs.writeFileSync(path.join(addons, 'addon.txt'), 'base\n');
+  git(addons, 'add', '.');
+  git(addons, 'commit', '-q', '-m', 'base');
+  git(addons, 'push', '-q', path.join(remotes, 'addons.git'), 'HEAD:refs/heads/main');
+  const source = gitDir(path.join(root, 'source'));
+  fs.writeFileSync(path.join(source, 'README.md'), 'base\n');
+  git(source, 'add', '.');
+  git(source, 'commit', '-q', '-m', 'base');
+  fs.writeFileSync(
+    path.join(source, '.gitmodules'),
+    '[submodule "tools"]\n\tpath = tools\n\turl = git@github-addons:owner/addons.git\n',
+  );
+  git(source, 'update-index', '--add', '--cacheinfo', `160000,${git(addons, 'rev-parse', 'HEAD')},tools`);
+  git(source, 'add', '.gitmodules');
+  git(source, 'commit', '-q', '-m', 'tools');
+  git(source, 'push', '-q', path.join(remotes, 'plans.git'), 'HEAD:refs/heads/main');
+  // Указатель tools отстаёт от main репозитория аддонов, как после чужого слияния
+  advanceRemote(root, remotes, 'addons');
+  const repo = path.join(root, 'projects', 'tfc-plans');
+  fs.mkdirSync(path.dirname(repo), { recursive: true });
+  execFileSync('git', ['clone', '-q', path.join(remotes, 'plans.git'), repo]);
+  git(repo, 'remote', 'set-url', 'origin', 'git@github.com:owner/plans.git');
+  const bin = path.join(root, 'bin');
+  const sshLog = path.join(root, 'ssh.jsonl');
+  makeFakeSsh(path.join(bin, 'ssh'), remotes, sshLog);
+  const agentHome = path.join(root, 'agent');
+  const environmentFile = path.join(root, 'worker.env');
+  fs.writeFileSync(environmentFile, 'NVIDIA_API_KEY=contract-key\n', { mode: 0o600 });
+  const file = path.join(root, 'config.json');
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      token: 'contract-token-0000000000000000000000000000',
+      stateDir: path.join(root, 'control'),
+      agentHome,
+      environmentFile,
+      opencode: makeOpencode(root, []),
+      model: 'nvidia/contract/model',
+      modelSource: 'manual',
+      projects: { 'tfc-plans': { repo } },
+    }),
+    { mode: 0o600 },
+  );
+  const config = loadConfig(file);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home);
+  return {
+    remotes,
+    agentHome,
+    calls: () => sshCalls(sshLog),
+    run(name, fake = {}) {
+      const dir = path.join(root, 'attempts', name);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const input = path.join(dir, 'input.json');
+      fs.writeFileSync(
+        input,
+        JSON.stringify({
+          task: { id: `task-${name}`, devId: 701, text: 'Dev-задача #701', attempts: [{ number: 1 }] },
+          attempt: {
+            number: 1,
+            unit: `ocw-${name}.service`,
+            dir,
+            worktree: path.join(repo, '.claude', 'worktrees', name),
+            branch: `feat/${name}`,
+          },
+          project: config.projects['tfc-plans'],
+          config,
+          provider: null,
+          model: 'nvidia/contract/model',
+        }),
+        { mode: 0o600 },
+      );
+      const run = spawnSync(process.execPath, [runner, input], {
+        cwd: repo,
+        // Свой HOME: глобальный gitconfig машины проверки не влияет на команды git попытки
+        env: {
+          ...process.env,
+          HOME: home,
+          PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+          FAKE_SSH: JSON.stringify(fake),
+        },
+        encoding: 'utf8',
+      });
+      const read = (file) => fs.readFileSync(path.join(dir, file), 'utf8');
+      return {
+        status: run.status,
+        stderr: run.stderr,
+        result: JSON.parse(read('result.json')),
+        journal: read('journal.jsonl')
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line)),
+        agentStarted: fs.existsSync(path.join(dir, 'agent-started')),
+        worktrees: git(repo, 'worktree', 'list').split('\n').filter(Boolean).length,
+      };
+    },
+  };
+}
+
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-contracts-')));
+const runner = path.join(path.dirname(fileURLToPath(import.meta.url)), 'runner.mjs');
 
 /**
  * Поддельный трекер: состояния dev-задач и вызовы воркера записываются. release повторяет решение
@@ -288,11 +539,73 @@ try {
     return `версия ${current}, цель 99.0.0 — обновление доступно; без цели и без флага — не предлагается`;
   });
 
+  await step('Обновление', 'Служба обновления не подменяет адрес API константой', async () => {
+    // Поддельное обновление запоминает параметры службы; сама служба слушает только loopback на свободном порту.
+    const calls = [];
+    const stateDir = fs.mkdtempSync(path.join(temp, 'updater-'));
+    const updater = createUpdater({
+      stateDir,
+      performUpdate: async (options) => {
+        calls.push(options);
+        return { ok: true, revisionVerified: true };
+      },
+    });
+    await new Promise((resolve, reject) => {
+      updater.once('error', reject);
+      updater.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const base = `http://127.0.0.1:${updater.address().port}`;
+      const accepted = await fetch(`${base}/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: 'a'.repeat(40) }),
+      });
+      assert.equal(accepted.status, 202, 'задание принято службой');
+      const { jobId } = await accepted.json();
+      let job;
+      for (let i = 0; i < 500 && !['succeeded', 'failed', 'interrupted'].includes(job?.status); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        job = await (await fetch(`${base}/jobs/${jobId}`)).json();
+      }
+      assert.equal(job?.status, 'succeeded', 'поддельное обновление выполнено');
+      assert.deepEqual(
+        calls,
+        [{ revision: 'a'.repeat(40), timeout: 60, sudo: false }],
+        'адрес API служба не передаёт: его определяет update.mjs',
+      );
+      // Сам адрес: явный параметр, затем клиентский файл воркера, и только без них — loopback
+      const client = { url: 'http://100.109.147.20:8790', token: 'x'.repeat(32) };
+      assert.equal(updateApiUrl({}, client), client.url, 'адрес — из клиентского файла воркера');
+      assert.equal(updateApiUrl({ apiUrl: 'http://127.0.0.1:1' }, client), 'http://127.0.0.1:1');
+      assert.equal(updateApiUrl({}, { token: 'x'.repeat(32) }), 'http://127.0.0.1:8790', 'без url — loopback');
+      return 'служба не передаёт apiUrl; update.mjs берёт адрес из клиентского файла воркера';
+    } finally {
+      updater.closeAllConnections();
+      await new Promise((resolve) => updater.close(resolve));
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   await step('Зависимости', 'Worktree загружает пакеты своей ветки и восстанавливает ссылки', async () => {
-    const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../scripts/worktree-workspaces.mjs');
     const fixture = path.join(temp, 'workspace-fixture');
     fs.mkdirSync(path.join(fixture, 'scripts'), { recursive: true });
-    fs.copyFileSync(source, path.join(fixture, 'scripts/worktree-workspaces.mjs'));
+    // Проект предоставляет собственный helper: контракт воркера — вызвать его для нужного worktree.
+    fs.writeFileSync(
+      path.join(fixture, 'scripts/worktree-workspaces.mjs'),
+      `import fs from 'node:fs'; import path from 'node:path';
+export function linkWorkspaces(wt) {
+  const packages = { core: 'packages/core', scripts: 'scripts', cli: 'cli', 'pack-server': 'server/pack-server' };
+  const dir = path.join(wt, 'node_modules/@tfc');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [name, rel] of Object.entries(packages)) {
+    const link = path.join(dir, name);
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.symlinkSync(path.relative(dir, path.join(wt, rel)), link, 'dir');
+  }
+  return 'workspace-ссылки готовы';
+}`,
+    );
     const wt = path.join(fixture, 'branch');
     const packages = { core: 'packages/core', scripts: 'scripts', cli: 'cli', 'pack-server': 'server/pack-server' };
     for (const [name, dir] of Object.entries(packages)) {
@@ -357,6 +670,31 @@ try {
     fs.writeFileSync(path.join(main, 'package.json'), '{broken');
     await assert.rejects(() => prepareMain(main, process.env));
     return 'новая зависимость доступна; lock не изменён; ошибка npm ci останавливает запуск';
+  });
+
+  await step('Зависимости', 'Незакоммиченный файл основной копии переносится в каталог попытки', async () => {
+    const root = path.join(temp, 'stray-fixture');
+    fs.mkdirSync(root);
+    const main = makeRepo(root);
+    fs.writeFileSync(path.join(main, '.gitignore'), 'trace.log\n');
+    git(main, 'add', '.gitignore');
+    git(main, 'commit', '-m', 'Игнорируемые файлы');
+    fs.mkdirSync(path.join(main, 'docs', 'plans'), { recursive: true });
+    fs.writeFileSync(path.join(main, 'docs', 'plans', 'план.md'), 'план\n');
+    fs.writeFileSync(path.join(main, 'trace.log'), 'локальный\n');
+    fs.appendFileSync(path.join(main, 'README.md'), 'изменено\n');
+    const stray = path.join(root, 'attempt', 'main-clone-stray');
+    const { moved, failed } = await setAsideUntracked(main, stray);
+    assert.deepEqual(moved, ['docs/plans/план.md']);
+    assert.deepEqual(failed, []);
+    assert.equal(fs.readFileSync(path.join(stray, 'docs', 'plans', 'план.md'), 'utf8'), 'план\n');
+    assert.equal(fs.existsSync(path.join(main, 'docs')), false, 'опустевшие каталоги убраны из основной копии');
+    assert.equal(fs.readFileSync(path.join(main, 'trace.log'), 'utf8'), 'локальный\n', 'игнорируемый файл на месте');
+    assert.equal(fs.readFileSync(path.join(main, 'README.md'), 'utf8'), 'base\nизменено\n');
+    // Помощник git обрезает пробелы: « M README.md» читается как «M README.md».
+    assert.equal(git(main, 'status', '--porcelain'), 'M README.md', 'изменённый отслеживаемый файл не тронут');
+    assert.deepEqual(await setAsideUntracked(main, stray), { moved: [], failed: [] }, 'чистая копия переносов не даёт');
+    return 'файл сохранён с тем же содержимым и именем; игнорируемый и изменённый файлы не тронуты';
   });
 
   await step('Попытка', 'Таймаут завершает попытку и задача ссылается на неё', async () => {
@@ -1084,6 +1422,278 @@ try {
     assert.equal(await probeNetwork('http://127.0.0.1:9/x', { timeoutMs: 1000 }), false, 'отказ соединения — сети нет');
     return `${failure.operation} · ${failure.endpoint} · HTTP ${failure.status} · ${failure.cause.code}`;
   });
+
+  await step(
+    'Запись в origin',
+    'Рабочие ключи пропускают: опции ssh — как у runner, хук pre-push не запускается',
+    async () => {
+      const fx = makeWriteFixture(path.join(temp, 'write-ok'));
+      const result = await checkWriteAccess(fx.repo, { env: fx.env() });
+      assert.equal(result.ok, true);
+      assert.deepEqual(
+        result.targets.map((target) => [target.name, target.url]),
+        [
+          ['origin', 'git@github.com:owner/plans.git'],
+          ['tools', 'git@github-addons:owner/addons.git'],
+        ],
+        'проверяются основная копия и tools — у каждого свой remote и ключ',
+      );
+      const pushes = fx.calls().filter((call) => call.at(-1).startsWith('git-receive-pack'));
+      assert.deepEqual(
+        pushes.map((call) => call.at(-1)),
+        ["git-receive-pack 'owner/plans.git'", "git-receive-pack 'owner/addons.git'"],
+        'запись спрашивается через receive-pack — канал сдачи, а не чтения',
+      );
+      for (const call of pushes)
+        assert.equal(
+          call.slice(0, -2).join(' '),
+          `-F ${fx.sshConfig} -o BatchMode=yes -o StrictHostKeyChecking=yes`,
+          'опрос записи идёт опциями ssh из GIT_SSH_COMMAND — теми же, что сдача',
+        );
+      assert.equal(
+        fs.existsSync(fx.hookMarker),
+        false,
+        'хук pre-push запускается и на dry-run — проверка его пропускает',
+      );
+      assert.deepEqual(remoteRefs(fx.remotes), [], 'dry-run ничего не отправляет');
+      // tools не подготовлен — проверяется одна основная копия, как у проекта без сабмодуля
+      fs.rmSync(path.join(fx.repo, 'tools'), { recursive: true, force: true });
+      const alone = await checkWriteAccess(fx.repo, { env: fx.env() });
+      assert.deepEqual(
+        alone.targets.map((target) => target.name),
+        ['origin'],
+      );
+      return `запись есть: ${result.targets.map((target) => `${target.name} за ${target.ms} мс`).join(', ')}; без tools — origin`;
+    },
+  );
+
+  await step(
+    'Запись в origin',
+    'Отставшая копия — не отказ: dry-run идёт в новую ветку, а не в существующую main',
+    async () => {
+      const fx = makeWriteFixture(path.join(temp, 'write-stale'));
+      // «Кто-то ещё слил» в оба репозитория: их main уходит вперёд, клоны проверки это не видели — так бывает
+      // при продолжении сессии, когда runner не делает fetch. dry-run в существующую ветку git отверг бы сам,
+      // не спросив сервер: «[rejected] … (fetch first)».
+      advanceRemote(fx.root, fx.remotes, 'plans');
+      advanceRemote(fx.root, fx.remotes, 'addons');
+      const result = await checkWriteAccess(fx.repo, { env: fx.env() });
+      assert.equal(result.ok, true, `права в порядке, а проверка ответила: ${result.message ?? ''}`);
+      assert.deepEqual(
+        result.targets.map((target) => target.name),
+        ['origin', 'tools'],
+      );
+      assert.deepEqual(
+        remoteRefs(fx.remotes),
+        ['refs/heads/main', 'refs/heads/main'],
+        'dry-run ничего не отправил: в дальних репозиториях только чужие main',
+      );
+      return 'копия и tools отстают от main — запись всё равно подтверждена, в дальних ничего не добавлено';
+    },
+  );
+
+  await step('Запись в origin', 'Чужой ключ — отказ с причиной и именем репозитория, а не сбой сети', async () => {
+    // Ответы GitHub дословные: у незарегистрированного ключа строки кончаются CRLF — в причине их быть не должно
+    const fatal =
+      '\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.';
+    const refusals = [
+      // Валидный deploy-ключ, но другого репозитория
+      [
+        'origin',
+        'ERROR: Permission to owner/plans.git denied to deploy key.',
+        'origin',
+        /Нет записи в репозиторий origin \(git@github\.com:owner\/plans\.git\): ERROR: Permission to owner\/plans\.git denied to deploy key\. Проверьте agent\/\.ssh\/config/,
+      ],
+      [
+        'tools',
+        'git@github-addons: Permission denied (publickey).\r',
+        'tools',
+        /Нет записи в репозиторий tools \(git@github-addons:owner\/addons\.git\): git@github-addons: Permission denied \(publickey\)\. Проверьте agent\/\.ssh\/config/,
+      ],
+      [
+        'tools',
+        'No ED25519 host key is known for github-addons and you have requested strict checking.\nHost key verification failed.',
+        'tools',
+        /Нет записи в репозиторий tools .*: No ED25519 host key is known for github-addons .* Host key verification failed\. /,
+      ],
+      // Алиас без блока Host не разрешается именем без точки: это конфиг, а не сеть
+      [
+        'tools',
+        'ssh: Could not resolve hostname github-addons: Name or service not known',
+        'tools',
+        /Нет записи в репозиторий tools .*Could not resolve hostname github-addons.*agent\/\.ssh\/config/,
+      ],
+    ];
+    const seen = [];
+    for (const [deny, stderr, name, expected] of refusals) {
+      const fx = makeWriteFixture(path.join(temp, `write-denied-${seen.length}`));
+      const result = await checkWriteAccess(fx.repo, { env: fx.env({ deny, stderr: stderr + fatal }) });
+      assert.equal(result.ok, false, stderr);
+      assert.equal(result.kind, 'denied', `${stderr}: отказ прав не считается сбоем сети`);
+      assert.equal(result.name, name, 'в причине видно, какой репозиторий не даёт записи');
+      assert.match(result.message, expected);
+      seen.push(result.name);
+    }
+    return seen.map((name) => `${name} не даёт записи`).join(', ');
+  });
+
+  await step('Запись в origin', 'Сбой сети — не отсутствие записи: повторы и ожидание сети, без паузы', async () => {
+    const outs = [
+      'ssh: connect to host github.com port 22: Connection timed out',
+      'ssh: Could not resolve hostname github.com: Temporary failure in name resolution',
+      'fatal: the remote end hung up unexpectedly',
+    ];
+    for (const [i, text] of outs.entries()) {
+      const fx = makeWriteFixture(path.join(temp, `write-network-${i}`));
+      const result = await checkWriteAccess(fx.repo, {
+        env: fx.env({ deny: 'all', stderr: text, exit: 255 }),
+      });
+      assert.equal(result.ok, false, text);
+      assert.equal(result.kind, 'network', text);
+      assert.equal(result.name, 'origin');
+      assert.match(result.message, /не проверена — нет связи/);
+      assert.doesNotMatch(result.message, /agent\/\.ssh\/config/, 'про конфиг совет не даётся: права тут ни при чём');
+    }
+    // Дольше таймаута соединение не установилось — тоже сеть
+    const fx = makeWriteFixture(path.join(temp, 'write-network-timeout'));
+    const slow = await checkWriteAccess(fx.repo, { env: fx.env({ hang: true }), timeoutMs: 1500 });
+    assert.equal(slow.kind, 'network');
+    assert.match(slow.message, /таймаут 1500 мс/);
+    assert.equal(isNetworkFailure(slow.failure), true, 'таймаут опознаётся как сеть и по структурированной причине');
+    return `${outs.length} сбоя связи и таймаут — сеть, а не права`;
+  });
+
+  await step(
+    'Запись в origin',
+    'runner: чужой ключ роняет попытку до агента, рабочие ключи пропускают дальше',
+    async () => {
+      const fx = makeRunnerFixture(path.join(temp, 'write-runner'));
+      const fatal = '\nfatal: Could not read from remote repository.';
+      const denied = fx.run('denied', {
+        deny: 'tools',
+        stderr: 'ERROR: Permission to owner/addons.git denied to deploy key.' + fatal,
+      });
+      assert.equal(denied.status, 1, denied.stderr);
+      assert.equal(denied.result.setupBlocked, true, 'отказ записи — блокирующий сбой: очередь встаёт на паузу');
+      assert.equal(denied.result.agentStarted, false);
+      assert.equal(denied.result.retryable, true);
+      assert.equal(denied.result.network, undefined, 'отказ прав не считается сбоем сети');
+      assert.match(
+        denied.result.error,
+        /^Нет записи в репозиторий tools \(git@github-addons:owner\/addons\.git\): ERROR: Permission to owner\/addons\.git denied to deploy key\. Проверьте agent\/\.ssh\/config/,
+      );
+      const stages = denied.journal.map((entry) => `${entry.stage}/${entry.event} ${entry.status}`);
+      assert.deepEqual(
+        stages.slice(-3),
+        ['git/write-access info', 'git/write-access error', 'worker/error error'],
+        'попытка останавливается на проверке записи — до трекера, worktree и агента',
+      );
+      assert.equal(denied.journal.at(-2).pre, true, 'сбой до старта агента не считается зацикливанием');
+      assert.equal(denied.agentStarted, false, 'файла старта агента нет');
+      assert.equal(denied.worktrees, 1, 'worktree попытки не создан');
+      // Сбой сети при той же проверке — обычный повтор, без блокировки
+      const network = fx.run('network', {
+        deny: 'all',
+        stderr: 'ssh: connect to host github.com port 22: Connection timed out' + fatal,
+        exit: 255,
+      });
+      assert.equal(network.status, 1, network.stderr);
+      assert.equal(network.result.setupBlocked, undefined, 'сеть — не блокирующий сбой');
+      assert.equal(network.result.agentStarted, false);
+      assert.equal(isNetworkFailure(network.result.network), true);
+      assert.match(network.result.error, /не проверена — нет связи/);
+      // Рабочие ключи: проверка пройдена, runner идёт дальше (трекера в фикстуре нет — остановится на нём)
+      const served = fx.run('served');
+      assert.equal(served.result.setupBlocked, undefined);
+      const passed = served.journal.map((entry) => `${entry.stage}/${entry.event} ${entry.status}`);
+      assert.ok(passed.includes('git/write-access ok'), passed.join(' | '));
+      assert.ok(passed.includes('tracker/start info'), 'рабочие ключи пропускают к старту в трекере и агенту');
+      assert.equal(
+        served.journal.find((entry) => entry.event === 'write-access' && entry.status === 'ok').detail,
+        'origin: git@github.com:owner/plans.git, tools: git@github-addons:owner/addons.git',
+      );
+      // Опрос записи шёл опциями ssh, которые задаёт сам runner: -F <agentHome>/.ssh/config, BatchMode, StrictHostKeyChecking
+      const pushes = fx.calls().filter((call) => call.at(-1).startsWith('git-receive-pack'));
+      assert.equal(
+        pushes.length,
+        5,
+        'два репозитория в первой и третьей попытке, один во второй — после сбоя не продолжается',
+      );
+      for (const call of pushes)
+        assert.equal(
+          call.slice(0, -2).join(' '),
+          `-F ${path.join(fx.agentHome, '.ssh', 'config')} -o BatchMode=yes -o StrictHostKeyChecking=yes`,
+        );
+      assert.deepEqual(remoteRefs(fx.remotes), ['refs/heads/main', 'refs/heads/main'], 'dry-run ничего не отправил');
+      return 'чужой ключ tools: попытка остановлена до агента с setupBlocked; сеть — без блокировки; рабочие ключи прошли проверку';
+    },
+  );
+
+  await step(
+    'Запись в origin',
+    'Отказ до запуска агента ставит очередь на паузу и сохраняет задачу до ocw resume',
+    async () => {
+      const tracker = makeFakeTracker();
+      const pw = makeWorker(path.join(temp, 'write-paused'), { repo, tracker });
+      const task = pw.worker.store.add('tfc-plans', 'Dev-задача #701 «Запись» — dev_get id=701');
+      tracker.seed(701, 'queued', 'OpenCode');
+      await pw.worker.launch(pw.worker.store.get(task.id));
+      const attempt = pw.worker.store.get(task.id).attempts.at(-1);
+      pw.executor.state[attempt.unit] = {
+        LoadState: 'loaded',
+        ActiveState: 'inactive',
+        SubState: 'dead',
+        Result: 'failed',
+      };
+      // То, что пишет runner.mjs при отказе записи: до агента (agentStarted), с setupBlocked
+      fs.writeFileSync(
+        path.join(attempt.dir, 'result.json'),
+        JSON.stringify({
+          ok: false,
+          error:
+            'Нет записи в репозиторий tools (git@github-addons:Jason1258t/tfc-addons.git): ERROR: Permission to Jason1258t/tfc-addons.git denied to deploy key. Проверьте agent/.ssh/config — у каждого репозитория свой блок Host с ключом.',
+          setupBlocked: true,
+          retryable: true,
+          resumeable: false,
+          agentStarted: false,
+          toolUsed: false,
+          finishedAt: Date.now(),
+          result: '',
+        }),
+        { mode: 0o600 },
+      );
+      await pw.worker.reconcile(pw.worker.store.get(task.id));
+      await pw.worker.flushTracker();
+      const paused = pw.worker.store.get(task.id);
+      assert.equal(pw.worker.store.paused(), true, 'очередь на паузе: следующую задачу ждёт тот же отказ');
+      assert.equal(paused.status, 'pending', 'задача не падает — после исправления запустится снова');
+      assert.equal(paused.attempts.length, 1);
+      assert.equal(paused.retryCount, 0, 'лимит попыток не расходуется');
+      assert.match(paused.error ?? '', /Очередь на паузе.*Нет записи в репозиторий tools.*agent\/\.ssh\/config/);
+      assert.ok(
+        tracker.calls.some((call) => call[0] === 'note' && /Очередь на паузе.*ocw resume/.test(call[2])),
+        'в трекер уходят причина и команда продолжения',
+      );
+      assert.equal(tracker.tasks.get(701).status, 'queued', 'возврата в «Надо» нет: задача остаётся в очереди воркера');
+      // Пока пауза — такт ничего не запускает; после resume задача запускается новой попыткой
+      pw.worker.sensor = () => ({ availableMiB: 8000, swapFreeMiB: 2000, memoryPsi: 0, checkedAt: Date.now() });
+      pw.worker.providerReady = async () => true;
+      pw.worker.ensureModel = async () => ({ ok: true });
+      pw.worker.networkUp = async () => true;
+      pw.worker.normalSince = Date.now() - 60000;
+      await pw.worker.tick();
+      assert.equal(pw.worker.store.get(task.id).attempts.length, 1, 'на паузе новых попыток нет');
+      pw.worker.store.pause(false);
+      pw.worker.normalSince = Date.now() - 60000;
+      await pw.worker.tick();
+      const resumed = pw.worker.store.get(task.id);
+      assert.equal(resumed.status, 'running', 'после ocw resume задача запускается');
+      assert.equal(resumed.attempts.length, 2);
+      assert.equal(resumed.retryCount, 0);
+      pw.worker.store.close();
+      return 'попытка 1 остановлена до агента, очередь на паузе; после resume — попытка 2 без расхода лимита';
+    },
+  );
 
   await step('Очистка', 'Дерево дочерних процессов снимается вместе с unit', async () => {
     const unit = `ocw-contract-${process.pid}-${Date.now()}.service`;

@@ -171,6 +171,14 @@ async function captureModelState({ configFile, workerUser, workerHome, workerUid
   };
 }
 
+/**
+ * Адрес API для обновления: явный параметр, затем `url` клиентского файла воркера (тот же адрес, что у CLI);
+ * loopback — только запасной вариант. Константой его не подменяют: демон может слушать адрес Tailscale.
+ */
+export function updateApiUrl(options, client) {
+  return options.apiUrl ?? client.url ?? defaults.apiUrl;
+}
+
 /** GET /status с Bearer-токеном. */
 async function readStatus(apiUrl, token, timeoutMs) {
   const address = new URL(apiUrl);
@@ -185,7 +193,7 @@ async function readStatus(apiUrl, token, timeoutMs) {
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
-    throw new Error(`API /status недоступен: ${error.message}`);
+    throw new Error(`API /status недоступен (${address.origin}): ${error.message}`);
   }
   const body = await response.text();
   if (!response.ok) {
@@ -306,7 +314,7 @@ export async function selfUpdate(options = {}) {
     const client = readJson(tokenFile, 'клиентский файл', workerHome);
     if (typeof client.token !== 'string' || !client.token)
       throw new Error(`В клиентском файле нет token: ${tokenFile}`);
-    const apiUrl = options.apiUrl ?? client.url ?? defaults.apiUrl;
+    const apiUrl = updateApiUrl(options, client);
     const identity = await workerIdentity(workerUser);
     if (identity.error || identity.code !== 0) {
       throw new Error(

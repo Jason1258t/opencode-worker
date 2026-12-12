@@ -7,8 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-/** Корень репозитория (файл лежит в server/opencode-worker). */
-export const repoRoot = path.resolve(moduleDir, '..', '..');
+/** Корень checkout воркера; в установленном выпуске — каталог кода. */
+export const repoRoot = moduleDir;
 const defaultFile = path.join(moduleDir, 'protected-paths.json');
 
 /** Прочитать и нормализовать список защищённых путей. Относительные пути — от корня репозитория. */

@@ -14,7 +14,6 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 UPDATE_SH="$SCRIPT_DIR/update.sh"
 SETUP_TOOLS_SH="$SCRIPT_DIR/setup-tools.sh"
 PROTECTED_PATHS="$SCRIPT_DIR/protected-paths.json"
-CONFIG_JSON="$SCRIPT_DIR/../config.json"  # не используется напрямую — конфиг воркера в agent/.config/ocw/config.json
 
 REVISION=""
 TIMEOUT=60
