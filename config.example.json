@@ -57,6 +57,7 @@
   "workerUpdate": {
     "enabled": false,
     "targetVersion": null,
-    "checkMs": 3600000
+    "checkMs": 3600000,
+    "autoApply": true
   }
 }

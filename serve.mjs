@@ -76,7 +76,7 @@ function snapshotCycle() {
     });
 }
 snapshotCycle();
-// Проверка обновления самого воркера: сравнение версий, без сети — свой цикл, тик ресурсов не ждёт
+// Проверка обновления самого воркера: сверка с origin/main и авто-задание в updater — свой цикл, тик ресурсов не ждёт
 let updateTimer;
 const updateCheckMs = config.workerUpdate?.checkMs ?? 3600000;
 function updateCycle() {

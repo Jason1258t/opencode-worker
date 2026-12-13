@@ -723,7 +723,7 @@ try {
     return 'usage[] приложен к финалу и попытка помечена залитой';
   });
 
-  await step('Обновление', 'Проверка обновления воркера сравнивает версии, сеть не нужна', async () => {
+  await step('Обновление', 'Проверка обновления воркера: legacy-сравнение версий без сети (repo: null)', async () => {
     const current = workerVersion();
     assert.ok(current, 'версия воркера должна читаться из package.json рядом с кодом');
     // Старый конфиг без раздела workerUpdate: проверка выключена, ничего не ломается
@@ -736,16 +736,17 @@ try {
     assert.equal(off.available, false, 'выключенная проверка не обещает обновление');
     assert.equal(off.message, null);
     old.worker.store.close();
-    // Цель новее текущей версии: обновление доступно, в сообщении — целевая версия
+    // Цель новее текущей версии (repo: null — ls-remote не запускается): обновление доступно
     const next = makeWorker(path.join(temp, 'update-on'), {
       repo,
-      extra: { workerUpdate: { enabled: true, targetVersion: '99.0.0', checkMs: 3600000 } },
+      extra: { workerUpdate: { enabled: true, targetVersion: '99.0.0', checkMs: 3600000, repo: null } },
     });
+    assert.equal(next.config.workerUpdate.repo, null, 'repo: null — сверка с origin/main отключена');
     await next.worker.checkWorkerUpdate();
     const on = next.worker.status().update;
     assert.equal(on.enabled, true);
     assert.equal(on.current, current, 'текущая версия — из package.json');
-    assert.equal(on.latest, '99.0.0');
+    assert.equal(on.targetVersion, '99.0.0');
     assert.equal(on.available, true, 'целевая версия новее текущей — обновление доступно');
     assert.match(on.message ?? '', /99\.0\.0/, 'в сообщении видна целевая версия');
     assert.ok(on.checkedAt > 0, 'момент проверки записан');
@@ -756,7 +757,7 @@ try {
     // Без цели обновление не предлагается
     const noTarget = makeWorker(path.join(temp, 'update-notarget'), {
       repo,
-      extra: { workerUpdate: { enabled: true, targetVersion: null, checkMs: 3600000 } },
+      extra: { workerUpdate: { enabled: true, targetVersion: null, checkMs: 3600000, repo: null } },
     });
     await noTarget.worker.checkWorkerUpdate();
     const none = noTarget.worker.status().update;
@@ -764,6 +765,26 @@ try {
     assert.equal(none.message, null);
     noTarget.worker.store.close();
     return `версия ${current}, цель 99.0.0 — обновление доступно; без цели и без флага — не предлагается`;
+  });
+
+  await step('Обновление', 'ls-remote недоступен — откат на legacy-сравнение, ошибка в состоянии', async () => {
+    const failed = makeWorker(path.join(temp, 'update-lsremote-fail'), {
+      repo,
+      extra: {
+        workerUpdate: {
+          enabled: true,
+          targetVersion: '99.0.0',
+          checkMs: 3600000,
+          repo: 'https://127.0.0.1:9/ocw-absent.git',
+        },
+      },
+    });
+    await failed.worker.checkWorkerUpdate();
+    const state = failed.worker.status().update;
+    assert.match(state.error ?? '', /ls-remote/, 'ошибка ls-remote записана в состояние');
+    assert.equal(state.available, true, 'при недоступной сети работает сравнение с targetVersion');
+    failed.worker.store.close();
+    return 'отказ ls-remote не ломает проверку: legacy-сравнение ответило, ошибка видна в /status';
   });
 
   await step('Обновление', 'Служба обновления не подменяет адрес API константой', async () => {
