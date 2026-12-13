@@ -1,6 +1,6 @@
 /** Статическая политика сложности; обоснование и источники — MODEL-TIERS.md. */
 export const modelTiers = {
-  S: ['nvidia/nemotron-3.5-super-vl-120b-a12b', 'moonshotai/kimi-k3.1-pro'],
+  S: ['nvidia/nemotron-3.5-super-vl-120b-a12b', 'moonshotai/kimi-k3.1-pro', 'z-ai/glm-5.3-flash'],
   A: ['minimaxai/minimax-m3.1-flash', 'thinkingmachines/inkling-2-small'],
   B: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
   C: ['nvidia/nemotron-3.5-bolt-e4b'],
