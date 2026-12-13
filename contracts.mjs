@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { loadConfig } from './config.mjs';
-import { checkWriteAccess, prepareMain, prepareWorkspaces, setAsideUntracked } from './workspaces.mjs';
+import { checkWriteAccess, prepareMain, prepareTools, prepareWorkspaces, setAsideUntracked } from './workspaces.mjs';
 import { fileURLToPath } from 'node:url';
 import { Worker, workerVersion } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
@@ -189,7 +189,7 @@ function gitDir(dir, { bare = false } = {}) {
 }
 
 /** «GitHub» без сети: bare-репозитории plans (ключ основной копии) и addons (ключ tools). */
-const REMOTES = ['plans', 'addons'];
+const REMOTES = ['plans', 'addons', 'server', 'cli', 'scripts', 'core', 'nested'];
 function makeRemotes(root) {
   const remotes = path.join(root, 'remotes');
   for (const name of REMOTES) gitDir(path.join(remotes, `${name}.git`), { bare: true });
@@ -242,11 +242,11 @@ else {
   );
   const command = positional[1] ?? '';
   const kind = /^git-(upload|receive)-pack/.exec(command)?.[1];
-  const target = /owner\\/(plans|addons)\\.git/.exec(command)?.[1];
+  const target = /owner\\/(plans|addons|server|cli|scripts|core|nested)\\.git/.exec(command)?.[1];
   // Ключ не даёт записи: origin — plans, tools — addons
   const denied =
     kind === 'receive' &&
-    (cfg.deny === 'all' || (cfg.deny === 'tools' && target === 'addons') || (cfg.deny === 'origin' && target === 'plans'));
+    (cfg.deny === 'all' || cfg.deny === target || (cfg.deny === 'tools' && target === 'addons') || (cfg.deny === 'origin' && target === 'plans'));
   if (denied) {
     process.stderr.write(cfg.stderr ?? '');
     process.exit(cfg.exit ?? 128);
@@ -295,6 +295,13 @@ function makeWriteFixture(root) {
     git(dir, 'config', 'core.hooksPath', hooks);
   }
   git(tools, 'checkout', '-q', '--detach');
+  fs.writeFileSync(
+    path.join(repo, '.gitmodules'),
+    '[submodule "tools"]\npath = tools\nurl = git@github-addons:owner/addons.git\n',
+  );
+  git(repo, 'add', '.gitmodules');
+  git(repo, 'update-index', '--add', '--cacheinfo', `160000,${git(tools, 'rev-parse', 'HEAD')},tools`);
+  git(repo, 'commit', '-q', '-m', 'Объявлен подмодуль');
   const ssh = path.join(root, 'fake-ssh.mjs');
   const sshLog = path.join(root, 'ssh.jsonl');
   const sshConfig = path.join(root, 'ssh-config');
@@ -324,7 +331,7 @@ function makeWriteFixture(root) {
  * с другим ключом), поддельный ssh первым в PATH под именем ssh (его вызывает GIT_SSH_COMMAND раннера),
  * opencode — пустышка. run() готовит каталог попытки и запускает runner так же, как демон.
  */
-function makeRunnerFixture(root) {
+function makeRunnerFixture(root, { packages = false } = {}) {
   const remotes = makeRemotes(root);
   const addons = gitDir(path.join(root, 'addons'));
   fs.writeFileSync(path.join(addons, 'addon.txt'), 'base\n');
@@ -340,6 +347,7 @@ function makeRunnerFixture(root) {
     '[submodule "tools"]\n\tpath = tools\n\turl = git@github-addons:owner/addons.git\n',
   );
   git(source, 'update-index', '--add', '--cacheinfo', `160000,${git(addons, 'rev-parse', 'HEAD')},tools`);
+  if (packages) addPackageSubmodules(source, root, remotes);
   git(source, 'add', '.gitmodules');
   git(source, 'commit', '-q', '-m', 'tools');
   git(source, 'push', '-q', path.join(remotes, 'plans.git'), 'HEAD:refs/heads/main');
@@ -374,8 +382,19 @@ function makeRunnerFixture(root) {
   const home = path.join(root, 'home');
   fs.mkdirSync(home);
   return {
+    repo,
+    source,
     remotes,
     agentHome,
+    env(fake = {}) {
+      return {
+        ...process.env,
+        HOME: home,
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_SSH_COMMAND: `'${path.join(bin, 'ssh')}' -F '${path.join(agentHome, '.ssh/config')}' -o BatchMode=yes -o StrictHostKeyChecking=yes`,
+        FAKE_SSH: JSON.stringify(fake),
+      };
+    },
     calls: () => sshCalls(sshLog),
     run(name, fake = {}) {
       const dir = path.join(root, 'attempts', name);
@@ -424,6 +443,68 @@ function makeRunnerFixture(root) {
       };
     },
   };
+}
+
+/** Четыре новых пакета и вложенный модуль: транспорт Git остаётся полностью локальным. */
+const PACKAGE_MODULES = [
+  ['server', 'server'],
+  ['cli', 'cli'],
+  ['scripts', 'scripts'],
+  ['core', 'packages/core'],
+];
+function addPackageSubmodules(source, root, remotes) {
+  const nested = gitDir(path.join(root, 'nested-source'));
+  fs.writeFileSync(path.join(nested, 'nested.txt'), 'nested');
+  git(nested, 'add', '.');
+  git(nested, 'commit', '-q', '-m', 'Вложенный пакет');
+  git(nested, 'push', '-q', path.join(remotes, 'nested.git'), 'HEAD:refs/heads/main');
+  for (const [name, rel] of PACKAGE_MODULES) {
+    const dir = gitDir(path.join(root, `${name}-source`));
+    fs.writeFileSync(path.join(dir, `${name}.txt`), name);
+    if (name === 'scripts') {
+      fs.writeFileSync(
+        path.join(dir, '.gitmodules'),
+        '[submodule "nested"]\npath = nested\nurl = git@github-nested:owner/nested.git\n',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'ready.mjs'),
+        `import fs from 'node:fs';
+for (const rel of ['server/server.txt','cli/cli.txt','scripts/scripts.txt','packages/core/core.txt','scripts/nested/nested.txt'])
+  if (!fs.existsSync(rel)) throw new Error('Пустой подмодуль до npm ci: ' + rel);
+fs.writeFileSync('.prepared', 'ready');`,
+      );
+    }
+    git(dir, 'add', '.');
+    if (name === 'scripts')
+      git(dir, 'update-index', '--add', '--cacheinfo', `160000,${git(nested, 'rev-parse', 'HEAD')},nested`);
+    git(dir, 'commit', '-q', '-m', name);
+    git(dir, 'push', '-q', path.join(remotes, `${name}.git`), 'HEAD:refs/heads/main');
+    fs.appendFileSync(
+      path.join(source, '.gitmodules'),
+      `[submodule "${name}"]\npath = ${rel}\nurl = git@github-tfc-${name}:owner/${name}.git\n`,
+    );
+    git(source, 'update-index', '--add', '--cacheinfo', `160000,${git(dir, 'rev-parse', 'HEAD')},${rel}`);
+  }
+  fs.writeFileSync(
+    path.join(source, 'package.json'),
+    JSON.stringify({
+      name: 'package-fixture',
+      version: '1.0.0',
+      private: true,
+      scripts: { prepare: 'node scripts/ready.mjs' },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(source, 'package-lock.json'),
+    JSON.stringify({
+      name: 'package-fixture',
+      version: '1.0.0',
+      lockfileVersion: 3,
+      packages: { '': { name: 'package-fixture', version: '1.0.0', hasInstallScript: true } },
+    }),
+  );
+  fs.writeFileSync(path.join(source, '.gitignore'), '.prepared\nnode_modules/\n.claude/\n');
+  git(source, 'add', 'package.json', 'package-lock.json', '.gitignore');
 }
 
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-contracts-')));
@@ -1569,6 +1650,117 @@ export function linkWorkspaces(wt) {
     return `${failure.operation} · ${failure.endpoint} · HTTP ${failure.status} · ${failure.cause.code}`;
   });
 
+  await step('Подмодули пакетов', 'Новый clone и worktree заполнены до npm ci, проверяются все ключи', async () => {
+    const fx = makeRunnerFixture(path.join(temp, 'package-bootstrap'), { packages: true });
+    const env = fx.env();
+    const missing = await checkWriteAccess(fx.repo, { env });
+    assert.equal(missing.kind, 'denied');
+    assert.match(missing.message, /не подготовлен/);
+    assert.equal(fx.calls().filter((call) => call.at(-1).startsWith('git-receive-pack')).length, 0);
+    await prepareTools(fx.repo, fx.repo, { env });
+    await prepareMain(fx.repo, env);
+    assert.equal(fs.readFileSync(path.join(fx.repo, '.prepared'), 'utf8'), 'ready');
+    assert.equal(git(fx.repo, 'status', '--porcelain'), '');
+    const before = remoteRefs(fx.remotes);
+    const access = await checkWriteAccess(fx.repo, { env });
+    assert.equal(access.ok, true, access.message);
+    assert.deepEqual(
+      access.targets.map((target) => target.name),
+      ['origin', 'tools', 'server', 'cli', 'scripts', 'scripts/nested', 'packages/core'],
+    );
+    assert.deepEqual(remoteRefs(fx.remotes), before, 'dry-run не добавляет веток');
+    const denied = await checkWriteAccess(fx.repo, {
+      env: fx.env({ deny: 'scripts', stderr: 'ERROR: Permission to owner/scripts.git denied to deploy key.' }),
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.kind, 'denied');
+    assert.equal(denied.name, 'scripts');
+    const wt = path.join(path.dirname(fx.repo), 'package-worktree');
+    git(fx.repo, 'worktree', 'add', '-b', 'feat/package-worktree', wt, 'main');
+    await prepareTools(fx.repo, wt, { env });
+    for (const [, rel] of PACKAGE_MODULES) {
+      assert.equal(git(path.join(wt, rel), 'rev-parse', 'HEAD'), git(path.join(fx.repo, rel), 'rev-parse', 'HEAD'));
+      const alternates = git(path.join(wt, rel), 'rev-parse', '--git-path', 'objects/info/alternates');
+      assert.equal(
+        fs.existsSync(path.resolve(wt, rel, alternates)),
+        false,
+        'dissociate убирает зависимость от object store основной копии',
+      );
+    }
+    assert.equal(fs.readFileSync(path.join(wt, 'scripts/nested/nested.txt'), 'utf8'), 'nested');
+    const cli = path.join(wt, 'cli');
+    git(cli, 'config', 'user.email', 'contracts@example.com');
+    git(cli, 'config', 'user.name', 'Contracts');
+    fs.writeFileSync(path.join(cli, 'local.txt'), 'saved commit');
+    git(cli, 'add', '.');
+    git(cli, 'commit', '-q', '-m', 'Локальная работа');
+    const head = git(cli, 'rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(cli, 'cli.txt'), 'dirty changes');
+    fs.writeFileSync(path.join(cli, '.gitignore'), 'local-ignored\n');
+    fs.writeFileSync(path.join(cli, 'local-ignored'), 'saved ignored');
+    await prepareTools(fx.repo, wt, { env, preserveInitialized: true });
+    assert.equal(git(cli, 'rev-parse', 'HEAD'), head, 'recovery сохраняет локальный HEAD');
+    assert.equal(fs.readFileSync(path.join(cli, 'cli.txt'), 'utf8'), 'dirty changes');
+    assert.equal(fs.readFileSync(path.join(cli, 'local-ignored'), 'utf8'), 'saved ignored');
+    // В новый worktree подложены чужие файлы: git отказывает, worker ничего не удаляет.
+    const blocked = path.join(path.dirname(fx.repo), 'blocked-worktree');
+    git(fx.repo, 'worktree', 'add', '-b', 'feat/blocked-worktree', blocked, 'main');
+    fs.mkdirSync(path.join(blocked, 'tools'), { recursive: true });
+    fs.writeFileSync(path.join(blocked, 'tools', 'keep.txt'), 'keep');
+    await assert.rejects(() => prepareTools(fx.repo, blocked, { env }));
+    assert.equal(fs.readFileSync(path.join(blocked, 'tools', 'keep.txt'), 'utf8'), 'keep');
+    return '4 пакета + tools + вложенный модуль; npm prepare после clone; write deny scripts; независимый worktree; recovery без потерь';
+  });
+
+  await step('Подмодули пакетов', 'Новый pin не затирает ignored-файл предыдущего checkout', async () => {
+    const fx = makeRunnerFixture(path.join(temp, 'package-ignored-collision'), { packages: true });
+    const env = fx.env();
+    await prepareTools(fx.repo, fx.repo, { env });
+    const cli = path.join(fx.repo, 'cli');
+    const originalHead = git(cli, 'rev-parse', 'HEAD');
+    const excluded = git(cli, 'rev-parse', '--git-path', 'info/exclude');
+    fs.appendFileSync(path.resolve(cli, excluded), '/collision.txt\n');
+    fs.writeFileSync(path.join(cli, 'collision.txt'), 'Локальные данные');
+    assert.equal(git(cli, 'status', '--porcelain'), '', 'файл действительно ignored');
+    const source = path.join(path.dirname(fx.source), 'cli-source');
+    fs.writeFileSync(path.join(source, 'collision.txt'), 'Новый tracked файл');
+    git(source, 'add', 'collision.txt');
+    git(source, 'commit', '-q', '-m', 'Новый tracked путь');
+    const next = git(source, 'rev-parse', 'HEAD');
+    git(source, 'push', '-q', path.join(fx.remotes, 'cli.git'), 'HEAD:refs/heads/main');
+    assert.throws(() => git(cli, 'cat-file', '-e', `${next}^{commit}`), 'новый объект ещё не подтянут');
+    git(fx.repo, 'update-index', '--cacheinfo', `160000,${next},cli`);
+    await assert.rejects(() => prepareTools(fx.repo, fx.repo, { env }), /ignored\/untracked.*collision\.txt/);
+    assert.equal(git(cli, 'rev-parse', 'HEAD'), originalHead, 'checkout не переключён');
+    assert.equal(
+      fs.readFileSync(path.join(cli, 'collision.txt'), 'utf8'),
+      'Локальные данные',
+      'ignored не перезаписан',
+    );
+    assert.doesNotThrow(
+      () => git(cli, 'cat-file', '-e', `${next}^{commit}`),
+      'целевой объект получен через транспорт проверки',
+    );
+    return 'целевой SHA fetched; пересекающийся ignored сохранён; HEAD остался на старом pin';
+  });
+
+  await step(
+    'Подмодули пакетов',
+    'runner готовит новый clone до npm prepare и проверяет ключи всех пакетов',
+    async () => {
+      const fx = makeRunnerFixture(path.join(temp, 'package-runner'), { packages: true });
+      const attempt = fx.run('packages');
+      assert.equal(attempt.result.setupBlocked, undefined, attempt.result.error);
+      const stages = attempt.journal.map((entry) => `${entry.stage}/${entry.event} ${entry.status}`);
+      assert(stages.includes('git/dependencies ok'), stages.join(' | '));
+      const access = attempt.journal.find((entry) => entry.event === 'write-access' && entry.status === 'ok');
+      assert(access, attempt.result.error);
+      for (const [, rel] of PACKAGE_MODULES) assert(access.detail.includes(rel + ':'));
+      assert(stages.includes('tracker/start info'), 'bootstrap прошёл до трекера');
+      return 'runner заполнил scripts/server/cli/core до npm ci; все dry-run успешны';
+    },
+  );
+
   await step(
     'Запись в origin',
     'Рабочие ключи пропускают: опции ssh — как у runner, хук pre-push не запускается',
@@ -1602,8 +1794,13 @@ export function linkWorkspaces(wt) {
         'хук pre-push запускается и на dry-run — проверка его пропускает',
       );
       assert.deepEqual(remoteRefs(fx.remotes), [], 'dry-run ничего не отправляет');
-      // tools не подготовлен — проверяется одна основная копия, как у проекта без сабмодуля
+      // Объявленный, но неподготовленный подмодуль нельзя пропустить перед запуском агента.
       fs.rmSync(path.join(fx.repo, 'tools'), { recursive: true, force: true });
+      const missing = await checkWriteAccess(fx.repo, { env: fx.env() });
+      assert.equal(missing.ok, false);
+      assert.equal(missing.kind, 'denied');
+      assert.match(missing.message, /Подмодуль tools не подготовлен/);
+      fs.unlinkSync(path.join(fx.repo, '.gitmodules'));
       const alone = await checkWriteAccess(fx.repo, { env: fx.env() });
       assert.deepEqual(
         alone.targets.map((target) => target.name),

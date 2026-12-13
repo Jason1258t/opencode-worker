@@ -95,8 +95,14 @@ HTTP слушает только `127.0.0.1:8790`; можно настроить
 
 ## Доступ к GitHub
 
-При подготовке нового worktree `tools` использует объекты основной копии через `--reference --dissociate`:
-история не скачивается повторно, а готовый клон не зависит от её object store. Обновление сабмодуля ограничено
+Перед `npm ci` основной копии и запуском агента заполняются все подмодули из `.gitmodules`, включая вложенные.
+Это относится к `tools`, `server`, `cli`, `scripts`, `packages/core` и другим объявленным путям; `scripts` нужен
+уже для npm prepare. При подготовке нового worktree каждый подмодуль использует объекты соответствующей папки
+основной копии через `--reference --dissociate`: история не скачивается повторно, а клон остаётся независимым.
+Продолжение попытки сохраняет HEAD и правки уже заполненных модулей, инициализируя отсутствующие. Подготовка
+не удаляет чужие ignored/untracked файлы и не применяет `--force`. Перед сменой pin заполненного модуля
+сравниваются пути целевого tree и локальных ignored/untracked файлов: пересечение останавливает подготовку
+до checkout. Конфликтующий файл или каталог хозяин сначала сохраняет вне checkout. Обновление сабмодуля ограничено
 10 минутами; обычные Git-команды — двумя. Стадия `git/submodule` в журнале показывает начало и конец подготовки.
 На Linux и macOS таймаут команды посылает `SIGTERM` всей её группе процессов, через секунду — `SIGKILL`.
 Дочерние `clone`, `ssh` и `index-pack` не удерживают очередь после завершения команды; ошибка явно сообщает таймаут.
@@ -110,8 +116,9 @@ HTTP слушает только `127.0.0.1:8790`; можно настроить
 с `-F` и опциями раннера ([проверка доступа](#проверка-доступа)).
 
 Перед запуском агента runner проверяет запись в origin — стадия `git/write-access` в журнале попытки: такой же
-`push --dry-run --no-verify` из основной копии и из её `tools`, окружением попытки (тот же `GIT_SSH_COMMAND`), таймаут
-20 с на репозиторий, один раз на запуск, при продолжении сессии — тоже. Чтение публичного репозитория проходит с любым
+`push --dry-run --no-verify` из основной копии и всех её подмодулей рекурсивно, окружением попытки (тот же `GIT_SSH_COMMAND`), таймаут
+20 с на репозиторий, один раз на запуск, при продолжении сессии — тоже.
+Объявленный, но неподготовленный подмодуль блокирует запуск до агента: его нельзя молча исключить из проверки. Чтение публичного репозитория проходит с любым
 ключом GitHub, поэтому без этой проверки отказ «Permission … denied to deploy key» виден только на сдаче — после часов
 работы агента. Отказ прав или сломанный ssh-конфиг (нет блока `Host`, неизвестный ключ хоста, ключ не читается)
 останавливает попытку до агента и ставит очередь на паузу: в причине — какой репозиторий, с каким remote и что ответил
@@ -123,7 +130,7 @@ HTTP слушает только `127.0.0.1:8790`; можно настроить
 
 ### Схема ключей
 
-Четыре deploy-ключа, по одному на репозиторий, у всех право записи; каждому — свой блок-алиас в `agent/.ssh/config`:
+Восемь отдельных deploy-ключей, по одному на репозиторий, у всех право записи; каждому — свой блок-алиас в `agent/.ssh/config`:
 
 - `github.com` — tfc-plans, ключ `id_ed25519`: сдача задач; remote основной копии `git@github.com:Jason1258t/tfc-plans.git`.
 - `github-addons` — tfc-addons, ключ `id_ed25519_addons`: пуш `tools`; remote сабмодуля — `git@github-addons:Jason1258t/tfc-addons.git`.
@@ -131,13 +138,17 @@ HTTP слушает только `127.0.0.1:8790`; можно настроить
   поэтому пуш в tools работает во всех клонах и ворктри, включая новые.
 - `github-stand` — minecraft-stand, ключ `id_ed25519_stand`; remote клона стенда — `git@github-stand:Jason1258t/minecraft-stand.git`.
 - `github-worker` — opencode-worker, репозиторий воркера, ключ `id_ed25519_opencode-worker`; remote клона для записи — `git@github-worker:Jason1258t/opencode-worker.git`.
+- `github-tfc-server`, `github-tfc-cli`, `github-tfc-scripts`, `github-tfc-core` — соответствующие репозитории пакетов;
+  ключи `id_ed25519_tfc-server`, `id_ed25519_tfc-cli`, `id_ed25519_tfc-scripts`, `id_ed25519_tfc-core`.
+  Для каждого — свой GitHub deploy key с записью и точечные `url.insteadOf` для HTTPS и `git@github.com:` URL этого
+  репозитория. `.gitmodules` остаётся переносимым, а git в HOME воркера выбирает нужный SSH-алиас.
 
 `GIT_CONFIG_GLOBAL` в окружении менеджера ocw не задавать (`systemctl --user set-environment`): попытки его
 наследуют, клон `tools` на стороне runner перепишется в алиас без агентского ssh-конфига и зависнет на подтверждении
 хоста — runner снимет его по таймауту («git: SIGTERM: Cloning into …/tools»). Агенту хватает конфигов в HOME; если
 переменная попала в менеджер — `systemctl --user unset-environment GIT_CONFIG_GLOBAL`.
 
-Блоки файла — все четыре (пути ключей — от `agentHome`, по умолчанию `/var/lib/ocworker/agent`):
+Базовые блоки файла (пути ключей — от `agentHome`, по умолчанию `/var/lib/ocworker/agent`):
 
 ```sshconfig
 # tfc-plans — запись (сдача задач)
@@ -172,6 +183,27 @@ Host github-worker
   IdentitiesOnly yes
 ```
 
+Для каждого из четырёх репозиториев пакетов дополнительно добавляют отдельный блок по этому образцу
+(для cli/scripts/core заменяют суффикс server и имя файла ключа):
+
+```sshconfig
+Host github-tfc-server
+  HostName github.com
+  HostKeyAlias github.com
+  User git
+  IdentityFile /var/lib/ocworker/agent/.ssh/id_ed25519_tfc-server
+  IdentitiesOnly yes
+```
+
+Перенаправления задают **от пользователя ocworker**, сохраняя прежний gitconfig:
+
+```bash
+for repo in tfc-server tfc-cli tfc-scripts tfc-core; do
+  git config --global --add "url.git@github-$repo:Jason1258t/$repo.git.insteadOf" "https://github.com/Jason1258t/$repo.git"
+  git config --global --add "url.git@github-$repo:Jason1258t/$repo.git.insteadOf" "git@github.com:Jason1258t/$repo.git"
+done
+```
+
 Алиас — то же подключение к `github.com` другим ключом. `HostName github.com` ведёт на GitHub, и под этим именем
 (`HostKeyAlias github.com` задаёт его явно) ключ сервера ищется в `agent/.ssh/known_hosts` — запись `github.com` одна
 на все алиасы. Алиас без такого блока для ssh — не GitHub: подключение падает до аутентификации
@@ -197,13 +229,14 @@ Host github-worker
 репозитория. Код возврата 1 — норма: GitHub не даёт shell.
 
 ```bash
-for host in github.com github-addons github-stand github-worker; do
+for host in github.com github-addons github-stand github-worker github-tfc-server github-tfc-cli github-tfc-scripts github-tfc-core; do
   ssh -F "$HOME/.ssh/config" -o BatchMode=yes -o StrictHostKeyChecking=yes -T "git@$host"
 done
 ```
 
 Ждут, по порядку алиасов, `Hi Jason1258t/tfc-plans!`, `Hi Jason1258t/tfc-addons!`, `Hi Jason1258t/minecraft-stand!`,
-`Hi Jason1258t/opencode-worker!`. Другой репозиторий в строке — алиас ведёт чужим ключом; на `github.com` это значит,
+`Hi Jason1258t/opencode-worker!`, затем `Hi Jason1258t/tfc-server!`, `Hi Jason1258t/tfc-cli!`,
+`Hi Jason1258t/tfc-scripts!`, `Hi Jason1258t/tfc-core!`. Другой репозиторий в строке — алиас ведёт чужим ключом; на `github.com` это значит,
 что ключ tfc-plans перекрыт или снят, и сдача задач будет отвергнута.
 
 Второй шаг — право записи. `ssh -T`, клон и `ls-remote` его не доказывают: публичные репозитории читаются любым

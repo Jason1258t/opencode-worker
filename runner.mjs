@@ -492,19 +492,19 @@ async function main() {
           await git(project.repo, 'reset', '--hard', base);
         }
         appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
-        // Слияние двигает указатель tools: сначала догоняем его рабочую копию, затем ставим зависимости.
+        // Сначала заполняем все закреплённые подмодули: scripts тоже может быть gitlink, и нужен уже для npm ci.
         appendJournal(attempt.dir, {
           stage: 'git',
           event: 'submodule',
           status: 'info',
-          detail: 'tools (основной clone)',
+          detail: 'подмодули (основной clone)',
         });
-        await prepareTools(project.repo);
+        await prepareTools(project.repo, project.repo, { env });
         appendJournal(attempt.dir, {
           stage: 'git',
           event: 'submodule',
           status: 'ok',
-          detail: 'tools (основной clone)',
+          detail: 'подмодули (основной clone)',
         });
         // Чужой незакоммиченный файл не должен останавливать всю очередь: агент после сдачи мог записать его прямо
         // в основную копию. Переносим такие файлы в каталог попытки (ничего не удаляем) и пишем об этом в журнал
@@ -562,7 +562,7 @@ async function main() {
     stage: 'git',
     event: 'write-access',
     status: 'info',
-    detail: 'dry-run push из основной копии и tools',
+    detail: 'dry-run push из основной копии и всех подмодулей',
   });
   const access = await checkWriteAccess(project.repo, { env });
   if (!access.ok) {
@@ -631,20 +631,20 @@ async function main() {
     });
     if (fs.existsSync(path.join(project.repo, '.env.local')))
       fs.copyFileSync(path.join(project.repo, '.env.local'), path.join(attempt.worktree, '.env.local'));
-    if (
-      fs.existsSync(path.join(attempt.worktree, '.gitmodules')) &&
-      fs.readFileSync(path.join(attempt.worktree, '.gitmodules'), 'utf8').includes('[submodule "tools"]')
-    ) {
-      appendJournal(attempt.dir, {
-        stage: 'git',
-        event: 'submodule',
-        status: 'info',
-        detail: 'tools (локальные объекты основной копии)',
-      });
-      await prepareTools(project.repo, attempt.worktree);
-      appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'tools' });
-    }
   }
+  if (fs.existsSync(path.join(attempt.worktree, '.gitmodules'))) {
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'submodule',
+      status: 'info',
+      detail: attempt.recovery
+        ? 'подмодули продолжения (сохраняем HEAD и правки)'
+        : 'подмодули (локальные объекты основной копии)',
+    });
+    await prepareTools(project.repo, attempt.worktree, { env, preserveInitialized: Boolean(attempt.recovery) });
+    appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'подмодули worktree' });
+  }
+
   const links = await prepareWorkspaces(project.repo, attempt.worktree);
   if (links) appendJournal(attempt.dir, { stage: 'git', event: 'workspaces', status: 'ok', detail: links });
   const workflowRepo = config.workflowRepo ?? project.repo;

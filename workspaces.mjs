@@ -7,16 +7,122 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { git, run } from './process.mjs';
 import { isNetworkFailure, networkFailure } from './net.mjs';
 
-/** Не скачиваем историю tools заново для каждой задачи; клон остаётся независимым от основной копии. */
-export async function prepareTools(repo, worktree = repo) {
-  const args = ['-C', worktree, 'submodule', 'update', '--init'];
-  const reference = path.join(repo, 'tools');
-  // Второй worktree того же клона (другой слот) берёт объекты tools из основной копии: сети не нужно,
-  // а после --dissociate клон не зависит от её object store.
-  if (worktree !== repo && fs.existsSync(path.join(reference, '.git')))
-    args.push('--reference', reference, '--dissociate');
-  args.push('--', 'tools');
-  await run('git', args, { timeout: 600000 });
+/** Пути из .gitmodules: никакие команды подготовки не выходят за пределы выданного репозитория. */
+async function submodules(repo, env) {
+  const file = path.join(repo, '.gitmodules');
+  if (!fs.existsSync(file)) return [];
+  const result = await run(
+    'git',
+    ['-C', repo, 'config', '--file', file, '--null', '--get-regexp', '^submodule\\..*\\.path$'],
+    {
+      env,
+      timeout: 120000,
+      allowFailure: true,
+    },
+  );
+  if (result.code === 1 && !result.timedOut) return [];
+  if (result.code !== 0) throw new Error(`Не удалось прочитать .gitmodules: ${result.stderr.trim()}`);
+  const paths = result.stdout
+    .split('\0')
+    .filter(Boolean)
+    .map((entry) => entry.slice(entry.indexOf('\n') + 1));
+  const seen = new Set();
+  for (const rel of paths) {
+    if (
+      !rel ||
+      path.isAbsolute(rel) ||
+      /^[A-Za-z]:/.test(rel) ||
+      rel.includes('\\') ||
+      /[\0\r\n]/.test(rel) ||
+      rel.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git') ||
+      seen.has(rel)
+    )
+      throw new Error(`Небезопасный путь подмодуля: ${rel}`);
+    seen.add(rel);
+  }
+  return paths;
+}
+
+/** Git внутри пустого подмодуля видит родительский clone — такая проверка не доказывает готовность пакета. */
+async function initializedSubmodule(dir, env) {
+  if (!fs.existsSync(path.join(dir, '.git'))) return false;
+  const result = await run('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
+    env,
+    timeout: 120000,
+    allowFailure: true,
+  });
+  return result.code === 0 && fs.realpathSync(result.stdout.trim()) === fs.realpathSync(dir);
+}
+
+/** Смена gitlink не должна затирать ignored-файлы: Git при checkout иногда перезаписывает их без --force. */
+async function protectLocalFiles(parent, rel, dir, env) {
+  const command = (root, args, extra = {}) => run('git', ['-C', root, ...args], { env, timeout: 600000, ...extra });
+  const indexed = await command(parent, ['ls-files', '--stage', '-z', '--', rel]);
+  const pin = /^160000 ([a-f0-9]+) 0\t/.exec(indexed.stdout)?.[1];
+  if (!pin) throw new Error(`У подмодуля ${rel} нет однозначного gitlink в индексе`);
+  const head = await command(dir, ['rev-parse', 'HEAD']);
+  if (head.stdout.trim() === pin) return;
+  const known = await command(dir, ['cat-file', '-e', `${pin}^{commit}`], { allowFailure: true });
+  if (known.code !== 0) await command(dir, ['fetch', 'origin', pin]);
+  // run() ограничивает вывод журнала: перечень файлов читаем целиком или отказываем при превышении лимита.
+  const list = (args) =>
+    execFileSync('git', ['-C', dir, ...args], {
+      env,
+      encoding: 'utf8',
+      timeout: 120000,
+      maxBuffer: 32 * 1024 ** 2,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+      .split('\0')
+      .filter(Boolean);
+  const target = new Set(list(['ls-tree', '-r', '-z', '--name-only', pin]));
+  const local = new Set();
+  for (const flags of [[], ['--ignored']]) {
+    for (const name of list(['ls-files', '--others', '--exclude-standard', '-z', ...flags])) local.add(name);
+  }
+  // Файл может стать каталогом и наоборот: проверяем точное совпадение и оба направления вложенности.
+  const parents = (name) => {
+    const parts = name.split('/');
+    return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'));
+  };
+  const targetParents = new Set([...target].flatMap(parents));
+  const collisions = [...local].filter(
+    (name) => target.has(name) || targetParents.has(name) || parents(name).some((parent) => target.has(parent)),
+  );
+  if (collisions.length)
+    throw new Error(
+      `Подмодуль ${rel}: смена коммита перезапишет ignored/untracked файлы: ${collisions.slice(0, 10).join(', ')}. Сохраните их вне checkout и повторите подготовку.`,
+    );
+}
+
+/**
+ * Все подмодули, включая вложенные, до npm ci и агента. Имя prepareTools сохранено для совместимости caller'ов.
+ * В новом worktree каждый клон берёт объекты основной копии через reference/dissociate и остаётся независимым.
+ * Продолжение попытки сохраняет HEAD и правки уже заполненных модулей; заполняются только отсутствующие.
+ */
+export async function prepareTools(repo, worktree = repo, { env = process.env, preserveInitialized = false } = {}) {
+  const prepare = async (source, target) => {
+    const paths = await submodules(target, env);
+    if (!paths.length) return;
+    await run('git', ['-C', target, 'submodule', 'sync'], { env, timeout: 600000 });
+    for (const rel of paths) {
+      const dir = path.join(target, rel);
+      const initialized = await initializedSubmodule(dir, env);
+      if (!preserveInitialized || !initialized) {
+        if (initialized) await protectLocalFiles(target, rel, dir, env);
+        const args = ['-C', target, 'submodule', 'update', '--init'];
+        const reference = path.join(source, rel);
+        if (fs.realpathSync(source) !== fs.realpathSync(target) && (await initializedSubmodule(reference, env)))
+          args.push('--reference', reference, '--dissociate');
+        args.push('--', rel);
+        // Без --force и удаления каталогов: конфликт с чужими ignored/untracked файлами требует разбора хозяином.
+        await run('git', args, { env, timeout: 600000 });
+      }
+      if (!(await initializedSubmodule(dir, env))) throw new Error(`Подмодуль ${rel} не подготовлен`);
+      await prepare(fs.existsSync(path.join(source, rel)) ? path.join(source, rel) : dir, dir);
+    }
+  };
+  await prepare(path.resolve(repo), path.resolve(worktree));
 }
 
 /** Зависимости основной копии соответствуют lock-файлу после fetch/merge. */
@@ -35,20 +141,39 @@ export const WRITE_CHECK_TIMEOUT_MS = 20000;
  * а отказ «Permission … denied to deploy key» без проверки виден только на сдаче — после часов работы агента.
  * `push --dry-run` открывает на сервере receive-pack теми же опциями ssh (GIT_SSH_COMMAND в env), что и сдача,
  * и ничего не отправляет; `--no-verify` — хук pre-push репозитория запускается и на dry-run. Проверяются
- * основная копия и её `tools` (отдельный репозиторий со своим ключом; не подготовлен — не проверяется).
+ * основная копия и все объявленные подмодули рекурсивно (каждый со своим ключом).
+ * Неподготовленный подмодуль — блокирующая ошибка до старта агента, а не повод пропустить проверку.
  *
  * Возвращает { ok: true, targets: [{ name, url, ms }] } либо { ok: false, kind, name, url, message, failure }:
  * kind `denied` — записи нет или сломан ssh-конфиг; `network` — связи нет (повтор, как у любого сбоя сети до агента).
  */
 export async function checkWriteAccess(repo, { env = process.env, timeoutMs = WRITE_CHECK_TIMEOUT_MS } = {}) {
-  const tools = path.join(repo, 'tools');
   // Назначение — новая уникальная ветка: на существующую отставшая копия получает на dry-run «[rejected] (fetch first)»
   // ещё до вопроса о правах. Dry-run ничего не создаёт.
   const refspec = `HEAD:refs/heads/ocw-write-check-${randomBytes(6).toString('hex')}`;
-  const targets = [
-    { name: 'origin', dir: repo },
-    ...(fs.existsSync(path.join(tools, '.git')) ? [{ name: 'tools', dir: tools }] : []),
-  ];
+  const targets = [{ name: 'origin', dir: repo }];
+  let checking = 'origin';
+  try {
+    const collect = async (root, prefix = '') => {
+      for (const rel of await submodules(root, env)) {
+        checking = prefix + rel;
+        const dir = path.join(root, rel);
+        if (!(await initializedSubmodule(dir, env)))
+          throw new Error(`Подмодуль ${checking} не подготовлен: выполните git submodule update --init --recursive`);
+        targets.push({ name: checking, dir });
+        await collect(dir, `${checking}/`);
+      }
+    };
+    await collect(repo);
+  } catch (error) {
+    return {
+      ok: false,
+      kind: 'denied',
+      name: checking,
+      url: '',
+      message: `Подготовка репозиториев не завершена: ${error.message}`,
+    };
+  }
   const checked = [];
   for (const { name, dir } of targets) {
     const { stdout } = await run('git', ['-C', dir, 'remote', 'get-url', 'origin'], { env, allowFailure: true });
