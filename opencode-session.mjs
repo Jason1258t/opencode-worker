@@ -291,6 +291,8 @@ export async function startOpenCodeSession({
       get failure() {
         return failure;
       },
+      /** Итог по сессиям дерева на момент вызова: runner пишет его в usage.json попытки. */
+      usage: () => projection?.usageRows() ?? [],
       stop,
       async finish() {
         clearInterval(replayTimer);

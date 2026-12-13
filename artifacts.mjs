@@ -15,6 +15,7 @@ export function artifactList(dir) {
     'tools.jsonl',
     'system.log',
     'progress.json',
+    'usage.json',
     'result.json',
     'input.json',
     'prompt.txt',

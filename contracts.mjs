@@ -24,6 +24,9 @@ import { restoreCancelledAttempt } from './artifacts.mjs';
 import { createUpdater } from './updater.mjs';
 import { updateApiUrl } from './update.mjs';
 import { runScoped } from './process.mjs';
+import { TokenUsage, totalTokens } from './token-usage.mjs';
+import { OpenCodeTree } from './opencode-tree.mjs';
+import { SessionChannel } from './session.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -495,6 +498,148 @@ try {
     const api = await import('./api.mjs');
     assert.equal(typeof api.createApi, 'function');
     return 'api.mjs разобран';
+  });
+
+  await step('Итог сессий', 'Токены и шаги считаются по сессиям дерева без двойного счёта', async () => {
+    const usage = new TokenUsage('ses_root');
+    const stepEvent = (sessionID, assistantMessageID, tokens, created) => ({
+      type: 'session.step.ended',
+      id: `event-${sessionID}-${assistantMessageID}`,
+      created,
+      data: { sessionID, assistantMessageID, tokens },
+    });
+    usage.accept(
+      stepEvent('ses_root', 'msg-1', { input: 100, output: 10, reasoning: 2, cache: { read: 5, write: 1 } }, 1000),
+    );
+    usage.accept(stepEvent('ses_child', 'msg-2', { input: 50, output: 5 }, 2000));
+    // Повтор того же шага и доигрыш его полей не удваивают сумму
+    usage.accept(
+      stepEvent('ses_root', 'msg-1', { input: 100, output: 10, reasoning: 2, cache: { read: 5, write: 1 } }, 1000),
+    );
+    usage.accept(
+      stepEvent('ses_root', 'msg-1', { input: 100, output: 10, reasoning: 2, cache: { read: 6, write: 1 } }, 1100),
+    );
+    // Суммаризация входит в токены сессии, но не в число шагов
+    usage.accept({
+      type: 'session.compaction.ended',
+      id: 'event-compaction-1',
+      created: 1200,
+      data: { sessionID: 'ses_child', tokens: { input: 7, output: 3 } },
+    });
+    const totals = usage.sessionTotals();
+    const root = totals.get('ses_root');
+    const child = totals.get('ses_child');
+    assert.deepEqual(root.tokens, { input: 100, output: 10, reasoning: 2, cacheRead: 6, cacheWrite: 1 });
+    assert.equal(root.steps, 1);
+    assert.equal(root.startedAt, 1000);
+    assert.equal(root.finishedAt, 1000, 'повтор шага не сдвигает границу его завершения');
+    assert.deepEqual(child.tokens, { input: 57, output: 8 });
+    assert.equal(child.steps, 1, 'суммаризация не считается шагом');
+    assert.equal(child.startedAt, 1200);
+    assert.equal(child.finishedAt, 2000);
+    const sum = [...totals.values()].reduce((n, row) => n + totalTokens(row.tokens), 0);
+    assert.equal(sum, totalTokens(usage.tokens), 'сумма по сессиям совпадает с общим расходом дерева');
+    return 'ведущая и исполнитель посчитаны отдельно, повторы не задвоены';
+  });
+
+  await step('Итог сессий', 'Итог дерева содержит роль, модель и статус каждой сессии', async () => {
+    const tree = new OpenCodeTree({
+      sessionId: 'ses_root',
+      request: async () => ({ data: [] }),
+      readLog: async () => {},
+      emit: () => {},
+      redact: (text) => String(text).replace('secret-token', '[скрыто]'),
+      secrets: () => [],
+      identity: { model: { providerID: 'nvidia', id: 'model-root' } },
+    });
+    tree.register({
+      id: 'ses_child',
+      parentID: 'ses_root',
+      title: 'secret-token subagent',
+      model: { id: 'model-child' },
+    });
+    tree.accept({
+      type: 'session.step.ended',
+      created: 1100,
+      data: { sessionID: 'ses_root', assistantMessageID: 'msg-root', tokens: { input: 10, output: 2 } },
+    });
+    tree.accept({
+      type: 'session.step.failed',
+      created: 1200,
+      data: { sessionID: 'ses_child', assistantMessageID: 'msg-child', tokens: { input: 5, output: 1 } },
+    });
+    const rows = tree.usageRows();
+    assert.equal(rows.length, 2, 'сессии без шагов в итог не попадают');
+    assert.equal(rows[0].role, 'ведущий');
+    assert.equal(rows[0].title, 'Ведущая сессия');
+    assert.equal(rows[0].model, 'nvidia/model-root');
+    assert.equal(rows[0].status, 'completed');
+    assert.deepEqual(rows[0].tokens, { input: 10, output: 2, reasoning: 0, cacheRead: 0, cacheWrite: 0 });
+    assert.equal(rows[1].role, 'исполнитель');
+    assert.equal(rows[1].title, '[скрыто] subagent', 'название сессии очищено от секретов');
+    assert.equal(rows[1].model, 'model-child');
+    assert.equal(rows[1].status, 'failed');
+    assert.equal(rows[1].steps, 1);
+    return 'роль, модель, статус и токены по каждой сессии';
+  });
+
+  await step('Итог сессий', 'Финальный транскрипт уходит с usage[] и исходом попытки', async () => {
+    const dir = path.join(temp, 'attempt-usage');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'session.jsonl'),
+      JSON.stringify({ v: 2, id: 'step-1', k: 'step', t: 1500, title: 'Шаг', status: 'completed', tokens: 12 }) + '\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'usage.json'),
+      JSON.stringify([
+        {
+          role: 'ведущий',
+          title: 'Ведущая сессия',
+          model: 'nvidia/model-root',
+          status: 'completed',
+          startedAt: 1000,
+          finishedAt: 1600,
+          tokens: { input: 10, output: 2, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+          steps: 1,
+        },
+        {
+          role: 'исполнитель',
+          title: 'Исполнитель',
+          model: 'model-child',
+          status: 'failed',
+          startedAt: 1200,
+          finishedAt: 1500,
+          tokens: { input: 5, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+          steps: 1,
+        },
+      ]),
+    );
+    const posted = [];
+    const tracker = {
+      stream: async () => {},
+      request: async (method, endpoint, body) => posted.push({ method, endpoint, body }),
+    };
+    const task = {
+      id: 'queue-1',
+      devId: 77,
+      attempts: [{ number: 1, dir, outcome: 'failed', startedAt: 1000, finishedAt: 2000, transcript: null }],
+    };
+    const store = { list: () => [task], get: () => task, update: (_id, patch) => Object.assign(task, patch) };
+    const channel = new SessionChannel({ tracker, store, readLog: () => '' });
+    channel.finals.set('queue-1#1', { taskId: 'queue-1', number: 1 });
+    await channel.flushFinals();
+    assert.equal(posted.length, 1);
+    const body = posted[0].body;
+    assert.equal(body.final, true);
+    assert.equal(body.outcome, 'failed');
+    assert.equal(body.usage.length, 2);
+    assert.equal(body.usage[0].status, 'failed', 'ведущая получает исход попытки, а не последнее событие дерева');
+    assert.equal(body.usage[0].finishedAt, 2000);
+    assert.equal(body.usage[1].status, 'failed');
+    assert.equal(body.usage[1].steps, 1);
+    assert.equal(task.attempts[0].transcript, 'done', 'итог не заливается повторно');
+    return 'usage[] приложен к финалу и попытка помечена залитой';
   });
 
   await step('Обновление', 'Проверка обновления воркера сравнивает версии, сеть не нужна', async () => {

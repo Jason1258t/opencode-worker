@@ -67,8 +67,11 @@ export class TokenUsage {
       tokens[field] = next[field];
       changed = true;
     }
-    records.set(id, { tokens });
-    const at = Number.isFinite(event.created) ? event.created : -Infinity;
+    // Повтор шага приходит с тем же временем; выбираем самое раннее событие, чтобы границы не откатывались
+    const at = Number.isFinite(event.created)
+      ? Math.min(Number.isFinite(old?.at) ? old.at : Infinity, event.created)
+      : (old?.at ?? -Infinity);
+    records.set(id, { tokens, at, sessionID: data.sessionID });
     if (
       !compaction &&
       data.sessionID === this.root &&
@@ -88,5 +91,30 @@ export class TokenUsage {
         contextLimit: this.contextLimit,
         steps: this.steps.size,
       });
+  }
+
+  /**
+   * Итог по каждой сессии дерева: токены по категориям, шаги и границы событий.
+   * Повтор live/replay не удваивает суммы; суммаризация входит в токены, но не в число шагов.
+   */
+  sessionTotals() {
+    const out = new Map();
+    const add = (records, countSteps) => {
+      for (const { tokens, at, sessionID } of records.values()) {
+        if (typeof sessionID !== 'string' || !sessionID) continue;
+        let row = out.get(sessionID);
+        if (!row) out.set(sessionID, (row = { tokens: {}, steps: 0, startedAt: null, finishedAt: null }));
+        for (const field of fields)
+          if (tokens[field] !== undefined) row.tokens[field] = (row.tokens[field] ?? 0) + tokens[field];
+        if (countSteps) row.steps++;
+        if (Number.isFinite(at)) {
+          if (row.startedAt === null || at < row.startedAt) row.startedAt = at;
+          if (row.finishedAt === null || at > row.finishedAt) row.finishedAt = at;
+        }
+      }
+    };
+    add(this.steps, true);
+    add(this.compactions, false);
+    return out;
   }
 }
