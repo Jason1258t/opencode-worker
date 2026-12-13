@@ -1,12 +1,18 @@
 /** Только подтверждённое дерево ведущей сессии: у каждого исполнителя свой durable cursor. */
 import { SessionProjection } from './opencode-events.mjs';
 import { SessionFailureGuard } from './loop.mjs';
-import { TokenUsage } from './token-usage.mjs';
+import { TokenUsage, totalTokens } from './token-usage.mjs';
+
+const USAGE_FIELDS = ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite'];
+const USAGE_TEXT_MAX = 200;
 
 export class OpenCodeTree {
   constructor({ sessionId, request, readLog, onStalled = () => {}, onUsage, ...options }) {
     this.root = sessionId;
     this.usage = new TokenUsage(sessionId, onUsage);
+    this.redact = typeof options.redact === 'function' ? options.redact : (value) => String(value);
+    /** Итоговый статус сессии дерева: completed/failed; ставится последним событием этой сессии. */
+    this.sessionStatus = new Map();
     this.request = request;
     this.readLog = readLog;
     this.projection = new SessionProjection({ sessionId, ...options });
@@ -97,10 +103,53 @@ export class OpenCodeTree {
       this.seedable.delete(d.sessionID);
     }
     this.usage.accept(event);
+    this.noteStatus(event);
     this.projection.accept(event);
     this.checkFailure(event);
     const child = d.metadata?.sessionID;
     if (typeof child === 'string' && !this.projection.sessions.has(child)) void this.ensureOwned(child);
+  }
+
+  /** Последнее состояние сессии по её событиям: успешный шаг — completed, сбой шага/исполнения — failed. */
+  noteStatus(event) {
+    const id = event?.data?.sessionID;
+    const type = event?.type;
+    if (typeof id !== 'string' || typeof type !== 'string') return;
+    if (['session.step.failed', 'session.execution.failed', 'session.error'].includes(type))
+      this.sessionStatus.set(id, 'failed');
+    else if (['session.step.ended', 'session.execution.ended'].includes(type)) this.sessionStatus.set(id, 'completed');
+  }
+
+  usageText(value, max = USAGE_TEXT_MAX) {
+    return this.redact(String(value)).replace(/\s+/g, ' ').trim().slice(0, max);
+  }
+
+  /**
+   * Итог по сессиям дерева для финального транскрипта: роль, название, модель, статус, границы,
+   * токены по категориям и число шагов. Пустые сессии без шагов и токенов не попадают.
+   */
+  usageRows() {
+    const totals = this.usage.sessionTotals();
+    const rows = [];
+    for (const [id, info] of this.projection.sessions) {
+      const sum = totals.get(id);
+      if (!sum || (!sum.steps && !totalTokens(sum.tokens))) continue;
+      const tokens = {};
+      for (const field of USAGE_FIELDS) tokens[field] = sum.tokens[field] ?? 0;
+      const root = !info.parentID;
+      rows.push({
+        role: root ? 'ведущий' : 'исполнитель',
+        title: this.usageText(root ? 'Ведущая сессия' : info.title || 'Сессия исполнителя'),
+        model: info.model ? this.usageText(info.model) : null,
+        status: this.sessionStatus.get(id) ?? 'completed',
+        startedAt: Number.isFinite(sum.startedAt) ? sum.startedAt : null,
+        finishedAt: Number.isFinite(sum.finishedAt) ? sum.finishedAt : null,
+        tokens,
+        steps: sum.steps,
+      });
+    }
+    rows.sort((a, b) => (a.role === b.role ? (a.startedAt ?? 0) - (b.startedAt ?? 0) : a.role === 'ведущий' ? -1 : 1));
+    return rows;
   }
 
   checkFailure(event) {

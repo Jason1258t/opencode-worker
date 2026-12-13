@@ -31,6 +31,48 @@ function clean(event) {
   return out;
 }
 
+/**
+ * Итог по сессиям дерева из usage.json попытки (пишет runner.mjs): прикладывается к финальному транскрипту.
+ * Старый runner файла не оставлял — тогда поля usage в запросе нет. Ведущая сессия получает исход попытки.
+ */
+function readUsage(attempt) {
+  if (!attempt?.dir) return undefined;
+  let rows;
+  try {
+    rows = JSON.parse(fs.readFileSync(path.join(attempt.dir, 'usage.json'), 'utf8'));
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(rows)) return undefined;
+  const fields = ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite'];
+  const out = [];
+  for (const row of rows.slice(0, 256)) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const tokens = {};
+    for (const field of fields) {
+      const value = row.tokens?.[field];
+      tokens[field] = Number.isFinite(value) && value >= 0 ? Math.round(value) : 0;
+    }
+    out.push({
+      role: typeof row.role === 'string' ? row.role.slice(0, 40) : '',
+      title: typeof row.title === 'string' ? mask(row.title).slice(0, 200) : '',
+      model: typeof row.model === 'string' ? mask(row.model).slice(0, 200) : null,
+      status: typeof row.status === 'string' ? row.status.slice(0, 24) : null,
+      startedAt: Number.isFinite(row.startedAt) ? Math.round(row.startedAt) : null,
+      finishedAt: Number.isFinite(row.finishedAt) ? Math.round(row.finishedAt) : null,
+      tokens,
+      steps: Number.isInteger(row.steps) && row.steps >= 0 ? row.steps : 0,
+    });
+  }
+  if (!out.length) return undefined;
+  // Исход попытки — точнее последнего события дерева: сбой снаружи (таймаут, память) тоже виден.
+  const root = out.find((row) => row.role === 'ведущий') ?? out[0];
+  root.status = attempt.outcome;
+  if (root.startedAt === null && Number.isFinite(attempt.startedAt)) root.startedAt = attempt.startedAt;
+  root.finishedAt = attempt.finishedAt ?? Date.now();
+  return out;
+}
+
 /** Строки буфера с байтовыми смещениями: [{ offset, line }]; последний элемент — текст после последнего \n */
 function linesOf(buffer, base) {
   const out = [];
@@ -358,6 +400,7 @@ export class SessionChannel {
         this.finals.delete(k);
         continue;
       }
+      const usage = readUsage(attempt);
       const file = attempt.dir && path.join(attempt.dir, 'session.jsonl');
       if (!file || !fs.existsSync(file)) {
         await this.tracker.request('POST', 'worker/session', {
@@ -368,6 +411,7 @@ export class SessionChannel {
           startedAt: attempt.startedAt,
           finishedAt: attempt.finishedAt,
           outcome: attempt.outcome,
+          ...(usage ? { usage } : {}),
           events: [{ k: 'end', t: attempt.finishedAt ?? Date.now(), outcome: attempt.outcome }],
         });
         this.mark(task, item.number, 'done');
@@ -399,6 +443,7 @@ export class SessionChannel {
         startedAt: attempt.startedAt,
         finishedAt: attempt.finishedAt,
         outcome: attempt.outcome,
+        ...(usage ? { usage } : {}),
         dropped: dropped + start,
         events: events.slice(start),
       });
