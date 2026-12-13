@@ -32,7 +32,7 @@ UPDATE_STATE_DIR="${UPDATE_STATE_DIR:-/var/lib/ocw-updater}"
 UPDATER_CODE_DIR="${UPDATER_CODE_DIR:-/opt/ocw-updater}"
 WORKER_USER="${WORKER_USER:-ocworker}"
 WORKER_HOME="${WORKER_HOME:-/var/lib/ocworker/agent}"
-API_URL="${API_URL:-http://127.0.0.1:8790}"
+API_URL="${API_URL:-}"
 TOKEN_FILE="${TOKEN_FILE:-$WORKER_HOME/.config/ocw/client.json}"
 TIMEOUT="${TIMEOUT:-60}"
 DRY_RUN=0
@@ -58,6 +58,22 @@ try {
   console.error('Не удалось безопасно прочитать токен API внутри HOME worker');
   process.exitCode = 1;
 }
+JS
+}
+
+# Адрес API по умолчанию из config.json воркера (host + порт), а не константой loopback.
+api_url_from_config() {
+  local config_file="$WORKER_HOME/.config/ocw/config.json"
+  [[ -f "$config_file" ]] || return 1
+  node --input-type=module - "$config_file" <<'JS'
+import { readFileSync } from 'node:fs';
+let config;
+try { config = JSON.parse(readFileSync(process.argv[2], 'utf8')); } catch { process.exit(1); }
+const host = typeof config.host === 'string' && config.host ? config.host : '127.0.0.1';
+let port = config.port;
+if (typeof port === 'string') port = Number(port);
+if (!Number.isInteger(port) || port <= 0 || port > 65535) process.exit(1);
+process.stdout.write(`http://${host}:${port}`);
 JS
 }
 
@@ -98,6 +114,7 @@ api_call() {
 }
 
 # Безопасное чтение состояния API: не прерывает скрипт при недоступности.
+# Всегда возвращает 0; тело выводит только при HTTP 2xx, иначе — пустое.
 api_status_safe() {
   local body code response_file
   response_file="$(mktemp /tmp/ocw-update-status.XXXXXX)"
@@ -107,7 +124,10 @@ api_status_safe() {
     "$API_URL/status" || true)
   body=$(cat "$response_file" 2>/dev/null || true)
   rm -f "$response_file"
-  [[ "$code" == 2* ]] && printf '%s' "$body"
+  if [[ "$code" == 2* ]]; then
+    printf '%s' "$body"
+  fi
+  return 0
 }
 
 api_paused() {
@@ -335,6 +355,12 @@ EOF
   [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || fail "SHA коммита должен быть 40 шестнадцатеричных символов: $REVISION"
   [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || fail "таймаут должен быть числом секунд: $TIMEOUT"
 
+  # Адрес API: --api-url / окружение, иначе config.json воркера (host + порт).
+  if [[ -z "$API_URL" ]]; then
+    API_URL="$(api_url_from_config)" || API_URL="http://127.0.0.1:8790"
+  fi
+  log "API: $API_URL"
+
   if [[ "$DRY_RUN" == 1 ]]; then
     log "Режим проверки (--dry-run): изменения не вносятся."
     log "Целевая ревизия: $REVISION"
@@ -361,6 +387,9 @@ EOF
   exec 9>"$UPDATE_STATE_DIR/update.lock"
   flock -n 9 || fail "другое обновление уже выполняется"
   local status_body; status_body="$(api_status_safe)"
+  if [[ -z "$status_body" ]]; then
+    fail "API не отвечает по $API_URL: проверьте --api-url / config.json"
+  fi
   PAUSED_BEFORE="$(api_paused "$status_body")" || fail "не удалось определить исходную паузу"
   PAUSED_SET=0
   CODE_MOVED=0
