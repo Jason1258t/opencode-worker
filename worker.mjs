@@ -46,6 +46,7 @@ import {
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
 import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs';
+import { updaterRequest, updaterSocket } from './updater-client.mjs';
 import { withMainCloneLock } from './workspaces.mjs';
 
 /** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
@@ -67,6 +68,16 @@ function readVersion() {
 export function workerVersion() {
   if (versionCache === undefined) versionCache = readVersion();
   return versionCache;
+}
+
+/** Закреплённая ревизия выпуска (REVISION рядом с кодом, пишет update.sh); null — файла нет или он битый. */
+export function readRevisionFile() {
+  try {
+    const value = fs.readFileSync(new URL('./REVISION', import.meta.url), 'utf8').trim();
+    return /^[0-9a-f]{40}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
@@ -178,18 +189,25 @@ export class Worker {
       checking: false,
     };
     /**
-     * Проверка обновления самого воркера: сравнение своей версии с целевой (semver) из конфига.
-     * Без сети и без root: версии берутся из package.json рядом с кодом и из workerUpdate.targetVersion.
+     * Проверка обновления самого воркера: сверка закреплённой ревизии (REVISION рядом с кодом)
+     * с HEAD origin/main доверенного репозитория (git ls-remote). При autoApply доступное
+     * обновление подаётся заданием в ocw-updater через сокет (см. README «Самообновление воркера»).
      */
     this.workerUpdate = {
       enabled: Boolean(config.workerUpdate?.enabled),
       targetVersion: config.workerUpdate?.targetVersion ?? null,
+      repo: config.workerUpdate?.repo ?? 'https://github.com/Jason1258t/opencode-worker.git',
+      autoApply: config.workerUpdate?.autoApply ?? true,
       checkedAt: null,
       current: null,
-      latest: null,
+      currentRevision: null,
+      latestRevision: null,
       available: false,
       message: null,
       error: null,
+      lastJobId: null,
+      lastJobAt: null,
+      lastJobStatus: null,
     };
     /** Кэш проверки сети (networkUp): связь после сбоя проверяется не чаще раза в 20 секунд */
     this.networkCheckedAt = 0;
@@ -1565,25 +1583,36 @@ export class Worker {
   }
   /**
    * Состояние проверки обновления самого воркера — для /status и снимка.
-   * Показывает, что воркер отстаёт от целевой версии: само обновление выполняет владелец установки.
+   * Показывает отставание закреплённой ревизии от origin/main; применение — задание
+   * в ocw-updater через сокет: автоматически при autoApply, иначе командой selfUpdateHint.
    */
   workerUpdateState() {
     const state = this.workerUpdate;
     return {
       enabled: state.enabled,
+      autoApply: state.autoApply,
       targetVersion: state.targetVersion,
       checkedAt: state.checkedAt,
       current: state.current,
-      latest: state.latest,
+      currentRevision: state.currentRevision,
+      latestRevision: state.latestRevision,
       available: state.available,
       message: state.message,
       error: state.error,
+      lastJobId: state.lastJobId,
+      lastJobAt: state.lastJobAt,
+      lastJobStatus: state.lastJobStatus,
+      selfUpdateHint: `ocw admin self-update --revision <SHA> --socket ${updaterSocket} --json`,
     };
   }
   /**
-   * Проверка обновления самого воркера: сравнение текущей версии с целевой (семвер) из конфига.
-   * Без сети и без root: версии берутся из package.json рядом с кодом и из workerUpdate.targetVersion.
-   * Ошибка не роняет воркер — она попадает в состояние (error), доступность обновления — false.
+   * Проверка обновления самого воркера: сверка закреплённой ревизии (REVISION рядом с кодом)
+   * с HEAD origin/main доверенного репозитория (git ls-remote); если ревизии недоступны
+   * (нет сети или файла REVISION) — откат на сравнение семвера с legacy-целью
+   * workerUpdate.targetVersion. При autoApply доступное обновление подаётся заданием
+   * в ocw-updater (сокет, без sudo) и не ждёт завершения: updater сам проверит SHA
+   * по свежему origin/main, сделает бэкап и перезапустит только API. Ошибка не роняет
+   * воркер — попадает в состояние (error), доступность обновления — false.
    */
   async checkWorkerUpdate() {
     const state = this.workerUpdate;
@@ -1592,19 +1621,48 @@ export class Worker {
     try {
       const current = workerVersion();
       if (!current) throw new Error('Не удалось прочитать версию воркера');
-      const target = state.targetVersion ?? null;
-      const latest = target ? String(target).trim() : null;
-      const available = latest ? compareVersions(latest, current) > 0 : false;
+      const currentRevision = readRevisionFile();
+      let latestRevision = null;
+      let lsRemoteError = null;
+      if (state.repo) {
+        try {
+          const listed = await run('git', ['ls-remote', state.repo, 'refs/heads/main'], { timeout: 20000 });
+          const match = String(listed.stdout).match(/^([0-9a-f]{40})\s+refs\/heads\/main$/m);
+          if (match) latestRevision = match[1];
+          else lsRemoteError = 'ls-remote: в ответе нет refs/heads/main';
+        } catch (e) {
+          lsRemoteError = `ls-remote: ${e.message}`;
+        }
+      }
+      let available = false;
+      if (currentRevision && latestRevision) {
+        available = latestRevision !== currentRevision;
+      } else {
+        const target = state.targetVersion ?? null;
+        const latest = target ? String(target).trim() : null;
+        available = latest ? compareVersions(latest, current) > 0 : false;
+      }
+      const message = available
+        ? currentRevision && latestRevision
+          ? `Доступно обновление: origin/main ${latestRevision.slice(0, 12)} (установлена ${currentRevision.slice(0, 12)})${
+              state.autoApply
+                ? ''
+                : `; задание: ocw admin self-update --revision ${latestRevision} --socket ${updaterSocket}`
+            }`
+          : `Доступно обновление до ${state.targetVersion}`
+        : null;
       this.workerUpdate = {
-        ...this.workerUpdate,
+        ...state,
         checkedAt: now,
         current,
-        latest,
+        currentRevision,
+        latestRevision,
         available,
-        message: available ? `Доступно обновление до ${latest}` : null,
-        error: null,
+        message,
+        error: lsRemoteError,
       };
-      return { ok: true, available, current, latest };
+      if (available && state.autoApply && latestRevision) await this.submitWorkerUpdate(latestRevision);
+      return { ok: true, available, current, currentRevision, latestRevision };
     } catch (e) {
       this.workerUpdate = {
         ...this.workerUpdate,
@@ -1612,6 +1670,33 @@ export class Worker {
         available: false,
         message: null,
         error: e.message,
+      };
+      return { ok: false, error: e.message };
+    }
+  }
+  /**
+   * Подать задание на обновление в привилегированную службу ocw-updater через сокет:
+   * без sudo и без ключа API; служба принимает только ревизию и таймаут, проверяет SHA
+   * по свежему origin/main, делает бэкап и откат. Результат не ждём: во время обновления
+   * перезапускается этот же API, статус задания остаётся доступным через updater.
+   */
+  async submitWorkerUpdate(revision) {
+    const state = this.workerUpdate;
+    try {
+      const job = await updaterRequest('/jobs', { method: 'POST', body: { revision, timeout: 120 } });
+      this.workerUpdate = {
+        ...state,
+        lastJobId: job.jobId ?? null,
+        lastJobAt: Date.now(),
+        lastJobStatus: job.status ?? 'accepted',
+        message: `Задание на обновление ${revision.slice(0, 12)} принято (${job.jobId})`,
+      };
+      return { ok: true, jobId: job.jobId ?? null };
+    } catch (e) {
+      this.workerUpdate = {
+        ...state,
+        lastJobStatus: e.statusCode === 409 ? 'busy' : 'rejected',
+        error: e.statusCode === 409 ? null : `Задание на обновление не принято: ${e.message}`,
       };
       return { ok: false, error: e.message };
     }

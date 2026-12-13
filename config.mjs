@@ -166,7 +166,9 @@ export function loadConfig(file = defaultConfigPath()) {
       throw new Error('openCodeAutoUpdate.targetVersion: string или null');
   }
   // Валидация workerUpdate (опциональная секция): без неё проверка обновлений выключена,
-  // старый конфиг работает как раньше. Поля с умолчаниями: enabled false, targetVersion null, checkMs 1 час.
+  // старый конфиг работает как раньше. Поля с умолчаниями: enabled false, targetVersion null,
+  // checkMs 1 час, repo — доверенный репозиторий воркера, autoApply true (проверка включена —
+  // доступное обновление подаётся заданием в ocw-updater; чтобы только наблюдать, поставьте false).
   const workerUpdateRaw = raw.workerUpdate;
   if (workerUpdateRaw !== undefined) {
     if (!workerUpdateRaw || typeof workerUpdateRaw !== 'object' || Array.isArray(workerUpdateRaw))
@@ -184,11 +186,21 @@ export function loadConfig(file = defaultConfigPath()) {
       if (!VERSION_PATTERN.test(workerUpdateRaw.targetVersion.trim()))
         throw new Error('workerUpdate.targetVersion: semver (например, 0.5.0)');
     }
+    if (workerUpdateRaw.repo !== undefined && workerUpdateRaw.repo !== null) {
+      if (typeof workerUpdateRaw.repo !== 'string' || !workerUpdateRaw.repo.trim().startsWith('https://'))
+        throw new Error('workerUpdate.repo: https-URL доверенного репозитория воркера (null — без сети)');
+    }
+    if (workerUpdateRaw.autoApply !== undefined && typeof workerUpdateRaw.autoApply !== 'boolean')
+      throw new Error('workerUpdate.autoApply: boolean');
   }
   config.workerUpdate = {
     enabled: workerUpdateRaw?.enabled ?? false,
     targetVersion: workerUpdateRaw?.targetVersion ?? null,
     checkMs: workerUpdateRaw?.checkMs ?? 3600000,
+    // repo: null — сверка с origin/main отключена, остаётся сравнение семвера с targetVersion.
+    repo:
+      workerUpdateRaw?.repo === undefined ? 'https://github.com/Jason1258t/opencode-worker.git' : workerUpdateRaw?.repo,
+    autoApply: workerUpdateRaw?.autoApply ?? true,
   };
   new RegExp(config.minecraftPattern, 'i');
   config.file = path.resolve(file);
