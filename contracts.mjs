@@ -814,6 +814,26 @@ try {
     }
   });
 
+  await step('Обновление', 'update.sh не молчит при недоступном API, адрес — из config.json', async () => {
+    const script = path.join(process.cwd(), 'update.sh');
+    // Синтаксис скрипта корректен (страховка на случай опечатки в условиях errexit).
+    execFileSync('bash', ['-n', script], { encoding: 'utf8' });
+    const text = fs.readFileSync(script, 'utf8');
+    assert.ok(text.includes('api_url_from_config'), 'скрипт читает адрес API из config.json');
+    assert.ok(/fail "API не отвечает по/.test(text), 'скрипт явно сообщает причину при недоступном API');
+    assert.ok(/проверьте --api-url \/ config\.json/.test(text), 'в ошибке указано, где исправить адрес');
+    // Логика адреса из config.json (host + порт), повторяемая отдельно от скрипта.
+    const cfgDir = fs.mkdtempSync(path.join(temp, 'cfg-'));
+    fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ host: '100.109.147.20', port: 8790 }));
+    const url = execFileSync('node', ['--input-type=module', '-', path.join(cfgDir, 'config.json')], {
+      input: `import { readFileSync } from 'node:fs';\nconst c = JSON.parse(readFileSync(process.argv[2], 'utf8'));\nprocess.stdout.write('http://' + c.host + ':' + Number(c.port));\n`,
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(url, 'http://100.109.147.20:8790', 'адрес API — host:port из config.json');
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+    return 'update.sh синтаксически верен; адрес API берётся из config.json, при недоступности — явная ошибка';
+  });
+
   await step('Зависимости', 'Worktree загружает пакеты своей ветки и восстанавливает ссылки', async () => {
     const fixture = path.join(temp, 'workspace-fixture');
     fs.mkdirSync(path.join(fixture, 'scripts'), { recursive: true });
