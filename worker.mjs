@@ -1,4 +1,3 @@
-import { ensureAdvisorAgents } from './advisor.mjs';
 import { modelTiers } from './model-tiers.mjs';
 import {
   AVAILABILITY_STATUS,
@@ -52,6 +51,7 @@ import {
 } from './model-picker.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
+import { Instance, readProgress, REASONS } from './instance.mjs';
 import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs';
 import { updaterRequest, updaterSocket } from './updater-client.mjs';
 import { withMainCloneLock } from './workspaces.mjs';
@@ -87,45 +87,8 @@ export function readRevisionFile() {
   }
 }
 
-/** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
-function readProgress(dir) {
-  const file = path.join(dir, 'progress.json');
-  try {
-    const p = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return {
-      ...p,
-      lastText: typeof p.lastText === 'string' ? p.lastText.slice(-1000) : undefined,
-      lastTools: Array.isArray(p.lastTools) ? p.lastTools.slice(-8) : undefined,
-      // План попытки: крупные подзадачи из чек-листа; сайт рисует по ним секции прогресса.
-      plan: Array.isArray(p.plan)
-        ? p.plan
-            .slice(0, 60)
-            .map((item) => ({
-              ...(Number.isInteger(item?.num) ? { num: item.num } : {}),
-              text: String(item?.text ?? '').slice(0, 300),
-              done: Boolean(item?.done),
-            }))
-            .filter((item) => item.text)
-        : undefined,
-    };
-  } catch {
-    return null;
-  }
-}
-
 /** Файлы журналов попытки: поток — имя файла в каталоге попытки. */
 const STREAMS = { output: 'output.log', journal: 'journal.jsonl', tools: 'tools.jsonl', system: 'system.log' };
-
-/** Причины финализации — короткие коды, по ним видно, чем закончилась попытка. */
-export const REASONS = {
-  completed: 'completed',
-  failed: 'failed',
-  cancelled: 'cancelled',
-  timeout: 'timeout',
-  idle: 'idle',
-  memory: 'memory',
-  start: 'start-failure',
-};
 
 /** Dev-задача, куда уходит отчёт об анализе после обновления Open Code CLI. */
 export const OPENCODE_UPDATE_DEV_TASK = 611;
@@ -153,6 +116,23 @@ export class Worker {
     this.normalSince = 0;
     this.criticalSince = 0;
     this.environmentCache = null;
+    /** Инстансы исполнения по провайдерам (один на слот). Основной — NVIDIA. */
+    this.instances = new Map();
+    const mainInstance = new Instance({
+      id: 'main',
+      label: 'Основной инстанс NVIDIA',
+      role: 'main',
+      provider: SLOT_NVIDIA,
+      harness: 'opencode',
+      modelPolicy: { tiers: this.config.modelTier ? [this.config.modelTier] : [], allowed: [] },
+      maxTasks: 1,
+      config: this.config,
+      store: this.store,
+      executor: this.executor,
+      onEvent: this._onInstanceEvent.bind(this),
+    });
+    this.instances.set(SLOT_NVIDIA, mainInstance);
+    this.instance = mainInstance;
     this.model = {
       checkedAt: 0,
       failed: false,
@@ -514,6 +494,68 @@ export class Worker {
     if (attempt?.model) return attempt.model;
     if (this.taskProvider(task) === SLOT_FREELLM) return this.freellm.model ?? null;
     return this.config.model ?? null;
+  }
+  /** Инстанс исполнения для провайдера (создаётся при первом обращении, один на слот). */
+  instanceFor(provider) {
+    let inst = this.instances.get(provider);
+    if (!inst) {
+      inst = new Instance({
+        id: provider,
+        label: `Инстанс ${provider}`,
+        role: provider === SLOT_NVIDIA ? 'main' : 'test',
+        provider,
+        harness: 'opencode',
+        modelPolicy: this.instance.modelPolicy,
+        maxTasks: 1,
+        config: this.config,
+        store: this.store,
+        executor: this.executor,
+        onEvent: this._onInstanceEvent.bind(this),
+      });
+      this.instances.set(provider, inst);
+    }
+    return inst;
+  }
+  /** События потока от инстанса исполнения (accepted, started, session, step, finished).
+   * Подключаются к каналу сессий, снимку и телеметрии (#672). Токены считаются по сессиям
+   * дерева отдельно, без atribution gesamten расхода ведущей модели. */
+  _onInstanceEvent(event, payload) {
+    switch (event) {
+      case 'accepted':
+      case 'started':
+        break;
+      case 'session': {
+        const { kind, sessionId, role, model, outcome } = payload ?? {};
+        if (kind === 'opened') {
+          this.sessionUsage ??= new Map();
+          this.sessionUsage.set(sessionId, { role, model, tokens: null, steps: 0 });
+        } else if (kind === 'closed') {
+          this.sessionUsage?.delete(sessionId);
+        }
+        break;
+      }
+      case 'step': {
+        const { sessionId, tokens, status } = payload ?? {};
+        if (!sessionId) break;
+        this.sessionUsage ??= new Map();
+        const row = this.sessionUsage.get(sessionId) ?? { role: null, model: null, tokens: null, steps: 0 };
+        if (tokens) {
+          const t = row.tokens ?? {};
+          for (const [field, value] of Object.entries(tokens)) {
+            if (typeof value === 'number' && value >= 0) t[field] = (t[field] ?? 0) + value;
+          }
+          row.tokens = t;
+        }
+        if (typeof status === 'string') row.status = status;
+        row.steps += 1;
+        this.sessionUsage.set(sessionId, row);
+        break;
+      }
+      case 'finished': {
+        this.sessionUsage?.clear();
+        break;
+      }
+    }
   }
   /**
    * Оценка задачи целиком: тир, бюджет, признаки. Оценщик кэширует результат по тексту задачи,
@@ -2179,130 +2221,13 @@ export class Worker {
       message: 'Задание обновления в очереди: выполняет владелец установки (нужен root)',
     };
   }
+  /** Запуск попытки перенесён в инстанс исполнения (instance.mjs, Instance#start). Этот метод
+   * остаётся публичной точкой входа для API и контрактов, но не дублирует логику запуска. */
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
-    if (this.config.modelTier) {
-      for (const selection of Object.values(this.model.delegation)) {
-        const list = Array.isArray(selection) ? selection : [selection];
-        for (const sel of list) {
-          if (sel?.id && sel.provider !== 'freellmapi') ensureOpencodeModel(this.config, nvidiaProviderModel(sel.id));
-        }
-      }
-      ensureAdvisorAgents(this.config, this.model.delegation);
-    }
-    const project = this.config.projects[task.project];
-    const n = task.attempts.length + 1;
-    const short = task.id.replaceAll('-', '');
-    const unit = `ocw-${short}-${n}.service`;
-    const dir = path.join(this.config.stateDir, 'runs', task.id, String(n));
-    // Модель конкретного провайдера: строго из профиля исполнителя для его тира.
-    // NVIDIA — delegation[modelTier] с provider nvidia; FreeLLMAPI — delegation[freellmapiModelTier] с provider freellmapi.
-    let model = this.config.model;
-    let freellmapiKey = null;
-    if (this.config.modelTier) {
-      const tier = provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
-      const tierSelections = Array.isArray(this.model.delegation?.[tier]) ? this.model.delegation[tier] : [];
-      const selected = tierSelections.find((s) => s.provider === provider) ?? tierSelections[0];
-      if (selected?.fullModel) model = selected.fullModel;
-      else if (provider === SLOT_FREELLM) model = this.freellm.model ?? this.config.model;
-    } else if (provider === SLOT_FREELLM) {
-      model = this.freellm.model ?? this.config.model;
-      const env = this.environment();
-      freellmapiKey = env.FREELLMAPI_API_KEY ?? null;
-    }
-    if (provider === SLOT_FREELLM && !freellmapiKey) {
-      const env = this.environment();
-      freellmapiKey = env.FREELLMAPI_API_KEY ?? null;
-    }
-    const attempt = {
-      number: n,
-      unit,
-      dir,
-      worktree: task.recovery?.worktree ?? path.join(project.repo, '.claude/worktrees', `ocw-${short}-${n}`),
-      branch: task.recovery?.branch ?? `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`,
-      ...(task.recovery ? { recovery: task.recovery } : {}),
-      startedAt: Date.now(),
-      activeMs: 0,
-      resourceMode: null,
-      // Провайдер, модель и причина назначения — их видно в статусе и снимке после перезапуска.
-      provider,
-      model,
-      assignmentReason: reason ?? null,
-    };
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    appendJournal(dir, {
-      stage: 'worker',
-      event: task.recovery ? 'resume' : 'launch',
-      status: 'info',
-      detail: `unit ${unit}, ветка ${attempt.branch}, провайдер ${provider}`,
-      attempt: n,
-    });
-    task = this.store.update(task.id, {
-      status: 'running',
-      // Занятый слот: планировщик не запускает вторую задачу на того же провайдера.
-      slot: provider === SLOT_FREELLM ? 1 : 0,
-      recovery: null,
-      startedAt: Date.now(),
-      error: null,
-      attempts: [...task.attempts, attempt],
-      notBefore: 0,
-      waitNetwork: false,
-      // Итог задачи во время работы — текущая попытка, а не результат прошлой
-      result: { attempt: n, outcome: 'running', reason: null, ok: false, error: null, finishedAt: null },
-    });
-    if (this.config.modelTier)
-      appendJournal(dir, {
-        stage: 'model',
-        event: 'tier-selection',
-        status: 'info',
-        detail: this.model.selection?.detail ?? this.config.model,
-        selection: this.model.selection,
-        delegation: this.model.delegation,
-        attempt: n,
-      });
-    // Модель конкретного провайдера посчитана выше — она же попадает в попытку.
-    const config = {
-      ...this.config,
-      modelDelegation: this.model.delegation,
-      token: undefined,
-      projects: undefined,
-      provider,
-      model,
-    };
-    if (provider === SLOT_FREELLM) {
-      config.freellmapiUrl = this.config.freellmapiUrl;
-      config.freellmapiKey = freellmapiKey;
-    }
-    fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify({ task, attempt, project, config }), { mode: 0o600 });
-    try {
-      await this.executor.start(task, attempt, project);
-      appendJournal(dir, { stage: 'systemd', event: 'start', status: 'ok', detail: unit, attempt: n });
-    } catch (e) {
-      // Неудачный ответ systemd-run не доказывает, что unit не запустился.
-      const state = await this.executor.inspect(unit);
-      if (['active', 'activating', 'deactivating'].includes(state.ActiveState)) this.error = e.message;
-      else {
-        appendJournal(dir, {
-          stage: 'systemd',
-          event: 'start',
-          status: 'error',
-          detail: unit,
-          attempt: n,
-          error: { message: e.message },
-        });
-        const failed = this.store.update(task.id, {
-          status: 'failed',
-          error: e.message,
-          finishedAt: Date.now(),
-          attempts: task.attempts,
-        });
-        this.finalizeAttempt(failed, attempt, {
-          outcome: 'failed',
-          reason: REASONS.start,
-          error: `Запуск не состоялся: ${e.message}`,
-        });
-        this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
-        this.trackOutcome(failed, false);
-      }
+    const started = await this.instanceFor(provider).start(task, { reason });
+    if (!started.ok) {
+      const failed = this.store.get(task.id);
+      this.trackOutcome(failed, false);
     }
   }
   /**
@@ -3145,7 +3070,8 @@ export class Worker {
             return;
           }
         }
-        await this.launch(next);
+        const started = await this.instanceFor(SLOT_NVIDIA).start(next);
+        if (!started.ok) this.trackOutcome(next, false);
         return;
       }
       // Новая логика: до двух running-задач (по одной на провайдера).
@@ -3213,7 +3139,10 @@ export class Worker {
             continue;
           }
         }
-        await this.launch(next.task, provider.name, { reason: next.pair?.reason ?? null });
+        const started = await this.instanceFor(provider.name).start(next.task, {
+          reason: next.pair?.reason ?? null,
+        });
+        if (!started.ok) this.trackOutcome(next.task, false);
       }
     });
   }
