@@ -884,6 +884,29 @@ Node читаются при старте процесса, поэтому оч�
 Прокси — `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из `worker.env`.
 Проверки без внешних API: `npm run smoke`, `npm run contracts`; они используют временные каталоги и локальные фикстуры.
 
+## Инстанс исполнителя
+
+Инстанс исполнения — модуль `instance.mjs` (класс `Instance`) на стороне OCW, без импорта pack server. Он принимает задачу, ведёт её от приёмки до запуска попытки и выпускает события потока (`accepted`, `started`, `session`, `step`, `finished`). Обращения к провайдеру собраны в одном методе (`chooseProviderModel`) — точка перехода на контракт провайдера (#670); пока используются текущие вызовы `model.mjs`.
+
+Конфигурация инстанса:
+
+```
+{
+  id, label, role: 'main' | 'test', provider, harness: 'opencode',
+  modelPolicy: { tiers, allowed }, maxTasks,
+  state: 'idle' | 'working' | 'paused' | 'offline' | 'error',
+  current: { devId, attempt, startedAt } | null
+}
+```
+
+- `role: 'main'` — основной инстанс (NVIDIA, тир S, поведение как прежде). `role: 'test'` — тестовые инстансы (карточка #681).
+- `provider` — один провайдер, от которого инстанс зависит. Основной — `nvidia`.
+- `maxTasks` — одна задача на инстанс; раздача по слотам и `activeByProvider` выражаются через инстансы.
+
+`worker.mjs` создаёт инстанс на провайдер (`this.instances`, основной — NVIDIA). Публичный метод `worker.launch(task, provider)` остаётся точкой входа API и контрактов, но делегирует запуск в `Instance#start` без дублирования логики. `tick()` запускает задачи через `this.instanceFor(provider).start(…)`. Функции `readProgress` и `REASONS` вынесены в `instance.mjs` (единый источник, дублей между инстансом и `worker.mjs` нет). Внешние поля снимка сайта не меняются.
+
+Реестр инстансов и адресация (#680), тестовые инстансы (#681) и другой агент (#682) — отдельные карточки, не здесь.
+
 ## Второй слот FreeLLMAPI
 
 Второй провайдер — FreeLLMAPI: отдельный слот со своей моделью, ключом и сессией. По умолчанию он выключен
