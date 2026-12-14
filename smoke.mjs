@@ -17,6 +17,7 @@ import path from 'node:path';
 import { loadConfig } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { providerFetch } from './model.mjs';
+import { AVAILABILITY_STATUS, catalogSummary, planAvailability, probeAvailability } from './model-availability.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -273,6 +274,102 @@ try {
     assert.equal(result.ok, false);
     assert.match(result.error, /не ответила/);
     return 'ошибка с причинами';
+  });
+
+  await step('Доступность', 'Каталоги и статусы: available / disabled / unsupported', async () => {
+    const providers = [
+      {
+        name: 'nvidia',
+        enabled: true,
+        key: true,
+        ready: true,
+        catalog: ['minimaxai/minimax-m3.1-flash', 'nvidia/nemotron-3.5-super-vl-120b-a12b'],
+      },
+      { name: 'freellmapi', enabled: false, key: false, ready: false, catalog: ['z-ai/glm-5.3-flash'] },
+    ];
+    const models = [
+      { id: 'minimaxai/minimax-m3.1-flash', tier: 'A' },
+      { id: 'nvidia/nemotron-3.5-super-vl-120b-a12b', tier: 'S' },
+      { id: 'z-ai/glm-5.3-flash', tier: 'S' },
+      { id: 'nvidia/nemotron-3.5-bolt-e4b', tier: 'C' },
+    ];
+    const { records, toProbe } = planAvailability({ models, providers, previous: [], now: 1000, ttlMs: 10000 });
+    const byId = Object.fromEntries(records.map((r) => [r.id, r]));
+    assert.equal(byId['minimaxai/minimax-m3.1-flash'].status, AVAILABILITY_STATUS.unverified);
+    assert.equal(byId['z-ai/glm-5.3-flash'].status, AVAILABILITY_STATUS.disabled);
+    assert.equal(byId['nvidia/nemotron-3.5-bolt-e4b'].status, AVAILABILITY_STATUS.unsupported);
+    assert.deepEqual(toProbe.map((r) => r.id).sort(), [
+      'minimaxai/minimax-m3.1-flash',
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    ]);
+    const done = await probeAvailability({
+      toProbe,
+      concurrency: 2,
+      check: (r) => Promise.resolve({ ok: r.id.startsWith('minimaxai'), detail: r.ok ? '' : 'HTTP 500' }),
+    });
+    const probed = Object.fromEntries(done.map((r) => [r.id, r]));
+    assert.equal(probed['minimaxai/minimax-m3.1-flash'].status, AVAILABILITY_STATUS.available);
+    assert.equal(probed['nvidia/nemotron-3.5-super-vl-120b-a12b'].status, AVAILABILITY_STATUS.unavailable);
+    return 'наличие в каталоге отделено от результата пробы';
+  });
+
+  await step('Доступность', 'Свежая проверка не повторяется, устаревшая повторяется', async () => {
+    const providers = [
+      { name: 'nvidia', enabled: true, key: true, ready: true, catalog: ['minimaxai/minimax-m3.1-flash'] },
+    ];
+    const models = [{ id: 'minimaxai/minimax-m3.1-flash', tier: 'A' }];
+    const probed = [
+      {
+        id: 'minimaxai/minimax-m3.1-flash',
+        tier: 'A',
+        owner: 'minimaxai',
+        offered: ['nvidia'],
+        provider: 'nvidia',
+        status: AVAILABILITY_STATUS.available,
+        reason: 'контрольный запрос пройден',
+        detail: 'OK',
+        durationMs: 12,
+        checkedAt: 1000,
+      },
+    ];
+    assert.equal(planAvailability({ models, providers, previous: probed, now: 2000, ttlMs: 10000 }).toProbe.length, 0);
+    assert.equal(planAvailability({ models, providers, previous: probed, now: 99999, ttlMs: 10000 }).toProbe.length, 1);
+    return 'кэш по TTL работает';
+  });
+
+  await step('Доступность', 'Снимок: доступность по каталогу и контрольным запросам', async () => {
+    const catalog = [
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      'nvidia/nemotron-3.5-bolt-e4b',
+      'moonshotai/kimi-k3.1-pro',
+    ];
+    // bolt-e4b в каталоге, но контрольный запрос по нему не отвечает.
+    const answering = new Set(catalog.filter((id) => id !== 'nvidia/nemotron-3.5-bolt-e4b'));
+    const prov = await startProvider({ catalog, answering });
+    const worker = makeWorker(temp, { base: prov.base, model: '' });
+    await worker.ensureAvailability({ force: true });
+    const models = Object.fromEntries(worker.modelsSnapshot().map((m) => [m.id, m]));
+    worker.store.close();
+    await prov.stop();
+    assert.equal(models['nvidia/nemotron-3.5-super-vl-120b-a12b'].status, 'available');
+    assert.equal(models['moonshotai/kimi-k3.1-pro'].status, 'available');
+    assert.equal(models['nvidia/nemotron-3.5-bolt-e4b'].status, 'unavailable');
+    assert.equal(models['z-ai/glm-5.3-flash'].status, 'unsupported');
+    assert.equal(models['nvidia/nemotron-3.5-super-vl-120b-a12b'].enabled, true);
+    return 'available/unavailable/unsupported видны в снимке';
+  });
+
+  await step('Доступность', 'Сводка каталогов: что предлагает провайдер', async () => {
+    const summary = catalogSummary([
+      { name: 'nvidia', enabled: true, key: true, catalog: ['nvidia/a', 'nvidia/b', 'minimaxai/c'] },
+      { name: 'freellmapi', enabled: false, key: true, catalog: ['z-ai/d'] },
+      { name: 'empty', enabled: false, key: false, catalog: null },
+    ]);
+    assert.equal(summary.length, 2);
+    assert.equal(summary[0].count, 3);
+    assert.deepEqual(summary[0].owners[0], { owner: 'nvidia', count: 2 });
+    assert.equal(summary[1].provider, 'freellmapi');
+    return 'владельцы каталога посчитаны';
   });
 
   await step('Прокси', 'Отказ прокси — понятная ошибка', async () => {
