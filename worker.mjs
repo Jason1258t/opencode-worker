@@ -959,8 +959,10 @@ export class Worker {
         if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note') && !requeued) continue;
         if (mine.length && (t.queueGeneration ?? 0) <= lastGeneration) continue;
         try {
+          // Проект задачи — из карточки dev-трекера (поле project), иначе общий pullProject.
+          const projectForTask = t && t.project && this.config.projects[t.project] ? t.project : this.pullProjectName();
           const created = this.store.add(
-            this.pullProjectName(),
+            projectForTask,
             TrackerClient.taskText(t, this.tracker.siteUrl),
             t.queuedAt ?? null,
             t.queueGeneration ?? null,
@@ -2462,37 +2464,57 @@ export class Worker {
             .filter(Boolean)
             .map((f) => path.relative(repo, path.join(worktree, f)))
             .filter(Boolean);
-          // Повтор затронутых проверок в основном клоне после merge (запуск через run с cwd проекта).
-          // Тяжёлые проверки (tsc, деплой) — во временном scope: их процессы и потомки не должны
-          // оставаться в ограниченном cgroup API (dev #751).
+          // Набор проверок релиза зависит от проекта задачи: у репозитория воркера — свои
+          // проверки (контракты, smoke, дистрибутив) без tsc и без деплоя сайта; у tfc-plans —
+          // старый набор (lint, prettier, tsc, deploy:site). Свой релиз профиль — без site deploy.
+          const isOwnRepo = task.project === 'opencode-worker';
+          const releaseChecks = isOwnRepo
+            ? [
+                ['npm', ['run', 'contracts'], 600000],
+                ['npm', ['run', 'smoke'], 600000],
+                ['node', ['check-distribution.mjs', '.'], 600000],
+              ]
+            : [
+                ['npm', ['run', 'lint'], 600000],
+                ...(changed.length ? [['npx', ['prettier', '--check', ...changed], 300000]] : []),
+                ['npx', ['tsc', '-b'], 600000],
+              ];
           try {
-            await runScoped('npm', ['run', 'lint'], { cwd: repo, timeout: 600000 });
-            if (changed.length) {
-              await runScoped('npx', ['prettier', '--check', ...changed], { cwd: repo, timeout: 300000 });
+            for (const [cmd, args, timeout] of releaseChecks) {
+              await runScoped(cmd, args, { cwd: repo, timeout });
             }
-            await runScoped('npx', ['tsc', '-b'], { cwd: repo, timeout: 600000 });
           } catch (e) {
             return { ready: false, reason: `Проверки не пройдены: ${e.message}` };
           }
-          // Если в работе есть коммиты — влить ветку задачи в main, запушить и обновить сайт.
+          // Если в работе есть коммиты — влить ветку задачи в main и запушить.
           // Всё под тем же замком основной копии: другой слот не начнёт свой выпуск, пока этот не закончится.
+          // Деплой сайта только для tfc-plans; у релизного профиля воркера его нет.
           if (commits.length) {
             try {
               await run('git', ['merge', '--no-ff', branch], { cwd: repo, timeout: 120000 });
               await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
-              await runScoped('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
-              appendJournal(attempt.dir, {
-                stage: 'release',
-                event: 'deploy',
-                status: 'ok',
-                detail: `ветка ${branch} влита в main и сайт обновлён`,
-              });
+              if (!isOwnRepo) {
+                await runScoped('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
+                appendJournal(attempt.dir, {
+                  stage: 'release',
+                  event: 'deploy',
+                  status: 'ok',
+                  detail: `ветка ${branch} влита в main и сайт обновлён`,
+                });
+              } else {
+                appendJournal(attempt.dir, {
+                  stage: 'release',
+                  event: 'push',
+                  status: 'ok',
+                  detail: `ветка ${branch} влита в main и запушена в origin`,
+                });
+              }
             } catch (e) {
               appendJournal(attempt.dir, {
                 stage: 'release',
                 event: 'deploy',
                 status: 'error',
-                detail: `авто-обновление сайта не удалось: ${e.message}`,
+                detail: `авто-обновление не удалось: ${e.message}`,
               });
             }
           }
