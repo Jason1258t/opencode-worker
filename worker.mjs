@@ -28,6 +28,7 @@ import {
   controlRequest,
   ensureOpencodeModel,
   fetchCatalog,
+  nvidiaProviderAdapter,
   provider,
   providerModel as nvidiaProviderModel,
   readProviderKey,
@@ -45,10 +46,12 @@ import {
   PROVIDER_NVIDIA,
   PROVIDER_FREELLM,
   fullModel,
+  getProviderAdapter,
   pickBest,
   providerOfModel,
   tierCandidatesMulti,
 } from './model-picker.mjs';
+import { listProviders, modelKey, register } from './providers.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
 import { Instance, readProgress, REASONS } from './instance.mjs';
@@ -133,6 +136,8 @@ export class Worker {
     });
     this.instances.set(SLOT_NVIDIA, mainInstance);
     this.instance = mainInstance;
+    // Один перечень провайдеров — в реестре контрактов. NVIDIA зарегистрирован здесь (FreeLLMAPI — задача #671).
+    register(nvidiaProviderAdapter);
     this.model = {
       checkedAt: 0,
       failed: false,
@@ -284,6 +289,8 @@ export class Worker {
       reason: record.reason,
       offered: record.offered,
       probeProvider: record.provider,
+      key: record.provider ? modelKey(record.provider, '', record.id) : '',
+      subprovider: '',
       durationMs: record.durationMs ?? null,
       checkedAt: record.checkedAt ?? null,
     }));
@@ -525,7 +532,7 @@ export class Worker {
       case 'started':
         break;
       case 'session': {
-        const { kind, sessionId, role, model, outcome } = payload ?? {};
+        const { kind, sessionId, role, model, outcome: _outcome } = payload ?? {};
         if (kind === 'opened') {
           this.sessionUsage ??= new Map();
           this.sessionUsage.set(sessionId, { role, model, tokens: null, steps: 0 });
@@ -603,17 +610,20 @@ export class Worker {
     for (const record of this.availability.records)
       if (record.provider === PROVIDER_NVIDIA && record.status === AVAILABILITY_STATUS.available)
         catalog.add(record.id);
-    const providers = [
-      {
-        name: SLOT_NVIDIA,
+    const providers = [];
+    // Провайдеры из реестра контрактов: один перечень провайдеров — в реестре (пока только NVIDIA).
+    for (const prov of listProviders()) {
+      providers.push({
+        name: prov.id,
         enabled: true,
         key: true,
         ready: this.providerAvailable ?? true,
-        slot: 0,
+        slot: prov.id === SLOT_NVIDIA ? 0 : providers.length,
         tier: null,
         catalog: [...catalog],
-      },
-    ];
+        adapter: getProviderAdapter(prov.id),
+      });
+    }
     if (this.config.freellmapiEnabled) {
       // FreeLLMAPI получает только модели своего тира слота (A/B/C) — обязательный S остаётся у NVIDIA.
       const flCatalog = [];

@@ -11,6 +11,7 @@
 import { modelTiers, TIER_ORDER, tierRank, freellmapiTierAllowed } from './model-tiers.mjs';
 import { providerModel as freellmProviderModel } from './freellmapi.mjs';
 import { providerModel as nvidiaProviderModel } from './model.mjs';
+import { getProvider } from './providers.mjs';
 
 export const PROVIDER_NVIDIA = 'nvidia';
 export const PROVIDER_FREELLM = 'freellmapi';
@@ -21,9 +22,22 @@ export function providerOfModel(model) {
   return parts.length > 1 ? parts[0] : '';
 }
 
-/** Полное имя модели для провайдера. */
+/** Полное имя модели для провайдера — через реестр адаптеров (контракт #670). */
 export function fullModel(provider, id) {
+  const prov = getProvider(provider);
+  if (prov && typeof prov.opencodeConfig === 'function') {
+    const cfg = prov.opencodeConfig(id);
+    if (cfg && cfg.models) {
+      const key = Object.keys(cfg.models)[0];
+      if (key) return `${provider}/${key}`;
+    }
+  }
   return provider === PROVIDER_FREELLM ? freellmProviderModel(id) : nvidiaProviderModel(id);
+}
+
+/** Адаптер провайдера из реестра по id (контракт #670) или null. */
+export function getProviderAdapter(providerId) {
+  return getProvider(providerId) ?? null;
 }
 
 /** Кандидат модели: идентификатор каталога, провайдер, тир, полное имя, длительность_control, квота. */

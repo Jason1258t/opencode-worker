@@ -12,6 +12,7 @@ import tls from 'node:tls';
 import https from 'node:https';
 import { runScoped } from './process.mjs';
 import { failureText, networkFailure } from './net.mjs';
+import { emitTelemetry } from './providers.mjs';
 
 export const provider = 'nvidia';
 export const catalogUrl = 'https://integrate.api.nvidia.com/v1/models';
@@ -451,3 +452,80 @@ export async function readProviderKey({ opencode, home, env = {}, timeoutMs = 20
   fs.chmodSync(file, 0o600);
   return true;
 }
+
+/** Адаптер NVIDIA под контракт провайдера (providers.mjs). Все вызовы к integrate.api.nvidia.com — здесь. */
+export const nvidiaProviderAdapter = {
+  id: provider,
+  subproviders() {
+    return [];
+  },
+  async catalog() {
+    const ids = await fetchCatalog({ url: catalogUrl });
+    return ids.map((id) => ({ key: id, model: id, label: id, contextLimit: null }));
+  },
+  async readiness() {
+    try {
+      const key = await readProviderKey({ opencode: 'opencode', home: '', env: {} });
+      if (key) return { ready: true, reason: 'ключ провайдера найден' };
+      return { ready: false, reason: 'нет активного ключа NVIDIA в OpenCode' };
+    } catch {
+      return { ready: false, reason: 'проверка ключа NVIDIA не удалась' };
+    }
+  },
+  async check(model) {
+    const started = Date.now();
+    let result;
+    try {
+      result = await controlRequest({ url: chatUrl, model });
+    } catch (e) {
+      result = { ok: false, detail: String(e?.message ?? e), durationMs: Date.now() - started };
+    }
+    const latencyMs = Date.now() - started;
+    const error = result.ok
+      ? null
+      : {
+          class: result.network ? 'network' : 'http',
+          status: result.network ? null : result.network ? null : null,
+          message: result.detail,
+        };
+    const event = {
+      id: modelKey('nvidia', '', model),
+      at: started,
+      kind: 'probe',
+      key: modelKey('nvidia', '', model),
+      executor: 'worker',
+      devId: null,
+      attempt: null,
+      session: null,
+      role: 'chat',
+      tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+      durationMs: latencyMs,
+      ttftMs: null,
+      error,
+      retryAfterMs: null,
+    };
+    try {
+      emitTelemetry(event);
+    } catch {
+      // Подписчик не должен ломать вызов провайдера.
+    }
+    return { ok: result.ok, latencyMs, error };
+  },
+  opencodeConfig(model) {
+    const id = catalogId(model);
+    if (!id) return null;
+    return {
+      package: '@opencode/ai/providers/openai-compatible',
+      env: ['NVIDIA_API_KEY'],
+      name: 'NVIDIA',
+      settings: { baseURL: providerBaseUrl },
+      models: { [id]: { name: id } },
+    };
+  },
+  async quota() {
+    return null;
+  },
+  async limits(_model) {
+    return null;
+  },
+};
