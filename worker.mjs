@@ -2292,6 +2292,9 @@ export class Worker {
     ) {
       try {
         recovery = await recoverAttempt(this.config.projects[task.project], attempt, this.config);
+        // Продолжение после ложной блокировки: следующая попытка получит в промпте факты самопроверки
+        // и прямое указание выполнить стендовый инструмент, а не повторять заявление.
+        if (result.falseBlocker) recovery.note = 'false-blocker';
       } catch (e) {
         appendJournal(attempt.dir, {
           stage: 'resume',

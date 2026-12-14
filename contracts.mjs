@@ -27,6 +27,7 @@ import { runScoped } from './process.mjs';
 import { TokenUsage, totalTokens } from './token-usage.mjs';
 import { OpenCodeTree } from './opencode-tree.mjs';
 import { SessionChannel } from './session.mjs';
+import { claimsStandUnavailable, standFactsText, standPreflight, standToolTouched } from './stand.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -2164,6 +2165,55 @@ export function linkWorkspaces(wt) {
     const attempt = { worktree: fake, unit: 'ocw-contract-x.service', dir: path.join(temp, 'attempt-x') };
     await assert.rejects(() => archiveAndRemove(config.projects['tfc-plans'], attempt), /worktree/);
     return 'чужая папка не тронута';
+  });
+
+  await step('Стенд', 'Заявление о недоступности распознаётся только по тексту', async () => {
+    const claims = [
+      'Блокировка: стенд недоступен, проверить не смог.',
+      'Мост отправителя недоступен, приёмку не выполнял.',
+      'Нет доступа к стенду home-server.',
+      'Стенд не отвечает уже час.',
+    ];
+    for (const text of claims) assert.equal(claimsStandUnavailable(text), true, `не распознано: ${text}`);
+    const neutral = [
+      'Стенд ответил: сценарий ПРОЙДЕН.',
+      'stand_runtime: мост отправителя, worker 0.13.0 готов.',
+      'Провал сценария: провалов 1, см. rcon.json.',
+      'Если стенд недоступен, сохрани строку отказа и повтори другим маршрутом.',
+      '- если мост не отвечает, приложи его текст.',
+      '',
+    ];
+    for (const text of neutral) assert.equal(claimsStandUnavailable(text), false, `ложное срабатывание: ${text}`);
+    return '4 заявления и 4 нейтральных текста';
+  });
+
+  await step('Стенд', 'Стендовый вызов виден по инструменту и команде', async () => {
+    assert.equal(standToolTouched('shell', 'node scripts/mcp-call.mjs tfc-pack stand_runtime {}'), true);
+    assert.equal(standToolTouched('shell', 'npm run addon-stand -- run tools/ee-extras-mod --chain x'), true);
+    assert.equal(standToolTouched('shell', 'git status --short && npm run lint'), false);
+    assert.equal(standToolTouched('read', null, ''), false);
+    return 'вызовы стенда отличаются от обычной работы';
+  });
+
+  await step('Стенд', 'Без TFC_STAND_TARGET самопроверка пропускается', async () => {
+    const preflight = await standPreflight({ workflowRepo: temp, env: {} });
+    assert.equal(preflight.skipped, true);
+    assert.equal(standFactsText(preflight), '', 'пропущенная проверка не попадает в промпт');
+    return 'стенд не настроен — фактов нет';
+  });
+
+  await step('Стенд', 'Факты самопроверки попадают в промпт как есть', async () => {
+    const text = standFactsText(
+      { ok: true, text: 'stand_runtime: мост отправителя, worker 0.13.0 готов\n\nstand_jobs: стенд свободен' },
+      new Date('2026-12-14T09:00:00Z'),
+    );
+    assert.match(text, /2026-12-14 09:00/);
+    assert.match(text, /stand_runtime: мост отправителя/);
+    assert.match(text, /мост отвечает/);
+    assert.match(text, /не является фактом/);
+    const failed = standFactsText({ ok: false, failures: ['stand_runtime'], text: 'stand_runtime: таймаут' });
+    assert.match(failed, /отказ: stand_runtime/);
+    return 'зелёная и красная самопроверка описаны по-разному';
   });
 
   worker.store.close();
