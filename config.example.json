@@ -13,6 +13,9 @@
   "modelCheckMs": 900000,
   "modelCatalogTimeoutMs": 45000,
   "modelControlTimeoutMs": 120000,
+  "modelAvailabilityTtlMs": 43200000,
+  "modelAvailabilityProbeLimit": 12,
+  "modelAvailabilityDeadlineMs": 60000,
   "projects": {
     "<проект>": {
       "repo": "<путь к клону проекта, например /var/lib/ocworker/projects/<проект>>"
@@ -57,6 +60,7 @@
   "workerUpdate": {
     "enabled": false,
     "targetVersion": null,
-    "checkMs": 3600000
+    "checkMs": 3600000,
+    "autoApply": true
   }
 }

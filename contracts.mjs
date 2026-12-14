@@ -27,6 +27,7 @@ import { runScoped } from './process.mjs';
 import { TokenUsage, totalTokens } from './token-usage.mjs';
 import { OpenCodeTree } from './opencode-tree.mjs';
 import { SessionChannel } from './session.mjs';
+import { claimsStandUnavailable, standFactsText, standPreflight, standToolTouched } from './stand.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -382,6 +383,7 @@ function makeRunnerFixture(root, { packages = false } = {}) {
   const home = path.join(root, 'home');
   fs.mkdirSync(home);
   return {
+    root,
     repo,
     source,
     remotes,
@@ -444,6 +446,64 @@ function makeRunnerFixture(root, { packages = false } = {}) {
     },
   };
 }
+
+/**
+ * Служба гигиены основной копии в клоне проекта — подставной `scripts/workspaces.mjs`: настоящий скрипт проекта
+ * ведёт себя так же на своих данных, здесь важен контракт вызова и коды возврата. Поведение задаёт repair.json
+ * в корне фикстуры (code, stderr, report, restore — действительно восстановить отслеживаемые файлы),
+ * вызовы пишутся в repair-calls.jsonl.
+ */
+function addRepairService(fx) {
+  fs.mkdirSync(path.join(fx.source, 'scripts'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fx.source, 'scripts/workspaces.mjs'),
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+const root = ${JSON.stringify(fx.root)};
+fs.appendFileSync(
+  path.join(root, 'repair-calls.jsonl'),
+  JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n',
+);
+const file = path.join(root, 'repair.json');
+const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+if (config.restore) execFileSync('git', ['checkout', '--', '.'], { cwd: process.cwd() });
+if (config.stderr) process.stderr.write(config.stderr + '\\n');
+process.stdout.write(
+  JSON.stringify(
+    config.report ?? {
+      repo: process.cwd(),
+      mode: 'apply',
+      main: { branch: 'main', head: '', originMain: '' },
+      items: [],
+      resolved: 0,
+      unresolved: [],
+      archive: null,
+    },
+  ),
+);
+process.exitCode = config.code ?? 0;
+`,
+  );
+  git(fx.source, 'add', 'scripts/workspaces.mjs');
+  git(fx.source, 'commit', '-q', '-m', 'Служба гигиены');
+  git(fx.source, 'push', '-q', path.join(fx.remotes, 'plans.git'), 'HEAD:refs/heads/main');
+  return fx;
+}
+
+/** Вызовы подставной службы: по ним видно, что runner позвал её с нужными аргументами из основной копии. */
+const repairCalls = (fx) =>
+  fs.existsSync(path.join(fx.root, 'repair-calls.jsonl'))
+    ? fs
+        .readFileSync(path.join(fx.root, 'repair-calls.jsonl'), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    : [];
+
+/** Ответ подставной службы на следующий запуск. */
+const setRepair = (fx, config) => fs.writeFileSync(path.join(fx.root, 'repair.json'), JSON.stringify(config));
 
 /** Четыре новых пакета и вложенный модуль: транспорт Git остаётся полностью локальным. */
 const PACKAGE_MODULES = [
@@ -723,7 +783,7 @@ try {
     return 'usage[] приложен к финалу и попытка помечена залитой';
   });
 
-  await step('Обновление', 'Проверка обновления воркера сравнивает версии, сеть не нужна', async () => {
+  await step('Обновление', 'Проверка обновления воркера: legacy-сравнение версий без сети (repo: null)', async () => {
     const current = workerVersion();
     assert.ok(current, 'версия воркера должна читаться из package.json рядом с кодом');
     // Старый конфиг без раздела workerUpdate: проверка выключена, ничего не ломается
@@ -736,16 +796,17 @@ try {
     assert.equal(off.available, false, 'выключенная проверка не обещает обновление');
     assert.equal(off.message, null);
     old.worker.store.close();
-    // Цель новее текущей версии: обновление доступно, в сообщении — целевая версия
+    // Цель новее текущей версии (repo: null — ls-remote не запускается): обновление доступно
     const next = makeWorker(path.join(temp, 'update-on'), {
       repo,
-      extra: { workerUpdate: { enabled: true, targetVersion: '99.0.0', checkMs: 3600000 } },
+      extra: { workerUpdate: { enabled: true, targetVersion: '99.0.0', checkMs: 3600000, repo: null } },
     });
+    assert.equal(next.config.workerUpdate.repo, null, 'repo: null — сверка с origin/main отключена');
     await next.worker.checkWorkerUpdate();
     const on = next.worker.status().update;
     assert.equal(on.enabled, true);
     assert.equal(on.current, current, 'текущая версия — из package.json');
-    assert.equal(on.latest, '99.0.0');
+    assert.equal(on.targetVersion, '99.0.0');
     assert.equal(on.available, true, 'целевая версия новее текущей — обновление доступно');
     assert.match(on.message ?? '', /99\.0\.0/, 'в сообщении видна целевая версия');
     assert.ok(on.checkedAt > 0, 'момент проверки записан');
@@ -756,7 +817,7 @@ try {
     // Без цели обновление не предлагается
     const noTarget = makeWorker(path.join(temp, 'update-notarget'), {
       repo,
-      extra: { workerUpdate: { enabled: true, targetVersion: null, checkMs: 3600000 } },
+      extra: { workerUpdate: { enabled: true, targetVersion: null, checkMs: 3600000, repo: null } },
     });
     await noTarget.worker.checkWorkerUpdate();
     const none = noTarget.worker.status().update;
@@ -764,6 +825,26 @@ try {
     assert.equal(none.message, null);
     noTarget.worker.store.close();
     return `версия ${current}, цель 99.0.0 — обновление доступно; без цели и без флага — не предлагается`;
+  });
+
+  await step('Обновление', 'ls-remote недоступен — откат на legacy-сравнение, ошибка в состоянии', async () => {
+    const failed = makeWorker(path.join(temp, 'update-lsremote-fail'), {
+      repo,
+      extra: {
+        workerUpdate: {
+          enabled: true,
+          targetVersion: '99.0.0',
+          checkMs: 3600000,
+          repo: 'https://127.0.0.1:9/ocw-absent.git',
+        },
+      },
+    });
+    await failed.worker.checkWorkerUpdate();
+    const state = failed.worker.status().update;
+    assert.match(state.error ?? '', /ls-remote/, 'ошибка ls-remote записана в состояние');
+    assert.equal(state.available, true, 'при недоступной сети работает сравнение с targetVersion');
+    failed.worker.store.close();
+    return 'отказ ls-remote не ломает проверку: legacy-сравнение ответило, ошибка видна в /status';
   });
 
   await step('Обновление', 'Служба обновления не подменяет адрес API константой', async () => {
@@ -942,6 +1023,124 @@ export function linkWorkspaces(wt) {
     assert.equal(git(main, 'status', '--porcelain'), 'M README.md', 'изменённый отслеживаемый файл не тронут');
     assert.deepEqual(await setAsideUntracked(main, stray), { moved: [], failed: [] }, 'чистая копия переносов не даёт');
     return 'файл сохранён с тем же содержимым и именем; игнорируемый и изменённый файлы не тронуты';
+  });
+
+  await step('Гигиена основной копии', 'Служба проекта вылечивает остатки — запуск продолжается', async () => {
+    const fx = addRepairService(makeRunnerFixture(path.join(temp, 'repair-fixed')));
+    // Старый снимок в основной копии: изменённый отслеживаемый файл, из-за которого очередь вставала на паузу.
+    fs.writeFileSync(path.join(fx.repo, 'README.md'), 'base\nснимок 14.12\n');
+    setRepair(fx, {
+      code: 0,
+      restore: true,
+      report: {
+        repo: fx.repo,
+        mode: 'apply',
+        main: { branch: 'main', head: git(fx.repo, 'rev-parse', 'HEAD'), originMain: '' },
+        items: [
+          { path: 'README.md', kind: 'stale', verdict: 'restored', detail: 'снимок 5 файлов' },
+          { path: 'docs/план.md', kind: 'untracked', verdict: 'moved', detail: '' },
+        ],
+        resolved: 2,
+        unresolved: [],
+        archive: '/var/lib/ocworker/agent/.cache/tfc-plans/repair/2026-12-14',
+      },
+    });
+    const fixed = fx.run('repair-fixed');
+    assert.equal(fixed.result.setupBlocked, undefined, fixed.result.error);
+    assert.equal(fs.readFileSync(path.join(fx.repo, 'README.md'), 'utf8'), 'base\n', 'служба вернула файл к main');
+    const calls = repairCalls(fx);
+    assert.deepEqual(
+      calls,
+      [{ args: ['--repair-main', '--apply', '--json'], cwd: fx.repo }],
+      'вызов ровно по контракту',
+    );
+    const repair = fixed.journal.find((entry) => entry.event === 'repair');
+    assert.equal(repair?.status, 'ok', fixed.journal.map((entry) => `${entry.event} ${entry.status}`).join(' | '));
+    assert.match(repair.detail, /README\.md \(восстановлено\), docs\/план\.md \(перенесено\)/);
+    assert.match(repair.detail, /архив \/var\/lib\/ocworker\/agent\/\.cache\/tfc-plans\/repair\/2026-12-14/);
+    assert.ok(
+      fixed.journal.some((entry) => entry.stage === 'tracker' && entry.event === 'start'),
+      'после службы запуск идёт дальше — до трекера',
+    );
+    // Копия после службы чистая: запуск не пауза, в журнале — «остатков нет».
+    setRepair(fx, { code: 0 });
+    const clean = fx.run('repair-clean');
+    assert.equal(clean.result.setupBlocked, undefined, clean.result.error);
+    const second = clean.journal.find((entry) => entry.event === 'repair');
+    assert.equal(second?.status, 'info');
+    assert.equal(second.detail, 'остатков нет');
+    return 'код 0: остаток восстановлен, запуск продолжается; чистая копия — запись «остатков нет» без паузы';
+  });
+
+  await step('Гигиена основной копии', 'Чужие правки по отчёту службы ставят паузу с путями', async () => {
+    const fx = addRepairService(makeRunnerFixture(path.join(temp, 'repair-unresolved')));
+    fs.writeFileSync(path.join(fx.repo, 'README.md'), 'base\nправка другого агента\n');
+    setRepair(fx, {
+      code: 2,
+      report: {
+        repo: fx.repo,
+        mode: 'apply',
+        main: { branch: 'main', head: '', originMain: '' },
+        items: [],
+        resolved: 0,
+        unresolved: [{ path: 'docs/план.md', detail: 'изменён чужим агентом' }],
+        archive: '/var/lib/ocworker/agent/.cache/tfc-plans/repair/2026-12-14',
+      },
+    });
+    const attempt = fx.run('repair-unresolved');
+    assert.equal(attempt.status, 1, attempt.stderr);
+    assert.equal(attempt.result.setupBlocked, true, 'чужие правки ставят очередь на паузу');
+    assert.equal(attempt.result.agentStarted, false, 'до агента');
+    assert.match(attempt.result.error, /docs\/план\.md/, 'в причине — путь из unresolved');
+    assert.match(attempt.result.error, /ocw resume/);
+    assert.doesNotMatch(attempt.result.error, /Не настроен dev tracker/, 'недоступный трекер не мешает паузе');
+    const repair = attempt.journal.find((entry) => entry.event === 'repair');
+    assert.equal(repair?.status, 'error');
+    assert.match(repair.detail, /docs\/план\.md/);
+    assert.match(repair.detail, /архив \/var\/lib\/ocworker\/agent\/\.cache\/tfc-plans\/repair\/2026-12-14/);
+    assert.equal(
+      fs.readFileSync(path.join(fx.repo, 'README.md'), 'utf8'),
+      'base\nправка другого агента\n',
+      'чужое не тронуто',
+    );
+    // Пауза наступает на паузе службы, а не на общей проверке: worktree попытки не создан.
+    assert.equal(attempt.worktrees, 1);
+    return 'код 2: пауза с путями из unresolved и архивом; правка чужого агента осталась на месте';
+  });
+
+  await step('Гигиена основной копии', 'Нет службы, сломана или старая — прежняя проверка чистоты', async () => {
+    // Службы в клоне проекта нет — поведение прежнее: грязная копия ставит паузу.
+    const absent = makeRunnerFixture(path.join(temp, 'repair-absent'));
+    fs.writeFileSync(path.join(absent.repo, 'README.md'), 'base\nостаток\n');
+    const old = absent.run('repair-absent');
+    assert.equal(old.result.setupBlocked, true);
+    assert.match(old.result.error, /^Основной clone должен быть чистым и на main: M README\.md/);
+    assert.equal(
+      old.journal.some((entry) => entry.event === 'repair'),
+      false,
+      'без службы записей о ней нет',
+    );
+    assert.deepEqual(repairCalls(absent), []);
+    // Служба сломана (любой код кроме 0 и 2): причина в журнале, дальше — та же проверка чистоты.
+    const broken = addRepairService(makeRunnerFixture(path.join(temp, 'repair-broken')));
+    fs.writeFileSync(path.join(broken.repo, 'README.md'), 'base\nостаток\n');
+    setRepair(broken, { code: 1, stderr: 'TypeError: cannot read properties of undefined' });
+    const failed = broken.run('repair-broken');
+    assert.equal(failed.result.setupBlocked, true);
+    assert.match(failed.result.error, /Основной clone должен быть чистым и на main/);
+    const brokenEntry = failed.journal.find((entry) => entry.event === 'repair');
+    assert.equal(brokenEntry?.status, 'error');
+    assert.match(brokenEntry.detail, /код 1: TypeError/);
+    // Старый клон проекта: скрипт есть, режима --repair-main нет — это не ошибка, а «службы ещё нет».
+    const legacy = addRepairService(makeRunnerFixture(path.join(temp, 'repair-legacy')));
+    fs.writeFileSync(path.join(legacy.repo, 'README.md'), 'base\nостаток\n');
+    setRepair(legacy, { code: 1, stderr: 'Ошибка: неизвестный параметр --repair-main' });
+    const legacyRun = legacy.run('repair-legacy');
+    assert.equal(legacyRun.result.setupBlocked, true, 'без режима остаётся прежняя пауза');
+    const legacyEntry = legacyRun.journal.find((entry) => entry.event === 'repair');
+    assert.equal(legacyEntry?.status, 'info');
+    assert.match(legacyEntry.detail, /не поддерживает --repair-main/);
+    return 'нет службы — пауза как раньше; сбой службы — запись в журнале; старый скрипт — info, без ошибки';
   });
 
   await step('Попытка', 'Таймаут завершает попытку и задача ссылается на неё', async () => {
@@ -2143,6 +2342,80 @@ export function linkWorkspaces(wt) {
     const attempt = { worktree: fake, unit: 'ocw-contract-x.service', dir: path.join(temp, 'attempt-x') };
     await assert.rejects(() => archiveAndRemove(config.projects['tfc-plans'], attempt), /worktree/);
     return 'чужая папка не тронута';
+  });
+
+  await step('Стенд', 'Заявление о недоступности распознаётся только по тексту', async () => {
+    const claims = [
+      'Блокировка: стенд недоступен, проверить не смог.',
+      'Мост отправителя недоступен, приёмку не выполнял.',
+      'Нет доступа к стенду home-server.',
+      'Стенд не отвечает уже час.',
+    ];
+    for (const text of claims) assert.equal(claimsStandUnavailable(text), true, `не распознано: ${text}`);
+    const neutral = [
+      'Стенд ответил: сценарий ПРОЙДЕН.',
+      'stand_runtime: мост отправителя, worker 0.13.0 готов.',
+      'Провал сценария: провалов 1, см. rcon.json.',
+      'Если стенд недоступен, сохрани строку отказа и повтори другим маршрутом.',
+      '- если мост не отвечает, приложи его текст.',
+      '',
+    ];
+    for (const text of neutral) assert.equal(claimsStandUnavailable(text), false, `ложное срабатывание: ${text}`);
+    return '4 заявления и 4 нейтральных текста';
+  });
+
+  await step('Стенд', 'Стендовый вызов виден по инструменту и команде', async () => {
+    assert.equal(standToolTouched('shell', 'node scripts/mcp-call.mjs tfc-pack stand_runtime {}'), true);
+    assert.equal(standToolTouched('shell', 'npm run addon-stand -- run tools/ee-extras-mod --chain x'), true);
+    assert.equal(standToolTouched('shell', 'git status --short && npm run lint'), false);
+    assert.equal(standToolTouched('read', null, ''), false);
+    return 'вызовы стенда отличаются от обычной работы';
+  });
+
+  await step('Стенд', 'Без TFC_STAND_TARGET самопроверка пропускается', async () => {
+    const preflight = await standPreflight({ workflowRepo: temp, env: {} });
+    assert.equal(preflight.skipped, true);
+    assert.equal(standFactsText(preflight), '', 'пропущенная проверка не попадает в промпт');
+    return 'стенд не настроен — фактов нет';
+  });
+
+  await step('Стенд', 'Факты самопроверки попадают в промпт как есть', async () => {
+    const text = standFactsText(
+      { ok: true, text: 'stand_runtime: мост отправителя, worker 0.13.0 готов\n\nstand_jobs: стенд свободен' },
+      new Date('2026-12-14T09:00:00Z'),
+    );
+    assert.match(text, /2026-12-14 09:00/);
+    assert.match(text, /stand_runtime: мост отправителя/);
+    assert.match(text, /мост отвечает/);
+    assert.match(text, /не является фактом/);
+    const failed = standFactsText({ ok: false, failures: ['stand_runtime'], text: 'stand_runtime: таймаут' });
+    assert.match(failed, /отказ: stand_runtime/);
+    return 'зелёная и красная самопроверка описаны по-разному';
+  });
+
+  await step('Очередь', 'Задача с незавершённым предшественником ждёт и не тратит попытки', async () => {
+    const q = makeWorker(path.join(temp, 'queue-blocked'), { repo });
+    const dependent = q.worker.store.add('tfc-plans', 'Dev-задача #31 «Зависимая» — dev_get id=31', 100);
+    const ready = q.worker.store.add('tfc-plans', 'Dev-задача #32 «Готовая» — dev_get id=32', 200);
+    const reason = 'Задача #30 «Предшественник» не завершена (todo) — задача #31 заблокирована';
+    q.worker.store.setBlockedReasons([[31, reason]]);
+    assert.equal(q.worker.store.get(dependent.id).blockedReason, reason, 'причина берётся из списка очереди трекера');
+    const picked = q.worker.nextReady();
+    assert.equal(picked?.id, ready.id, 'заблокированная задача пропускается, очередь идёт дальше');
+    const deferred = q.worker.store.get(dependent.id);
+    assert.equal(deferred.status, 'blocked');
+    assert.equal(deferred.error, reason);
+    assert.ok(deferred.notBefore > Date.now(), 'отложена на blockedDeferMs');
+    assert.equal(deferred.attempts.length, 0, 'попытка не начата — бюджет не потрачен');
+    assert.equal(deferred.retryCount ?? 0, 0, 'счётчик попыток не растёт');
+    q.worker.store.setBlockedReasons([[31, null]]);
+    const released = q.worker.store.get(dependent.id);
+    assert.equal(released.status, 'pending', 'предшественник завершён — задача снова готова');
+    assert.equal(released.blockedReason ?? null, null);
+    assert.equal(released.error, null);
+    assert.equal(released.notBefore, 0);
+    q.worker.store.close();
+    return 'пропуск без попытки; снятие блокировки возвращает задачу в очередь';
   });
 
   worker.store.close();

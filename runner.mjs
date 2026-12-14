@@ -27,6 +27,7 @@ import { verifyRecovery, confirmSession, slotAgentHome, SLOT_FREELLM } from './r
 import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
 import { appendJournal, appendTool } from './journal.mjs';
 import { errorStatus, isNetworkFailure, networkFailure, retrySafety } from './net.mjs';
+import { claimsStandUnavailable, standFactsText, standPreflight, standToolTouched } from './stand.mjs';
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { task, attempt, project, config, provider, model } = input;
@@ -43,7 +44,9 @@ let written = 0,
   lastText = '',
   errorEvent = null,
   errorInfo = null,
-  retryAfterMs = 0;
+  retryAfterMs = 0,
+  /** Агент вызывал стендовый инструмент: только тогда заявление о недоступности может быть итогом. */
+  standTouched = false;
 
 /** Адрес из текста ошибки: в журнал попадает только безопасная часть без query и учётных данных. */
 function findUrl(text) {
@@ -322,6 +325,103 @@ function parseCredentials(text) {
     return null;
   }
 }
+/**
+ * Самопроверка стенда до старта агента: факты пишутся в журнал и в файл попытки, а не сочиняются моделью.
+ * Ошибка проверки не останавливает попытку: это факт окружения, а не повод не работать.
+ */
+async function standSelfCheck(attempt, workflowRepo, env) {
+  try {
+    const preflight = await standPreflight({ workflowRepo, env });
+    if (preflight.skipped) {
+      appendJournal(attempt.dir, {
+        stage: 'stand',
+        event: 'self-check',
+        status: 'info',
+        detail: `пропущено: ${preflight.reason}`,
+      });
+      return preflight;
+    }
+    fs.writeFileSync(path.join(attempt.dir, 'stand-preflight.txt'), `${preflight.text}\n`);
+    appendJournal(attempt.dir, {
+      stage: 'stand',
+      event: 'self-check',
+      status: preflight.ok ? 'ok' : 'error',
+      detail: redact(preflight.text).slice(-1500),
+    });
+    return preflight;
+  } catch (e) {
+    appendJournal(attempt.dir, {
+      stage: 'stand',
+      event: 'self-check',
+      status: 'error',
+      detail: `самопроверка не выполнена: ${e.message}`,
+    });
+    return { skipped: true, reason: e.message };
+  }
+}
+
+/** Перечень путей одной строкой: длинный список не раздувает журнал и запись в задаче. */
+function names(files, limit = 20) {
+  return files.length > limit ? `${files.slice(0, limit).join(', ')} и ещё ${files.length - limit}` : files.join(', ');
+}
+
+/** Таймаут службы гигиены: git-операции по основной копии длятся секунды, дольше — сбой службы. */
+const REPAIR_TIMEOUT_MS = 120000;
+/** Вердикты службы, после которых копия изменилась: именно о них пишут журнал и задача. */
+const REPAIR_VERDICTS = { restored: 'восстановлено', moved: 'перенесено', updated: 'обновлено' };
+
+/**
+ * Служба гигиены проекта перед проверкой чистоты основной копии: остатки (старый снимок изменённых файлов,
+ * брошенные правки, чужие worktree) она восстанавливает или переносит в архив, и запуск продолжается.
+ * Контракт службы: код 0 — чисто или вылечено, 2 — чужие правки (нужна пауза), прочий код — службы нет
+ * или она сломана. Стандартный вывод — один отчёт JSON. Вернуть null — службы в клоне проекта нет:
+ * тогда действует прежняя проверка чистоты.
+ */
+async function repairMainClone(project, env) {
+  const script = path.join(project.repo, 'scripts', 'workspaces.mjs');
+  if (!fs.existsSync(script)) return null;
+  const result = await run(process.execPath, [script, '--repair-main', '--apply', '--json'], {
+    cwd: project.repo,
+    env,
+    timeout: REPAIR_TIMEOUT_MS,
+    allowFailure: true,
+  }).catch((e) => ({ code: null, stdout: '', stderr: e.message, timedOut: false }));
+  return {
+    code: result.code,
+    timedOut: Boolean(result.timedOut),
+    stderr: String(result.stderr ?? '').trim(),
+    report: parseRepairReport(result.stdout),
+  };
+}
+
+/** Отчёт службы — один JSON в stdout; предупреждения вокруг него не должны делать отчёт нечитаемым. */
+function parseRepairReport(stdout) {
+  const text = String(stdout ?? '').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try {
+      return JSON.parse(text.slice(start, end + 1));
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** Что служба сделала по отчёту: перечень изменённого и архив — одной строкой для журнала и dev-задачи. */
+function repairOutcome(report) {
+  const items = Array.isArray(report?.items) ? report.items : [];
+  const changed = items.filter((item) => item?.path && REPAIR_VERDICTS[item.verdict]);
+  const text = changed.length
+    ? `${changed.length}: ${names(changed.map((item) => `${item.path} (${REPAIR_VERDICTS[item.verdict]})`))}`
+    : 'остатков нет';
+  return { changed, text: report?.archive ? `${text}; архив ${report.archive}` : text };
+}
+
 async function main() {
   // Домашний каталог слота: у FreeLLMAPI — свой (HOME/XDG, .ssh, сессии OpenCode), у NVIDIA — общий.
   const agentHome = slotAgentHome(config, slot);
@@ -508,12 +608,18 @@ async function main() {
         });
         // Чужой незакоммиченный файл не должен останавливать всю очередь: агент после сдачи мог записать его прямо
         // в основную копию. Переносим такие файлы в каталог попытки (ничего не удаляем) и пишем об этом в журнал
-        // и в задачу. Изменённые отслеживаемые файлы — чужая работа: их не трогаем, проверка ниже ставит паузу.
+        // и в задачу. Изменённые отслеживаемые файлы — чужая работа: их не трогаем, дальше решает служба гигиены.
+        // Запись в dev-задачу — наблюдение: недоступность трекера не мешает запуску, журнал уже содержит перечень.
+        const noteTask = async (text) => {
+          try {
+            await dev('POST', `tasks/${task.devId}/notes`, { text });
+          } catch {
+            /* Трекер недоступен — перечень остаётся в журнале попытки. */
+          }
+        };
         strayDir = path.join(attempt.dir, 'main-clone-stray');
         const { moved, failed } = await setAsideUntracked(project.repo, strayDir);
         strayFiles = moved;
-        const names = (files) =>
-          files.length > 20 ? `${files.slice(0, 20).join(', ')} и ещё ${files.length - 20}` : files.join(', ');
         if (failed.length)
           appendJournal(attempt.dir, {
             stage: 'git',
@@ -528,12 +634,64 @@ async function main() {
             status: 'ok',
             detail: `незакоммиченные файлы основной копии → ${strayDir}: ${names(moved)}`,
           });
-          try {
-            await dev('POST', `tasks/${task.devId}/notes`, {
-              text: `Основная копия воркера: перед запуском из неё перенесены незакоммиченные файлы — иначе очередь встала бы на паузу: ${names(moved)}. Сохранены в ${strayDir} с теми же относительными путями; нужный возвращается в основную копию командой mv.`,
+          await noteTask(
+            `Основная копия воркера: перед запуском из неё перенесены незакоммиченные файлы — иначе очередь встала бы на паузу: ${names(moved)}. Сохранены в ${strayDir} с теми же относительными путями; нужный возвращается в основную копию командой mv.`,
+          );
+        }
+        // Служба гигиены проекта лечит остатки основной копии (старый снимок файлов, брошенные правки) сама:
+        // без неё такая копия ставила на паузу всю очередь. Пауза остаётся только для чужих правок — код 2
+        // или непустой unresolved. Нет службы или она сломана — дальше решает прежняя проверка чистоты.
+        const repair = await repairMainClone(project, env);
+        if (repair) {
+          const unresolved = (Array.isArray(repair.report?.unresolved) ? repair.report.unresolved : [])
+            .map((item) => String(item?.path || item?.detail || '').trim())
+            .filter(Boolean);
+          const outcome = repairOutcome(repair.report);
+          // Старый клон проекта знает только аудит worktree: ответ «неизвестный параметр» — службы ещё нет.
+          const unsupported = repair.code === 1 && /неизвестн\S* параметр/i.test(repair.stderr);
+          if (repair.code === 2 || unresolved.length) {
+            const paths = unresolved.length ? names(unresolved) : 'перечень служба не передала';
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'repair',
+              status: 'error',
+              detail: `чужие правки, пауза: ${paths}${repair.report?.archive ? `; архив ${repair.report.archive}` : ''}`,
             });
-          } catch {
-            /* Запись в задаче — наблюдение: недоступность трекера не мешает запуску, журнал уже содержит перечень. */
+            await noteTask(
+              `Основная копия воркера: служба гигиены нашла чужие правки и не стала их трогать — ${paths}${repair.report?.archive ? `. Архив службы: ${repair.report.archive}` : ''}. Очередь на паузе до решения: сохраните или удалите эти правки и выполните ocw resume.`,
+            );
+            throw new Error(
+              `Основной clone содержит чужие правки — служба гигиены их не тронула: ${paths}. ` +
+                'Сохраните их вне основной копии и выполните ocw resume.',
+            );
+          }
+          if (repair.code === 0) {
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'repair',
+              status: outcome.changed.length ? 'ok' : 'info',
+              detail: outcome.text,
+            });
+            if (outcome.changed.length)
+              await noteTask(
+                `Основная копия воркера: служба гигиены вылечила остатки, очередь продолжается — ${outcome.text}.`,
+              );
+          } else if (unsupported) {
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'repair',
+              status: 'info',
+              detail: 'служба гигиены не поддерживает --repair-main — действует проверка чистоты',
+            });
+          } else {
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'repair',
+              status: 'error',
+              detail: `служба гигиены не ответила: ${
+                repair.timedOut ? `таймаут ${REPAIR_TIMEOUT_MS} мс` : `код ${repair.code ?? '—'}`
+              }${repair.stderr ? `: ${redact(repair.stderr.replace(/\s+/g, ' ')).slice(-300)}` : ''}`,
+            });
           }
         }
         const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
@@ -595,6 +753,12 @@ async function main() {
     branch: attempt.branch,
     ...(config.agentName.toLowerCase() === 'ocworker' && { queueClaim: { id: task.id, generation } }),
     note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
+  }).catch((e) => {
+    // Незавершённый предшественник (связи blocks) — не провал попытки, а ожидание зависимости:
+    // трекер не отдаёт задачу в работу. Очередь исчерпала бы попытки на задаче, которая ещё не готова.
+    if (/HTTP 409/.test(e.message) && /заблокирована/.test(e.message))
+      throw Object.assign(new Error(e.message), { dependencyBlocked: true, retryAfterMs: e.retryAfterMs });
+    throw e;
   });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'ok', detail: `dev #${task.devId}` });
   const detail = await dev('GET', `tasks/${task.devId}?notes=20`);
@@ -648,15 +812,19 @@ async function main() {
   const links = await prepareWorkspaces(project.repo, attempt.worktree);
   if (links) appendJournal(attempt.dir, { stage: 'git', event: 'workspaces', status: 'ok', detail: links });
   const workflowRepo = config.workflowRepo ?? project.repo;
+  // Факты стенда собирает воркер, а не модель: иначе «стенд недоступен» пишется без единого вызова.
+  const stand = await standSelfCheck(attempt, workflowRepo, env);
   const instructions = `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
 ${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и выпуск.` : ''}
+${attempt.recovery?.note === 'false-blocker' ? 'Прошлая попытка заявила недоступность стенда, не вызвав ни одного стендового инструмента, хотя самопроверка воркера прошла. Это не факт, а незавершённая работа: выполни инструмент и приложи его вывод, повторять заявление без вызова нельзя.' : ''}
 Текущее устройство: ${os.hostname()} (${process.platform}), а не компьютер владельца.
 ${config.hostContext ?? ''}
 Работай по AGENTS.md целевого репозитория и стандартным навыкам проекта, включая dev-session, проверки, ship, merge, push и deploy.
 Общие навыки TFC доступны в ${workflowRepo}/.claude/skills. Исходники отдельного ядра стенда: ${config.standRepo ?? 'не настроены'}.
 Для задач по SDK стенда читай его собственные AGENTS.md, README.md, INSTALL.md и MIGRATION.md; не правь установленный read-only выпуск.
-Если для живой приёмки недоступен приватный socket/CAS пользователя master, сохрани declaration/артефакты и явно укажи блокировку;
-не обходи права и не выдавай fixture-проверки за живую приёмку. Безопасный sender-доступ отслеживается в dev-задаче #468.
+${stand?.skipped ? '' : 'Живая приёмка идёт через мост отправителя: stand_runtime, stand_jobs, stand_submit, stand_wait, stand_log,\npack_client, addon_stand — тем же путём, что у воркера, без SSH к master и без socket/CAS.\n'}
+${standFactsText(stand)}
+Не выдавай fixture-проверки за живую приёмку и не обходи права стенда.
 Пользователь явно разрешил стандартный выпуск для задач этой очереди. Соблюдай ограничения и отдельные подтверждения, которые требуют навыки.
 Dev-задача уже взята от имени ${config.agentName}; отдельный worktree уже создан: ${attempt.worktree}, ветка ${attempt.branch}.
 Абсолютные пути Mac из примеров навыков заменяй фактическими путями этого сервера.
@@ -691,6 +859,15 @@ Git-инструменты этого MCP относятся только к TFC
 (dev_check tfc-plans-dev через shell MCP) сразу после его проверки, не откладывай на конец;
 в конце — итоговый отчёт и закрытие задачи (dev_finish). Попытка без отмеченных пунктов и незакрытой задачей
 считается незавершённой.
+«Готово» с остатком трекер не принимает: dev_finish и dev_update status=done ответят 409, пока в чек-листе есть
+неотмеченные пункты, не закрыт блокирующий предшественник (связь blocks) или сам отчёт заявляет остаток —
+«заблокировано», «не выполнено», «не удалось», «осталось». Отчёт пиши прямо: что сделано, что нет; «не проверено»
+остатком не считается — это обязательная часть отчёта, а заявленная невыполненная часть — остаток. Остаток, который
+нельзя выполнить сейчас, выноси отдельной задачей: dev_create — что осталось, 2–3 пути решения, как проверить;
+сослись на новую задачу и на исходную (#номера в тексте), затем убери вынесенные пункты (dev_check remove) и
+переформулируй отчёт: невыполненного в нём больше нет, остаток назван ссылкой на новую задачу. Если работу продолжит
+другой исполнитель — оставь карточку открытой, не закрывай. force=true с причиной в note — только по решению
+пользователя; закрывать с невыполненным остатком молча нельзя.
 После выполнения сохрани итоговый отчёт, результаты проверок и сведения о выпуске в dev tracker согласно навыкам.
 Если требуется ответ человека — зафиксируй блокировку в tracker и завершись с пояснением; не жди ввода бесконечно.
 
@@ -837,6 +1014,8 @@ ${JSON.stringify(detail, null, 2)}
             detail: `${tool.name}${tool.title ? `: ${tool.title}` : ''}`.slice(0, 300),
             tool: tool.name,
           });
+          // Стендовый вызов (в том числе через shell MCP и addon-stand) — доказательство, что агент проверял.
+          if (standToolTouched(tool.name, tool.title, JSON.stringify(p.state?.input ?? ''))) standTouched = true;
         }
         if (event.type === 'text' || p.type === 'text') {
           progress.lastText = lastText;
@@ -889,6 +1068,20 @@ ${JSON.stringify(detail, null, 2)}
       network: failure,
     });
   }
+  // Ложная блокировка: «стенд недоступен» без единого стендового вызова при зелёной самопроверке.
+  // Попытка заканчивается не успехом, а ошибкой: следующая продолжит ту же сессию с фактами проверки.
+  if (stand?.ok && !standTouched && claimsStandUnavailable(lastText)) {
+    const message =
+      'Ложная блокировка: попытка заявила недоступность стенда, хотя самопроверка воркера прошла и ни один стендовый инструмент не вызывался';
+    appendJournal(attempt.dir, {
+      stage: 'stand',
+      event: 'false-blocker',
+      status: 'error',
+      detail: message,
+      claim: redact(lastText).slice(-800),
+    });
+    throw Object.assign(new Error(message), { falseBlocker: true, retryable: true, resumeable: true });
+  }
   let commits = [];
   if (fs.existsSync(attempt.worktree))
     commits = (await git(attempt.worktree, 'log', '--format=%H', `${base}..HEAD`)).stdout
@@ -938,7 +1131,10 @@ main().catch(async (e) => {
   // До старта агента внешних действий ещё нет — повторяется любая ошибка: сеть появится — worker дождётся,
   // при сети — повтор в лимите maxAttempts. После старта новую попытку не запускают (инструменты уже
   // действовали вовне): сетевой сбой помечается продолжаемым, и следующая попытка продолжит ту же сессию.
-  const { retryable, resumeable } = retrySafety({ agentStarted, toolUsed, errorEvent: !!errorEvent, networkLike });
+  const safety = retrySafety({ agentStarted, toolUsed, errorEvent: !!errorEvent, networkLike });
+  // Ложная блокировка — не сбой среды: продолжаем ту же сессию с фактами самопроверки стенда.
+  const retryable = e.falseBlocker ? true : safety.retryable;
+  const resumeable = e.falseBlocker ? Boolean(sessionId) : safety.resumeable;
   appendJournal(attempt.dir, {
     stage: 'worker',
     event: 'error',
@@ -952,6 +1148,8 @@ main().catch(async (e) => {
     ok: false,
     error: message,
     ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
+    ...(e.falseBlocker ? { falseBlocker: true } : {}),
+    ...(e.dependencyBlocked ? { dependencyBlocked: true } : {}),
     retryable,
     resumeable,
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,

@@ -182,6 +182,8 @@ export function createApi(worker, scheduler = null) {
         }
         if (url.pathname === '/model/check') {
           await worker.ensureModel({ force: true });
+          // Таблица доступности — отдельно от подбора: обновляем и её, чтобы /model были свежими.
+          await worker.ensureAvailability({ force: true });
           return reply(200, worker.modelState());
         }
         if (['/admin/update', '/admin/self-update'].includes(url.pathname)) {

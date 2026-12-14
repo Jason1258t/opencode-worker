@@ -1,5 +1,12 @@
 import { ensureAdvisorAgents } from './advisor.mjs';
-import { subscriptionModels } from './model-tiers.mjs';
+import { modelTiers } from './model-tiers.mjs';
+import {
+  AVAILABILITY_STATUS,
+  catalogSummary,
+  planAvailability,
+  policyModels,
+  probeAvailability,
+} from './model-availability.mjs';
 import { assessTask, eligiblePairs, selectAssignment } from './assessment.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -46,6 +53,7 @@ import {
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
 import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs';
+import { updaterRequest, updaterSocket } from './updater-client.mjs';
 import { withMainCloneLock } from './workspaces.mjs';
 
 /** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
@@ -67,6 +75,16 @@ function readVersion() {
 export function workerVersion() {
   if (versionCache === undefined) versionCache = readVersion();
   return versionCache;
+}
+
+/** Закреплённая ревизия выпуска (REVISION рядом с кодом, пишет update.sh); null — файла нет или он битый. */
+export function readRevisionFile() {
+  try {
+    const value = fs.readFileSync(new URL('./REVISION', import.meta.url), 'utf8').trim();
+    return /^[0-9a-f]{40}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным: он публикуется раз в несколько секунд */
@@ -158,6 +176,17 @@ export class Worker {
       /** До этого момента контрольный запрос не повторяют: пауза после неудачной пробы. */
       cooldownUntil: null,
     };
+    /**
+     * Доступность моделей политики (тирлист × каталоги провайдеров + контрольные запросы).
+     * Отдельно от подбора: показывает, что модель есть в каталоге и отвечает, а не «выбрана ли она».
+     */
+    this.availability = {
+      checkedAt: 0,
+      checking: false,
+      error: null,
+      records: [],
+      catalog: [],
+    };
     /** Последняя оценка задачи целиком (assessment): тир, признаки, причина и бюджет. */
     this.lastEvaluation = null;
     this.snapshotFingerprint = null;
@@ -178,18 +207,25 @@ export class Worker {
       checking: false,
     };
     /**
-     * Проверка обновления самого воркера: сравнение своей версии с целевой (semver) из конфига.
-     * Без сети и без root: версии берутся из package.json рядом с кодом и из workerUpdate.targetVersion.
+     * Проверка обновления самого воркера: сверка закреплённой ревизии (REVISION рядом с кодом)
+     * с HEAD origin/main доверенного репозитория (git ls-remote). При autoApply доступное
+     * обновление подаётся заданием в ocw-updater через сокет (см. README «Самообновление воркера»).
      */
     this.workerUpdate = {
       enabled: Boolean(config.workerUpdate?.enabled),
       targetVersion: config.workerUpdate?.targetVersion ?? null,
+      repo: config.workerUpdate?.repo ?? 'https://github.com/Jason1258t/opencode-worker.git',
+      autoApply: config.workerUpdate?.autoApply ?? true,
       checkedAt: null,
       current: null,
-      latest: null,
+      currentRevision: null,
+      latestRevision: null,
       available: false,
       message: null,
       error: null,
+      lastJobId: null,
+      lastJobAt: null,
+      lastJobStatus: null,
     };
     /** Кэш проверки сети (networkUp): связь после сбоя проверяется не чаще раза в 20 секунд */
     this.networkCheckedAt = 0;
@@ -239,11 +275,160 @@ export class Worker {
     };
   }
   /**
-   * Модели подписки для сайта (виджет «Модели воркера»): тиры из статической политики,
-   * доступность — по последней проверке тиров; выбранная модель тира включена всегда.
+   * Модели политики для сайта (виджет «Модели воркера»): тирлист с реальной доступностью
+   * по каталогам провайдеров и контрольным запросам. `enabled` — короткий признак «доступна
+   * сейчас» (совместимость со старым сайтом); `status` и `reason` — точнее.
    */
   modelsSnapshot() {
-    return subscriptionModels({ delegation: this.model.delegation, current: this.config.model });
+    const records = this.availability.records.length
+      ? this.availability.records
+      : policyModels().map(({ id, tier }) => ({
+          id,
+          tier,
+          owner: id.split('/')[0] || '',
+          offered: [],
+          provider: null,
+          status: AVAILABILITY_STATUS.unverified,
+          reason: 'проверка ещё не выполнялась',
+          detail: null,
+          durationMs: null,
+          checkedAt: null,
+        }));
+    return records.map((record) => ({
+      id: record.id,
+      name: record.id,
+      provider: record.owner,
+      tier: record.tier,
+      enabled: record.status === AVAILABILITY_STATUS.available,
+      status: record.status,
+      reason: record.reason,
+      offered: record.offered,
+      probeProvider: record.provider,
+      durationMs: record.durationMs ?? null,
+      checkedAt: record.checkedAt ?? null,
+    }));
+  }
+  /**
+   * Проверка доступности моделей политики: каталоги провайдеров (NVIDIA, FreeLLMAPI) и
+   * контрольные запросы. Результат кэшируется на modelAvailabilityTtlMs и публикуется
+   * в снимке отдельно от подбора.
+   */
+  async ensureAvailability({ force = false, now = Date.now() } = {}) {
+    if (this.availability.checking) return this.availability;
+    if (!force && this.availability.checkedAt && now - this.availability.checkedAt < this.config.modelAvailabilityTtlMs)
+      return this.availability;
+    this.availability.checking = true;
+    this.availability.error = null;
+    try {
+      const env = this.environment();
+      const nvidiaKey = await readProviderKey({ opencode: this.config.opencode, home: this.config.agentHome, env });
+      const freellmKey = this.config.freellmapiKey || env.FREELLMAPI_API_KEY || null;
+      const providers = [
+        {
+          name: PROVIDER_NVIDIA,
+          enabled: Boolean(nvidiaKey),
+          key: Boolean(nvidiaKey),
+          ready: Boolean(nvidiaKey),
+          url: this.config.modelChatUrl,
+          controlTimeoutMs: this.config.modelControlTimeoutMs,
+          catalog: null,
+        },
+      ];
+      // FreeLLMAPI: каталог читается для показа «что предлагается» (даже когда слот выключен),
+      // но только при наличии ключа. Подбор и проверки второго слота это не меняет.
+      if (freellmKey) {
+        providers.push({
+          name: PROVIDER_FREELLM,
+          enabled: Boolean(this.config.freellmapiEnabled),
+          key: true,
+          ready: Boolean(this.config.freellmapiEnabled) && !this.freellm.failed && Boolean(this.freellm.model),
+          url: `${this.config.freellmapiUrl.replace(/\/+$/, '')}/v1/chat/completions`,
+          controlTimeoutMs: this.config.freellmapiControlTimeoutMs,
+          catalog: null,
+        });
+      }
+      // Каталоги: ошибка одного не мешает другому; недоступный каталог оставляет наличие неизвестным.
+      await Promise.all(
+        providers.map(async (prov) => {
+          try {
+            prov.catalog =
+              prov.name === PROVIDER_FREELLM
+                ? await freellmFetchCatalog({
+                    url: this.config.freellmapiUrl,
+                    key: freellmKey,
+                    timeoutMs: this.config.freellmapiCatalogTimeoutMs,
+                  })
+                : await fetchCatalog({
+                    url: this.config.modelCatalogUrl,
+                    key: nvidiaKey,
+                    timeoutMs: this.config.modelCatalogTimeoutMs,
+                  });
+          } catch {
+            prov.catalog = null;
+          }
+        }),
+      );
+      const { records, toProbe } = planAvailability({
+        models: policyModels(),
+        providers,
+        previous: this.availability.records,
+        now,
+        ttlMs: this.config.modelAvailabilityTtlMs,
+      });
+      const limited = toProbe.slice(0, this.config.modelAvailabilityProbeLimit);
+      const byProvider = new Map(providers.map((p) => [p.name, p]));
+      const done = await probeAvailability({
+        toProbe: limited,
+        concurrency: this.config.modelProbeConcurrency,
+        deadlineAt: now + this.config.modelAvailabilityDeadlineMs,
+        check: (record) => {
+          const prov = byProvider.get(record.provider);
+          if (!prov) return { ok: false, detail: 'провайдер пробы не найден' };
+          const key = prov.name === PROVIDER_FREELLM ? freellmKey : nvidiaKey;
+          return prov.name === PROVIDER_FREELLM
+            ? freellmControlRequest({ url: prov.url, key, model: record.id, timeoutMs: prov.controlTimeoutMs })
+            : controlRequest({ url: prov.url, key, model: record.id, timeoutMs: prov.controlTimeoutMs });
+        },
+      });
+      const probed = new Map(done.map((r) => [r.id, r]));
+      this.availability = {
+        // Лимит проб исчерпан — остаток «непроверенных» добираем следующим проходом.
+        checkedAt: toProbe.length > limited.length ? this.availability.checkedAt : now,
+        checking: false,
+        error: null,
+        records: records.map((r) => probed.get(r.id) ?? r),
+        catalog: catalogSummary(providers),
+      };
+      return this.availability;
+    } catch (e) {
+      this.availability = {
+        ...this.availability,
+        checking: false,
+        error: e?.message || 'Проверка доступности моделей не удалась',
+      };
+      return this.availability;
+    }
+  }
+  /** Доступность моделей для снимка и /model: статусы политики и сводка каталогов провайдеров. */
+  availabilityState() {
+    return {
+      checkedAt: this.availability.checkedAt || null,
+      checking: Boolean(this.availability.checking),
+      error: this.availability.error ?? null,
+      models: this.availability.records.map((r) => ({
+        id: r.id,
+        tier: r.tier,
+        owner: r.owner,
+        offered: r.offered,
+        provider: r.provider,
+        status: r.status,
+        reason: r.reason,
+        detail: r.detail ?? null,
+        durationMs: r.durationMs ?? null,
+        checkedAt: r.checkedAt ?? null,
+      })),
+      catalog: this.availability.catalog,
+    };
   }
   modelState() {
     return {
@@ -262,6 +447,7 @@ export class Worker {
       error: this.model.error,
       replaced: this.model.replaced,
       freellmapi: this.freellmapiState(),
+      availability: this.availabilityState(),
     };
   }
   /** Состояние второго провайдера: своя модель, своя готовность, своя пауза после сбоя. */
@@ -371,6 +557,10 @@ export class Worker {
     if (this.config.model) catalog.add(nvidiaCatalogId(this.config.model));
     for (const selection of Object.values(this.model.delegation ?? {}))
       if (selection?.id) catalog.add(nvidiaCatalogId(selection.id));
+    // Доступные по последней проверке модели политики: подбор видит их все, а не только настроенную.
+    for (const record of this.availability.records)
+      if (record.provider === PROVIDER_NVIDIA && record.status === AVAILABILITY_STATUS.available)
+        catalog.add(record.id);
     const providers = [
       {
         name: SLOT_NVIDIA,
@@ -510,6 +700,7 @@ export class Worker {
       provider: providerOfModel(this.config.model) || null,
       modelReady: (await this.providerReady()) || false,
       models: this.modelsSnapshot(),
+      availability: this.availabilityState(),
       paused: this.store.paused() || Boolean(this.model.waiting),
       error: this.error,
       syncError: this.syncError,
@@ -967,6 +1158,7 @@ export class Worker {
             t.queuedAt ?? null,
             t.queueGeneration ?? null,
           );
+          if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
           await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
         } catch (e) {
           this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;
@@ -975,9 +1167,32 @@ export class Worker {
       }
     });
   }
+  /**
+   * Следующая готовая задача из очереди. Задача с незавершённым предшественником (связи blocks)
+   * не запускается и не расходует попытки: трекер всё равно ответит 409 на старте, а на сайте это
+   * выглядело бы провалом. Она откладывается, очередь идёт дальше; блокировка снимется сама,
+   * когда предшественник завершится (refreshQueueOrder перечитывает blockedReason каждые несколько секунд).
+   */
+  nextReady(options = {}) {
+    // Защита от длинного хвоста зависимых задач: за один тик больше двухсот не откладываем.
+    for (let guard = 0; guard < 200; guard++) {
+      const picked = this.store.next(options);
+      if (!picked) return null;
+      const task = options.provider ? picked.task : picked;
+      if (!task?.blockedReason) return picked;
+      this.store.update(task.id, {
+        status: 'blocked',
+        error: task.blockedReason,
+        notBefore: Date.now() + this.config.blockedDeferMs,
+      });
+    }
+    return null;
+  }
   /** Порядок трекера (queued_at) — ждущим записям очереди; запоминаем момент, чтобы запуск брал свежий */
   refreshQueueOrder(queued) {
     for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
+    // Незавершённый предшественник (связи blocks) приходит в списке очереди: отдельный запрос не нужен.
+    this.store.setBlockedReasons(queued.map((t) => [t.id, t.blockedReason ?? null]));
     this.queueOrderAt = Date.now();
   }
   /**
@@ -1567,25 +1782,36 @@ export class Worker {
   }
   /**
    * Состояние проверки обновления самого воркера — для /status и снимка.
-   * Показывает, что воркер отстаёт от целевой версии: само обновление выполняет владелец установки.
+   * Показывает отставание закреплённой ревизии от origin/main; применение — задание
+   * в ocw-updater через сокет: автоматически при autoApply, иначе командой selfUpdateHint.
    */
   workerUpdateState() {
     const state = this.workerUpdate;
     return {
       enabled: state.enabled,
+      autoApply: state.autoApply,
       targetVersion: state.targetVersion,
       checkedAt: state.checkedAt,
       current: state.current,
-      latest: state.latest,
+      currentRevision: state.currentRevision,
+      latestRevision: state.latestRevision,
       available: state.available,
       message: state.message,
       error: state.error,
+      lastJobId: state.lastJobId,
+      lastJobAt: state.lastJobAt,
+      lastJobStatus: state.lastJobStatus,
+      selfUpdateHint: `ocw admin self-update --revision <SHA> --socket ${updaterSocket} --json`,
     };
   }
   /**
-   * Проверка обновления самого воркера: сравнение текущей версии с целевой (семвер) из конфига.
-   * Без сети и без root: версии берутся из package.json рядом с кодом и из workerUpdate.targetVersion.
-   * Ошибка не роняет воркер — она попадает в состояние (error), доступность обновления — false.
+   * Проверка обновления самого воркера: сверка закреплённой ревизии (REVISION рядом с кодом)
+   * с HEAD origin/main доверенного репозитория (git ls-remote); если ревизии недоступны
+   * (нет сети или файла REVISION) — откат на сравнение семвера с legacy-целью
+   * workerUpdate.targetVersion. При autoApply доступное обновление подаётся заданием
+   * в ocw-updater (сокет, без sudo) и не ждёт завершения: updater сам проверит SHA
+   * по свежему origin/main, сделает бэкап и перезапустит только API. Ошибка не роняет
+   * воркер — попадает в состояние (error), доступность обновления — false.
    */
   async checkWorkerUpdate() {
     const state = this.workerUpdate;
@@ -1594,19 +1820,48 @@ export class Worker {
     try {
       const current = workerVersion();
       if (!current) throw new Error('Не удалось прочитать версию воркера');
-      const target = state.targetVersion ?? null;
-      const latest = target ? String(target).trim() : null;
-      const available = latest ? compareVersions(latest, current) > 0 : false;
+      const currentRevision = readRevisionFile();
+      let latestRevision = null;
+      let lsRemoteError = null;
+      if (state.repo) {
+        try {
+          const listed = await run('git', ['ls-remote', state.repo, 'refs/heads/main'], { timeout: 20000 });
+          const match = String(listed.stdout).match(/^([0-9a-f]{40})\s+refs\/heads\/main$/m);
+          if (match) latestRevision = match[1];
+          else lsRemoteError = 'ls-remote: в ответе нет refs/heads/main';
+        } catch (e) {
+          lsRemoteError = `ls-remote: ${e.message}`;
+        }
+      }
+      let available = false;
+      if (currentRevision && latestRevision) {
+        available = latestRevision !== currentRevision;
+      } else {
+        const target = state.targetVersion ?? null;
+        const latest = target ? String(target).trim() : null;
+        available = latest ? compareVersions(latest, current) > 0 : false;
+      }
+      const message = available
+        ? currentRevision && latestRevision
+          ? `Доступно обновление: origin/main ${latestRevision.slice(0, 12)} (установлена ${currentRevision.slice(0, 12)})${
+              state.autoApply
+                ? ''
+                : `; задание: ocw admin self-update --revision ${latestRevision} --socket ${updaterSocket}`
+            }`
+          : `Доступно обновление до ${state.targetVersion}`
+        : null;
       this.workerUpdate = {
-        ...this.workerUpdate,
+        ...state,
         checkedAt: now,
         current,
-        latest,
+        currentRevision,
+        latestRevision,
         available,
-        message: available ? `Доступно обновление до ${latest}` : null,
-        error: null,
+        message,
+        error: lsRemoteError,
       };
-      return { ok: true, available, current, latest };
+      if (available && state.autoApply && latestRevision) await this.submitWorkerUpdate(latestRevision);
+      return { ok: true, available, current, currentRevision, latestRevision };
     } catch (e) {
       this.workerUpdate = {
         ...this.workerUpdate,
@@ -1614,6 +1869,33 @@ export class Worker {
         available: false,
         message: null,
         error: e.message,
+      };
+      return { ok: false, error: e.message };
+    }
+  }
+  /**
+   * Подать задание на обновление в привилегированную службу ocw-updater через сокет:
+   * без sudo и без ключа API; служба принимает только ревизию и таймаут, проверяет SHA
+   * по свежему origin/main, делает бэкап и откат. Результат не ждём: во время обновления
+   * перезапускается этот же API, статус задания остаётся доступным через updater.
+   */
+  async submitWorkerUpdate(revision) {
+    const state = this.workerUpdate;
+    try {
+      const job = await updaterRequest('/jobs', { method: 'POST', body: { revision, timeout: 120 } });
+      this.workerUpdate = {
+        ...state,
+        lastJobId: job.jobId ?? null,
+        lastJobAt: Date.now(),
+        lastJobStatus: job.status ?? 'accepted',
+        message: `Задание на обновление ${revision.slice(0, 12)} принято (${job.jobId})`,
+      };
+      return { ok: true, jobId: job.jobId ?? null };
+    } catch (e) {
+      this.workerUpdate = {
+        ...state,
+        lastJobStatus: e.statusCode === 409 ? 'busy' : 'rejected',
+        error: e.statusCode === 409 ? null : `Задание на обновление не принято: ${e.message}`,
       };
       return { ok: false, error: e.message };
     }
@@ -2177,6 +2459,25 @@ export class Worker {
       result,
       error: result.ok ? null : (result.error ?? 'Попытка завершилась ошибкой'),
     });
+    // Незавершённый предшественник (связи blocks): трекер не отдал задачу в работу. Это не провал
+    // попытки и не повод к дропу — задача ждёт зависимость и вернётся в работу сама, когда та завершится.
+    if (!result.ok && result.dependencyBlocked) {
+      const deferred = this.store.update(updated.id, {
+        status: 'blocked',
+        blockedReason: result.error ?? 'Предшественник не завершён',
+        error: result.error ?? 'Предшественник не завершён',
+        notBefore: Date.now() + this.config.blockedDeferMs,
+        finishedAt: null,
+      });
+      appendJournal(attempt.dir, {
+        stage: 'tracker',
+        event: 'deferred',
+        status: 'info',
+        detail: deferred.error,
+      });
+      this.sessions?.finished(task.id, attempt.number);
+      return;
+    }
     // Состояние общего clone сломает каждую следующую задачу. Сохраняем очередь до ручного resume.
     if (!result.ok && result.setupBlocked && !this.agentStarted(attempt, result)) {
       this.store.pause(true);
@@ -2209,6 +2510,9 @@ export class Worker {
     ) {
       try {
         recovery = await recoverAttempt(this.config.projects[task.project], attempt, this.config);
+        // Продолжение после ложной блокировки: следующая попытка получит в промпте факты самопроверки
+        // и прямое указание выполнить стендовый инструмент, а не повторять заявление.
+        if (result.falseBlocker) recovery.note = 'false-blocker';
       } catch (e) {
         appendJournal(attempt.dir, {
           stage: 'resume',
@@ -2746,6 +3050,12 @@ export class Worker {
       const running = this.store.list().filter((t) => t.status === 'running');
       const liveUnits = running.map((t) => t.attempts.at(-1)?.unit).filter(Boolean);
       this.store.reconcileAssignments({ liveUnits });
+      // Доступность моделей политики обновляем и на паузе: её видно на сайте и в /model.
+      try {
+        await this.ensureAvailability();
+      } catch (e) {
+        this.availability.error = e?.message || this.availability.error;
+      }
       if (this.store.paused()) return;
       // Готовность провайдеров: NVIDIA — всегда; FreeLLMAPI — только если включён второй слот.
       const nvidiaReady = await this.providerReady();
@@ -2771,7 +3081,7 @@ export class Worker {
             this.error = `Очередь трекера недоступна: ${e.message}`;
           }
         }
-        const next = this.store.next();
+        const next = this.nextReady();
         if (!next) return;
         let reason = null;
         if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
@@ -2863,7 +3173,7 @@ export class Worker {
       // По одной задаче на свободный слот/провайдера.
       for (const provider of providers) {
         if (busy.has(provider.slot)) continue;
-        const next = this.store.next({ provider: provider.name, providers });
+        const next = this.nextReady({ provider: provider.name, providers });
         if (!next) continue;
         let reason = null;
         if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
