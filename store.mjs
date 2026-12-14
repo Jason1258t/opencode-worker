@@ -368,6 +368,24 @@ export class Store {
       )
       .run(queueAt, devId, queueAt);
   }
+  /**
+   * Незавершённые предшественники задач (связи blocks в трекере): одна запись на весь список очереди.
+   * Пока предшественник не завершён, задача ждёт и не тратит попытки — трекер не отдаст её в работу
+   * 409-й ошибкой. Блокировка снялась — задача снова готова, если её не держит другая причина.
+   */
+  setBlockedReasons(entries) {
+    const wanted = new Map(entries);
+    for (const task of this.list()) {
+      if (!['pending', 'blocked'].includes(task.status) || !wanted.has(task.devId)) continue;
+      const reason = wanted.get(task.devId) || null;
+      if ((task.blockedReason ?? null) === reason) continue;
+      const cleared = !reason && task.blockedReason && task.status === 'blocked' && task.error === task.blockedReason;
+      this.update(task.id, {
+        blockedReason: reason,
+        ...(cleared ? { status: 'pending', error: null, notBefore: 0 } : {}),
+      });
+    }
+  }
   update(id, fields) {
     const task = { ...this.get(id), ...fields, updatedAt: Date.now() };
     this.db.prepare('UPDATE tasks SET status=?,data=? WHERE id=?').run(task.status, JSON.stringify(task), id);

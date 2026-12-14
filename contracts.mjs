@@ -2216,6 +2216,31 @@ export function linkWorkspaces(wt) {
     return 'зелёная и красная самопроверка описаны по-разному';
   });
 
+  await step('Очередь', 'Задача с незавершённым предшественником ждёт и не тратит попытки', async () => {
+    const q = makeWorker(path.join(temp, 'queue-blocked'), { repo });
+    const dependent = q.worker.store.add('tfc-plans', 'Dev-задача #31 «Зависимая» — dev_get id=31', 100);
+    const ready = q.worker.store.add('tfc-plans', 'Dev-задача #32 «Готовая» — dev_get id=32', 200);
+    const reason = 'Задача #30 «Предшественник» не завершена (todo) — задача #31 заблокирована';
+    q.worker.store.setBlockedReasons([[31, reason]]);
+    assert.equal(q.worker.store.get(dependent.id).blockedReason, reason, 'причина берётся из списка очереди трекера');
+    const picked = q.worker.nextReady();
+    assert.equal(picked?.id, ready.id, 'заблокированная задача пропускается, очередь идёт дальше');
+    const deferred = q.worker.store.get(dependent.id);
+    assert.equal(deferred.status, 'blocked');
+    assert.equal(deferred.error, reason);
+    assert.ok(deferred.notBefore > Date.now(), 'отложена на blockedDeferMs');
+    assert.equal(deferred.attempts.length, 0, 'попытка не начата — бюджет не потрачен');
+    assert.equal(deferred.retryCount ?? 0, 0, 'счётчик попыток не растёт');
+    q.worker.store.setBlockedReasons([[31, null]]);
+    const released = q.worker.store.get(dependent.id);
+    assert.equal(released.status, 'pending', 'предшественник завершён — задача снова готова');
+    assert.equal(released.blockedReason ?? null, null);
+    assert.equal(released.error, null);
+    assert.equal(released.notBefore, 0);
+    q.worker.store.close();
+    return 'пропуск без попытки; снятие блокировки возвращает задачу в очередь';
+  });
+
   worker.store.close();
 } catch (e) {
   results.push({ group: 'Окружение', name: 'Проверка', ok: false, ms: 0, detail: e?.message ?? String(e) });

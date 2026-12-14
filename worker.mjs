@@ -983,6 +983,7 @@ export class Worker {
             t.queuedAt ?? null,
             t.queueGeneration ?? null,
           );
+          if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
           await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
         } catch (e) {
           this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;
@@ -991,9 +992,32 @@ export class Worker {
       }
     });
   }
+  /**
+   * Следующая готовая задача из очереди. Задача с незавершённым предшественником (связи blocks)
+   * не запускается и не расходует попытки: трекер всё равно ответит 409 на старте, а на сайте это
+   * выглядело бы провалом. Она откладывается, очередь идёт дальше; блокировка снимется сама,
+   * когда предшественник завершится (refreshQueueOrder перечитывает blockedReason каждые несколько секунд).
+   */
+  nextReady(options = {}) {
+    // Защита от длинного хвоста зависимых задач: за один тик больше двухсот не откладываем.
+    for (let guard = 0; guard < 200; guard++) {
+      const picked = this.store.next(options);
+      if (!picked) return null;
+      const task = options.provider ? picked.task : picked;
+      if (!task?.blockedReason) return picked;
+      this.store.update(task.id, {
+        status: 'blocked',
+        error: task.blockedReason,
+        notBefore: Date.now() + this.config.blockedDeferMs,
+      });
+    }
+    return null;
+  }
   /** Порядок трекера (queued_at) — ждущим записям очереди; запоминаем момент, чтобы запуск брал свежий */
   refreshQueueOrder(queued) {
     for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
+    // Незавершённый предшественник (связи blocks) приходит в списке очереди: отдельный запрос не нужен.
+    this.store.setBlockedReasons(queued.map((t) => [t.id, t.blockedReason ?? null]));
     this.queueOrderAt = Date.now();
   }
   /**
@@ -2260,6 +2284,25 @@ export class Worker {
       result,
       error: result.ok ? null : (result.error ?? 'Попытка завершилась ошибкой'),
     });
+    // Незавершённый предшественник (связи blocks): трекер не отдал задачу в работу. Это не провал
+    // попытки и не повод к дропу — задача ждёт зависимость и вернётся в работу сама, когда та завершится.
+    if (!result.ok && result.dependencyBlocked) {
+      const deferred = this.store.update(updated.id, {
+        status: 'blocked',
+        blockedReason: result.error ?? 'Предшественник не завершён',
+        error: result.error ?? 'Предшественник не завершён',
+        notBefore: Date.now() + this.config.blockedDeferMs,
+        finishedAt: null,
+      });
+      appendJournal(attempt.dir, {
+        stage: 'tracker',
+        event: 'deferred',
+        status: 'info',
+        detail: deferred.error,
+      });
+      this.sessions?.finished(task.id, attempt.number);
+      return;
+    }
     // Состояние общего clone сломает каждую следующую задачу. Сохраняем очередь до ручного resume.
     if (!result.ok && result.setupBlocked && !this.agentStarted(attempt, result)) {
       this.store.pause(true);
@@ -2837,7 +2880,7 @@ export class Worker {
             this.error = `Очередь трекера недоступна: ${e.message}`;
           }
         }
-        const next = this.store.next();
+        const next = this.nextReady();
         if (!next) return;
         let reason = null;
         if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
@@ -2929,7 +2972,7 @@ export class Worker {
       // По одной задаче на свободный слот/провайдера.
       for (const provider of providers) {
         if (busy.has(provider.slot)) continue;
-        const next = this.store.next({ provider: provider.name, providers });
+        const next = this.nextReady({ provider: provider.name, providers });
         if (!next) continue;
         let reason = null;
         if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)

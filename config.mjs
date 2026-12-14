@@ -69,6 +69,11 @@ export function loadConfig(file = defaultConfigPath()) {
     scheduleJobTimeoutMs: 1800000,
     /** Свежесть порядка очереди при выборе следующей задачи: старше — запрос к трекеру перед запуском */
     queueOrderTtlMs: 5000,
+    /**
+     * Задача, у которой предшественник по связям blocks не завершён, ждёт его и не тратит попытки.
+     * Сколько её не трогать: трекер сам снимет блокировку, когда предшественник завершится.
+     */
+    blockedDeferMs: 600000,
     trackerSiteUrl: '',
     /** Ожидание сети: чем проверять связь (пусто — адрес трекера), и таймаут проверки */
     networkProbeUrl: '',
@@ -122,6 +127,7 @@ export function loadConfig(file = defaultConfigPath()) {
     'schedulePollMs',
     'scheduleJobTimeoutMs',
     'queueOrderTtlMs',
+    'blockedDeferMs',
     'snapshotPollMs',
     'snapshotHeartbeatMs',
     'sessionUnsubscribeMs',

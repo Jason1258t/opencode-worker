@@ -633,6 +633,12 @@ async function main() {
     branch: attempt.branch,
     ...(config.agentName.toLowerCase() === 'ocworker' && { queueClaim: { id: task.id, generation } }),
     note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
+  }).catch((e) => {
+    // Незавершённый предшественник (связи blocks) — не провал попытки, а ожидание зависимости:
+    // трекер не отдаёт задачу в работу. Очередь исчерпала бы попытки на задаче, которая ещё не готова.
+    if (/HTTP 409/.test(e.message) && /заблокирована/.test(e.message))
+      throw Object.assign(new Error(e.message), { dependencyBlocked: true, retryAfterMs: e.retryAfterMs });
+    throw e;
   });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'ok', detail: `dev #${task.devId}` });
   const detail = await dev('GET', `tasks/${task.devId}?notes=20`);
@@ -1014,6 +1020,7 @@ main().catch(async (e) => {
     error: message,
     ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
     ...(e.falseBlocker ? { falseBlocker: true } : {}),
+    ...(e.dependencyBlocked ? { dependencyBlocked: true } : {}),
     retryable,
     resumeable,
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,
