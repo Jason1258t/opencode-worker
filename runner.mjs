@@ -360,6 +360,68 @@ async function standSelfCheck(attempt, workflowRepo, env) {
   }
 }
 
+/** Перечень путей одной строкой: длинный список не раздувает журнал и запись в задаче. */
+function names(files, limit = 20) {
+  return files.length > limit ? `${files.slice(0, limit).join(', ')} и ещё ${files.length - limit}` : files.join(', ');
+}
+
+/** Таймаут службы гигиены: git-операции по основной копии длятся секунды, дольше — сбой службы. */
+const REPAIR_TIMEOUT_MS = 120000;
+/** Вердикты службы, после которых копия изменилась: именно о них пишут журнал и задача. */
+const REPAIR_VERDICTS = { restored: 'восстановлено', moved: 'перенесено', updated: 'обновлено' };
+
+/**
+ * Служба гигиены проекта перед проверкой чистоты основной копии: остатки (старый снимок изменённых файлов,
+ * брошенные правки, чужие worktree) она восстанавливает или переносит в архив, и запуск продолжается.
+ * Контракт службы: код 0 — чисто или вылечено, 2 — чужие правки (нужна пауза), прочий код — службы нет
+ * или она сломана. Стандартный вывод — один отчёт JSON. Вернуть null — службы в клоне проекта нет:
+ * тогда действует прежняя проверка чистоты.
+ */
+async function repairMainClone(project, env) {
+  const script = path.join(project.repo, 'scripts', 'workspaces.mjs');
+  if (!fs.existsSync(script)) return null;
+  const result = await run(process.execPath, [script, '--repair-main', '--apply', '--json'], {
+    cwd: project.repo,
+    env,
+    timeout: REPAIR_TIMEOUT_MS,
+    allowFailure: true,
+  }).catch((e) => ({ code: null, stdout: '', stderr: e.message, timedOut: false }));
+  return {
+    code: result.code,
+    timedOut: Boolean(result.timedOut),
+    stderr: String(result.stderr ?? '').trim(),
+    report: parseRepairReport(result.stdout),
+  };
+}
+
+/** Отчёт службы — один JSON в stdout; предупреждения вокруг него не должны делать отчёт нечитаемым. */
+function parseRepairReport(stdout) {
+  const text = String(stdout ?? '').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try {
+      return JSON.parse(text.slice(start, end + 1));
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** Что служба сделала по отчёту: перечень изменённого и архив — одной строкой для журнала и dev-задачи. */
+function repairOutcome(report) {
+  const items = Array.isArray(report?.items) ? report.items : [];
+  const changed = items.filter((item) => item?.path && REPAIR_VERDICTS[item.verdict]);
+  const text = changed.length
+    ? `${changed.length}: ${names(changed.map((item) => `${item.path} (${REPAIR_VERDICTS[item.verdict]})`))}`
+    : 'остатков нет';
+  return { changed, text: report?.archive ? `${text}; архив ${report.archive}` : text };
+}
+
 async function main() {
   // Домашний каталог слота: у FreeLLMAPI — свой (HOME/XDG, .ssh, сессии OpenCode), у NVIDIA — общий.
   const agentHome = slotAgentHome(config, slot);
@@ -546,12 +608,18 @@ async function main() {
         });
         // Чужой незакоммиченный файл не должен останавливать всю очередь: агент после сдачи мог записать его прямо
         // в основную копию. Переносим такие файлы в каталог попытки (ничего не удаляем) и пишем об этом в журнал
-        // и в задачу. Изменённые отслеживаемые файлы — чужая работа: их не трогаем, проверка ниже ставит паузу.
+        // и в задачу. Изменённые отслеживаемые файлы — чужая работа: их не трогаем, дальше решает служба гигиены.
+        // Запись в dev-задачу — наблюдение: недоступность трекера не мешает запуску, журнал уже содержит перечень.
+        const noteTask = async (text) => {
+          try {
+            await dev('POST', `tasks/${task.devId}/notes`, { text });
+          } catch {
+            /* Трекер недоступен — перечень остаётся в журнале попытки. */
+          }
+        };
         strayDir = path.join(attempt.dir, 'main-clone-stray');
         const { moved, failed } = await setAsideUntracked(project.repo, strayDir);
         strayFiles = moved;
-        const names = (files) =>
-          files.length > 20 ? `${files.slice(0, 20).join(', ')} и ещё ${files.length - 20}` : files.join(', ');
         if (failed.length)
           appendJournal(attempt.dir, {
             stage: 'git',
@@ -566,12 +634,64 @@ async function main() {
             status: 'ok',
             detail: `незакоммиченные файлы основной копии → ${strayDir}: ${names(moved)}`,
           });
-          try {
-            await dev('POST', `tasks/${task.devId}/notes`, {
-              text: `Основная копия воркера: перед запуском из неё перенесены незакоммиченные файлы — иначе очередь встала бы на паузу: ${names(moved)}. Сохранены в ${strayDir} с теми же относительными путями; нужный возвращается в основную копию командой mv.`,
+          await noteTask(
+            `Основная копия воркера: перед запуском из неё перенесены незакоммиченные файлы — иначе очередь встала бы на паузу: ${names(moved)}. Сохранены в ${strayDir} с теми же относительными путями; нужный возвращается в основную копию командой mv.`,
+          );
+        }
+        // Служба гигиены проекта лечит остатки основной копии (старый снимок файлов, брошенные правки) сама:
+        // без неё такая копия ставила на паузу всю очередь. Пауза остаётся только для чужих правок — код 2
+        // или непустой unresolved. Нет службы или она сломана — дальше решает прежняя проверка чистоты.
+        const repair = await repairMainClone(project, env);
+        if (repair) {
+          const unresolved = (Array.isArray(repair.report?.unresolved) ? repair.report.unresolved : [])
+            .map((item) => String(item?.path || item?.detail || '').trim())
+            .filter(Boolean);
+          const outcome = repairOutcome(repair.report);
+          // Старый клон проекта знает только аудит worktree: ответ «неизвестный параметр» — службы ещё нет.
+          const unsupported = repair.code === 1 && /неизвестн\S* параметр/i.test(repair.stderr);
+          if (repair.code === 2 || unresolved.length) {
+            const paths = unresolved.length ? names(unresolved) : 'перечень служба не передала';
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'repair',
+              status: 'error',
+              detail: `чужие правки, пауза: ${paths}${repair.report?.archive ? `; архив ${repair.report.archive}` : ''}`,
             });
-          } catch {
-            /* Запись в задаче — наблюдение: недоступность трекера не мешает запуску, журнал уже содержит перечень. */
+            await noteTask(
+              `Основная копия воркера: служба гигиены нашла чужие правки и не стала их трогать — ${paths}${repair.report?.archive ? `. Архив службы: ${repair.report.archive}` : ''}. Очередь на паузе до решения: сохраните или удалите эти правки и выполните ocw resume.`,
+            );
+            throw new Error(
+              `Основной clone содержит чужие правки — служба гигиены их не тронула: ${paths}. ` +
+                'Сохраните их вне основной копии и выполните ocw resume.',
+            );
+          }
+          if (repair.code === 0) {
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'repair',
+              status: outcome.changed.length ? 'ok' : 'info',
+              detail: outcome.text,
+            });
+            if (outcome.changed.length)
+              await noteTask(
+                `Основная копия воркера: служба гигиены вылечила остатки, очередь продолжается — ${outcome.text}.`,
+              );
+          } else if (unsupported) {
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'repair',
+              status: 'info',
+              detail: 'служба гигиены не поддерживает --repair-main — действует проверка чистоты',
+            });
+          } else {
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'repair',
+              status: 'error',
+              detail: `служба гигиены не ответила: ${
+                repair.timedOut ? `таймаут ${REPAIR_TIMEOUT_MS} мс` : `код ${repair.code ?? '—'}`
+              }${repair.stderr ? `: ${redact(repair.stderr.replace(/\s+/g, ' ')).slice(-300)}` : ''}`,
+            });
           }
         }
         const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
