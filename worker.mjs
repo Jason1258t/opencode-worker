@@ -1,5 +1,12 @@
 import { ensureAdvisorAgents } from './advisor.mjs';
-import { subscriptionModels } from './model-tiers.mjs';
+import { modelTiers } from './model-tiers.mjs';
+import {
+  AVAILABILITY_STATUS,
+  catalogSummary,
+  planAvailability,
+  policyModels,
+  probeAvailability,
+} from './model-availability.mjs';
 import { assessTask, eligiblePairs, selectAssignment } from './assessment.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -169,6 +176,17 @@ export class Worker {
       /** До этого момента контрольный запрос не повторяют: пауза после неудачной пробы. */
       cooldownUntil: null,
     };
+    /**
+     * Доступность моделей политики (тирлист × каталоги провайдеров + контрольные запросы).
+     * Отдельно от подбора: показывает, что модель есть в каталоге и отвечает, а не «выбрана ли она».
+     */
+    this.availability = {
+      checkedAt: 0,
+      checking: false,
+      error: null,
+      records: [],
+      catalog: [],
+    };
     /** Последняя оценка задачи целиком (assessment): тир, признаки, причина и бюджет. */
     this.lastEvaluation = null;
     this.snapshotFingerprint = null;
@@ -257,11 +275,160 @@ export class Worker {
     };
   }
   /**
-   * Модели подписки для сайта (виджет «Модели воркера»): тиры из статической политики,
-   * доступность — по последней проверке тиров; выбранная модель тира включена всегда.
+   * Модели политики для сайта (виджет «Модели воркера»): тирлист с реальной доступностью
+   * по каталогам провайдеров и контрольным запросам. `enabled` — короткий признак «доступна
+   * сейчас» (совместимость со старым сайтом); `status` и `reason` — точнее.
    */
   modelsSnapshot() {
-    return subscriptionModels({ delegation: this.model.delegation, current: this.config.model });
+    const records = this.availability.records.length
+      ? this.availability.records
+      : policyModels().map(({ id, tier }) => ({
+          id,
+          tier,
+          owner: id.split('/')[0] || '',
+          offered: [],
+          provider: null,
+          status: AVAILABILITY_STATUS.unverified,
+          reason: 'проверка ещё не выполнялась',
+          detail: null,
+          durationMs: null,
+          checkedAt: null,
+        }));
+    return records.map((record) => ({
+      id: record.id,
+      name: record.id,
+      provider: record.owner,
+      tier: record.tier,
+      enabled: record.status === AVAILABILITY_STATUS.available,
+      status: record.status,
+      reason: record.reason,
+      offered: record.offered,
+      probeProvider: record.provider,
+      durationMs: record.durationMs ?? null,
+      checkedAt: record.checkedAt ?? null,
+    }));
+  }
+  /**
+   * Проверка доступности моделей политики: каталоги провайдеров (NVIDIA, FreeLLMAPI) и
+   * контрольные запросы. Результат кэшируется на modelAvailabilityTtlMs и публикуется
+   * в снимке отдельно от подбора.
+   */
+  async ensureAvailability({ force = false, now = Date.now() } = {}) {
+    if (this.availability.checking) return this.availability;
+    if (!force && this.availability.checkedAt && now - this.availability.checkedAt < this.config.modelAvailabilityTtlMs)
+      return this.availability;
+    this.availability.checking = true;
+    this.availability.error = null;
+    try {
+      const env = this.environment();
+      const nvidiaKey = await readProviderKey({ opencode: this.config.opencode, home: this.config.agentHome, env });
+      const freellmKey = this.config.freellmapiKey || env.FREELLMAPI_API_KEY || null;
+      const providers = [
+        {
+          name: PROVIDER_NVIDIA,
+          enabled: Boolean(nvidiaKey),
+          key: Boolean(nvidiaKey),
+          ready: Boolean(nvidiaKey),
+          url: this.config.modelChatUrl,
+          controlTimeoutMs: this.config.modelControlTimeoutMs,
+          catalog: null,
+        },
+      ];
+      // FreeLLMAPI: каталог читается для показа «что предлагается» (даже когда слот выключен),
+      // но только при наличии ключа. Подбор и проверки второго слота это не меняет.
+      if (freellmKey) {
+        providers.push({
+          name: PROVIDER_FREELLM,
+          enabled: Boolean(this.config.freellmapiEnabled),
+          key: true,
+          ready: Boolean(this.config.freellmapiEnabled) && !this.freellm.failed && Boolean(this.freellm.model),
+          url: `${this.config.freellmapiUrl.replace(/\/+$/, '')}/v1/chat/completions`,
+          controlTimeoutMs: this.config.freellmapiControlTimeoutMs,
+          catalog: null,
+        });
+      }
+      // Каталоги: ошибка одного не мешает другому; недоступный каталог оставляет наличие неизвестным.
+      await Promise.all(
+        providers.map(async (prov) => {
+          try {
+            prov.catalog =
+              prov.name === PROVIDER_FREELLM
+                ? await freellmFetchCatalog({
+                    url: this.config.freellmapiUrl,
+                    key: freellmKey,
+                    timeoutMs: this.config.freellmapiCatalogTimeoutMs,
+                  })
+                : await fetchCatalog({
+                    url: this.config.modelCatalogUrl,
+                    key: nvidiaKey,
+                    timeoutMs: this.config.modelCatalogTimeoutMs,
+                  });
+          } catch {
+            prov.catalog = null;
+          }
+        }),
+      );
+      const { records, toProbe } = planAvailability({
+        models: policyModels(),
+        providers,
+        previous: this.availability.records,
+        now,
+        ttlMs: this.config.modelAvailabilityTtlMs,
+      });
+      const limited = toProbe.slice(0, this.config.modelAvailabilityProbeLimit);
+      const byProvider = new Map(providers.map((p) => [p.name, p]));
+      const done = await probeAvailability({
+        toProbe: limited,
+        concurrency: this.config.modelProbeConcurrency,
+        deadlineAt: now + this.config.modelAvailabilityDeadlineMs,
+        check: (record) => {
+          const prov = byProvider.get(record.provider);
+          if (!prov) return { ok: false, detail: 'провайдер пробы не найден' };
+          const key = prov.name === PROVIDER_FREELLM ? freellmKey : nvidiaKey;
+          return prov.name === PROVIDER_FREELLM
+            ? freellmControlRequest({ url: prov.url, key, model: record.id, timeoutMs: prov.controlTimeoutMs })
+            : controlRequest({ url: prov.url, key, model: record.id, timeoutMs: prov.controlTimeoutMs });
+        },
+      });
+      const probed = new Map(done.map((r) => [r.id, r]));
+      this.availability = {
+        // Лимит проб исчерпан — остаток «непроверенных» добираем следующим проходом.
+        checkedAt: toProbe.length > limited.length ? this.availability.checkedAt : now,
+        checking: false,
+        error: null,
+        records: records.map((r) => probed.get(r.id) ?? r),
+        catalog: catalogSummary(providers),
+      };
+      return this.availability;
+    } catch (e) {
+      this.availability = {
+        ...this.availability,
+        checking: false,
+        error: e?.message || 'Проверка доступности моделей не удалась',
+      };
+      return this.availability;
+    }
+  }
+  /** Доступность моделей для снимка и /model: статусы политики и сводка каталогов провайдеров. */
+  availabilityState() {
+    return {
+      checkedAt: this.availability.checkedAt || null,
+      checking: Boolean(this.availability.checking),
+      error: this.availability.error ?? null,
+      models: this.availability.records.map((r) => ({
+        id: r.id,
+        tier: r.tier,
+        owner: r.owner,
+        offered: r.offered,
+        provider: r.provider,
+        status: r.status,
+        reason: r.reason,
+        detail: r.detail ?? null,
+        durationMs: r.durationMs ?? null,
+        checkedAt: r.checkedAt ?? null,
+      })),
+      catalog: this.availability.catalog,
+    };
   }
   modelState() {
     return {
@@ -280,6 +447,7 @@ export class Worker {
       error: this.model.error,
       replaced: this.model.replaced,
       freellmapi: this.freellmapiState(),
+      availability: this.availabilityState(),
     };
   }
   /** Состояние второго провайдера: своя модель, своя готовность, своя пауза после сбоя. */
@@ -389,6 +557,10 @@ export class Worker {
     if (this.config.model) catalog.add(nvidiaCatalogId(this.config.model));
     for (const selection of Object.values(this.model.delegation ?? {}))
       if (selection?.id) catalog.add(nvidiaCatalogId(selection.id));
+    // Доступные по последней проверке модели политики: подбор видит их все, а не только настроенную.
+    for (const record of this.availability.records)
+      if (record.provider === PROVIDER_NVIDIA && record.status === AVAILABILITY_STATUS.available)
+        catalog.add(record.id);
     const providers = [
       {
         name: SLOT_NVIDIA,
@@ -528,6 +700,7 @@ export class Worker {
       provider: providerOfModel(this.config.model) || null,
       modelReady: (await this.providerReady()) || false,
       models: this.modelsSnapshot(),
+      availability: this.availabilityState(),
       paused: this.store.paused() || Boolean(this.model.waiting),
       error: this.error,
       syncError: this.syncError,
@@ -2855,6 +3028,12 @@ export class Worker {
       const running = this.store.list().filter((t) => t.status === 'running');
       const liveUnits = running.map((t) => t.attempts.at(-1)?.unit).filter(Boolean);
       this.store.reconcileAssignments({ liveUnits });
+      // Доступность моделей политики обновляем и на паузе: её видно на сайте и в /model.
+      try {
+        await this.ensureAvailability();
+      } catch (e) {
+        this.availability.error = e?.message || this.availability.error;
+      }
       if (this.store.paused()) return;
       // Готовность провайдеров: NVIDIA — всегда; FreeLLMAPI — только если включён второй слот.
       const nvidiaReady = await this.providerReady();

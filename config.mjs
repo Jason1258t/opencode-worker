@@ -47,6 +47,12 @@ export function loadConfig(file = defaultConfigPath()) {
     modelCheckDeadlineMs: 100000,
     /** Сколько кандидатов одного тира проверяются параллельно. */
     modelProbeConcurrency: 2,
+    /** Доступность моделей политики: срок годности проверки (сутки по умолчанию — проверка доступа раз в 12–24 ч). */
+    modelAvailabilityTtlMs: 43200000,
+    /** Сколько моделей проверяется контрольным запросом за один проход (остальные — следующим). */
+    modelAvailabilityProbeLimit: 12,
+    /** Общий дедлайн прохода проверки доступности. */
+    modelAvailabilityDeadlineMs: 60000,
     /** Второй слот FreeLLMAPI: по умолчанию выключен — старый конфиг запускает только NVIDIA-поток. */
     freellmapiEnabled: false,
     /** Базовый URL FreeLLMAPI: https или http на loopback (по умолчанию локальный роутер). */
@@ -119,6 +125,9 @@ export function loadConfig(file = defaultConfigPath()) {
     'modelControlTimeoutMs',
     'modelCheckDeadlineMs',
     'modelProbeConcurrency',
+    'modelAvailabilityTtlMs',
+    'modelAvailabilityProbeLimit',
+    'modelAvailabilityDeadlineMs',
     'freellmapiCatalogTimeoutMs',
     'freellmapiControlTimeoutMs',
     'freellmapiCheckMs',

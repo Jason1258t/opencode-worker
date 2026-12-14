@@ -22,34 +22,6 @@ export function freellmapiTierAllowed(tier) {
   return FREELLM_TIERS.includes(tier);
 }
 
-/**
- * Модели подписки для сайта (виджет «Модели воркера»): статический тирлист с провайдером из префикса id
- * и доступностью по последней проверке тиров. Включена та, что выбрана тиром (делегация), совпадает
- * с настроенной моделью или ответила на контрольный запрос; непроверенная остаётся выключенной.
- */
-export function subscriptionModels({ delegation, current } = {}) {
-  const selected = new Set(
-    Object.values(delegation ?? {})
-      .map((entry) => entry?.id)
-      .filter(Boolean),
-  );
-  const probed = new Map();
-  for (const entry of Object.values(delegation ?? {})) {
-    for (const check of entry?.checked ?? []) probed.set(check.id, Boolean(check.ok));
-  }
-  // current — полное имя OpenCode (nvidia/<id каталога>); в тирлисте — id каталога.
-  const currentId = String(current ?? '').replace(/^nvidia\//, '');
-  return Object.entries(modelTiers).flatMap(([tier, ids]) =>
-    ids.map((id) => ({
-      id,
-      name: id,
-      provider: id.split('/')[0] ?? '',
-      tier,
-      enabled: selected.has(id) || id === currentId || probed.get(id) === true,
-    })),
-  );
-}
-
 /** Сначала вниз; B/C после исчерпания нижних пробуют один тир выше исходного. */
 export function tierCandidates(requested) {
   const tiers = Object.keys(modelTiers);
