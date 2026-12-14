@@ -383,6 +383,7 @@ function makeRunnerFixture(root, { packages = false } = {}) {
   const home = path.join(root, 'home');
   fs.mkdirSync(home);
   return {
+    root,
     repo,
     source,
     remotes,
@@ -445,6 +446,64 @@ function makeRunnerFixture(root, { packages = false } = {}) {
     },
   };
 }
+
+/**
+ * Служба гигиены основной копии в клоне проекта — подставной `scripts/workspaces.mjs`: настоящий скрипт проекта
+ * ведёт себя так же на своих данных, здесь важен контракт вызова и коды возврата. Поведение задаёт repair.json
+ * в корне фикстуры (code, stderr, report, restore — действительно восстановить отслеживаемые файлы),
+ * вызовы пишутся в repair-calls.jsonl.
+ */
+function addRepairService(fx) {
+  fs.mkdirSync(path.join(fx.source, 'scripts'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fx.source, 'scripts/workspaces.mjs'),
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+const root = ${JSON.stringify(fx.root)};
+fs.appendFileSync(
+  path.join(root, 'repair-calls.jsonl'),
+  JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n',
+);
+const file = path.join(root, 'repair.json');
+const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+if (config.restore) execFileSync('git', ['checkout', '--', '.'], { cwd: process.cwd() });
+if (config.stderr) process.stderr.write(config.stderr + '\\n');
+process.stdout.write(
+  JSON.stringify(
+    config.report ?? {
+      repo: process.cwd(),
+      mode: 'apply',
+      main: { branch: 'main', head: '', originMain: '' },
+      items: [],
+      resolved: 0,
+      unresolved: [],
+      archive: null,
+    },
+  ),
+);
+process.exitCode = config.code ?? 0;
+`,
+  );
+  git(fx.source, 'add', 'scripts/workspaces.mjs');
+  git(fx.source, 'commit', '-q', '-m', 'Служба гигиены');
+  git(fx.source, 'push', '-q', path.join(fx.remotes, 'plans.git'), 'HEAD:refs/heads/main');
+  return fx;
+}
+
+/** Вызовы подставной службы: по ним видно, что runner позвал её с нужными аргументами из основной копии. */
+const repairCalls = (fx) =>
+  fs.existsSync(path.join(fx.root, 'repair-calls.jsonl'))
+    ? fs
+        .readFileSync(path.join(fx.root, 'repair-calls.jsonl'), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    : [];
+
+/** Ответ подставной службы на следующий запуск. */
+const setRepair = (fx, config) => fs.writeFileSync(path.join(fx.root, 'repair.json'), JSON.stringify(config));
 
 /** Четыре новых пакета и вложенный модуль: транспорт Git остаётся полностью локальным. */
 const PACKAGE_MODULES = [
@@ -964,6 +1023,124 @@ export function linkWorkspaces(wt) {
     assert.equal(git(main, 'status', '--porcelain'), 'M README.md', 'изменённый отслеживаемый файл не тронут');
     assert.deepEqual(await setAsideUntracked(main, stray), { moved: [], failed: [] }, 'чистая копия переносов не даёт');
     return 'файл сохранён с тем же содержимым и именем; игнорируемый и изменённый файлы не тронуты';
+  });
+
+  await step('Гигиена основной копии', 'Служба проекта вылечивает остатки — запуск продолжается', async () => {
+    const fx = addRepairService(makeRunnerFixture(path.join(temp, 'repair-fixed')));
+    // Старый снимок в основной копии: изменённый отслеживаемый файл, из-за которого очередь вставала на паузу.
+    fs.writeFileSync(path.join(fx.repo, 'README.md'), 'base\nснимок 14.12\n');
+    setRepair(fx, {
+      code: 0,
+      restore: true,
+      report: {
+        repo: fx.repo,
+        mode: 'apply',
+        main: { branch: 'main', head: git(fx.repo, 'rev-parse', 'HEAD'), originMain: '' },
+        items: [
+          { path: 'README.md', kind: 'stale', verdict: 'restored', detail: 'снимок 5 файлов' },
+          { path: 'docs/план.md', kind: 'untracked', verdict: 'moved', detail: '' },
+        ],
+        resolved: 2,
+        unresolved: [],
+        archive: '/var/lib/ocworker/agent/.cache/tfc-plans/repair/2026-12-14',
+      },
+    });
+    const fixed = fx.run('repair-fixed');
+    assert.equal(fixed.result.setupBlocked, undefined, fixed.result.error);
+    assert.equal(fs.readFileSync(path.join(fx.repo, 'README.md'), 'utf8'), 'base\n', 'служба вернула файл к main');
+    const calls = repairCalls(fx);
+    assert.deepEqual(
+      calls,
+      [{ args: ['--repair-main', '--apply', '--json'], cwd: fx.repo }],
+      'вызов ровно по контракту',
+    );
+    const repair = fixed.journal.find((entry) => entry.event === 'repair');
+    assert.equal(repair?.status, 'ok', fixed.journal.map((entry) => `${entry.event} ${entry.status}`).join(' | '));
+    assert.match(repair.detail, /README\.md \(восстановлено\), docs\/план\.md \(перенесено\)/);
+    assert.match(repair.detail, /архив \/var\/lib\/ocworker\/agent\/\.cache\/tfc-plans\/repair\/2026-12-14/);
+    assert.ok(
+      fixed.journal.some((entry) => entry.stage === 'tracker' && entry.event === 'start'),
+      'после службы запуск идёт дальше — до трекера',
+    );
+    // Копия после службы чистая: запуск не пауза, в журнале — «остатков нет».
+    setRepair(fx, { code: 0 });
+    const clean = fx.run('repair-clean');
+    assert.equal(clean.result.setupBlocked, undefined, clean.result.error);
+    const second = clean.journal.find((entry) => entry.event === 'repair');
+    assert.equal(second?.status, 'info');
+    assert.equal(second.detail, 'остатков нет');
+    return 'код 0: остаток восстановлен, запуск продолжается; чистая копия — запись «остатков нет» без паузы';
+  });
+
+  await step('Гигиена основной копии', 'Чужие правки по отчёту службы ставят паузу с путями', async () => {
+    const fx = addRepairService(makeRunnerFixture(path.join(temp, 'repair-unresolved')));
+    fs.writeFileSync(path.join(fx.repo, 'README.md'), 'base\nправка другого агента\n');
+    setRepair(fx, {
+      code: 2,
+      report: {
+        repo: fx.repo,
+        mode: 'apply',
+        main: { branch: 'main', head: '', originMain: '' },
+        items: [],
+        resolved: 0,
+        unresolved: [{ path: 'docs/план.md', detail: 'изменён чужим агентом' }],
+        archive: '/var/lib/ocworker/agent/.cache/tfc-plans/repair/2026-12-14',
+      },
+    });
+    const attempt = fx.run('repair-unresolved');
+    assert.equal(attempt.status, 1, attempt.stderr);
+    assert.equal(attempt.result.setupBlocked, true, 'чужие правки ставят очередь на паузу');
+    assert.equal(attempt.result.agentStarted, false, 'до агента');
+    assert.match(attempt.result.error, /docs\/план\.md/, 'в причине — путь из unresolved');
+    assert.match(attempt.result.error, /ocw resume/);
+    assert.doesNotMatch(attempt.result.error, /Не настроен dev tracker/, 'недоступный трекер не мешает паузе');
+    const repair = attempt.journal.find((entry) => entry.event === 'repair');
+    assert.equal(repair?.status, 'error');
+    assert.match(repair.detail, /docs\/план\.md/);
+    assert.match(repair.detail, /архив \/var\/lib\/ocworker\/agent\/\.cache\/tfc-plans\/repair\/2026-12-14/);
+    assert.equal(
+      fs.readFileSync(path.join(fx.repo, 'README.md'), 'utf8'),
+      'base\nправка другого агента\n',
+      'чужое не тронуто',
+    );
+    // Пауза наступает на паузе службы, а не на общей проверке: worktree попытки не создан.
+    assert.equal(attempt.worktrees, 1);
+    return 'код 2: пауза с путями из unresolved и архивом; правка чужого агента осталась на месте';
+  });
+
+  await step('Гигиена основной копии', 'Нет службы, сломана или старая — прежняя проверка чистоты', async () => {
+    // Службы в клоне проекта нет — поведение прежнее: грязная копия ставит паузу.
+    const absent = makeRunnerFixture(path.join(temp, 'repair-absent'));
+    fs.writeFileSync(path.join(absent.repo, 'README.md'), 'base\nостаток\n');
+    const old = absent.run('repair-absent');
+    assert.equal(old.result.setupBlocked, true);
+    assert.match(old.result.error, /^Основной clone должен быть чистым и на main: M README\.md/);
+    assert.equal(
+      old.journal.some((entry) => entry.event === 'repair'),
+      false,
+      'без службы записей о ней нет',
+    );
+    assert.deepEqual(repairCalls(absent), []);
+    // Служба сломана (любой код кроме 0 и 2): причина в журнале, дальше — та же проверка чистоты.
+    const broken = addRepairService(makeRunnerFixture(path.join(temp, 'repair-broken')));
+    fs.writeFileSync(path.join(broken.repo, 'README.md'), 'base\nостаток\n');
+    setRepair(broken, { code: 1, stderr: 'TypeError: cannot read properties of undefined' });
+    const failed = broken.run('repair-broken');
+    assert.equal(failed.result.setupBlocked, true);
+    assert.match(failed.result.error, /Основной clone должен быть чистым и на main/);
+    const brokenEntry = failed.journal.find((entry) => entry.event === 'repair');
+    assert.equal(brokenEntry?.status, 'error');
+    assert.match(brokenEntry.detail, /код 1: TypeError/);
+    // Старый клон проекта: скрипт есть, режима --repair-main нет — это не ошибка, а «службы ещё нет».
+    const legacy = addRepairService(makeRunnerFixture(path.join(temp, 'repair-legacy')));
+    fs.writeFileSync(path.join(legacy.repo, 'README.md'), 'base\nостаток\n');
+    setRepair(legacy, { code: 1, stderr: 'Ошибка: неизвестный параметр --repair-main' });
+    const legacyRun = legacy.run('repair-legacy');
+    assert.equal(legacyRun.result.setupBlocked, true, 'без режима остаётся прежняя пауза');
+    const legacyEntry = legacyRun.journal.find((entry) => entry.event === 'repair');
+    assert.equal(legacyEntry?.status, 'info');
+    assert.match(legacyEntry.detail, /не поддерживает --repair-main/);
+    return 'нет службы — пауза как раньше; сбой службы — запись в журнале; старый скрипт — info, без ошибки';
   });
 
   await step('Попытка', 'Таймаут завершает попытку и задача ссылается на неё', async () => {
