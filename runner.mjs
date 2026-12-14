@@ -1013,6 +1013,7 @@ main().catch(async (e) => {
     ok: false,
     error: message,
     ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
+    ...(e.falseBlocker ? { falseBlocker: true } : {}),
     retryable,
     resumeable,
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,
