@@ -140,7 +140,7 @@ export class Instance {
   }
 
   /** Запустить попытку (перенесена логика worker.launch). */
-  async start(task, { reason = null } = {}) {
+  async start(task, { reason = null, delegation = {}, selection: primarySelection = null } = {}) {
     if (!this.store || !this.executor) {
       throw new Error('Инстанс не сконфигурирован: store и executor обязательны');
     }
@@ -154,17 +154,31 @@ export class Instance {
     let model = this.config.model;
     if (this.config.modelTier) {
       const tier = this.provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
-      const tierSelections = Array.isArray(this.config.model.delegation?.[tier])
-        ? this.config.model.delegation[tier]
-        : [];
-      const selected = tierSelections.find((s) => s?.provider === this.provider) ?? tierSelections[0];
-      if (selected?.fullModel) model = selected.fullModel;
+      const selection = delegation?.[tier];
+      const tierSelections = Array.isArray(selection) ? selection : selection ? [selection] : [];
+      const candidates =
+        this.provider === SLOT_NVIDIA && primarySelection?.fullModel
+          ? Object.values(delegation ?? {}).flatMap((value) => (Array.isArray(value) ? value : [value]))
+          : tierSelections;
+      const selected = candidates.find(
+        (s) =>
+          s?.ok === true &&
+          s?.provider === this.provider &&
+          s?.fullModel &&
+          (this.provider !== SLOT_NVIDIA || !primarySelection?.fullModel || s.fullModel === primarySelection.fullModel),
+      );
+      if (!selected) {
+        const error = `Ожидание модели: для провайдера ${this.provider} нет проверенного кандидата тира ${tier}`;
+        this.store.update(task.id, { status: 'blocked', error });
+        return { ok: false, blocked: true, error };
+      }
+      model = selected.fullModel;
     }
 
     // Регистрация модели в OpenCode и профили исполнителей Advisor.
     ensureOpencodeModel(this.config, model);
     if (this.config.modelTier) {
-      ensureAdvisorAgents(this.config, this.config.model.delegation);
+      ensureAdvisorAgents(this.config, delegation, primarySelection);
     }
 
     const attempt = {
@@ -208,13 +222,13 @@ export class Instance {
         status: 'info',
         detail: model,
         selection: model,
-        delegation: this.config.model.delegation,
+        delegation,
         attempt: n,
       });
     }
     const config = {
       ...this.config,
-      modelDelegation: this.config.model.delegation,
+      modelDelegation: delegation,
       token: undefined,
       projects: undefined,
       provider: this.provider,
@@ -236,6 +250,19 @@ export class Instance {
       });
       return { ok: true, attempt, unit, dir };
     } catch (e) {
+      // Ответ запуска мог потеряться после создания unit: живую попытку нельзя запускать повторно.
+      const state = await this.executor.inspect(unit);
+      if (['active', 'activating', 'deactivating'].includes(state.ActiveState)) {
+        appendJournal(dir, {
+          stage: 'systemd',
+          event: 'start',
+          status: 'info',
+          detail: `Unit запущен, ответ команды потерян: ${e.message}`,
+          attempt: n,
+        });
+        this.current = { devId: task.devId, attempt: attempt.number, startedAt: now() };
+        return { ok: true, attempt, unit, dir, warning: e.message };
+      }
       appendJournal(dir, {
         stage: 'systemd',
         event: 'start',
@@ -244,18 +271,13 @@ export class Instance {
         attempt: n,
         error: { message: e.message },
       });
-      const failed = this.store.update(task.id, {
+      this.store.update(task.id, {
         status: 'failed',
         error: e.message,
         finishedAt: now(),
         attempts: task.attempts,
       });
-      this.finalize('failed', {
-        reason: REASONS.start,
-        error: `Запуск не состоялся: ${e.message}`,
-        storeResult: failed.result,
-      });
-      return { ok: false, event: 'started', reason: REASONS.start, error: e.message, at: now() };
+      return { ok: false, event: 'started', reason: REASONS.start, error: e.message, attempt, at: now() };
     }
   }
 

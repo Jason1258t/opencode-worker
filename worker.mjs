@@ -61,6 +61,24 @@ import { withMainCloneLock } from './workspaces.mjs';
 
 /** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
 let versionCache;
+
+/** Оговорка результата: явные поля, для старых отчётов — только явно вынесенный в #N остаток. */
+export function completionCaveat(result) {
+  if (result?.warning)
+    return { warning: String(result.warning).slice(0, 500), completionKind: result.completionKind ?? 'warning' };
+  if (['handoff', 'blocked', 'warning'].includes(result?.completionKind))
+    return { completionKind: result.completionKind, warning: 'Завершено с оговоркой; подробности в отчёте.' };
+  for (const paragraph of String(result?.result ?? '')
+    .slice(-80000)
+    .split(/\n\s*\n/)) {
+    if (!/остат(?:ок|ки)|невыполненн[а-яё]*\s+част[ьи]|блокер/i.test(paragraph)) continue;
+    if (/(?:нет|без)\s+остат|остат(?:ок|ки)\s+(?:нет|отсутств)/i.test(paragraph)) continue;
+    if (/не\s+(?:передан|вынесен|перенес[её]н|оформлен)/i.test(paragraph)) continue;
+    const handoff = /(?:передан|вынесен|перенес[её]н|оформлен)[а-яё]*[^.!?\n]{0,180}(#\d+)/i.exec(paragraph);
+    if (handoff) return { completionKind: 'handoff', warning: `Остаток работы вынесен в ${handoff[1]}.` };
+  }
+  return {};
+}
 /** Прочитать версию из package.json рядом с этим файлом (null — файла нет или он битый). */
 function readVersion() {
   try {
@@ -817,11 +835,17 @@ export class Worker {
               durationMs: a.finishedAt ? a.finishedAt - a.startedAt : null,
               outcome: a.outcome,
               reason: a.reason ?? null,
+              warning: a.warning ?? null,
+              completionKind: a.completionKind ?? null,
               error: a.outcome === 'completed' ? null : (a.error ?? t.error ?? '').slice(0, 300) || null,
             })),
         )
         .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
-        .slice(0, 30),
+        .slice(0, 30)
+        .map((a) => ({
+          ...a,
+          ...(a.outcome === 'completed' ? completionCaveat(this.store.attemptResult(a.queueId, a.number)?.result) : {}),
+        })),
       updatedAt: Date.now(),
     };
   }
@@ -967,6 +991,8 @@ export class Worker {
     attempt.reason = finalized.reason ?? reason;
     attempt.finishedAt = finalized.finalizedAt;
     attempt.error = error ?? finalized.result?.error ?? null;
+    attempt.warning = finalized.result?.warning ?? null;
+    attempt.completionKind = finalized.result?.completionKind ?? null;
     const summary = {
       attempt: attempt.number,
       outcome: finalized.outcome,
@@ -974,6 +1000,7 @@ export class Worker {
       ok: finalized.outcome === 'completed',
       error: attempt.error,
       finishedAt: finalized.finalizedAt,
+      ...(attempt.warning ? { warning: attempt.warning, completionKind: attempt.completionKind ?? 'warning' } : {}),
       ...(finalized.result?.commits ? { commits: finalized.result.commits } : {}),
       ...(finalized.result?.branch ? { branch: finalized.result.branch } : {}),
     };
@@ -2234,9 +2261,19 @@ export class Worker {
   /** Запуск попытки перенесён в инстанс исполнения (instance.mjs, Instance#start). Этот метод
    * остаётся публичной точкой входа для API и контрактов, но не дублирует логику запуска. */
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
-    const started = await this.instanceFor(provider).start(task, { reason });
-    if (!started.ok) {
+    const started = await this.instanceFor(provider).start(task, {
+      reason,
+      delegation: this.model.delegation ?? {},
+      selection: this.model.selection ?? null,
+    });
+    if (!started.ok && !started.blocked) {
       const failed = this.store.get(task.id);
+      this.finalizeAttempt(failed, failed.attempts.at(-1), {
+        outcome: 'failed',
+        reason: REASONS.start,
+        error: `Запуск не состоялся: ${started.error}`,
+      });
+      this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
       this.trackOutcome(failed, false);
     }
   }
@@ -2300,8 +2337,10 @@ export class Worker {
       }
       const log = path.join(attempt.dir, 'heartbeat');
       const lastOutput = fs.existsSync(log) ? fs.statSync(log).mtimeMs : attempt.startedAt;
+      // Подтверждённое ожидание стенда имеет собственный таймаут: давление памяти не сокращает его до пяти минут.
+      const waitingForStand = readProgress(attempt.dir)?.waitingForStand === true;
       const idleLimit =
-        mode === 'pressure'
+        mode === 'pressure' && !waitingForStand
           ? Math.min(this.config.idleTimeoutMs, this.config.memoryIdleTimeoutMs)
           : this.config.idleTimeoutMs;
       const idle = mode !== 'critical' && now - lastOutput > idleLimit;
@@ -3080,8 +3119,7 @@ export class Worker {
             return;
           }
         }
-        const started = await this.instanceFor(SLOT_NVIDIA).start(next);
-        if (!started.ok) this.trackOutcome(next, false);
+        await this.launch(next);
         return;
       }
       // Новая логика: до двух running-задач (по одной на провайдера).
@@ -3149,10 +3187,7 @@ export class Worker {
             continue;
           }
         }
-        const started = await this.instanceFor(provider.name).start(next.task, {
-          reason: next.pair?.reason ?? null,
-        });
-        if (!started.ok) this.trackOutcome(next.task, false);
+        await this.launch(next.task, provider.name, { reason: next.pair?.reason ?? null });
       }
     });
   }

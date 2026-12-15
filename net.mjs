@@ -25,6 +25,7 @@ export function causeCode(error) {
   while (current && typeof current === 'object' && !seen.has(current)) {
     seen.add(current);
     if (typeof current.code === 'string' && current.code) return current.code;
+    if (current.name === 'TimeoutError') return 'TimeoutError';
     current = current.cause;
   }
   return null;
@@ -35,7 +36,7 @@ export function causeCode(error) {
  * «error» в произвольном тексте не сдало логическую ошибку за сетевую.
  */
 const CODE_IN_TEXT =
-  /\b(E(?:NETUNREACH|HOSTUNREACH|NETDOWN|CONNREFUSED|CONNRESET|CONNABORTED|NOTFOUND|TIMEDOUT|PROTO)|EAI_AGAIN)\b/;
+  /\b(E(?:NETUNREACH|HOSTUNREACH|NETDOWN|CONNREFUSED|CONNRESET|CONNABORTED|NOTFOUND|TIMEDOUT|PROTO)|EAI_AGAIN|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET))\b/;
 
 export function codeFromText(message) {
   const match = CODE_IN_TEXT.exec(String(message ?? ''));
@@ -127,7 +128,9 @@ export function isNetworkFailure(failure) {
   if (failure.status && failure.status >= 500) return true;
   if (failure.status === 429) return true;
   const code = failure.cause?.code ?? codeFromText(failure.cause?.message) ?? '';
+  if (/^UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET)$/.test(code)) return true;
   if (/^(E[A-Z]+|CERT_|UNABLE_TO_VERIFY)/.test(code)) return true;
+  if (code === 'TimeoutError') return true;
   const message = failure.cause?.message ?? '';
   return (
     /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|socket hang up|network|could not resolve|name resolution/i.test(

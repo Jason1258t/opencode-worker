@@ -1,13 +1,13 @@
 /** Только подтверждённое дерево ведущей сессии: у каждого исполнителя свой durable cursor. */
 import { SessionProjection } from './opencode-events.mjs';
-import { SessionFailureGuard } from './loop.mjs';
+import { SessionFailureGuard, SessionSilenceGuard } from './loop.mjs';
 import { TokenUsage, totalTokens } from './token-usage.mjs';
 
 const USAGE_FIELDS = ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite'];
 const USAGE_TEXT_MAX = 200;
 
 export class OpenCodeTree {
-  constructor({ sessionId, request, readLog, onStalled = () => {}, onUsage, ...options }) {
+  constructor({ sessionId, request, readLog, onStalled = () => {}, onUsage, childIdleTimeoutMs = 600000, ...options }) {
     this.root = sessionId;
     this.usage = new TokenUsage(sessionId, onUsage);
     this.redact = typeof options.redact === 'function' ? options.redact : (value) => String(value);
@@ -23,6 +23,7 @@ export class OpenCodeTree {
     this.boundary = 0;
     this.seedable = new Set();
     this.failureGuard = new SessionFailureGuard();
+    this.silenceGuard = new SessionSilenceGuard({ timeoutMs: childIdleTimeoutMs });
     this.onStalled = onStalled;
     this.replayStalls = new Map();
     this.replaying = false;
@@ -64,6 +65,7 @@ export class OpenCodeTree {
 
   register(info) {
     if (!this.projection.registerSession(info)) return false;
+    if (info.id !== this.root) this.silenceGuard.register(info.id);
     if (!this.cursors.has(info.id)) this.cursors.set(info.id, 0);
     return true;
   }
@@ -106,6 +108,7 @@ export class OpenCodeTree {
     this.noteStatus(event);
     this.projection.accept(event);
     this.checkFailure(event);
+    this.silenceGuard.accept(event);
     const child = d.metadata?.sessionID;
     if (typeof child === 'string' && !this.projection.sessions.has(child)) void this.ensureOwned(child);
   }
@@ -117,7 +120,10 @@ export class OpenCodeTree {
     if (typeof id !== 'string' || typeof type !== 'string') return;
     if (['session.step.failed', 'session.execution.failed', 'session.error'].includes(type))
       this.sessionStatus.set(id, 'failed');
-    else if (['session.step.ended', 'session.execution.ended'].includes(type)) this.sessionStatus.set(id, 'completed');
+    else if (type === 'session.execution.started') this.sessionStatus.set(id, 'running');
+    else if (type === 'session.execution.interrupted') this.sessionStatus.set(id, 'cancelled');
+    else if (['session.step.ended', 'session.execution.ended', 'session.execution.succeeded'].includes(type))
+      this.sessionStatus.set(id, 'completed');
   }
 
   usageText(value, max = USAGE_TEXT_MAX) {
@@ -160,6 +166,13 @@ export class OpenCodeTree {
     else this.onStalled(info);
   }
 
+  /** Только тишина модели у подтверждённых потомков; ожидающий инструмент таймер не расходует. */
+  checkSilence() {
+    if (this.closed || this.replaying) return;
+    for (const stalled of this.silenceGuard.check())
+      this.onStalled({ ...stalled, parentId: this.projection.sessions.get(stalled.sessionId)?.parentID });
+  }
+
   async discover(signal) {
     // BFS включает возобновлённых потомков без нового session.created и не доверяет одному имени агента.
     const visited = new Set();
@@ -189,6 +202,7 @@ export class OpenCodeTree {
             if (event.type === 'session.created') this.register({ ...event.data, id });
             this.projection.accept(event, { replay: true });
             this.checkFailure(event);
+            this.silenceGuard.accept(event, { replay: true });
           }
           const seq = event?.durable?.seq;
           if (Number.isInteger(seq)) this.cursors.set(id, Math.max(this.cursors.get(id) ?? 0, seq));

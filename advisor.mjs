@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { providerModel as nvidiaProviderModel, catalogId as nvidiaCatalogId } from './model.mjs';
+import { providerModel as nvidiaProviderModel, catalogId as nvidiaCatalogId, ensureOpencodeModel } from './model.mjs';
 import { providerModel as freellmProviderModel } from './freellmapi.mjs';
 
 /** Ведущий отвечает за весь цикл; исполнители получают ограниченные поручения. */
@@ -35,19 +35,25 @@ function profileModel(selection) {
 }
 
 /** Выбрать одного кандидата тира: объект (старый формат) или первый подходящий из массива.
- * Из массива берёт первого с .ok === true, иначе — первого в списке.
+ * Из массива берёт только кандидата с .ok === true.
  */
 function pickSelection(selection) {
   if (!selection) return undefined;
   if (Array.isArray(selection)) {
     const ok = selection.find((c) => c && c.ok === true);
-    return ok || selection[0];
+    return ok;
   }
   return selection;
 }
 
 /** Добавляет управляемые профили, сохраняя провайдеры, секреты и чужие профили. */
-export function ensureAdvisorAgents(config, selections) {
+export function ensureAdvisorAgents(config, selections = {}, primarySelection = null) {
+  selections ??= {};
+  // Каждый доступный профиль должен ссылаться на зарегистрированную модель провайдера.
+  for (const selection of [...Object.values(selections).map(pickSelection), primarySelection]) {
+    if (selection?.id && (selection.provider ?? 'nvidia') === 'nvidia')
+      ensureOpencodeModel(config, profileModel(selection));
+  }
   const file = path.join(config.agentHome, '.config', 'opencode', 'opencode.json');
   const data = JSON.parse(fs.readFileSync(file, 'utf8'));
   data.agents ??= {};
@@ -73,7 +79,8 @@ ${selection.detail}. Работай только в переданном worktre
       permissions: [{ action: 'subagent', resource: '*', effect: 'deny' }],
     };
   }
-  const advisorSelection = pickSelection(selections['S']) ?? { id: nvidiaCatalogId(config.model), provider: 'nvidia' };
+  const advisorSelection = primarySelection ??
+    pickSelection(selections['S']) ?? { id: nvidiaCatalogId(config.model), provider: 'nvidia' };
   data.agents['ocw-advisor'] = {
     mode: 'primary',
     model: profileModel(advisorSelection) || config.model,

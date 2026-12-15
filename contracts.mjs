@@ -15,9 +15,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { loadConfig } from './config.mjs';
 import { checkWriteAccess, prepareMain, prepareTools, prepareWorkspaces, setAsideUntracked } from './workspaces.mjs';
 import { fileURLToPath } from 'node:url';
-import { Worker, workerVersion } from './worker.mjs';
+import { Worker, workerVersion, completionCaveat } from './worker.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
-import { detectLoop } from './loop.mjs';
+import { detectLoop, SessionSilenceGuard, SessionFailureGuard } from './loop.mjs';
 import { safeEndpoint, networkFailure, isNetworkFailure, probeNetwork, retrySafety } from './net.mjs';
 import { createTrackerClient } from './tracker.mjs';
 import { restoreCancelledAttempt } from './artifacts.mjs';
@@ -26,8 +26,10 @@ import { updateApiUrl } from './update.mjs';
 import { runScoped } from './process.mjs';
 import { TokenUsage, totalTokens } from './token-usage.mjs';
 import { OpenCodeTree } from './opencode-tree.mjs';
+import { confirmedExecution } from './opencode-session.mjs';
 import { SessionChannel } from './session.mjs';
 import { claimsStandUnavailable, standFactsText, standPreflight, standToolTouched } from './stand.mjs';
+import { ensureAdvisorAgents } from './advisor.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -639,6 +641,55 @@ try {
     const api = await import('./api.mjs');
     assert.equal(typeof api.createApi, 'function');
     return 'api.mjs разобран';
+  });
+
+  await step(
+    'Итог сессий',
+    'Переданный остаток — оговорка, обычное исследование не получает ложное предупреждение',
+    () => {
+      assert.equal(completionCaveat({ result: 'Остаток работы вынесен в задачу #818.' }).completionKind, 'handoff');
+      assert.equal(completionCaveat({ warning: 'Предупреждение CLI' }).warning, 'Предупреждение CLI');
+      for (const result of [
+        'Исследование готово. MVP передан в задачу #818.',
+        'Не проверено на сервере. Проверка описана в #818.',
+        'Остаток работы не передан в задачу #818.',
+        'Остаток отсутствует.\n\nРезультат исследования передан в #818.',
+      ])
+        assert.deepEqual(completionCaveat({ result }), {});
+    },
+  );
+
+  await step('Итог сессий', 'Код 1 CLI допускает только свежий подтверждённый успех сервера', async () => {
+    const root = { id: 'ses_root', outcome: 'succeeded', idleAt: 2000 };
+    const args = {
+      exit: { code: 1, signal: null },
+      sessionId: 'ses_root',
+      startedAt: 1000,
+      evidence: { root, childrenIdle: true },
+    };
+    assert.equal(confirmedExecution(args), true);
+    for (const outcome of ['failed', 'interrupted', undefined]) {
+      assert.equal(
+        confirmedExecution({ ...args, evidence: { root: { ...root, outcome }, childrenIdle: true } }),
+        false,
+      );
+    }
+    for (const idleAt of [999, null, NaN, undefined]) {
+      assert.equal(confirmedExecution({ ...args, evidence: { root: { ...root, idleAt }, childrenIdle: true } }), false);
+    }
+    for (const patch of [
+      { sessionId: 'ses_other' },
+      { startedAt: NaN },
+      { evidence: null },
+      { evidence: { root, childrenIdle: false } },
+      { errorEvent: 'ошибка модели' },
+      { failure: new Error('зацикливание') },
+      { exit: { code: 2, signal: null } },
+      { exit: { code: null, signal: 'SIGTERM' } },
+      { exit: { code: 1, signal: 'SIGTERM' } },
+    ])
+      assert.equal(confirmedExecution({ ...args, ...patch }), false);
+    return 'старый idle, чужая сессия, активный исполнитель, ошибка и сигнал не маскируются';
   });
 
   await step('Итог сессий', 'Токены и шаги считаются по сессиям дерева без двойного счёта', async () => {
@@ -1403,6 +1454,255 @@ export function linkWorkspaces(wt) {
     return after.loop?.reason ?? 'зацикливание распознано';
   });
 
+  await step(
+    'Инстанс',
+    'Такт передаёт модель и профили исполнителям, неподходящая модель не расходует попытку',
+    async () => {
+      const fixture = makeWorker(path.join(temp, 'instance-model'), { repo, extra: { modelTier: 'S' } });
+      const { worker: w, config: c, executor: ex } = fixture;
+      try {
+        w.sensor = () => ({ availableMiB: 8000, swapFreeMiB: 2000, memoryPsi: 0, checkedAt: Date.now() });
+        w.providerReady = async () => true;
+        w.checkOpencodeVersion = async () => {};
+        w.ensureModel = async () => ({ ok: true });
+        w.normalSince = Date.now() - 60000;
+        const task = w.store.add('tfc-plans', 'Dev-задача #91 «Модель инстанса» — dev_get id=91');
+        w.model.delegation = {
+          S: [{ id: 'foreign/model', provider: 'freellmapi', fullModel: 'freellmapi/foreign/model', ok: true }],
+        };
+        await w.tick();
+        const blocked = w.store.get(task.id);
+        assert.equal(blocked.status, 'blocked', 'чужой провайдер не подменяет модель слота');
+        assert.equal(blocked.attempts.length, 0, 'неподходящая модель не создаёт попытку');
+        assert.equal(blocked.retryCount ?? 0, 0);
+        assert.equal(ex.started.length, 0);
+        const selected = {
+          id: 'contract/selected',
+          provider: 'nvidia',
+          fullModel: 'nvidia/contract/selected',
+          ok: true,
+        };
+        w.model.delegation = {
+          S: [{ id: 'contract/slower', provider: 'nvidia', fullModel: 'nvidia/contract/slower', ok: true }, selected],
+          A: [{ id: 'contract/unavailable', provider: 'nvidia', fullModel: 'nvidia/contract/unavailable', ok: false }],
+        };
+        w.model.selection = selected;
+        await w.tick();
+        const running = w.store.get(task.id);
+        assert.equal(running.status, 'running');
+        assert.equal(running.slot, 0);
+        assert.equal(running.attempts.length, 1);
+        assert.equal(running.attempts[0].model, selected.fullModel);
+        const input = JSON.parse(fs.readFileSync(path.join(running.attempts[0].dir, 'input.json'), 'utf8'));
+        assert.deepEqual(input.config.modelDelegation, w.model.delegation);
+        const oc = JSON.parse(fs.readFileSync(path.join(c.agentHome, '.config/opencode/opencode.json'), 'utf8'));
+        assert.equal(oc.agents['ocw-advisor'].model, selected.fullModel);
+        assert.equal(oc.agents['ocw-tier-s'].model, 'nvidia/contract/slower');
+        assert.ok(oc.providers.nvidia.models['contract/slower'], 'модель исполнителя зарегистрирована до старта');
+        assert.ok(oc.providers.nvidia.models['contract/selected'], 'модель ведущего зарегистрирована до старта');
+        assert.equal(oc.agents['ocw-tier-a'], undefined, 'неуспешная проба не создаёт профиль исполнителя');
+        assert.doesNotThrow(() => ensureAdvisorAgents(c, null), 'пустой подбор не роняет настройку профилей');
+        return 'неподходящий провайдер ожидает без попытки; доступная модель запускает инстанс с профилями и делегированием';
+      } finally {
+        w.store.close();
+      }
+    },
+  );
+
+  await step('Ожидание стенда', 'Давление памяти не сокращает ожидание стенда, общие пределы сохраняются', async () => {
+    const scenarios = [
+      { name: 'stand', signal: true, mode: 'pressure', ageMs: 360000, expected: 'running' },
+      { name: 'no-signal', signal: false, mode: 'pressure', ageMs: 360000, expected: 'failed', reason: 'idle' },
+      { name: 'normal-limit', signal: true, mode: 'pressure', ageMs: 3600001, expected: 'failed', reason: 'idle' },
+      { name: 'critical', signal: true, mode: 'critical', ageMs: 360000, expected: 'failed', reason: 'memory' },
+      {
+        name: 'hard-limit',
+        signal: true,
+        mode: 'pressure',
+        ageMs: 360000,
+        exhausted: true,
+        expected: 'failed',
+        reason: 'timeout',
+      },
+    ];
+    for (const scenario of scenarios) {
+      const { worker: w, executor: ex } = makeWorker(path.join(temp, `stand-wait-${scenario.name}`), {
+        repo,
+        timeoutMs: 43200000,
+        extra: { idleTimeoutMs: 3600000, memoryIdleTimeoutMs: 300000 },
+      });
+      try {
+        const task = w.store.add('tfc-plans', 'Dev-задача #95 «Ожидание стенда» — dev_get id=95');
+        await w.launch(w.store.get(task.id));
+        const running = w.store.get(task.id);
+        const attempt = running.attempts.at(-1);
+        fs.writeFileSync(path.join(attempt.dir, 'progress.json'), JSON.stringify({ waitingForStand: scenario.signal }));
+        const heartbeat = path.join(attempt.dir, 'heartbeat');
+        fs.writeFileSync(heartbeat, 'progress');
+        const old = new Date(Date.now() - scenario.ageMs);
+        fs.utimesSync(heartbeat, old, old);
+        ex.state[attempt.unit].MemoryCurrent = String(1024 * 1024 * 1024);
+        w.sample = { mode: scenario.mode, availableMiB: 4096, memoryPsi: 15 };
+        w.criticalSince = Date.now() - w.config.criticalGraceMs - 1000;
+        if (scenario.exhausted) attempt.activeMs = w.config.timeoutMs + 1;
+        await w.reconcile(running);
+        const after = w.store.get(task.id);
+        assert.equal(after.status, scenario.expected, scenario.name);
+        if (scenario.reason) assert.equal(after.result.reason, scenario.reason, scenario.name);
+        assert.equal(ex.stopped.length, scenario.expected === 'failed' ? 1 : 0, scenario.name);
+      } finally {
+        w.store.close();
+      }
+    }
+    return 'стенд выдерживает 6 минут при pressure; без сигнала idle5мин, общий idle1ч, hard timeout и critical действуют';
+  });
+
+  await step('Повторы модели', 'Нативный префикс сессии не отключает защиту повторов', () => {
+    const guard = new SessionFailureGuard(2);
+    const event = (type, seq) => ({
+      type,
+      durable: { seq },
+      data: { sessionID: 'child', messageID: `message-${seq}` },
+    });
+    assert.equal(guard.accept(event('session.step.failed', 1)), null);
+    assert.equal(guard.accept(event('session.step.failed', 2))?.count, 2);
+    guard.accept(event('session.tool.success', 3));
+    assert.equal(guard.accept(event('step.failed', 4)), null, 'старый формат тоже принимается');
+    assert.equal(guard.accept(event('session.step.failed', 5))?.count, 2);
+    guard.accept(event('session.step.ended', 6));
+    assert.equal(guard.accept(event('session.step.failed', 7)), null, 'успешный шаг сбрасывает ошибки');
+    return 'native session.step.failed распознаётся; tool.success и step.ended сбрасывают счётчик';
+  });
+
+  await step('Тишина исполнителя', 'Транспорт не скрывает зависание, активный инструмент не прерывается', () => {
+    let now = 0;
+    const guard = new SessionSilenceGuard({ timeoutMs: 600000, now: () => now });
+    const events = (sessionID, type, seq, extra = {}) => ({
+      type: `session.${type}`,
+      created: now,
+      durable: { seq },
+      data: { sessionID, ...extra },
+    });
+    guard.register('child');
+    guard.register('historical');
+    guard.accept(events('root', 'execution.started', 1));
+    guard.accept(events('historical', 'created', 1), { replay: true });
+    guard.accept(events('child', 'execution.started', 1));
+    now = 599999;
+    guard.accept(events('child', 'status', 2));
+    assert.deepEqual(guard.check(), []);
+    now = 600000;
+    assert.deepEqual(
+      guard.check().map((item) => item.sessionId),
+      ['child'],
+      'корень и старый ребёнок не наблюдаются',
+    );
+    assert.deepEqual(guard.check(), [], 'на одно зависание одно уведомление');
+    guard.accept(events('child', 'execution.started', 1), { replay: true });
+    assert.deepEqual(guard.check(), [], 'дубликат не сбрасывает уведомление');
+    guard.accept(events('child', 'text.delta', 3, { delta: 'прогресс' }));
+    now += 600000;
+    assert.equal(guard.check().length, 1, 'новый прогресс начинает новый период тишины');
+    guard.accept(events('child', 'tool.called', 4, { id: 'stand' }));
+    now += 3600000;
+    assert.deepEqual(guard.check(), [], 'долгий стендовый инструмент остаётся активным');
+    guard.accept(events('child', 'tool.success', 5, { id: 'stand' }));
+    now += 599999;
+    assert.deepEqual(guard.check(), [], 'после завершения инструмента начинается полный новый интервал');
+    now++;
+    assert.equal(guard.check().length, 1);
+    guard.accept(events('child', 'execution.succeeded', 6));
+    now += 3600000;
+    assert.deepEqual(guard.check(), [], 'завершённый исполнитель больше не наблюдается');
+    guard.register('arguments');
+    guard.accept(events('arguments', 'created', 1));
+    guard.accept(events('arguments', 'tool.input.started', 2, { id: 'input' }));
+    now += 600000;
+    assert.deepEqual(
+      guard.check().map((item) => item.sessionId),
+      ['arguments'],
+      'генерация аргументов ещё не внешний инструмент',
+    );
+    guard.accept(events('arguments', 'tool.called', 3, { id: 'input' }));
+    guard.accept(events('arguments', 'tool.failed', 4, { id: 'input' }));
+    now += 600000;
+    assert.equal(guard.check().length, 1, 'ошибка инструмента тоже снимает исключение из таймера');
+    assert.throws(() => new SessionSilenceGuard({ timeoutMs: 0 }), /положительным/);
+    return 'тишина 10 минут обнаружена; keepalive и replay не продлевают срок; активный инструмент защищён';
+  });
+
+  await step('Инстанс', 'Проверенный запасной тир запускается вместо недоступного исходного', async () => {
+    const { worker: w } = makeWorker(path.join(temp, 'instance-fallback'), { repo, extra: { modelTier: 'A' } });
+    try {
+      w.sensor = () => ({ availableMiB: 8000, swapFreeMiB: 2000, memoryPsi: 0, checkedAt: Date.now() });
+      w.providerReady = async () => true;
+      w.checkOpencodeVersion = async () => {};
+      w.ensureModel = async () => ({ ok: true });
+      w.normalSince = Date.now() - 60000;
+      const fallback = {
+        id: 'contract/fallback',
+        provider: 'nvidia',
+        fullModel: 'nvidia/contract/fallback',
+        tier: 'B',
+        ok: true,
+      };
+      w.model.selection = fallback;
+      w.model.delegation = {
+        A: [{ id: 'contract/unavailable', provider: 'nvidia', fullModel: 'nvidia/contract/unavailable', ok: false }],
+        B: [fallback],
+      };
+      const task = w.store.add('tfc-plans', 'Dev-задача #94 «Запасной тир» — dev_get id=94');
+      await w.tick();
+      const running = w.store.get(task.id);
+      assert.equal(running.status, 'running');
+      assert.equal(running.attempts[0].model, fallback.fullModel);
+      const oc = JSON.parse(fs.readFileSync(path.join(w.config.agentHome, '.config/opencode/opencode.json'), 'utf8'));
+      assert.equal(oc.agents['ocw-advisor'].model, fallback.fullModel);
+      assert.equal(oc.agents['ocw-tier-a'], undefined);
+      return 'тир A недоступен, выбранный проверкой B запускается и становится моделью ведущего';
+    } finally {
+      w.store.close();
+    }
+  });
+
+  await step('Инстанс', 'Потерянный ответ запуска не дублирует активный unit, отказ сохраняет итог', async () => {
+    const fixture = makeWorker(path.join(temp, 'instance-start'), { repo });
+    const { worker: w, executor: ex } = fixture;
+    try {
+      const task = w.store.add('tfc-plans', 'Dev-задача #92 «Ответ запуска» — dev_get id=92');
+      const start = ex.start.bind(ex);
+      ex.start = async (...args) => {
+        await start(...args);
+        throw new Error('ответ systemd-run потерян');
+      };
+      await w.launch(w.store.get(task.id));
+      let running = w.store.get(task.id);
+      assert.equal(running.status, 'running');
+      assert.equal(running.attempts.length, 1);
+      assert.equal(w.store.attemptResults(task.id).length, 0, 'активный unit не финализирован');
+      w.sensor = () => ({ availableMiB: 8000, swapFreeMiB: 2000, memoryPsi: 0, checkedAt: Date.now() });
+      w.checkOpencodeVersion = async () => {};
+      w.normalSince = Date.now() - 60000;
+      await w.tick();
+      running = w.store.get(task.id);
+      assert.equal(running.status, 'running');
+      assert.equal(running.attempts.length, 1, 'следующий такт не дублирует запущенную попытку');
+      assert.equal(ex.started.length, 1);
+      const failedTask = w.store.add('tfc-plans', 'Dev-задача #93 «Отказ запуска» — dev_get id=93');
+      ex.start = async () => {
+        throw new Error('запуск отклонён');
+      };
+      await w.launch(w.store.get(failedTask.id));
+      const failed = w.store.get(failedTask.id);
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.result.reason, 'start-failure');
+      assert.equal(w.store.attemptResults(failedTask.id).length, 1, 'отказ unit сохраняет неизменяемый итог');
+      return 'живой unit сохранён без дубля; подтверждённый отказ имеет итог start-failure';
+    } finally {
+      w.store.close();
+    }
+  });
+
   await step('Повтор', 'Автоповтор безопасен только до внешних действий агента', () => {
     assert.deepEqual(
       retrySafety({ agentStarted: false, networkLike: false }),
@@ -1863,6 +2163,21 @@ export function linkWorkspaces(wt) {
       'DNS-сбой ssh распознаётся по тексту',
     );
     assert.equal(isNetworkFailure({ status: 451, cause: { message: 'Unavailable For Legal Reasons' } }), false);
+    for (const code of [
+      'UND_ERR_CONNECT_TIMEOUT',
+      'UND_ERR_HEADERS_TIMEOUT',
+      'UND_ERR_BODY_TIMEOUT',
+      'UND_ERR_SOCKET',
+    ]) {
+      assert.equal(isNetworkFailure({ cause: { code, message: '' } }), true, `${code}: код без текста fetch failed`);
+      const failure = networkFailure({ operation: 'tracker POST', error: new Error(code) });
+      assert.equal(failure.cause.code, code);
+      assert.equal(isNetworkFailure(failure), true, `${code}: код в тексте`);
+    }
+    assert.equal(isNetworkFailure({ cause: { code: 'UND_ERR_INVALID_ARG', message: 'invalid argument' } }), false);
+    const deadline = networkFailure({ operation: 'tracker POST', error: new DOMException('deadline', 'TimeoutError') });
+    assert.equal(deadline.cause.code, 'TimeoutError');
+    assert.equal(isNetworkFailure(deadline), true);
     // Проверка связи: без адреса связь считается доступной, отказ loopback — сети нет (внешняя сеть не трогается)
     assert.equal(await probeNetwork(''), true, 'проверять нечем — ожидание сети не включается');
     assert.equal(await probeNetwork('http://127.0.0.1:9/x', { timeoutMs: 1000 }), false, 'отказ соединения — сети нет');
