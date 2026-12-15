@@ -2234,7 +2234,7 @@ export class Worker {
   /** Запуск попытки перенесён в инстанс исполнения (instance.mjs, Instance#start). Этот метод
    * остаётся публичной точкой входа для API и контрактов, но не дублирует логику запуска. */
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
-    const started = await this.instanceFor(provider).start(task, { reason });
+    const started = await this.instanceFor(provider).start(task, { reason, delegation: this.model.delegation });
     if (!started.ok) {
       const failed = this.store.get(task.id);
       this.trackOutcome(failed, false);
@@ -3080,7 +3080,7 @@ export class Worker {
             return;
           }
         }
-        const started = await this.instanceFor(SLOT_NVIDIA).start(next);
+        const started = await this.instanceFor(SLOT_NVIDIA).start(next, { delegation: this.model.delegation });
         if (!started.ok) this.trackOutcome(next, false);
         return;
       }
@@ -3151,6 +3151,7 @@ export class Worker {
         }
         const started = await this.instanceFor(provider.name).start(next.task, {
           reason: next.pair?.reason ?? null,
+          delegation: this.model.delegation,
         });
         if (!started.ok) this.trackOutcome(next.task, false);
       }

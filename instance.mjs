@@ -140,7 +140,7 @@ export class Instance {
   }
 
   /** Запустить попытку (перенесена логика worker.launch). */
-  async start(task, { reason = null } = {}) {
+  async start(task, { reason = null, delegation = null } = {}) {
     if (!this.store || !this.executor) {
       throw new Error('Инстанс не сконфигурирован: store и executor обязательны');
     }
@@ -150,13 +150,15 @@ export class Instance {
     const unit = `ocw-${short}-${n}.service`;
     const dir = path.join(this.config.stateDir, 'runs', task.id, String(n));
 
+    // Делегирование по тирам живёт в состоянии воркера (model.delegation), а не в config.model:
+    // config.model — строка с моделью по умолчанию. Пустое делегирование — штатный случай.
+    const selections = delegation && typeof delegation === 'object' ? delegation : {};
+
     // Выбор модели конкретного провайдера.
     let model = this.config.model;
     if (this.config.modelTier) {
       const tier = this.provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
-      const tierSelections = Array.isArray(this.config.model.delegation?.[tier])
-        ? this.config.model.delegation[tier]
-        : [];
+      const tierSelections = Array.isArray(selections[tier]) ? selections[tier] : [];
       const selected = tierSelections.find((s) => s?.provider === this.provider) ?? tierSelections[0];
       if (selected?.fullModel) model = selected.fullModel;
     }
@@ -164,7 +166,7 @@ export class Instance {
     // Регистрация модели в OpenCode и профили исполнителей Advisor.
     ensureOpencodeModel(this.config, model);
     if (this.config.modelTier) {
-      ensureAdvisorAgents(this.config, this.config.model.delegation);
+      ensureAdvisorAgents(this.config, selections);
     }
 
     const attempt = {
@@ -208,13 +210,13 @@ export class Instance {
         status: 'info',
         detail: model,
         selection: model,
-        delegation: this.config.model.delegation,
+        delegation: selections,
         attempt: n,
       });
     }
     const config = {
       ...this.config,
-      modelDelegation: this.config.model.delegation,
+      modelDelegation: selections,
       token: undefined,
       projects: undefined,
       provider: this.provider,

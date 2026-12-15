@@ -46,8 +46,13 @@ function pickSelection(selection) {
   return selection;
 }
 
-/** Добавляет управляемые профили, сохраняя провайдеры, секреты и чужие профили. */
-export function ensureAdvisorAgents(config, selections) {
+/**
+ * Добавляет управляемые профили, сохраняя провайдеры, секреты и чужие профили.
+ * selections — делегирование по тирам из состояния воркера; без него профили тиров не создаются,
+ * но ведущий и запуск задачи работать должны (undefined здесь ронял запуск: «reading 'S'»).
+ */
+export function ensureAdvisorAgents(config, selections = {}) {
+  selections ??= {};
   const file = path.join(config.agentHome, '.config', 'opencode', 'opencode.json');
   const data = JSON.parse(fs.readFileSync(file, 'utf8'));
   data.agents ??= {};
