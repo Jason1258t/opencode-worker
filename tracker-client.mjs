@@ -18,6 +18,11 @@ export class TrackerClient {
     return [];
   }
 
+  /** Подготовить цепочку; адаптер без capability отказывает явно. */
+  async prepareDependencies(_devId, _options = {}) {
+    throw new Error('Трекер не поддерживает подготовку зависимостей');
+  }
+
   /** Создать dev-задачу в трекере: title, body, kind, area, status, priority, assignee, branch, note, by */
   async create(_devTask) {
     return null;

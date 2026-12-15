@@ -67,6 +67,11 @@ export class TfcPlansTracker extends TrackerClient {
     return (await this.request('GET', 'tasks?status=queued&order=queue')).tasks;
   }
 
+  /** Атомарно добавляет разрешённую цепочку в начало очереди. Ничего не запускает. */
+  async prepareDependencies(devId, { projects } = {}) {
+    return this.request('POST', `tasks/${devId}/prepare`, { projects });
+  }
+
   /** Создать dev-задачу в трекере: title, body, kind, area, status, priority, assignee, branch, note, by */
   async create(devTask) {
     return this.request('POST', 'tasks', devTask);

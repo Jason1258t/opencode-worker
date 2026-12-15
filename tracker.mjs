@@ -64,6 +64,9 @@ export function createTrackerClient({ url, token, agentName, siteUrl }) {
     async queued() {
       return (await request('GET', 'tasks?status=queued&order=queue')).tasks;
     },
+    async prepareDependencies(devId, { projects } = {}) {
+      return request('POST', `tasks/${devId}/prepare`, { projects });
+    },
     /** Поставить задачу dev-трекера в очередь воркера; уже queued — без изменений */
     async queue(devId, note) {
       return request('PATCH', `tasks/${devId}`, { status: 'queued', ...(note && { note }) });

@@ -2999,7 +2999,7 @@ export function linkWorkspaces(wt) {
     const reason = 'Задача #30 «Предшественник» не завершена (todo) — задача #31 заблокирована';
     q.worker.store.setBlockedReasons([[31, reason]]);
     assert.equal(q.worker.store.get(dependent.id).blockedReason, reason, 'причина берётся из списка очереди трекера');
-    const picked = q.worker.nextReady();
+    const picked = await q.worker.nextReady();
     assert.equal(picked?.id, ready.id, 'заблокированная задача пропускается, очередь идёт дальше');
     const deferred = q.worker.store.get(dependent.id);
     assert.equal(deferred.status, 'blocked');
@@ -3015,6 +3015,66 @@ export function linkWorkspaces(wt) {
     assert.equal(released.notBefore, 0);
     q.worker.store.close();
     return 'пропуск без попытки; снятие блокировки возвращает задачу в очередь';
+  });
+
+  await step('Очередь', 'Подготовка цепочки выбирает корень и сохраняет хвост', async () => {
+    let rows = [
+      { id: 44, title: 'd', queuedAt: 100, queueGeneration: 1, blockedReason: 'Зависимость #43' },
+      { id: 45, title: 'tail', queuedAt: 200, queueGeneration: 1 },
+      { id: 46, title: 'denied', queuedAt: 300, queueGeneration: 1, workerMayTake: false },
+    ];
+    let prepares = 0;
+    const tracker = {
+      siteUrl: 'http://tracker.test/dev',
+      publish: async () => {},
+      queued: async () => rows,
+      note: async () => {},
+      prepareDependencies: async (id) => {
+        assert.equal(id, 44);
+        prepares++;
+        rows = [
+          { id: 41, title: 'a', queuedAt: 1, queueGeneration: 1 },
+          { id: 42, title: 'b', queuedAt: 2, queueGeneration: 1, blockedReason: 'Зависимость #41' },
+          { id: 43, title: 'c', queuedAt: 3, queueGeneration: 1, blockedReason: 'Зависимость #42' },
+          { ...rows[0], queuedAt: 4 },
+          rows[1],
+        ];
+        return { changed: true, ids: [41, 42, 43, 44] };
+      },
+    };
+    const q = makeWorker(path.join(temp, 'queue-prepare'), { repo, tracker });
+    await q.worker.syncTracker();
+    assert.equal(
+      q.worker.store.list().some((t) => t.devId === 46),
+      false,
+    );
+    const picked = await q.worker.nextReady();
+    assert.equal(picked.devId, 41);
+    assert.equal(prepares, 1);
+    assert.deepEqual(
+      q.worker.store
+        .list()
+        .sort((a, b) => a.queueAt - b.queueAt)
+        .map((t) => t.devId),
+      [41, 42, 43, 44, 45],
+    );
+    assert.equal(
+      q.worker.store.list().every((t) => t.attempts.length === 0),
+      true,
+    );
+    tracker.prepareDependencies = async () => {
+      throw new Error('Воркеру запрещено брать #41');
+    };
+    q.worker.store.setBlockedReasons([[41, 'зависимость']]);
+    const tail = await q.worker.nextReady();
+    assert.equal(tail.devId, 45);
+    assert.match(q.worker.store.get(picked.id).error, /запрещено/);
+    assert.equal(
+      q.worker.store.list().every((t) => t.attempts.length === 0),
+      true,
+    );
+    q.worker.store.close();
+    return 'd→tail преобразовано в a→b→c→d→tail; корень выбран без попытки, denied не забирается';
   });
 
   worker.store.close();

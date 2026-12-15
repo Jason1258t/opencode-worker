@@ -1285,64 +1285,96 @@ export class Worker {
         this.syncError = `Очередь трекера недоступна: ${e.message}`;
         return;
       }
-      this.syncError = null;
-      this.refreshQueueOrder(queued);
-      const ids = new Set(queued.map((t) => t.id));
-      for (const task of this.store
-        .list()
-        .filter((t) => ['pending', 'blocked'].includes(t.status) && !ids.has(t.devId))) {
-        try {
-          const cancelled = await this.cancelTask(task.id);
-          this.store.update(task.id, { error: 'Снята из очереди: задачи нет в статусе queued' });
-          this.trackOutcome(cancelled, this.agentStarted(task.attempts.at(-1)));
-        } catch (e) {
-          this.syncError = `Снятие ${task.id}: ${e.message}`;
-          return;
-        }
-      }
-      for (const t of queued) {
-        const mine = this.store.list().filter((x) => x.devId === t.id);
-        if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) continue;
-        const lastGeneration = Math.max(0, ...mine.map((x) => x.queueGeneration ?? 0));
-        // Повторная постановка с сайта (вырос queueGeneration) важнее отложенного итога прошлой попытки:
-        // даже если release/note ещё не доставлен в трекер, такую задачу берём снова (#557).
-        const requeued = mine.length && (t.queueGeneration ?? 0) > lastGeneration;
-        if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note') && !requeued) continue;
-        if (mine.length && (t.queueGeneration ?? 0) <= lastGeneration) continue;
-        try {
-          // Проект задачи — из карточки dev-трекера (поле project), иначе общий pullProject.
-          const projectForTask = t && t.project && this.config.projects[t.project] ? t.project : this.pullProjectName();
-          const created = this.store.add(
-            projectForTask,
-            TrackerClient.taskText(t, this.tracker.siteUrl),
-            t.queuedAt ?? null,
-            t.queueGeneration ?? null,
-          );
-          if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
-          await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
-        } catch (e) {
-          this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;
-          return;
-        }
-      }
+      await this.adoptTrackerQueue(queued);
     });
   }
+  /** Применяет полный серверный порядок, включая добавленные зависимости, без повторного входа в serial. */
+  async adoptTrackerQueue(queued) {
+    queued = queued.filter((t) => t.workerMayTake !== false);
+    this.syncError = null;
+    this.refreshQueueOrder(queued);
+    const ids = new Set(queued.map((t) => t.id));
+    for (const task of this.store
+      .list()
+      .filter((t) => ['pending', 'blocked'].includes(t.status) && !ids.has(t.devId))) {
+      try {
+        const cancelled = await this.cancelTask(task.id);
+        this.store.update(task.id, { error: 'Снята из очереди: задачи нет в статусе queued' });
+        this.trackOutcome(cancelled, this.agentStarted(task.attempts.at(-1)));
+      } catch (e) {
+        this.syncError = `Снятие ${task.id}: ${e.message}`;
+        return;
+      }
+    }
+    for (const t of queued) {
+      const mine = this.store.list().filter((x) => x.devId === t.id);
+      if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) continue;
+      const lastGeneration = Math.max(0, ...mine.map((x) => x.queueGeneration ?? 0));
+      // Повторная постановка с сайта (вырос queueGeneration) важнее отложенного итога прошлой попытки:
+      // даже если release/note ещё не доставлен в трекер, такую задачу берём снова (#557).
+      const requeued = mine.length && (t.queueGeneration ?? 0) > lastGeneration;
+      if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note') && !requeued) continue;
+      if (mine.length && (t.queueGeneration ?? 0) <= lastGeneration) continue;
+      try {
+        // Проект задачи — из карточки dev-трекера (поле project), иначе общий pullProject.
+        const projectForTask = t && t.project && this.config.projects[t.project] ? t.project : this.pullProjectName();
+        const created = this.store.add(
+          projectForTask,
+          TrackerClient.taskText(t, this.tracker.siteUrl),
+          t.queuedAt ?? null,
+          t.queueGeneration ?? null,
+        );
+        if (t.project && !this.config.projects[t.project])
+          this.store.update(created.id, { blockedReason: `Проект ${t.project} недоступен воркеру` });
+        else if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
+        await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
+      } catch (e) {
+        this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;
+        return;
+      }
+    }
+  }
+
   /**
    * Следующая готовая задача из очереди. Задача с незавершённым предшественником (связи blocks)
-   * не запускается и не расходует попытки: трекер всё равно ответит 409 на старте, а на сайте это
-   * выглядело бы провалом. Она откладывается, очередь идёт дальше; блокировка снимется сама,
-   * когда предшественник завершится (refreshQueueOrder перечитывает blockedReason каждые несколько секунд).
+   * сначала просит трекер атомарно подготовить разрешённую цепочку. Затем перечитывает очередь и выбирает
+   * корень. Если цепочка недоступна, цель откладывается без попытки; причина видна на сайте.
    */
-  nextReady(options = {}) {
+  async nextReady(options = {}) {
+    const preparedTargets = new Set();
     // Защита от длинного хвоста зависимых задач: за один тик больше двухсот не откладываем.
     for (let guard = 0; guard < 200; guard++) {
       const picked = this.store.next(options);
       if (!picked) return null;
       const task = options.provider ? picked.task : picked;
+      let blockedReason = task?.blockedReason;
       if (!task?.blockedReason) return picked;
+      if (this.tracker && !preparedTargets.has(task.devId)) {
+        preparedTargets.add(task.devId);
+        try {
+          const prepare = this.tracker.prepareDependencies;
+          if (typeof prepare !== 'function') throw new Error('Трекер не поддерживает подготовку зависимостей');
+          await prepare.call(this.tracker, task.devId, {
+            projects: Object.keys(this.config.projects),
+          });
+          await this.adoptTrackerQueue(await this.tracker.queued());
+          if (this.syncError) return null;
+          // Новые queue-id должны попасть в подписанный снимок до обычного queueClaim на старте.
+          await this.publishSnapshot();
+          if (this.syncError) return null;
+          continue;
+        } catch (e) {
+          if (e.network && ![404, 409].includes(e.network.status)) {
+            this.syncError = `Подготовка зависимостей: ${e.message}`;
+            return null;
+          }
+          blockedReason = e.message;
+          this.store.update(task.id, { blockedReason });
+        }
+      }
       this.store.update(task.id, {
         status: 'blocked',
-        error: task.blockedReason,
+        error: blockedReason,
         notBefore: Date.now() + this.config.blockedDeferMs,
       });
     }
@@ -1352,7 +1384,16 @@ export class Worker {
   refreshQueueOrder(queued) {
     for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
     // Незавершённый предшественник (связи blocks) приходит в списке очереди: отдельный запрос не нужен.
-    this.store.setBlockedReasons(queued.map((t) => [t.id, t.blockedReason ?? null]));
+    this.store.setBlockedReasons(
+      queued.map((t) => [
+        t.id,
+        t.workerMayTake === false
+          ? 'Воркеру запрещено брать задачу'
+          : t.project && !this.config.projects[t.project]
+            ? `Проект ${t.project} недоступен воркеру`
+            : (t.blockedReason ?? null),
+      ]),
+    );
     this.queueOrderAt = Date.now();
   }
   /**
@@ -3241,7 +3282,7 @@ export class Worker {
             this.error = `Очередь трекера недоступна: ${e.message}`;
           }
         }
-        const next = this.nextReady();
+        const next = await this.nextReady();
         if (!next) return;
         let reason = null;
         if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
@@ -3333,7 +3374,7 @@ export class Worker {
       // По одной задаче на свободный слот/провайдера.
       for (const provider of providers) {
         if (busy.has(provider.slot)) continue;
-        const next = this.nextReady({ provider: provider.name, providers });
+        const next = await this.nextReady({ provider: provider.name, providers });
         if (!next) continue;
         let reason = null;
         if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
