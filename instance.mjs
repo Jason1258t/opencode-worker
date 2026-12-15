@@ -1,0 +1,355 @@
+/**
+ * Инстанс исполнения на стороне OCW: ведёт одну задачу от приёмки до запуска попытки
+ * и выпускает события потока (accepted, started, session, step, finished).
+ * Не импортирует pack server — только локальные модули воркера (model, advisor, store,
+ * executor, journal, config) и встроенные модули Node.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
+import {
+  ensureOpencodeModel,
+  fetchCatalog,
+  controlRequest,
+  resolveModel,
+  providerModel as nvidiaProviderModel,
+  catalogId as nvidiaCatalogId,
+} from './model.mjs';
+import { saveModelChoice } from './config.mjs';
+import { ensureAdvisorAgents } from './advisor.mjs';
+import { appendJournal } from './journal.mjs';
+import { PROVIDER_NVIDIA } from './model-picker.mjs';
+
+/** Причины финализации попытки — скопировано из worker.mjs. */
+export const REASONS = {
+  completed: 'completed',
+  failed: 'failed',
+  cancelled: 'cancelled',
+  timeout: 'timeout',
+  idle: 'idle',
+  memory: 'memory',
+  start: 'start-failure',
+};
+
+/** progress.json попытки (пишет runner.mjs) — в снимок идёт урезанным. */
+export function readProgress(dir) {
+  const file = path.join(dir, 'progress.json');
+  try {
+    const p = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      ...p,
+      lastText: typeof p.lastText === 'string' ? p.lastText.slice(-1000) : undefined,
+      lastTools: Array.isArray(p.lastTools) ? p.lastTools.slice(-8) : undefined,
+      // План попытки: крупные подзадачи из чек-листа; сайт рисует по ним секции прогресса.
+      plan: Array.isArray(p.plan)
+        ? p.plan
+            .slice(0, 60)
+            .map((item) => ({
+              ...(Number.isInteger(item?.num) ? { num: item.num } : {}),
+              text: String(item?.text ?? '').slice(0, 300),
+              done: Boolean(item?.done),
+            }))
+            .filter((item) => item.text)
+        : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function now() {
+  return Date.now();
+}
+
+/** Вызвать подписчика событий, если задан. */
+function emitEvent(onEvent, event, payload) {
+  if (typeof onEvent === 'function') onEvent(event, payload);
+}
+
+export class Instance {
+  constructor({
+    id,
+    label,
+    role = 'main',
+    provider = SLOT_NVIDIA,
+    harness = 'opencode',
+    modelPolicy = { tiers: [], allowed: [] },
+    maxTasks = 1,
+    config,
+    store,
+    executor,
+    onEvent,
+  } = {}) {
+    this.id = id;
+    this.label = label;
+    this.role = role;
+    this.provider = provider;
+    this.harness = harness;
+    this.modelPolicy = modelPolicy;
+    this.maxTasks = maxTasks;
+    this.config = config;
+    this.store = store;
+    this.executor = executor;
+    this.onEvent = onEvent;
+    this.state = 'idle';
+    this.current = null;
+  }
+
+  /** Текущее состояние инстанса для снимка (worker.snapshot). */
+  getState() {
+    return {
+      id: this.id,
+      label: this.label,
+      role: this.role,
+      provider: this.provider,
+      harness: this.harness,
+      modelPolicy: this.modelPolicy,
+      maxTasks: this.maxTasks,
+      state: this.state,
+      current: this.current
+        ? {
+            devId: this.current.devId,
+            attempt: this.current.attempt,
+            startedAt: this.current.startedAt,
+          }
+        : null,
+    };
+  }
+
+  /** Принять задачу в работу (maxTasks = 1 — одна задача). */
+  accept(task) {
+    if (this.state === 'working') {
+      emitEvent(this.onEvent, 'accepted', {
+        ok: false,
+        id: this.id,
+        reason: 'instance is working',
+        at: now(),
+      });
+      return { ok: false, event: 'accepted', reason: 'instance is working', at: now() };
+    }
+    this.state = 'working';
+    this.current = { devId: task.devId, attempt: null, startedAt: now() };
+    emitEvent(this.onEvent, 'accepted', {
+      ok: true,
+      id: this.id,
+      devId: task.devId,
+      state: this.state,
+      at: now(),
+    });
+    return { ok: true, event: 'accepted', id: this.id, devId: task.devId, at: now() };
+  }
+
+  /** Запустить попытку (перенесена логика worker.launch). */
+  async start(task, { reason = null } = {}) {
+    if (!this.store || !this.executor) {
+      throw new Error('Инстанс не сконфигурирован: store и executor обязательны');
+    }
+    const project = this.config.projects[task.project];
+    const n = task.attempts.length + 1;
+    const short = String(task.id).replaceAll('-', '');
+    const unit = `ocw-${short}-${n}.service`;
+    const dir = path.join(this.config.stateDir, 'runs', task.id, String(n));
+
+    // Выбор модели конкретного провайдера.
+    let model = this.config.model;
+    if (this.config.modelTier) {
+      const tier = this.provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
+      const tierSelections = Array.isArray(this.config.model.delegation?.[tier])
+        ? this.config.model.delegation[tier]
+        : [];
+      const selected = tierSelections.find((s) => s?.provider === this.provider) ?? tierSelections[0];
+      if (selected?.fullModel) model = selected.fullModel;
+    }
+
+    // Регистрация модели в OpenCode и профили исполнителей Advisor.
+    ensureOpencodeModel(this.config, model);
+    if (this.config.modelTier) {
+      ensureAdvisorAgents(this.config, this.config.model.delegation);
+    }
+
+    const attempt = {
+      number: n,
+      unit,
+      dir,
+      worktree: task.recovery?.worktree ?? path.join(project.repo, '.claude/worktrees', `ocw-${short}-${n}`),
+      branch: task.recovery?.branch ?? `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`,
+      ...(task.recovery ? { recovery: task.recovery } : {}),
+      startedAt: now(),
+      activeMs: 0,
+      resourceMode: null,
+      provider: this.provider,
+      model,
+      assignmentReason: reason ?? null,
+    };
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    appendJournal(dir, {
+      stage: 'worker',
+      event: task.recovery ? 'resume' : 'launch',
+      status: 'info',
+      detail: `unit ${unit}, ветка ${attempt.branch}, провайдер ${this.provider}`,
+      attempt: n,
+    });
+
+    task = this.store.update(task.id, {
+      status: 'running',
+      slot: this.provider === SLOT_FREELLM ? 1 : 0,
+      recovery: null,
+      startedAt: now(),
+      error: null,
+      attempts: [...task.attempts, attempt],
+      notBefore: 0,
+      waitNetwork: false,
+      result: { attempt: n, outcome: 'running', reason: null, ok: false, error: null, finishedAt: null },
+    });
+    if (this.config.modelTier) {
+      appendJournal(dir, {
+        stage: 'model',
+        event: 'tier-selection',
+        status: 'info',
+        detail: model,
+        selection: model,
+        delegation: this.config.model.delegation,
+        attempt: n,
+      });
+    }
+    const config = {
+      ...this.config,
+      modelDelegation: this.config.model.delegation,
+      token: undefined,
+      projects: undefined,
+      provider: this.provider,
+      model,
+    };
+    fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify({ task, attempt, project, config }), { mode: 0o600 });
+    try {
+      await this.executor.start(task, attempt, project);
+      appendJournal(dir, { stage: 'systemd', event: 'start', status: 'ok', detail: unit, attempt: n });
+      this.current = { devId: task.devId, attempt: attempt.number, startedAt: now() };
+      emitEvent(this.onEvent, 'started', {
+        id: this.id,
+        attempt: attempt.number,
+        unit,
+        dir,
+        model,
+        provider: this.provider,
+        at: now(),
+      });
+      return { ok: true, attempt, unit, dir };
+    } catch (e) {
+      appendJournal(dir, {
+        stage: 'systemd',
+        event: 'start',
+        status: 'error',
+        detail: unit,
+        attempt: n,
+        error: { message: e.message },
+      });
+      const failed = this.store.update(task.id, {
+        status: 'failed',
+        error: e.message,
+        finishedAt: now(),
+        attempts: task.attempts,
+      });
+      this.finalize('failed', {
+        reason: REASONS.start,
+        error: `Запуск не состоялся: ${e.message}`,
+        storeResult: failed.result,
+      });
+      return { ok: false, event: 'started', reason: REASONS.start, error: e.message, at: now() };
+    }
+  }
+
+  /** Завершить попытку: обновить состояние, emitió finished. */
+  finalize(outcome, { reason = null, error = null, storeResult = null } = {}) {
+    if (this.current && this.current.attempt != null && this.store) {
+      try {
+        this.store.update(this.currentTaskId(), {
+          status: outcome === 'completed' ? 'completed' : 'failed',
+          error: error ?? null,
+          finishedAt: now(),
+          result: storeResult ?? { ok: outcome === 'completed', error: reason ?? null },
+        });
+      } catch {
+        /* Store не обязателен для сигнала о завершении. */
+      }
+    }
+    this.state = 'idle';
+    if (this.current) this.current.attempt = null;
+    emitEvent(this.onEvent, 'finished', { outcome, reason, error, at: now() });
+  }
+
+  currentTaskId() {
+    return this.current && this.current.devId != null ? String(this.current.devId) : null;
+  }
+
+  /** Обращение к провайдеру — единственный метод инстанса (точка перехода на контракт #670).
+   * Пока вызываются текущие функции model.mjs. Возвращает выбранную модель и metadata,
+   * не хранит глобального this.model worker'а. */
+  async chooseProviderModel({ tier, provider = PROVIDER_NVIDIA, catalog, key, model, source = 'auto' } = {}) {
+    const config = this.config;
+    const url = catalog ? null : config.modelCatalogUrl;
+    const chatUrl = config.modelChatUrl;
+    const timeoutCatalog = config.modelCatalogTimeoutMs;
+    const timeoutControl = config.modelControlTimeoutMs;
+
+    const available = catalog || (await fetchCatalog({ url, key, timeoutMs: timeoutCatalog }));
+    const current = nvidiaCatalogId(model ?? config.model);
+    const resolution = resolveModel({ catalog: available, model: current, source });
+    let chosen = resolution.model || current || config.model;
+    if (!chosen) chosen = available[0] || config.model;
+
+    const full = nvidiaProviderModel(chosen);
+    const control = await controlRequest({ url: chatUrl, key, model: full, timeoutMs: timeoutControl });
+
+    // Применяем выбранную модель в конфиге и регистрируем в OpenCode.
+    saveModelChoice(config, { model: full, source: resolution.action === 'keep' ? 'keep' : 'auto' });
+    ensureOpencodeModel(config, full);
+
+    return {
+      model: full,
+      id: chosen,
+      provider,
+      catalog: available,
+      resolution,
+      control,
+      tier,
+    };
+  }
+
+  /** Сессия дерева открыта. */
+  sessionOpened(sessionId, { role, model, title } = {}) {
+    emitEvent(this.onEvent, 'session', {
+      kind: 'opened',
+      sessionId,
+      role,
+      model,
+      title,
+      at: now(),
+    });
+  }
+
+  /** Сессия дерева закрыта. */
+  sessionClosed(sessionId, { outcome } = {}) {
+    emitEvent(this.onEvent, 'session', {
+      kind: 'closed',
+      sessionId,
+      outcome,
+      at: now(),
+    });
+  }
+
+  /** Токены и статус шага сессии. */
+  step(sessionId, { tokens, status, at } = {}) {
+    emitEvent(this.onEvent, 'step', {
+      sessionId,
+      tokens: tokens || null,
+      status,
+      at: at || now(),
+    });
+  }
+
+  /** Исход попытки. */
+  finished(outcome) {
+    this.finalize(outcome);
+  }
+}
