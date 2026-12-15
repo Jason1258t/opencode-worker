@@ -9,6 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -31,6 +32,7 @@ import { SessionChannel } from './session.mjs';
 import { claimsStandUnavailable, standFactsText, standPreflight, standToolTouched } from './stand.mjs';
 import { ensureAdvisorAgents } from './advisor.mjs';
 import { fullModel } from './model-picker.mjs';
+import { readResources, classifyResources } from './resources.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -638,6 +640,163 @@ try {
   const { worker, config, executor } = makeWorker(temp, { repo });
 
   // api.mjs поднимает HTTP-службу: мёртвый импорт роняет её ещё до listen, а проверки этого не видели
+  await step(
+    'Модели',
+    'Готовая модель запускает задачу, пока другая проба удерживается; проверки не дублируются',
+    async () => {
+      const deferred = () => {
+        let resolve;
+        const promise = new Promise((r) => {
+          resolve = r;
+        });
+        return { promise, resolve };
+      };
+      const wait = async (promise) => {
+        let timer;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error('Контрольный запрос не дошёл до ожидаемой границы')), 5000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      const first = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+      const second = 'moonshotai/kimi-k3.1-pro';
+      let firstGate = deferred(),
+        secondGate = deferred(),
+        firstEntered = deferred(),
+        secondEntered = deferred();
+      let firstOk = true,
+        secondOk = false,
+        firstCalls = 0,
+        secondCalls = 0;
+      const answer = (res, ok) => {
+        res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(ok ? { choices: [{ message: { content: 'OK' } }] } : { error: 'проба недоступна' }));
+      };
+      const server = http.createServer((req, res) => {
+        if (req.url === '/models') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: [first, second].map((id) => ({ id })) }));
+          return;
+        }
+        const chunks = [];
+        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('end', () => {
+          const model = JSON.parse(Buffer.concat(chunks).toString()).model;
+          if (model === first) {
+            firstCalls++;
+            firstEntered.resolve();
+            void firstGate.promise.then(() => answer(res, firstOk));
+          } else {
+            secondCalls++;
+            secondEntered.resolve();
+            void secondGate.promise.then(() => answer(res, secondOk));
+          }
+        });
+      });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const url = `http://127.0.0.1:${server.address().port}`;
+      const fx = makeWorker(path.join(temp, 'background-model'), {
+        repo,
+        timeoutMs: 60000,
+        extra: {
+          modelTier: 'S',
+          modelCatalogUrl: `${url}/models`,
+          modelChatUrl: `${url}/chat`,
+          modelCheckDeadlineMs: 20000,
+          modelControlTimeoutMs: 5000,
+        },
+      });
+      const w = fx.worker,
+        ex = fx.executor;
+      const oldBypass = process.env.NO_PROXY;
+      process.env.NO_PROXY = '127.0.0.1';
+      w.sensor = () => ({ availableMiB: 8000, swapFreeMiB: 2000, memoryPsi: 0, checkedAt: Date.now() });
+      w.providerReady = async () => true;
+      w.ensureAvailability = async () => {};
+      w.checkOpencodeVersion = async () => {};
+      w.normalSince = Date.now() - 60000;
+      let pending;
+      try {
+        const task = w.store.add('tfc-plans', 'Dev-задача #95 «Фоновый подбор» — dev_get id=95');
+        await w.tick();
+        await wait(firstEntered.promise);
+        assert.equal(w.store.get(task.id).attempts.length, 0, 'строка config.model не подтверждает холодный запуск');
+        pending = w.ensureModel({ force: true });
+        const joined = w.ensureModel({ force: true });
+        firstGate.resolve();
+        await wait(secondEntered.promise);
+        assert.equal(w.modelReadiness().ok, true, 'первый подтверждённый кандидат уже доступен');
+        let finished = false;
+        void pending.then(() => {
+          finished = true;
+        });
+        await w.tick();
+        assert.equal(w.store.get(task.id).status, 'running');
+        assert.equal(w.store.get(task.id).attempts[0].model, `nvidia/${first}`);
+        let inspections = 0;
+        const inspect = ex.inspect.bind(ex);
+        ex.inspect = async (...args) => {
+          inspections++;
+          return inspect(...args);
+        };
+        await w.tick();
+        assert.ok(inspections > 0, 'сверка запущенного unit не ждёт медленную пробу');
+        assert.equal(ex.started.length, 1, 'задача не запускается повторно');
+        assert.equal(finished, false, 'второй запрос всё ещё удерживается');
+        assert.equal(firstCalls, 1);
+        assert.equal(secondCalls, 1, 'force присоединяется к проверке');
+        secondGate.resolve();
+        assert.equal((await pending).ok, true);
+        await joined;
+
+        // Свежий отказ выбранной модели отменяет старое подтверждение до ответа запасной.
+        firstGate = deferred();
+        secondGate = deferred();
+        firstEntered = deferred();
+        secondEntered = deferred();
+        firstOk = false;
+        secondOk = true;
+        pending = w.ensureModel({ force: true });
+        await wait(firstEntered.promise);
+        assert.equal(w.modelReadiness().ok, true, 'последний проверенный выбор доступен во время обновления');
+        firstGate.resolve();
+        await wait(secondEntered.promise);
+        assert.equal(w.modelReadiness().ok, false, 'известный отказ не маскируется старым кешем');
+        secondGate.resolve();
+        assert.equal((await pending).ok, true);
+        assert.equal(w.modelReadiness().model, `nvidia/${second}`);
+
+        // Результат ответа, пришедшего после shutdown, не переписывает выбранную модель.
+        firstGate = deferred();
+        firstEntered = deferred();
+        firstOk = true;
+        pending = w.ensureModel({ force: true });
+        await wait(firstEntered.promise);
+        const saved = fs.readFileSync(fx.config.file, 'utf8');
+        w.stopping = true;
+        firstGate.resolve();
+        await pending;
+        assert.equal(fs.readFileSync(fx.config.file, 'utf8'), saved);
+        return 'первый успех запускает задачу; медленная проба не блокирует tick; force без дублей; отказ кеша и shutdown безопасны';
+      } finally {
+        firstGate.resolve();
+        secondGate.resolve();
+        if (pending) await pending;
+        w.store.close();
+        if (oldBypass === undefined) delete process.env.NO_PROXY;
+        else process.env.NO_PROXY = oldBypass;
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  );
+
   await step('Модули', 'API воркера загружается и отдаёт createApi', async () => {
     const api = await import('./api.mjs');
     assert.equal(typeof api.createApi, 'function');
@@ -842,6 +1001,122 @@ try {
     assert.equal(task.attempts[0].transcript, 'done', 'итог не заливается повторно');
     return 'usage[] приложен к финалу и попытка помечена залитой';
   });
+
+  await step(
+    'Состояние воркера',
+    'Снимок отражает реальные проверки, прогресс и подтверждённое обновление',
+    async () => {
+      const { worker: w } = makeWorker(path.join(temp, 'snapshot-activity'), { repo });
+      try {
+        w.providerReady = async () => true;
+        assert.equal((await w.snapshot()).activity, null);
+        w.model.checking = true;
+        w.model.progress = { checked: 1, total: 3, percent: 33, token: 'не публиковать' };
+        let shot = await w.snapshot();
+        assert.deepEqual(shot.activity, {
+          kind: 'checking-models',
+          detail: 'Проверяются модели',
+          progress: { checked: 1, total: 3, percent: 33 },
+        });
+        const task = w.store.add('tfc-plans', 'Dev-задача #96 «Фоновая проверка» — dev_get id=96');
+        await w.launch(w.store.get(task.id));
+        shot = await w.snapshot();
+        assert.equal(shot.current.devId, 96, 'фоновая активность не скрывает текущую задачу');
+        assert.equal(shot.activity.kind, 'checking-models');
+        w.model.checking = false;
+        w.availability.checking = true;
+        assert.equal((await w.snapshot()).activity.kind, 'checking-providers');
+        w.availability.checking = false;
+        w.workerUpdate.checking = true;
+        assert.equal((await w.snapshot()).activity.kind, 'checking-updates');
+        w.workerUpdate.checking = false;
+        w.opencodeUpdate.checking = true;
+        assert.equal((await w.snapshot()).activity.kind, 'checking-cli');
+        w.opencodeUpdate.checking = false;
+        let calls = 0;
+        w.readWorkerUpdateJob = async () => {
+          calls++;
+          return { jobId: 'own-job', status: 'running' };
+        };
+        w.workerUpdate.lastJobStatus = 'accepted';
+        assert.equal((await w.snapshot()).activity, null, 'одного старого accepted без jobId недостаточно');
+        assert.equal(calls, 0);
+        w.workerUpdate.lastJobId = 'own-job';
+        assert.equal((await w.snapshot()).activity.kind, 'updating-worker');
+        w.readWorkerUpdateJob = async () => ({ jobId: 'own-job', status: 'failed' });
+        assert.equal((await w.snapshot()).activity, null, 'завершённое задание перестаёт быть активностью');
+        assert.equal(w.workerUpdate.lastJobStatus, 'failed');
+        w.workerUpdate.lastJobStatus = 'accepted';
+        w.readWorkerUpdateJob = async () => {
+          throw new Error('недоступно');
+        };
+        shot = await w.snapshot();
+        assert.equal(shot.activity, null, 'недоступный updater не подтверждает обновление');
+        assert.match(shot.update.error, /Не удалось уточнить/);
+        w.workerUpdate.lastJobId = null;
+        w.workerUpdate.enabled = true;
+        w.workerUpdate.autoApply = false;
+        w.workerUpdate.repo = repo;
+        const checking = w.checkWorkerUpdate();
+        assert.equal(w.workerUpdate.checking, true, 'признак выставлен до завершения git');
+        await checking;
+        assert.equal(w.workerUpdate.checking, false, 'успех снимает признак');
+        w.workerUpdate.repo = null;
+        w.workerUpdate.targetVersion = {
+          toString() {
+            throw new Error('ошибка конфигурации');
+          },
+        };
+        assert.equal((await w.checkWorkerUpdate()).ok, false);
+        assert.equal(w.workerUpdate.checking, false, 'ошибка тоже снимает признак');
+        w.workerUpdate.targetVersion = null;
+        assert.equal((await w.snapshot()).activity, null);
+        return 'все виды активности и прогресс; работающая задача сохранена; terminal/ошибка снимают признаки';
+      } finally {
+        w.store.close();
+      }
+    },
+  );
+
+  await step(
+    'Состояние воркера',
+    'Исчезнувший PID не означает нехватку памяти, ошибка системных метрик остаётся ошибкой',
+    () => {
+      const proc = path.join(temp, 'proc-race');
+      fs.mkdirSync(path.join(proc, 'pressure'), { recursive: true });
+      fs.writeFileSync(
+        path.join(proc, 'meminfo'),
+        'MemAvailable: 8388608 kB\nSwapFree: 2097152 kB\nSwapTotal: 2097152 kB\n',
+      );
+      fs.writeFileSync(path.join(proc, 'pressure/memory'), 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n');
+      const readdir = fs.readdirSync;
+      const readFile = fs.readFileSync;
+      try {
+        fs.readdirSync = (dir, options) => {
+          if (dir !== proc) return readdir(dir, options);
+          if (options?.withFileTypes) throw Object.assign(new Error('исчезнувший /proc/9999'), { code: 'ENOENT' });
+          return [...readdir(dir, options), '9999'];
+        };
+        const sample = readResources(config, proc);
+        assert.equal(sample.availableMiB, 8192);
+        assert.deepEqual(sample.minecraftPids, []);
+        assert.equal(classifyResources(sample, config), 'normal');
+        fs.readFileSync = (file, ...args) => {
+          if (file === path.join(proc, 'meminfo'))
+            throw Object.assign(new Error('нет прав на meminfo'), { code: 'EACCES' });
+          return readFile(file, ...args);
+        };
+        assert.throws(() => readResources(config, proc), { code: 'EACCES' }, 'отказ системной метрики нельзя скрывать');
+        fs.readFileSync = readFile;
+        fs.unlinkSync(path.join(proc, 'pressure/memory'));
+        assert.throws(() => readResources(config, proc), { code: 'ENOENT' }, 'потеря PSI тоже остаётся ошибкой');
+        return 'гонка списка PID не роняет сенсор; отказ meminfo и отсутствие PSI не маскируются';
+      } finally {
+        fs.readdirSync = readdir;
+        fs.readFileSync = readFile;
+      }
+    },
+  );
 
   await step('Обновление', 'Проверка обновления воркера: legacy-сравнение версий без сети (repo: null)', async () => {
     const current = workerVersion();
