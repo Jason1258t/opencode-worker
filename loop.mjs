@@ -107,17 +107,18 @@ export class SessionFailureGuard {
   accept(event) {
     const sid = event?.data?.sessionID;
     if (!sid) return null;
-    if (!['tool.success', 'step.ended', 'step.failed'].includes(event.type)) return null;
+    const type = String(event.type ?? '').replace(/^session\./, '');
+    if (!['tool.success', 'step.ended', 'step.failed'].includes(type)) return null;
     const seq = event.durable?.seq;
     if (Number.isInteger(seq)) {
       if (seq <= (this.positions.get(sid) ?? -1)) return null;
       this.positions.set(sid, seq);
     }
-    if (event.type === 'tool.success' || event.type === 'step.ended') {
+    if (type === 'tool.success' || type === 'step.ended') {
       this.sessions.delete(sid);
       return null;
     }
-    if (event.type !== 'step.failed') return null;
+    if (type !== 'step.failed') return null;
     const key = event.data.messageID ?? event.id;
     if (!key) return null;
     const state = this.sessions.get(sid) ?? { failures: new Set(), notified: false };
@@ -127,5 +128,92 @@ export class SessionFailureGuard {
     if (state.failures.size < this.threshold) return null;
     state.notified = true;
     return { sessionId: sid, count: state.failures.size };
+  }
+}
+
+/** Тишина дочернего исполнителя: транспортный keepalive не заменяет полезную работу модели. */
+export class SessionSilenceGuard {
+  constructor({ timeoutMs = 600000, now = Date.now } = {}) {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('childIdleTimeoutMs должен быть положительным');
+    this.timeoutMs = timeoutMs;
+    this.now = now;
+    this.sessions = new Map();
+  }
+
+  /** Только подтверждённые дочерние сессии; регистрация старой сессии сама не запускает таймер. */
+  register(sessionId) {
+    if (!this.sessions.has(sessionId))
+      this.sessions.set(sessionId, {
+        running: false,
+        lastUseful: 0,
+        tools: new Set(),
+        seq: -1,
+        seen: new Set(),
+        notified: false,
+      });
+  }
+
+  accept(event, { replay = false } = {}) {
+    const data = event?.data;
+    const state = this.sessions.get(data?.sessionID);
+    if (!state || typeof event.type !== 'string') return;
+    const seq = event.durable?.seq;
+    if (Number.isInteger(seq)) {
+      if (seq <= state.seq) return;
+      state.seq = seq;
+    } else if (event.id) {
+      if (state.seen.has(event.id)) return;
+      state.seen.add(event.id);
+      if (state.seen.size > 512) state.seen.delete(state.seen.values().next().value);
+    }
+    const type = event.type.replace(/^session\./, '');
+    const at = replay && Number.isFinite(event.created) ? Math.min(this.now(), event.created) : this.now();
+    if (['execution.succeeded', 'execution.failed', 'execution.interrupted', 'error'].includes(type)) {
+      state.running = false;
+      state.tools.clear();
+      return;
+    }
+    if (type === 'execution.started' || (type === 'created' && !replay)) {
+      state.running = true;
+      state.lastUseful = at;
+      state.notified = false;
+      return;
+    }
+    if (!state.running) return;
+    const toolId = data.id ?? data.toolCallID;
+    if (type === 'tool.called' && toolId) state.tools.add(toolId);
+    if (['tool.success', 'tool.failed'].includes(type) && toolId) state.tools.delete(toolId);
+    const useful =
+      [
+        'model.selected',
+        'step.started',
+        'step.streamed',
+        'step.ended',
+        'step.failed',
+        'tool.called',
+        'tool.success',
+        'tool.failed',
+      ].includes(type) ||
+      (/^(text|reasoning|tool\.input)\.(started|ended|delta)$/.test(type) &&
+        (!type.endsWith('.delta') || Boolean(data.delta))) ||
+      (type === 'tool.progress' && Boolean(data.metadata?.output || data.metadata?.title));
+    if (!useful) return;
+    if (replay && at <= state.lastUseful) return;
+    state.lastUseful = Math.max(state.lastUseful, at);
+    state.notified = false;
+  }
+
+  /** Один сигнал на период тишины; выполняющийся внешний инструмент ограничивается своим таймаутом. */
+  check() {
+    const now = this.now();
+    const stalled = [];
+    for (const [sessionId, state] of this.sessions) {
+      if (!state.running || state.tools.size || state.notified) continue;
+      const idleMs = now - state.lastUseful;
+      if (idleMs < this.timeoutMs) continue;
+      state.notified = true;
+      stalled.push({ sessionId, reason: 'silence', idleMs, timeoutMs: this.timeoutMs });
+    }
+    return stalled;
   }
 }

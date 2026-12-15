@@ -41,12 +41,17 @@ await new Promise((resolve, reject) => {
   server.listen(config.port, config.host, resolve);
 });
 let timer;
+let lastCycleError = null;
 async function cycle() {
   try {
     await worker.tick();
+    lastCycleError = null;
   } catch (e) {
+    // Стек в журнал — один раз на новую ошибку: повтор каждые pollMs завалил бы systemd-журнал.
+    const same = e.message === lastCycleError;
     worker.error = e.message;
-    console.error(`Ошибка цикла worker: ${e.message}`);
+    lastCycleError = e.message;
+    console.error(`Ошибка цикла worker: ${same ? e.message : (e.stack ?? e.message)}`);
   }
   if (!worker.stopping) timer = setTimeout(cycle, config.pollMs);
 }

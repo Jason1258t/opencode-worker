@@ -19,6 +19,7 @@ import { Worker } from './worker.mjs';
 import { providerFetch } from './model.mjs';
 import { AVAILABILITY_STATUS, catalogSummary, planAvailability, probeAvailability } from './model-availability.mjs';
 import { gatewayCatalog, createFreellmapiAdapter } from './freellmapi.mjs';
+import { ensureAdvisorAgents } from './advisor.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -33,6 +34,27 @@ const CATALOG = [
   'nvidia/nvclip',
   'fastino/gliner2-pii',
 ];
+
+/**
+ * Повторяет ограничитель снимка сервера сборки (lib/dev-worker.mjs): глубина 5, массивы ≤ 100,
+ * строки ≤ 2000. Всё, что глубже, при хранении превращается в null — проверяем, что
+ * доступность моделей и каталоги это ограничение переживают.
+ */
+function limitedSnapshot(value, depth = 0) {
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'string') return value.slice(0, 2000);
+  if (depth >= 5) return undefined;
+  if (Array.isArray(value)) return value.slice(0, 100).map((v) => limitedSnapshot(v, depth + 1) ?? null);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value).slice(0, 40)) {
+      const item = limitedSnapshot(v, depth + 1);
+      if (item !== undefined) out[k] = item;
+    }
+    return out;
+  }
+  return undefined;
+}
 
 const results = [];
 async function step(group, name, fn) {
@@ -368,9 +390,31 @@ try {
     ]);
     assert.equal(summary.length, 2);
     assert.equal(summary[0].count, 3);
-    assert.deepEqual(summary[0].owners[0], { owner: 'nvidia', count: 2 });
+    assert.deepEqual(summary[0].owners, { nvidia: 2, minimaxai: 1 });
     assert.equal(summary[1].provider, 'freellmapi');
-    return 'владельцы каталога посчитаны';
+    // Снимок проходит через ограничитель сервера сборки без потерь в каталогах.
+    const stored = limitedSnapshot({ availability: { checkedAt: 1, models: [], catalog: summary } });
+    assert.deepEqual(stored.availability.catalog[0].owners, { nvidia: 2, minimaxai: 1 });
+    return 'владельцы каталога посчитаны и пережили ограничитель снимка';
+  });
+
+  await step('Исполнители', 'Профили тиров: пустое делегирование не роняет запуск (#820)', async () => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-advisor-')));
+    fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
+    const file = path.join(home, '.config', 'opencode', 'opencode.json');
+    fs.writeFileSync(file, JSON.stringify({ model: 'nvidia/старая' }));
+    const config = { agentHome: home, model: 'nvidia/nemotron-3.5-super-vl-120b-a12b' };
+    // Раньше здесь было «reading 'S'»: запуск читал config.model.delegation у строки.
+    assert.doesNotThrow(() => ensureAdvisorAgents(config, undefined));
+    assert.doesNotThrow(() => ensureAdvisorAgents(config, null));
+    const plain = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(plain.agents['ocw-advisor'].model, 'nvidia/nemotron-3.5-super-vl-120b-a12b');
+    ensureAdvisorAgents(config, {
+      S: [{ id: 'nvidia/nemotron-3.5-super-vl-120b-a12b', ok: true, provider: 'nvidia', detail: 'тир S' }],
+    });
+    const withTiers = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.ok(withTiers.agents['ocw-tier-s'], 'профиль тира S не создан');
+    return 'пустое делегирование штатно, профили тиров создаются';
   });
 
   await step('Прокси', 'Отказ прокси — понятная ошибка', async () => {

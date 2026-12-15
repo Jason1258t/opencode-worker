@@ -5,6 +5,27 @@ import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OpenCodeTree } from './opencode-tree.mjs';
 
+/** Подтверждение завершения сервером: ненулевой код CLI сам по себе успехом не считается. */
+export function confirmedExecution({ exit, sessionId, startedAt, evidence, errorEvent, failure }) {
+  if (exit?.code !== 1 || exit.signal || errorEvent || failure || !Number.isFinite(startedAt)) return false;
+  const root = evidence?.root;
+  return (
+    root?.id === sessionId &&
+    root.outcome === 'succeeded' &&
+    Number.isFinite(root.idleAt) &&
+    root.idleAt >= startedAt &&
+    evidence.childrenIdle === true
+  );
+}
+
+/** Время API бывает числом миллисекунд или ISO-строкой. Неизвестное время не подтверждает завершение. */
+function idleTime(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string' || !value) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? time : null;
+}
+
 /** SSE с многострочным data и ограниченным кадром, без накопления сырого provider payload. */
 export async function readSSE(body, accept, overflow = () => {}) {
   const decoder = new TextDecoder();
@@ -54,6 +75,7 @@ export async function startOpenCodeSession({
   identity,
   delegation,
   diagnostic,
+  childIdleTimeoutMs = 600000,
 }) {
   const password = randomBytes(32).toString('base64url');
   const childEnv = { ...env, OPENCODE_PASSWORD: password };
@@ -80,7 +102,8 @@ export async function startOpenCodeSession({
   let url,
     projection,
     replayBusy = false,
-    failure = null;
+    failure = null,
+    terminalEvidence = null;
   const interventions = new Set();
   const headers = { Authorization: authorization, 'Content-Type': 'application/json' };
   const stop = async () => {
@@ -192,9 +215,14 @@ export async function startOpenCodeSession({
       secrets,
       identity: { ...identity, title },
       delegation,
+      childIdleTimeoutMs,
       request,
-      onStalled: ({ sessionId: stalledId, parentId, count }) => {
-        const message = `Сессия ${stalledId}: ${count} ошибок модели подряд без успешного шага. Автопродолжение остановлено; файлы сохранены.`;
+      onStalled: ({ sessionId: stalledId, parentId, count, reason, timeoutMs }) => {
+        const detail =
+          reason === 'silence'
+            ? `модель не выдаёт полезного вывода ${Math.round(timeoutMs / 60000)} мин`
+            : `${count} ошибок модели подряд без успешного шага`;
+        const message = `Сессия ${stalledId}: ${detail}. Автопродолжение остановлено; файлы сохранены.`;
         diagnostic(message);
         emit({ v: 2, id: `${stalledId}:stalled`, k: 'error', sessionID: stalledId, t: Date.now(), text: message });
         if (stalledId === sessionId) failure = new Error(message);
@@ -280,7 +308,10 @@ export async function startOpenCodeSession({
       clearTimeout(readyTimeout);
       server.off('exit', onEarlyExit);
     }
-    flushTimer = setInterval(() => projection.flush(), 150);
+    flushTimer = setInterval(() => {
+      projection.flush();
+      projection.checkSilence();
+    }, 150);
     replayTimer = setInterval(() => {
       void replay().catch(() => diagnostic('Восстановление потока OpenCode временно недоступно'));
     }, 10000);
@@ -291,6 +322,9 @@ export async function startOpenCodeSession({
       get failure() {
         return failure;
       },
+      get terminalEvidence() {
+        return terminalEvidence;
+      },
       /** Итог по сессиям дерева на момент вызова: runner пишет его в usage.json попытки. */
       usage: () => projection?.usageRows() ?? [],
       stop,
@@ -300,6 +334,22 @@ export async function startOpenCodeSession({
         while (replayBusy && !closed) await delay(25);
         await replay();
         projection.flush();
+        // Итог читаем до остановки сервера. Старый idle при resume отсекает runner по времени запуска.
+        const infos = await Promise.all(
+          [...projection.projection.sessions.keys()].map(async (id) => {
+            const { data } = await request(`/api/session/${encodeURIComponent(id)}`);
+            if (data?.id !== id) throw new Error('OpenCode API вернул итог другой сессии');
+            return { id: data?.id, outcome: data?.outcome, idleAt: idleTime(data?.time?.idle) };
+          }),
+        );
+        terminalEvidence = {
+          root: infos.find((info) => info.id === sessionId) ?? null,
+          childrenIdle: infos.every(
+            (info) =>
+              info.id === sessionId ||
+              (['succeeded', 'failed', 'interrupted'].includes(info.outcome) && Number.isFinite(info.idleAt)),
+          ),
+        };
       },
     };
   } catch (e) {
