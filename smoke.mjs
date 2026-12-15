@@ -18,6 +18,7 @@ import { loadConfig } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { providerFetch } from './model.mjs';
 import { AVAILABILITY_STATUS, catalogSummary, planAvailability, probeAvailability } from './model-availability.mjs';
+import { gatewayCatalog, createFreellmapiAdapter } from './freellmapi.mjs';
 import { ensureAdvisorAgents } from './advisor.mjs';
 
 const argv = process.argv.slice(2);
@@ -428,7 +429,14 @@ try {
     } catch (e) {
       error = e;
     }
-    Object.assign(process.env, { HTTPS_PROXY: saved.https, HTTP_PROXY: saved.http, NO_PROXY: saved.no });
+    for (const [key, value] of Object.entries({
+      HTTPS_PROXY: saved.https,
+      HTTP_PROXY: saved.http,
+      NO_PROXY: saved.no,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await proxy.stop();
     assert.ok(error, 'ответ прокси без успеха должен быть ошибкой');
     assert.match(error.message, /прокси/);
@@ -449,11 +457,123 @@ try {
     } catch (e) {
       error = e;
     }
-    Object.assign(process.env, { HTTPS_PROXY: saved.https, HTTP_PROXY: saved.http, NO_PROXY: saved.no });
+    for (const [key, value] of Object.entries({
+      HTTPS_PROXY: saved.https,
+      HTTP_PROXY: saved.http,
+      NO_PROXY: saved.no,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await proxy.stop();
     assert.ok(error, 'обрыв туннеля должен быть ошибкой');
     assert.doesNotMatch(error.message, /таймаут/);
     return 'обрыв туннеля без зависания';
+  });
+
+  /** Мок FreeLLMAPI: /v1/models и /v1/gateways на свободном порту loopback. */
+  function startFreeLLMAMock({ models = [], gateways = [] } = {}) {
+    const state = { requests: [] };
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        state.requests.push({ url: req.url, method: req.method, auth: req.headers.authorization });
+        if (req.url === '/v1/models?available=true&execution_status=ready') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ object: 'list', data: models.map((m) => ({ id: m, object: 'model' })) }));
+          return;
+        }
+        if (req.url === '/v1/gateways') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ object: 'list', data: gateways }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    return new Promise((resolve) => {
+      server.listen(0, '127.0.0.1', () => {
+        const { port } = server.address();
+        resolve({
+          state,
+          base: `http://127.0.0.1:${port}`,
+          stop: () => new Promise((done) => server.close(done)),
+        });
+      });
+    });
+  }
+
+  await step('FreeLLMAPI шлюзы', 'Каталог с подпровайдерами: шлюзы и модели каждого', async () => {
+    const srv = await startFreeLLMAMock({
+      models: ['nvidia/nemotron-3.5-super-vl-120b-a12b', 'moonshotai/kimi-k3.1-pro'],
+      gateways: [
+        {
+          id: 'gw-a',
+          name: 'Шлюз A',
+          available: true,
+          models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
+          quotaPoolId: 'pool-1',
+          limits: { rpm: 10, tpm: 100000, contextLimit: 128000 },
+        },
+        { id: 'gw-b', name: 'Шлюз B', available: false, reason: 'лимит исчерпан', models: [], quotaPoolId: 'pool-1' },
+      ],
+    });
+    try {
+      const { models, gateways } = await gatewayCatalog({ url: srv.base, key: 'sk-cp-test' });
+      assert.equal(models.length, 2);
+      assert.equal(models[0].subprovider, 'gw-a');
+      assert.equal(models[0].key, 'freellmapi::gw-a::nvidia/nemotron-3.5-super-vl-120b-a12b');
+      assert.equal(models[0].gateway.quotaPoolId, 'pool-1');
+      assert.equal(gateways.length, 2);
+      assert.equal(gateways[0].available, true);
+      assert.equal(gateways[1].available, false);
+      assert.equal(gateways[1].reason, 'лимит исчерпан');
+    } finally {
+      await srv.stop();
+    }
+    return 'модели с подпровайдером, шлюзы с доступностью и квотами';
+  });
+
+  await step('FreeLLMAPI шлюзы', 'Модель без шлюза — пустой subprovider, не выдуман маршрут', async () => {
+    const srv = await startFreeLLMAMock({ models: ['unknown/ai/model-x'], gateways: [] });
+    try {
+      const { models } = await gatewayCatalog({ url: srv.base, key: 'sk-cp-test' });
+      assert.equal(models.length, 1);
+      assert.equal(models[0].subprovider, '');
+      assert.equal(models[0].gateway, null);
+    } finally {
+      await srv.stop();
+    }
+    return 'без известного шлюза — subprovider пуст';
+  });
+
+  await step('FreeLLMAPI шлюзы', 'Адаптер: catalogue, readiness, limits, quota, subproviders', async () => {
+    const srv = await startFreeLLMAMock({
+      models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
+      gateways: [
+        {
+          id: 'gw-a',
+          name: 'A',
+          available: true,
+          models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
+          quotaPoolId: 'p',
+          limits: { rpm: 5 },
+        },
+      ],
+    });
+    try {
+      const adapter = createFreellmapiAdapter({ url: srv.base, readKey: () => 'sk-cp-test' });
+      assert.equal(adapter.id, 'freellmapi');
+      assert.equal((await adapter.subproviders()).length, 1);
+      assert.equal((await adapter.catalog())[0].subprovider, 'gw-a');
+      assert.equal((await adapter.readiness()).ready, true);
+      assert.equal((await adapter.limits('nvidia/nemotron-3.5-super-vl-120b-a12b')).rpm, 5);
+      assert.equal(await adapter.quota(), null); // единый ключ к /v1/usage не читается
+    } finally {
+      await srv.stop();
+    }
+    return 'адаптер под контракт: шлюз — подпровайдер';
   });
 
   await stop();

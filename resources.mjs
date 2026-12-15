@@ -40,21 +40,21 @@ export function readResources(config, proc = '/proc') {
   const pressure = fs.readFileSync(`${proc}/pressure/memory`, 'utf8').match(/some avg10=([\d.]+)/);
   const pattern = new RegExp(config.minecraftPattern, 'i');
   const minecraftPids = [];
-  for (const entry of fs.readdirSync(proc, { withFileTypes: true })) {
-    if (!/^\d+$/.test(entry.name)) continue;
+  // /proc меняется во время чтения: Dirent может вызвать lstat исчезнувшего PID ещё до нашего try.
+  for (const entry of fs.readdirSync(proc)) {
+    if (!/^\d+$/.test(entry)) continue;
     try {
-      const cg = fs.readFileSync(`${proc}/${entry.name}/cgroup`, 'utf8');
+      const cg = fs.readFileSync(`${proc}/${entry}/cgroup`, 'utf8');
       if (cg.includes('/ocw-') || cg.includes('ocw.slice')) continue;
-      const executable = fs.readlinkSync(`${proc}/${entry.name}/exe`);
+      const executable = fs.readlinkSync(`${proc}/${entry}/exe`);
       if (!/\/java(?: \(deleted\))?$/.test(executable)) continue;
-      const args = fs.readFileSync(`${proc}/${entry.name}/cmdline`, 'utf8').replaceAll('\0', ' ');
-      if (pattern.test(args)) minecraftPids.push(Number(entry.name));
+      const args = fs.readFileSync(`${proc}/${entry}/cmdline`, 'utf8').replaceAll('\0', ' ');
+      if (pattern.test(args)) minecraftPids.push(Number(entry));
     } catch (e) {
       if (!['ENOENT', 'ESRCH'].includes(e.code)) {
         // Неизвестный Java-процесс другого пользователя: безопаснее задержать запуск.
         try {
-          if (fs.readFileSync(`${proc}/${entry.name}/comm`, 'utf8').trim() === 'java')
-            minecraftPids.push(Number(entry.name));
+          if (fs.readFileSync(`${proc}/${entry}/comm`, 'utf8').trim() === 'java') minecraftPids.push(Number(entry));
         } catch {
           /* Процесс уже завершился. */
         }

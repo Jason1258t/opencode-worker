@@ -55,7 +55,7 @@ async function cycle() {
   }
   if (!worker.stopping) timer = setTimeout(cycle, config.pollMs);
 }
-await cycle();
+void cycle();
 // Очередь трекера сверяется своим циклом: он медленный (сеть), тик ресурсов — быстрый и локальный
 let trackerTimer;
 function trackerCycle() {

@@ -40,7 +40,9 @@ export function getProviderAdapter(providerId) {
   return getProvider(providerId) ?? null;
 }
 
-/** Кандидат модели: идентификатор каталога, провайдер, тир, полное имя, длительность_control, квота. */
+/** Кандидат модели: идентификатор каталога, провайдер, тир, полное имя, длительность_control, квота.
+ * gatewayId — шлюз (подпровайдер), через который идёт модель; gatewayAvailable — шлюз доступен и у него есть квота.
+ */
 /** @typedef {object} ModelCandidate
  * @property {string} id
  * @property {string} provider
@@ -48,20 +50,40 @@ export function getProviderAdapter(providerId) {
  * @property {string} fullModel
  * @property {number} [durationMs]
  * @property {boolean} [quotaOk]
+ * @property {string} [gatewayId]
+ * @property {boolean} [gatewayAvailable]
  */
 
+/** Шлюз модели у провайдера FreeLLMAPI: по списку шлюзов провайдера строит карта модель → шлюз. */
+function gatewayByModel(providers) {
+  const map = new Map();
+  for (const prov of providers ?? []) {
+    if (prov.name !== PROVIDER_FREELLM) continue;
+    const gateways = Array.isArray(prov.gateways) ? prov.gateways : [];
+    for (const g of gateways) {
+      const available = Boolean(g.available) && Boolean(g.quotaPoolId);
+      for (const m of g.models ?? []) {
+        if (!map.has(m)) map.set(m, { gatewayId: g.id, gatewayAvailable: available });
+      }
+    }
+  }
+  return map;
+}
+
 /** Ранжировать кандидатов по приоритетам: качество (тир) → квота FreeLLMAPI → скорость (durationMs).
+ * Шлюз FreeLLMAPI, который недоступен или исчерпал квоту, откладывает модель за доступные аналоги того же тира.
  * Возвращает лучшего кандидата или null.
  */
 export function pickBest(candidates) {
   if (!candidates || !candidates.length) return null;
-  const scored = candidates.map((c) => ({
-    ...c,
-    score:
-      tierRank(c.tier) * 10000 +
-      (c.provider === PROVIDER_FREELLM && c.quotaOk === false ? 50000 : 0) +
-      (typeof c.durationMs === 'number' ? c.durationMs / 100 : 0),
-  }));
+  const scored = candidates.map((c) => {
+    const freellmPenalty =
+      c.provider === PROVIDER_FREELLM ? (c.quotaOk === false || c.gatewayAvailable === false ? 50000 : 0) : 0;
+    return {
+      ...c,
+      score: tierRank(c.tier) * 10000 + freellmPenalty + (typeof c.durationMs === 'number' ? c.durationMs / 100 : 0),
+    };
+  });
   scored.sort((a, b) => a.score - b.score || (a.durationMs ?? 0) - (b.durationMs ?? 0));
   return scored[0];
 }
@@ -70,13 +92,15 @@ export function pickBest(candidates) {
  *
  * @param {object} params
  * @param {string} params.requested — запрашиваемый тир (S, A, B, C)
- * @param {Array} params.providers — [{ name, catalog: string[], tier: 'A'|'B'|'C'|null, enabled, ready, key }]
+ * @param {Array} params.providers — [{ name, catalog: string[], tier: 'A'|'B'|'C'|null, enabled, ready, key, gateways }]
  *   tier — тир слота FreeLLMAPI (A/B/C), для NVIDIA — null (все тиры из modelTiers)
- * @returns {Array<ModelCandidate>} кандидаты: [{ id, provider, tier, fullModel }]
+ *   gateways — шлюзы FreeLLMAPI (для NVIDIA игнорируются)
+ * @returns {Array<ModelCandidate>} кандидаты: [{ id, provider, tier, fullModel, gatewayId, gatewayAvailable }]
  */
 export function tierCandidatesMulti({ requested, providers } = {}) {
   if (!TIER_ORDER.includes(requested)) throw new Error('modelTier: S, A, B или C');
   const result = [];
+  const gwByModel = gatewayByModel(providers);
   for (const prov of providers ?? []) {
     const name = prov.name;
     const catalog = Array.isArray(prov.catalog) ? prov.catalog : [];
@@ -91,11 +115,14 @@ export function tierCandidatesMulti({ requested, providers } = {}) {
     }
     for (const id of ids) {
       if (!catalog.includes(id)) continue;
+      const gw = gwByModel.get(id);
       result.push({
         id,
         provider: name,
         tier: requested,
         fullModel: fullModel(name, id),
+        gatewayId: gw ? gw.gatewayId : '',
+        gatewayAvailable: gw ? gw.gatewayAvailable : true,
       });
     }
   }
