@@ -429,7 +429,14 @@ try {
     } catch (e) {
       error = e;
     }
-    Object.assign(process.env, { HTTPS_PROXY: saved.https, HTTP_PROXY: saved.http, NO_PROXY: saved.no });
+    for (const [key, value] of Object.entries({
+      HTTPS_PROXY: saved.https,
+      HTTP_PROXY: saved.http,
+      NO_PROXY: saved.no,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await proxy.stop();
     assert.ok(error, 'ответ прокси без успеха должен быть ошибкой');
     assert.match(error.message, /прокси/);
@@ -450,7 +457,14 @@ try {
     } catch (e) {
       error = e;
     }
-    Object.assign(process.env, { HTTPS_PROXY: saved.https, HTTP_PROXY: saved.http, NO_PROXY: saved.no });
+    for (const [key, value] of Object.entries({
+      HTTPS_PROXY: saved.https,
+      HTTP_PROXY: saved.http,
+      NO_PROXY: saved.no,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await proxy.stop();
     assert.ok(error, 'обрыв туннеля должен быть ошибкой');
     assert.doesNotMatch(error.message, /таймаут/);
