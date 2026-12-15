@@ -17,6 +17,7 @@ export function loadConfig(file = defaultConfigPath()) {
     retryMaxMs: 900000,
     timeoutMs: 43200000,
     idleTimeoutMs: 3600000,
+    childIdleTimeoutMs: 600000,
     logMaxBytes: 32 * 1024 * 1024,
     // Старые memoryHigh/memoryMax больше не задают постоянный потолок исполнения.
     memoryIdleTimeoutMs: 300000,
@@ -111,6 +112,7 @@ export function loadConfig(file = defaultConfigPath()) {
     'retryMaxMs',
     'timeoutMs',
     'idleTimeoutMs',
+    'childIdleTimeoutMs',
     'memoryIdleTimeoutMs',
     'logMaxBytes',
     'minAvailableMiB',

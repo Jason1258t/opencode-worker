@@ -16,7 +16,7 @@ import {
 import { git, run } from './process.mjs';
 import { readEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
-import { startOpenCodeSession } from './opencode-session.mjs';
+import { startOpenCodeSession, confirmedExecution } from './opencode-session.mjs';
 import { compactEvents } from './opencode-events.mjs';
 let nativeSession;
 let preparingGit = false;
@@ -229,6 +229,7 @@ const SESSION_MAX = 4 * 1024 * 1024;
 let sessionBytes = 0;
 let sessionDropped = 0;
 let sessionHeartbeatAt = 0;
+const activeStandTools = new Set();
 const heartbeatEvents = new Map();
 function isUsefulProgress(event) {
   if (['activity', 'session', 'error', 'end'].includes(event.k)) return false;
@@ -891,12 +892,27 @@ ${JSON.stringify(detail, null, 2)}
       tierNotice: config.modelDelegation?.[config.modelTier]?.detail,
     },
     delegation: config.modelDelegation ?? {},
+    childIdleTimeoutMs: config.childIdleTimeoutMs,
     onUsage: (usage) => {
       Object.assign(progress, usage);
       saveProgress();
     },
     emit: (event) => {
       if (event.k === 'tool' && ['running', 'completed', 'error'].includes(event.status)) toolUsed = true;
+      if (event.k === 'tool') {
+        if (
+          event.status === 'running' &&
+          event.name !== 'subagent' &&
+          standToolTouched(event.name, event.title, event.input)
+        )
+          activeStandTools.add(event.id);
+        if (['completed', 'error'].includes(event.status)) activeStandTools.delete(event.id);
+        const waitingForStand = activeStandTools.size > 0;
+        if (progress.waitingForStand !== waitingForStand) {
+          progress.waitingForStand = waitingForStand;
+          saveProgress(true);
+        }
+      }
       if (event.k === 'text') {
         progress.lastText = event.text ?? '';
         saveProgress();
@@ -924,6 +940,7 @@ ${JSON.stringify(detail, null, 2)}
     status: 'info',
     detail: `${slot}:${model ?? config.model}${attempt.recovery ? `, продолжение ${attempt.recovery.sessionId}` : ''}`,
   });
+  const executionStartedAt = Date.now();
   const child = spawn(
     config.opencode,
     [
@@ -1049,7 +1066,29 @@ ${JSON.stringify(detail, null, 2)}
   }
   await nativeSession.stop();
   if (nativeSession.failure) throw nativeSession.failure;
-  if (exit.code !== 0 || errorEvent) {
+  const confirmed = confirmedExecution({
+    exit,
+    sessionId,
+    startedAt: executionStartedAt,
+    evidence: nativeSession.terminalEvidence,
+    errorEvent,
+    failure: nativeSession.failure,
+  });
+  const completionWarning = confirmed
+    ? 'CLI OpenCode вернул код 1, но сервер подтвердил свежее успешное завершение сессии'
+    : null;
+  if (confirmed) {
+    log(`${completionWarning}\n`);
+    appendJournal(attempt.dir, {
+      stage: 'model',
+      event: 'exit-confirmed',
+      status: 'warning',
+      detail: completionWarning,
+      code: exit.code,
+      terminal: nativeSession.terminalEvidence,
+    });
+  }
+  if ((exit.code !== 0 && !confirmed) || errorEvent) {
     const failure = errorInfo?.failure ?? {
       operation: 'model',
       endpoint: '',
@@ -1099,7 +1138,18 @@ ${JSON.stringify(detail, null, 2)}
     status: 'ok',
     detail: `коммитов: ${commits.length}`,
   });
-  save({ ok: true, commits, branch: attempt.branch });
+  save({
+    ok: true,
+    commits,
+    branch: attempt.branch,
+    ...(completionWarning
+      ? {
+          warning: completionWarning,
+          completionKind: 'warning',
+          terminal: nativeSession.terminalEvidence,
+        }
+      : {}),
+  });
   // Последний пункт чек-листа мог быть отмечен только что — забираем план перед финальной записью.
   await planRefresh?.();
   stopPlanRefresh();
