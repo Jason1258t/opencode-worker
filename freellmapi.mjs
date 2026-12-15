@@ -1,9 +1,11 @@
 /**
- * Модель FreeLLMAPI для worker: каталог провайдера, контрольный запрос и ключ исполнителя.
+ * Модель FreeLLMAPI для worker: каталог провайдера, шлюзы как подпровайдеры,
+ * контрольный запрос и ключ исполнителя.
  * Модуль без зависимостей — worker ставится копированием папки.
  *
- * Источник истины — каталог провайдера (GET /v1/models). URL берётся из конфига worker
- * (loopback http://127.0.0.1:3001 по умолчанию) и передаётся в функции параметром.
+ * Источник истины — каталог провайдера (GET /v1/models) и шлюзы (GET /v1/gateways).
+ * URL берётся из конфига worker (loopback http://127.0.0.1:3001 по умолчанию)
+ * и передаётся в функции параметром.
  * Живой приёмки нет: адаптер пишется как readiness-модуль (флаг freellmapiEnabled = false).
  */
 import net from 'node:net';
@@ -240,9 +242,221 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
 }
 
 /**
- * Прокси из worker.env для собственных запросов worker: без него каталог и контрольный запрос
- * не доходят до FreeLLMAPI. Переменные читаются один раз — до первого запроса в процессе.
+ * Шлюзы FreeLLMAPI: подпровайдеры за роутером.
+ * GET /v1/gateways — список шлюзов с их моделями, доступностью и квотами.
+ * Если эндпоинт недоступен или не отдаёт шлюзы — пустой массив (не выдумываем маршруты).
+ * Каждый шлюз: { id, name, status, models[], quotaPoolId, limits: { rpm, tpm, contextLimit } }
  */
+export async function fetchGateways({ url, key, timeoutMs = 20000 } = {}) {
+  if (!url) return [];
+  const base = url.endsWith('/') ? url.slice(0, -1) : url;
+  const gatewaysUrl = `${base}/v1/gateways`;
+  const headers = {};
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const started = Date.now();
+  let response;
+  try {
+    response = await providerFetch(gatewaysUrl, { headers, timeoutMs });
+  } catch {
+    // Шлюзовый эндпоинт может отсутствовать у ранних версий FreeLLMAPI — не считаем это фатальным.
+    return [];
+  }
+  if (response.status !== 200) {
+    const text = response.body ?? '';
+    // 401/403 — ключ не позволяет читать шлюзы; 404 — эндпоинт не существует; не фатально.
+    if (response.status === 401 || response.status === 403 || response.status === 404) return [];
+    const failure = networkFailure({
+      operation: 'gateways',
+      url: gatewaysUrl,
+      status: response.status,
+      durationMs: Date.now() - started,
+    });
+    throw Object.assign(
+      new Error(`Шлюзы FreeLLMAPI: HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`),
+      { code: 'http', network: failure },
+    );
+  }
+  const data = JSON.parse(response.body || '{}');
+  const items = Array.isArray(data?.data) ? data.data : [];
+  return items.map((item) => ({
+    id: String(item?.id ?? '').trim(),
+    label: String(item?.name ?? item?.id ?? '').trim() || String(item?.id ?? '').trim(),
+    status: String(item?.status ?? '').trim() || 'unknown',
+    available: item?.available !== false,
+    reason: item?.reason ?? null,
+    models: Array.isArray(item?.models) ? item.models.filter((m) => typeof m === 'string') : [],
+    quotaPoolId: item?.quotaPoolId ?? null,
+    limits: item?.limits && typeof item.limits === 'object' ? item.limits : null,
+  }));
+}
+
+/**
+ * Каталог с информацией о шлюзах: каждая модель получает subprovider (id шлюза,
+ * через который она идёт). Если шлюз модели неизвестен — subprovider пуст (не выдумываем маршрут).
+ * Возвращает { models: [{ key, model, label, contextLimit, subprovider, gatewayId }],
+ *   gateways: [{ id, label, available, reason, models, quotaPoolId, limits }] }.
+ */
+export async function gatewayCatalog({ url, key, timeoutMs = 20000 } = {}) {
+  if (!url) {
+    const failure = networkFailure({ operation: 'catalog', url: '', endpoint: '' });
+    throw Object.assign(new Error('FreeLLMAPI: не задан URL каталога'), { code: 'unavailable', network: failure });
+  }
+  const base = url.endsWith('/') ? url.slice(0, -1) : url;
+  const catalogUrl = `${base}/v1/models?available=true&execution_status=ready`;
+  const headers = {};
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const started = Date.now();
+  let response;
+  try {
+    response = await providerFetch(catalogUrl, { headers, timeoutMs });
+  } catch (e) {
+    const failure = networkFailure({
+      operation: 'catalog',
+      url: catalogUrl,
+      error: e,
+      durationMs: Date.now() - started,
+    });
+    throw Object.assign(new Error(`Каталог FreeLLMAPI недоступен: ${failureText(failure)}`), {
+      code: 'unavailable',
+      network: failure,
+    });
+  }
+  if (response.status !== 200) {
+    const text = response.body ?? '';
+    let code;
+    if (response.status === 401 || response.status === 403) code = 'unauthorized';
+    else if (response.status === 404) code = 'notFound';
+    else if (response.status === 429 || response.status >= 500) code = 'retryable';
+    else code = 'http';
+    const failure = networkFailure({
+      operation: 'catalog',
+      url: catalogUrl,
+      status: response.status,
+      durationMs: Date.now() - started,
+    });
+    throw Object.assign(
+      new Error(`Каталог FreeLLMAPI: HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`),
+      { code, network: failure },
+    );
+  }
+  const data = JSON.parse(response.body || '{}');
+  const items = Array.isArray(data?.data) ? data.data : [];
+
+  // Шлюзы: пробуем отдельный эндпоинт; при ошибке — пусто (модели без шлюза).
+  let gateways = [];
+  try {
+    gateways = await fetchGateways({ url, key, timeoutMs });
+  } catch {
+    gateways = [];
+  }
+  const gatewayById = new Map(gateways.map((g) => [g.id, g]));
+  const gatewayByModel = new Map();
+  for (const g of gateways) {
+    for (const m of g.models) gatewayByModel.set(m, g.id);
+  }
+
+  const models = items
+    .map((item) => {
+      const modelId = String(item?.id ?? '').trim();
+      if (!modelId) return null;
+      // Шлюз модели: из поля gateway объекта модели, иначе по совпадению в списке шлюзов.
+      const gatewayFromItem = item?.gateway ?? item?.subprovider ?? item?.provider ?? null;
+      const gatewayId = gatewayFromItem || gatewayByModel.get(modelId) || '';
+      const gateway = gatewayId ? (gatewayById.get(gatewayId) ?? null) : null;
+      // Не выдумываем маршрут: если шлюз модели неизвестен — subprovider пуст.
+      return {
+        key: gatewayId ? `${provider}::${gatewayId}::${modelId}` : `${provider}::${modelId}`,
+        model: modelId,
+        label: String(item?.name ?? modelId).trim() || modelId,
+        contextLimit: item?.context_limit ?? item?.contextLimit ?? null,
+        subprovider: gatewayId,
+        gatewayId,
+        gateway: gateway
+          ? {
+              id: gateway.id,
+              label: gateway.label,
+              available: gateway.available,
+              reason: gateway.reason,
+              quotaPoolId: gateway.quotaPoolId,
+              limits: gateway.limits,
+            }
+          : null,
+      };
+    })
+    .filter(Boolean);
+
+  return { models, gateways };
+}
+
+/** Готовность провайдера FreeLLMAPI: ключ есть и хотя бы один шлюз доступен (или каталог читается без шлюзов). */
+export async function providerReadiness({ url, key, timeoutMs = 20000 } = {}) {
+  if (!key) return { ready: false, reason: 'нет ключа FreeLLMAPI (FREELLMAPI_API_KEY)' };
+  try {
+    const ids = await fetchCatalog({ url, key, timeoutMs });
+    if (ids.length) return { ready: true, reason: `каталог доступен, ${ids.length} моделей` };
+    return { ready: false, reason: 'каталог пуст' };
+  } catch (e) {
+    return { ready: false, reason: e?.message || 'каталог недоступен' };
+  }
+}
+
+/** Квота FreeLLMAPI: общий лимит по шлюзам (quotaPoolId) или null, если API не позволяет читать. */
+export async function providerQuota({ url, key, timeoutMs = 20000 } = {}) {
+  if (!key) return null;
+  // Eдиный ключ с доступом к GET /v1/usage воркеру выдавать нельзя (README «Второй слот FreeLLMAPI»).
+  // Читаем квоту через шлюзы, если эндпоинт доступен.
+  try {
+    const gateways = await fetchGateways({ url, key, timeoutMs });
+    const pools = new Map();
+    for (const g of gateways) {
+      if (g.quotaPoolId) {
+        if (!pools.has(g.quotaPoolId))
+          pools.set(g.quotaPoolId, { limit: null, used: null, remaining: null, resetAt: null, gateways: [] });
+        pools.get(g.quotaPoolId).gateways.push(g.id);
+      }
+    }
+    // Нет разрешённого API для чтения квот — возвращаем null, а не фиктивные значения.
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Лимиты модели: по шлюзу модели, если известен; иначе null. */
+export async function providerLimits({ url, key, model, timeoutMs = 20000 } = {}) {
+  if (!key || !model) return null;
+  try {
+    const { gateways } = await gatewayCatalog({ url, key, timeoutMs });
+    const modelId = catalogId(model);
+    for (const g of gateways) {
+      if (g.models.includes(modelId)) return g.limits ?? null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Конфиг для opencode.json: OpenAI-совместимый провайдер FreeLLMAPI. */
+export function opencodeConfig(model) {
+  const id = catalogId(model);
+  if (!id) return null;
+  return {
+    package: '@opencode/ai/providers/openai-compatible',
+    env: ['FREELLMAPI_API_KEY'],
+    name: 'FreeLLMAPI',
+    settings: { baseURL: providerBaseUrl },
+    models: { [id]: { name: id } },
+  };
+}
+
+/** Подпровайдеры (шлюзы): [{ id, label }]. Пусто, если шлюзы неизвестны. */
+export function subproviders(gateways = []) {
+  return gateways.map((g) => ({ id: g.id, label: g.label || g.id }));
+}
+
+/** Прокси из worker.env для собственных запросов worker: без него каталог и контрольный запрос
+ * не доходят до FreeLLMAPI. Переменные читаются один раз — до первого запроса в процессе. */
 export function applyProxyEnv(env = {}) {
   const proxy = env.HTTPS_PROXY ?? env.HTTP_PROXY;
   if (proxy) {
@@ -363,11 +577,9 @@ function proxyAgent(proxyUrl) {
   return agent;
 }
 
-/**
- * Запрос к FreeLLMAPI: напрямую или через CONNECT proxy из worker.env.
+/** Запрос к FreeLLMAPI: напрямую или через CONNECT proxy из worker.env.
  * Собственная реализация нужна потому, что переменные прокси читаются Node при старте процесса,
- * а очередь запускается без них намеренно. Поддерживает loopback (http://127.0.0.1:3001).
- */
+ * а очередь запускается без них намеренно. Поддерживает loopback (http://127.0.0.1:3001). */
 export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000 } = {}) {
   const target = new URL(url);
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
@@ -421,4 +633,61 @@ function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
 export async function readProviderKey({ env = {} } = {}) {
   if (env.FREELLMAPI_API_KEY) return env.FREELLMAPI_API_KEY;
   return null;
+}
+
+/**
+ * Создать адаптер FreeLLMAPI под контракт провайдера (providers.mjs, задача #670).
+ * Шлюз — подпровайдер. Все вызовы к FreeLLMAPI сосредоточены здесь.
+ * `readKey` — функция, возвращающая ключ исполнителя (читается лениво из окружения).
+ */
+export function createFreellmapiAdapter({ url, readKey } = {}) {
+  const base = url ? (url.endsWith('/') ? url.slice(0, -1) : url) : '';
+  return {
+    id: provider,
+    async subproviders() {
+      const key = await (readKey ? readKey() : null);
+      try {
+        const gateways = await fetchGateways({ url: base, key });
+        return subproviders(gateways);
+      } catch {
+        return [];
+      }
+    },
+    async catalog() {
+      const key = await (readKey ? readKey() : null);
+      const { models } = await gatewayCatalog({ url: base, key });
+      return models;
+    },
+    async readiness() {
+      return providerReadiness({ url: base, key: await (readKey ? readKey() : null) });
+    },
+    async check(model) {
+      const key = await (readKey ? readKey() : null);
+      if (!key)
+        return { ok: false, latencyMs: 0, error: { class: 'http', status: null, message: 'нет ключа FreeLLMAPI' } };
+      const started = Date.now();
+      const result = await controlRequest({ url: `${base}/v1/chat/completions`, key, model, timeoutMs: 120000 });
+      const latencyMs = Date.now() - started;
+      const error = result.ok
+        ? null
+        : { class: result.network ? 'network' : 'http', status: null, message: result.detail };
+      return { ok: result.ok, latencyMs, error };
+    },
+    opencodeConfig(model) {
+      return opencodeConfig(model);
+    },
+    async quota() {
+      // Единый ключ с доступом к GET /v1/usage воркеру выдавать нельзя — квота не читается.
+      return null;
+    },
+    async limits(model) {
+      const key = await (readKey ? readKey() : null);
+      const { gateways } = await gatewayCatalog({ url: base, key });
+      const modelId = catalogId(model);
+      for (const g of gateways) {
+        if (g.models.includes(modelId)) return g.limits ?? null;
+      }
+      return null;
+    },
+  };
 }

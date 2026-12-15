@@ -40,6 +40,7 @@ import {
   providerModel as freellmProviderModel,
   readProviderKey as freellmReadProviderKey,
   candidates as freellmCandidates,
+  createFreellmapiAdapter,
   freellmapiCooldownMs,
 } from './freellmapi.mjs';
 import {
@@ -153,8 +154,12 @@ export class Worker {
     });
     this.instances.set(SLOT_NVIDIA, mainInstance);
     this.instance = mainInstance;
-    // Один перечень провайдеров — в реестре контрактов. NVIDIA зарегистрирован здесь (FreeLLMAPI — задача #671).
+    // Один перечень провайдеров — в реестре контрактов. NVIDIA зарегистрирован здесь.
     register(nvidiaProviderAdapter);
+    // FreeLLMAPI регистрируется как второй провайдер (задача #671): шлюз — подпровайдер.
+    // Ключ читается лениво из окружения при первом вызове адаптера.
+    const freellmReadKey = () => freellmReadProviderKey({ env: this.environment() });
+    register(createFreellmapiAdapter({ url: this.config.freellmapiUrl, readKey: freellmReadKey }));
     this.model = {
       checkedAt: 0,
       failed: false,
@@ -175,6 +180,8 @@ export class Worker {
       candidates: [],
       model: null,
       error: null,
+      /** Шлюзы (подпровайдеры) FreeLLMAPI и их модели. */
+      gateways: [],
       /** До этого момента контрольный запрос не повторяют: пауза после неудачной пробы. */
       cooldownUntil: null,
     };
@@ -297,21 +304,29 @@ export class Worker {
           durationMs: null,
           checkedAt: null,
         }));
-    return records.map((record) => ({
-      id: record.id,
-      name: record.id,
-      provider: record.owner,
-      tier: record.tier,
-      enabled: record.status === AVAILABILITY_STATUS.available,
-      status: record.status,
-      reason: record.reason,
-      offered: record.offered,
-      probeProvider: record.provider,
-      key: record.provider ? modelKey(record.provider, '', record.id) : '',
-      subprovider: '',
-      durationMs: record.durationMs ?? null,
-      checkedAt: record.checkedAt ?? null,
-    }));
+    // Модель → шлюз (подпровайдер), через который она идёт. Пусто — маршрут неизвестен.
+    const gatewayByModel = new Map();
+    for (const g of this.freellm.gateways ?? []) {
+      for (const m of g.models ?? []) gatewayByModel.set(m, g.id);
+    }
+    return records.map((record) => {
+      const subprovider = record.provider === PROVIDER_FREELLM ? (gatewayByModel.get(record.id) ?? '') : '';
+      return {
+        id: record.id,
+        name: record.id,
+        provider: record.owner,
+        tier: record.tier,
+        enabled: record.status === AVAILABILITY_STATUS.available,
+        status: record.status,
+        reason: record.reason,
+        offered: record.offered,
+        probeProvider: record.provider,
+        key: record.provider ? modelKey(record.provider, subprovider || '', record.id) : '',
+        subprovider,
+        durationMs: record.durationMs ?? null,
+        checkedAt: record.checkedAt ?? null,
+      };
+    });
   }
   /**
    * Проверка доступности моделей политики: каталоги провайдеров (NVIDIA, FreeLLMAPI) и
@@ -373,6 +388,21 @@ export class Worker {
           }
         }),
       );
+      // Шлюзы FreeLLMAPI (подпровайдеры): загружаются отдельным эндпоинтом;
+      // при ошибке или отсутствии ключа — пусто, модели без шлюза.
+      if (freellmKey) {
+        try {
+          this.freellm.gateways = await fetchGateways({
+            url: this.config.freellmapiUrl,
+            key: freellmKey,
+            timeoutMs: this.config.freellmapiCatalogTimeoutMs,
+          });
+        } catch {
+          this.freellm.gateways = [];
+        }
+      } else {
+        this.freellm.gateways = [];
+      }
       const { records, toProbe } = planAvailability({
         models: policyModels(),
         providers,
@@ -467,6 +497,16 @@ export class Worker {
       candidates: (this.freellm.candidates ?? []).slice(0, 12),
       error: this.freellm.error ?? null,
       cooldownUntil: this.freellm.cooldownUntil ?? null,
+      /** Шлюзы (подпровайдеры) с доступностью, причиной, моделями и квотами. */
+      gateways: (this.freellm.gateways ?? []).map((g) => ({
+        id: g.id,
+        label: g.label || g.id,
+        available: g.available,
+        reason: g.reason,
+        models: g.models ?? [],
+        quotaPoolId: g.quotaPoolId ?? null,
+        limits: g.limits ?? null,
+      })),
     };
   }
   /** Квота FreeLLMAPI: резерв в локальном учёте, лимит из конфига, остаток — при известном лимите. */
@@ -629,8 +669,9 @@ export class Worker {
       if (record.provider === PROVIDER_NVIDIA && record.status === AVAILABILITY_STATUS.available)
         catalog.add(record.id);
     const providers = [];
-    // Провайдеры из реестра контрактов: один перечень провайдеров — в реестре (пока только NVIDIA).
+    // Провайдеры из реестра контрактов: NVIDIA и остальные. FreeLLMAPI добавляется ниже со своими полями.
     for (const prov of listProviders()) {
+      if (prov.id === SLOT_FREELLM) continue;
       providers.push({
         name: prov.id,
         enabled: true,
@@ -649,6 +690,7 @@ export class Worker {
       for (const id of this.freellm.candidates ?? []) {
         if (modelTiers[flTier]?.includes(id)) flCatalog.push(id);
       }
+      // Шлюзы (подпровайдеры): подборщик учитывает доступность и квоту шлюза при выборе модели.
       providers.push({
         name: SLOT_FREELLM,
         enabled: true,
@@ -657,6 +699,7 @@ export class Worker {
         slot: 1,
         tier: flTier,
         catalog: flCatalog,
+        gateways: this.freellm.gateways ?? [],
       });
     }
     return providers;
