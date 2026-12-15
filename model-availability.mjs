@@ -185,7 +185,11 @@ export async function probeAvailability({ toProbe = [], check, deadlineAt, concu
   return done;
 }
 
-/** Свести каталоги провайдеров в компактную сводку: кто и что предлагает. */
+/**
+ * Свести каталоги провайдеров в компактную сводку: кто и что предлагает.
+ * owners — плоский объект «владелец: сколько моделей», а не массив объектов: сервер сборки
+ * обрезает снимок по глубине (5 уровней), и вложенный массив объектов терялся бы в хранении.
+ */
 export function catalogSummary(providers = []) {
   return providers
     .filter((prov) => Array.isArray(prov.catalog) && prov.catalog.length)
@@ -195,14 +199,13 @@ export function catalogSummary(providers = []) {
         const owner = ownerOf(id);
         owners.set(owner, (owners.get(owner) ?? 0) + 1);
       }
+      const sorted = [...owners.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
       return {
         provider: prov.name,
         enabled: Boolean(prov.enabled),
         key: Boolean(prov.key),
         count: prov.catalog.length,
-        owners: [...owners.entries()]
-          .map(([owner, count]) => ({ owner, count }))
-          .sort((a, b) => b.count - a.count || a.owner.localeCompare(b.owner)),
+        owners: Object.fromEntries(sorted),
       };
     });
 }
