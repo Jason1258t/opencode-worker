@@ -512,7 +512,8 @@ export const nvidiaProviderAdapter = {
     return { ok: result.ok, latencyMs, error };
   },
   opencodeConfig(model) {
-    const id = catalogId(model);
+    // Контракт получает id каталога: первый nvidia/ здесь владелец модели, а не префикс OpenCode.
+    const id = String(model ?? '').trim();
     if (!id) return null;
     return {
       package: '@opencode/ai/providers/openai-compatible',

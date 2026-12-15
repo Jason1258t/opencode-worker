@@ -30,6 +30,7 @@ import { confirmedExecution } from './opencode-session.mjs';
 import { SessionChannel } from './session.mjs';
 import { claimsStandUnavailable, standFactsText, standPreflight, standToolTouched } from './stand.mjs';
 import { ensureAdvisorAgents } from './advisor.mjs';
+import { fullModel } from './model-picker.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -641,6 +642,14 @@ try {
     const api = await import('./api.mjs');
     assert.equal(typeof api.createApi, 'function');
     return 'api.mjs разобран';
+  });
+
+  await step('Модели', 'Адаптер сохраняет владельца NVIDIA в id модели OpenCode', () => {
+    assert.equal(
+      fullModel('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
+      'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b',
+    );
+    assert.equal(fullModel('nvidia', 'moonshotai/kimi-k3.1-pro'), 'nvidia/moonshotai/kimi-k3.1-pro');
   });
 
   await step(
