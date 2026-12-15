@@ -33,6 +33,27 @@ const CATALOG = [
   'fastino/gliner2-pii',
 ];
 
+/**
+ * Повторяет ограничитель снимка сервера сборки (lib/dev-worker.mjs): глубина 5, массивы ≤ 100,
+ * строки ≤ 2000. Всё, что глубже, при хранении превращается в null — проверяем, что
+ * доступность моделей и каталоги это ограничение переживают.
+ */
+function limitedSnapshot(value, depth = 0) {
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'string') return value.slice(0, 2000);
+  if (depth >= 5) return undefined;
+  if (Array.isArray(value)) return value.slice(0, 100).map((v) => limitedSnapshot(v, depth + 1) ?? null);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value).slice(0, 40)) {
+      const item = limitedSnapshot(v, depth + 1);
+      if (item !== undefined) out[k] = item;
+    }
+    return out;
+  }
+  return undefined;
+}
+
 const results = [];
 async function step(group, name, fn) {
   const started = Date.now();
@@ -367,9 +388,12 @@ try {
     ]);
     assert.equal(summary.length, 2);
     assert.equal(summary[0].count, 3);
-    assert.deepEqual(summary[0].owners[0], { owner: 'nvidia', count: 2 });
+    assert.deepEqual(summary[0].owners, { nvidia: 2, minimaxai: 1 });
     assert.equal(summary[1].provider, 'freellmapi');
-    return 'владельцы каталога посчитаны';
+    // Снимок проходит через ограничитель сервера сборки без потерь в каталогах.
+    const stored = limitedSnapshot({ availability: { checkedAt: 1, models: [], catalog: summary } });
+    assert.deepEqual(stored.availability.catalog[0].owners, { nvidia: 2, minimaxai: 1 });
+    return 'владельцы каталога посчитаны и пережили ограничитель снимка';
   });
 
   await step('Прокси', 'Отказ прокси — понятная ошибка', async () => {
