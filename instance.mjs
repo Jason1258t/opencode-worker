@@ -150,6 +150,10 @@ export class Instance {
     const unit = `ocw-${short}-${n}.service`;
     const dir = path.join(this.config.stateDir, 'runs', task.id, String(n));
 
+    // Делегирование по тирам живёт в состоянии воркера (model.delegation), а не в config.model:
+    // config.model — строка с моделью по умолчанию. Пустое делегирование — штатный случай.
+    delegation = delegation && typeof delegation === 'object' ? delegation : {};
+
     // Выбор модели конкретного провайдера.
     let model = this.config.model;
     if (this.config.modelTier) {

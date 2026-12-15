@@ -18,6 +18,7 @@ import { loadConfig } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { providerFetch } from './model.mjs';
 import { AVAILABILITY_STATUS, catalogSummary, planAvailability, probeAvailability } from './model-availability.mjs';
+import { ensureAdvisorAgents } from './advisor.mjs';
 
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
@@ -394,6 +395,25 @@ try {
     const stored = limitedSnapshot({ availability: { checkedAt: 1, models: [], catalog: summary } });
     assert.deepEqual(stored.availability.catalog[0].owners, { nvidia: 2, minimaxai: 1 });
     return 'владельцы каталога посчитаны и пережили ограничитель снимка';
+  });
+
+  await step('Исполнители', 'Профили тиров: пустое делегирование не роняет запуск (#820)', async () => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-advisor-')));
+    fs.mkdirSync(path.join(home, '.config', 'opencode'), { recursive: true });
+    const file = path.join(home, '.config', 'opencode', 'opencode.json');
+    fs.writeFileSync(file, JSON.stringify({ model: 'nvidia/старая' }));
+    const config = { agentHome: home, model: 'nvidia/nemotron-3.5-super-vl-120b-a12b' };
+    // Раньше здесь было «reading 'S'»: запуск читал config.model.delegation у строки.
+    assert.doesNotThrow(() => ensureAdvisorAgents(config, undefined));
+    assert.doesNotThrow(() => ensureAdvisorAgents(config, null));
+    const plain = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(plain.agents['ocw-advisor'].model, 'nvidia/nemotron-3.5-super-vl-120b-a12b');
+    ensureAdvisorAgents(config, {
+      S: [{ id: 'nvidia/nemotron-3.5-super-vl-120b-a12b', ok: true, provider: 'nvidia', detail: 'тир S' }],
+    });
+    const withTiers = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.ok(withTiers.agents['ocw-tier-s'], 'профиль тира S не создан');
+    return 'пустое делегирование штатно, профили тиров создаются';
   });
 
   await step('Прокси', 'Отказ прокси — понятная ошибка', async () => {

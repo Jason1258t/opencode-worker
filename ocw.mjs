@@ -345,7 +345,9 @@ async function main() {
     console.log(
       `API воркера доступен. Пауза: ${paused ? 'да' : 'нет'}, запущено: ${running ? 'да' : 'нет'}, waiting: ${waiting ?? 0}`,
     );
-    if (model) console.log(`Модель: ${model.selection ?? model.model ?? '—'}`);
+    // selection — снимок выбора (объект): в строку идёт id, иначе печаталось «[object Object]».
+    const picked = typeof model?.selection === 'object' && model.selection ? model.selection.id : model?.selection;
+    if (model) console.log(`Модель: ${picked ?? model.model ?? '—'}`);
     if (error) console.error(`Ошибка: ${error}`);
   } else if (command === 'add-next') {
     if (result.queued) console.log(`Задача #${result.devId} поставлена в очередь: ${result.title ?? ''}`);
