@@ -56,6 +56,18 @@ export function loadConfig(file = defaultConfigPath()) {
     modelAvailabilityDeadlineMs: 60000,
     /** Второй слот FreeLLMAPI: по умолчанию выключен — старый конфиг запускает только NVIDIA-поток. */
     freellmapiEnabled: false,
+    /** Аналитика генерации (задача #672): базовый URL analysis repo adapter #761 в Supabase. */
+    ocwAnalyticsUrl: '',
+    /** Service-role ключ только на сервере ворка — не в браузер, не в логи. */
+    ocwAnalyticsServiceRoleKey: '',
+    /** Директория локальной durable outbox (по умолчанию stateDir/outbox). */
+    ocwAnalyticsOutboxDir: '',
+    /** Лимит записей в outbox (держит таблицу bounded). */
+    ocwAnalyticsOutboxMax: 10000,
+    /** Базовая задержка повтора доставки (мс). */
+    ocwAnalyticsRetryBaseMs: 5000,
+    /** Максимальная задержка повтора (мс). */
+    ocwAnalyticsRetryMaxMs: 3600000,
     /** Базовый URL FreeLLMAPI: https или http на loopback (по умолчанию локальный роутер). */
     freellmapiUrl: 'http://127.0.0.1:3001',
     /** Client-profile inference ключ исполнителя: секрет, в Git не попадает. */
@@ -164,6 +176,18 @@ export function loadConfig(file = defaultConfigPath()) {
   if (config.freellmapiEnabled && config.freellmapiKey.length < 16)
     throw new Error('freellmapiKey: нужен ключ не менее 16 символов');
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
+  // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
+  if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
+    if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');
+  }
+  if (typeof config.ocwAnalyticsServiceRoleKey !== 'string') throw new Error('ocwAnalyticsServiceRoleKey: строка');
+  if (typeof config.ocwAnalyticsOutboxDir !== 'string') throw new Error('ocwAnalyticsOutboxDir: строка');
+  if (!Number.isFinite(config.ocwAnalyticsOutboxMax) || config.ocwAnalyticsOutboxMax <= 0)
+    throw new Error('ocwAnalyticsOutboxMax: число > 0');
+  if (!Number.isFinite(config.ocwAnalyticsRetryBaseMs) || config.ocwAnalyticsRetryBaseMs <= 0)
+    throw new Error('ocwAnalyticsRetryBaseMs: число > 0');
+  if (!Number.isFinite(config.ocwAnalyticsRetryMaxMs) || config.ocwAnalyticsRetryMaxMs <= 0)
+    throw new Error('ocwAnalyticsRetryMaxMs: число > 0');
   if (config.networkProbeUrl) {
     const value = config.networkProbeUrl;
     if (!/^https:\/\//.test(value) && !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value))

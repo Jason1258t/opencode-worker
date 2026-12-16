@@ -974,6 +974,46 @@ FreeLLMAPI (`freellmapi.mjs`, задача #671) зарегистрирован 
 Подписчик настраивается через `onTelemetry(fn)`. Пока подписчиков нет — хук только объявляется и
 вызывается, ничего не хранит (хранение — задача #672).
 
+### Телеметрия генерации и аналитика (#672)
+
+Коллектор событий генерации (`collector.mjs`) подписан на `onTelemetry` и сохраняет каждое
+физическое обращение к модели в локальную SQLite-таблицу `generation_events` (спецификация
+`doc:118`):
+
+- `schema_version`, `producer_id`, `event_id`, `event_type` (start/update/end),
+  `occurred_at`/`received_at`, `project`, `task_id`/`task_revision`, `attempt_id`, `executor`,
+  `config_json` (только несекретное),
+  `session_id`/`parent_session_id`/`role` (ведущий, исполнители),
+  `logical_request_id`, `physical_call_id`, `retry_index`,
+  модель/субпровайдер/конечная точка, `origin` (live|probe|benchmark),
+  `outcome`, `error_class`,
+  токены `input`/`output`/`reasoning`/`cacheRead`/`cacheWrite` + `usage_semantics`,
+  `reported_estimated`, `tokenizer_id`, `duration_ms`, `ttft_ms`.
+
+Идемпотентность гарантируется ограничением `UNIQUE(producer_id, event_id)` — повтор
+live/replay не удваивает итоги. Токены суммируются в SQL (не в JSON одной строки), поэтому
+дерево с двумя фактическими моделями даёт точные раздельные суммы по `model`/`endpoint`/`executor`.
+
+Локальная durable outbox (`outbox`) удерживает события при недоступности Supabase:
+запись при сбое доставки, фоновый дренаж с backoff, ripetizione, dead-letter при исчерпании
+попыток; initial failure не стирается. Таблица hältтся bounded (очистка старых terminal
+записей).
+
+Доставка в Supabase идёт через analysis repo adapter #761 (`analytics.mjs`):
+`POST /v1/analytics/events` с `Authorization: Bearer <service-role ключ>`. Ключ хранится
+только на сервере ворка (`ocwAnalyticsServiceRoleKey`) — не в браузер, не в логи. Настройки:
+`ocwAnalyticsUrl`, `ocwAnalyticsServiceRoleKey`, `ocwAnalyticsOutboxDir`,
+`ocwAnalyticsOutboxMax`, `ocwAnalyticsRetryBaseMs`, `ocwAnalyticsRetryMaxMs` (config/ENV
+`OCW_ANALYTICS_*`). Pack server не становится центральной базой статистики.
+
+При отсутствии credentials работа не блокируется: честный статус в снимке (`/status` →
+`analytics`), события накапливаются в outbox. Аналитика никогда не прерывает выполнение задачи —
+ошибки доставки пишутся в outbox, не в outcome задачи.
+
+Агрегаты по `model`/`endpoint`/`executor`/`role`/`origin` читаются SQL по событиям
+(`store.generationAggregates()`) и отдаются через `GET /stats`; старая таблица `model_stats`
+сохранена для обратной совместимости, но более не является источником токенов.
+
 ### Режим выбора модели
 
 При заполненном `modelTier` включён режим ведущего: `ocw-advisor` принимает задачу, декомпозирует,
