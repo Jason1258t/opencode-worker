@@ -58,6 +58,80 @@ export class Store {
         );
         CREATE INDEX IF NOT EXISTS idx_model_stats_model ON model_stats(model);`,
       );
+    // События генерации (doc:118): по одной строке на шаг модели/сессию с фактической моделью,
+    // сессией, ролью, physicalCallId/logicalRequestId/retryIndex. Идемпотентны по (producerId, eventId).
+    if (
+      !this.db
+        .prepare('pragma table_info(generation_events)')
+        .all()
+        .some((c) => c.name === 'event_id')
+    )
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS generation_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          schema_version INTEGER NOT NULL,
+          producer_id TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          event_type TEXT NOT NULL CHECK (event_type IN ('start','update','end')),
+          occurred_at INTEGER NOT NULL,
+          received_at INTEGER NOT NULL,
+          project TEXT NOT NULL,
+          task_id TEXT,
+          task_revision TEXT,
+          attempt_id TEXT,
+          executor TEXT NOT NULL,
+          config_json TEXT,
+          session_id TEXT NOT NULL,
+          parent_session_id TEXT,
+          role TEXT NOT NULL,
+          logical_request_id TEXT NOT NULL,
+          physical_call_id TEXT NOT NULL,
+          retry_index INTEGER NOT NULL DEFAULT 0,
+          model TEXT NOT NULL,
+          subprovider TEXT NOT NULL DEFAULT '',
+          endpoint TEXT NOT NULL DEFAULT '',
+          origin TEXT NOT NULL CHECK (origin IN ('live','probe','benchmark')),
+          outcome TEXT NOT NULL,
+          error_class TEXT,
+          tokens_json TEXT,
+          usage_semantics TEXT,
+          reported_estimated TEXT,
+          tokenizer_id TEXT,
+          duration_ms INTEGER,
+          ttft_ms INTEGER,
+          UNIQUE(producer_id, event_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_generation_events_model ON generation_events(model);
+        CREATE INDEX IF NOT EXISTS idx_generation_events_session ON generation_events(session_id);
+        CREATE INDEX IF NOT EXISTS idx_generation_events_logical_request ON generation_events(logical_request_id);
+        CREATE INDEX IF NOT EXISTS idx_generation_events_physical_call ON generation_events(physical_call_id);
+        CREATE INDEX IF NOT EXISTS idx_generation_events_received ON generation_events(received_at);`,
+      );
+    // Локальная durable outbox: удержание событий при недоступности Supabase, фоновая доставка
+    // с backoff, ripetizione, dead-letter при исчерпании, initial failure не стирается.
+    if (
+      !this.db
+        .prepare('pragma table_info(outbox)')
+        .all()
+        .some((c) => c.name === 'payload')
+    )
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS outbox (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          producer_id TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','dead_letter')),
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          next_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          delivered_at INTEGER,
+          UNIQUE(producer_id, event_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbox_status_next ON outbox(status, next_at);
+        CREATE INDEX IF NOT EXISTS idx_outbox_producer_event ON outbox(producer_id, event_id);`,
+      );
     // Порядок очереди — queued_at из трекера; колонка добавляется базам, созданным до синхронизации порядка
     if (
       !this.db
@@ -511,5 +585,236 @@ export class Store {
         lastAt: row.last_at,
       };
     });
+  }
+
+  /** Запись события генерации (doc:118). Идемпотентна по (producer_id, event_id). */
+  recordGenerationEvent(event = {}) {
+    const {
+      schemaVersion = 1,
+      producerId = '',
+      eventId = '',
+      eventType = 'end',
+      occurredAt = Date.now(),
+      receivedAt = Date.now(),
+      project = '',
+      taskId = null,
+      taskRevision = null,
+      attemptId = null,
+      executor = 'worker',
+      configJson = null,
+      sessionId = '',
+      parentSessionId = null,
+      role = '',
+      logicalRequestId = '',
+      physicalCallId = '',
+      retryIndex = 0,
+      model = '',
+      subprovider = '',
+      endpoint = '',
+      origin = 'live',
+      outcome = '',
+      errorClass = null,
+      tokens = null,
+      usageSemantics = null,
+      reportedEstimated = null,
+      tokenizerId = null,
+      durationMs = null,
+      ttftMs = null,
+    } = event;
+    if (!producerId || !eventId || !sessionId || !logicalRequestId || !physicalCallId || !model) return false;
+    const inserted = this.db
+      .prepare(
+        `INSERT INTO generation_events
+          (schema_version,producer_id,event_id,event_type,occurred_at,received_at,project,task_id,task_revision,attempt_id,
+           executor,config_json,session_id,parent_session_id,role,logical_request_id,physical_call_id,retry_index,
+           model,subprovider,endpoint,origin,outcome,error_class,tokens_json,usage_semantics,reported_estimated,tokenizer_id,
+           duration_ms,ttft_ms)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(producer_id, event_id) DO NOTHING`,
+      )
+      .run(
+        schemaVersion,
+        producerId,
+        eventId,
+        eventType,
+        occurredAt,
+        receivedAt,
+        project,
+        taskId,
+        taskRevision,
+        attemptId,
+        executor,
+        configJson,
+        sessionId,
+        parentSessionId,
+        role,
+        logicalRequestId,
+        physicalCallId,
+        Number.isFinite(retryIndex) ? retryIndex : 0,
+        model,
+        subprovider,
+        endpoint,
+        origin,
+        outcome,
+        errorClass,
+        tokens ? JSON.stringify(tokens) : null,
+        usageSemantics,
+        reportedEstimated,
+        tokenizerId,
+        typeof durationMs === 'number' ? durationMs : null,
+        typeof ttftMs === 'number' ? ttftMs : null,
+      );
+    return inserted.changes > 0;
+  }
+
+  /** Агрегаты по событиям генерации: по модели/конечной точке/исполнителю/профилю (SQL, не model_stats). */
+  generationAggregates({ model, origin, role, since } = {}) {
+    const conditions = [];
+    const params = [];
+    if (model) {
+      conditions.push('model = ?');
+      params.push(model);
+    }
+    if (origin) {
+      conditions.push('origin = ?');
+      params.push(origin);
+    }
+    if (role) {
+      conditions.push('role = ?');
+      params.push(role);
+    }
+    if (typeof since === 'number' && Number.isFinite(since)) {
+      conditions.push('received_at >= ?');
+      params.push(since);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT
+           model, subprovider, endpoint, executor, role, origin,
+           COUNT(*) AS steps,
+           SUM(CASE WHEN outcome='completed' THEN 1 ELSE 0 END) AS completed,
+           SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN error_class IS NOT NULL THEN 1 ELSE 0 END) AS errors,
+           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.input') ELSE 0 END),0) AS input_tokens,
+           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.output') ELSE 0 END),0) AS output_tokens,
+           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.reasoning') ELSE 0 END),0) AS reasoning_tokens,
+           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheRead') ELSE 0 END),0) AS cache_read_tokens,
+           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheWrite') ELSE 0 END),0) AS cache_write_tokens,
+           COALESCE(SUM(duration_ms),0) AS duration_ms,
+           MAX(received_at) AS last_at
+         FROM generation_events
+         ${where}
+         GROUP BY model, subprovider, endpoint, executor, role, origin
+         ORDER BY steps DESC`,
+      )
+      .all(...params);
+    return rows.map((row) => ({
+      model: row.model,
+      subprovider: row.subprovider,
+      endpoint: row.endpoint,
+      executor: row.executor,
+      role: row.role,
+      origin: row.origin,
+      steps: row.steps,
+      completed: row.completed,
+      failed: row.failed,
+      errors: row.errors,
+      tokens: {
+        input: row.input_tokens || 0,
+        output: row.output_tokens || 0,
+        reasoning: row.reasoning_tokens || 0,
+        cacheRead: row.cache_read_tokens || 0,
+        cacheWrite: row.cache_write_tokens || 0,
+      },
+      durationMs: row.duration_ms || 0,
+      lastAt: row.last_at,
+    }));
+  }
+
+  /** Outbox: записать событие на доставку (идемпотентно). */
+  outboxWrite({ producerId, eventId, payload, nextAt = Date.now() } = {}) {
+    if (!producerId || !eventId || !payload) return false;
+    return (
+      this.db
+        .prepare(
+          `INSERT INTO outbox (producer_id,event_id,payload,status,attempts,last_error,next_at,created_at)
+           VALUES (?,?,?,'pending',0,NULL,?,?)
+           ON CONFLICT(producer_id, event_id) DO NOTHING`,
+        )
+        .run(producerId, eventId, payload, nextAt, Date.now())?.changes > 0
+    );
+  }
+
+  /** Outbox: pending записи, наступившие к моменту next_at, лимитом. */
+  outboxPending({ limit = 100, now = Date.now() } = {}) {
+    return this.db
+      .prepare(
+        `SELECT id,producer_id,event_id,payload,status,attempts,last_error,next_at,created_at,delivered_at
+         FROM outbox
+         WHERE status = 'pending' AND next_at <= ?
+         ORDER BY next_at ASC
+         LIMIT ?`,
+      )
+      .all(now, limit);
+  }
+
+  /** Outbox: пометить отправленным. */
+  outboxMarkSent(id) {
+    return this.db
+      .prepare("UPDATE outbox SET status='sent', delivered_at=? WHERE id=? AND status='pending'")
+      .run(Date.now(), id);
+  }
+
+  /** Outbox: увеличить попытки, запланировать повтор с backoff или dead_letter. */
+  outboxMarkAttempt(id, { error, nextAt, maxAttempts = 8 } = {}) {
+    const row = this.db.prepare('SELECT attempts FROM outbox WHERE id=?').get(id);
+    if (!row) return 'missing';
+    const attempts = (row.attempts ?? 0) + 1;
+    if (attempts >= maxAttempts) {
+      this.db
+        .prepare("UPDATE outbox SET status='dead_letter', last_error=?, attempts=? WHERE id=?")
+        .run(error ? String(error).slice(0, 1000) : null, attempts, id);
+      return 'dead_letter';
+    }
+    this.db
+      .prepare(
+        "UPDATE outbox SET status='pending', last_error=?, attempts=?, next_at=? WHERE id=? AND status='pending'",
+      )
+      .run(error ? String(error).slice(0, 1000) : null, attempts, nextAt, id);
+    return 'retry';
+  }
+
+  /** Outbox: размер очереди pending (для мониторинга). */
+  outboxPendingCount() {
+    const row = this.db.prepare("SELECT COUNT(*) AS c FROM outbox WHERE status='pending'").get();
+    return row ? row.c : 0;
+  }
+
+  /** Outbox: удалить старые sent/dead_letter записи (держит таблицу bounded). */
+  outboxPrune({ olderThanMs, keepSent = 1000, keepDeadLetter = 200 } = {}) {
+    let removed = 0;
+    if (typeof olderThanMs === 'number' && Number.isFinite(olderThanMs)) {
+      const cut = Date.now() - olderThanMs;
+      removed += this.db
+        .prepare(
+          "DELETE FROM outbox WHERE status IN ('sent','dead_letter') AND delivered_at IS NOT NULL AND delivered_at < ?",
+        )
+        .run(cut).changes;
+    }
+    // Бound by count: keep only the newest N of each terminal status.
+    removed += this.db
+      .prepare(
+        `DELETE FROM outbox WHERE status='sent' AND id NOT IN (
+          SELECT id FROM outbox WHERE status='sent' ORDER BY id DESC LIMIT ?)`,
+      )
+      .run(keepSent).changes;
+    removed += this.db
+      .prepare(
+        `DELETE FROM outbox WHERE status='dead_letter' AND id NOT IN (
+          SELECT id FROM outbox WHERE status='dead_letter' ORDER BY id DESC LIMIT ?)`,
+      )
+      .run(keepDeadLetter).changes;
+    return removed;
   }
 }

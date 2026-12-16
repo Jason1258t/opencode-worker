@@ -55,7 +55,7 @@ export function createApi(worker, scheduler = null) {
           if (!job) return reply(404, { error: 'Проверка моделей не найдена' });
           return reply(200, job);
         }
-        if (url.pathname === '/stats') return reply(200, worker.store.modelStats());
+        if (url.pathname === '/stats') return reply(200, worker.store.generationAggregates());
         if (url.pathname === '/tasks') {
           const status = url.searchParams.get('status');
           return reply(
