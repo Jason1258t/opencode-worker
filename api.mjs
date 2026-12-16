@@ -50,6 +50,11 @@ export function createApi(worker, scheduler = null) {
         if (url.pathname === '/status') return reply(200, worker.status());
         if (url.pathname === '/resources') return reply(200, worker.resources());
         if (url.pathname === '/model') return reply(200, worker.modelState());
+        if (parts[0] === 'model' && parts[1] === 'check' && parts.length === 3) {
+          const job = worker.modelCheckState(parts[2]);
+          if (!job) return reply(404, { error: 'Проверка моделей не найдена' });
+          return reply(200, job);
+        }
         if (url.pathname === '/stats') return reply(200, worker.store.modelStats());
         if (url.pathname === '/tasks') {
           const status = url.searchParams.get('status');
@@ -181,10 +186,8 @@ export function createApi(worker, scheduler = null) {
           return reply(200, worker.status());
         }
         if (url.pathname === '/model/check') {
-          await worker.ensureModel({ force: true });
-          // Таблица доступности — отдельно от подбора: обновляем и её, чтобы /model были свежими.
-          await worker.ensureAvailability({ force: true });
-          return reply(200, worker.modelState());
+          // Проверка продолжается после ответа; повтор присоединяется к активному job внутри worker.
+          return reply(202, worker.startModelCheck());
         }
         if (['/admin/update', '/admin/self-update'].includes(url.pathname)) {
           const data = validateUpdateRequest(await body(req));

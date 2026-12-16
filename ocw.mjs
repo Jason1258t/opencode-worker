@@ -31,8 +31,124 @@ async function apiRequest(flags, pathname, { method = 'GET', body, timeoutMs = 1
     signal: AbortSignal.timeout(timeoutMs),
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(result.error ?? `HTTP ${response.status}`);
+    error.httpStatus = response.status;
+    throw error;
+  }
   return result;
+}
+
+const modelCheckHttpTimeoutMs = 10000;
+const modelCheckFinalHttpTimeoutMs = 2000;
+const modelCheckJobPattern = /^[0-9a-f]{32}$/;
+
+/** Проверяем адрес и поля job до того, как начать по ним опрос: чужой URL не должен получить токен. */
+function validModelCheckJob(value) {
+  const job = value && typeof value === 'object' ? value : {};
+  if (!modelCheckJobPattern.test(job.jobId ?? '') || !['running', 'succeeded', 'failed'].includes(job.status))
+    throw new Error('API воркера вернул неверный статус проверки моделей');
+  const statusUrl = `/model/check/${job.jobId}`;
+  if (job.statusUrl !== statusUrl || !Number.isFinite(job.deadlineAt) || !Number.isFinite(job.pollIntervalMs))
+    throw new Error('API воркера вернул неполный статус проверки моделей');
+  if (job.pollIntervalMs <= 0) throw new Error('API воркера вернул неверный интервал опроса проверки моделей');
+  return job;
+}
+
+/**
+ * Запуск без слепого повтора POST. Если ответ потерян, восстанавливаем текущий/последний checkJob через GET /model:
+ * он может уже быть terminal; повторный POST в этой ситуации неизбежно создал бы новую проверку.
+ */
+async function startModelCheck(flags) {
+  let job;
+  try {
+    job = validModelCheckJob(
+      await apiRequest(flags, '/model/check', { method: 'POST', timeoutMs: modelCheckHttpTimeoutMs }),
+    );
+  } catch (error) {
+    // HTTP-ответ — явный отказ маршрута, а не неизвестный исход отправленного запроса.
+    if (error.httpStatus) throw error;
+    let snapshot;
+    try {
+      snapshot = await apiRequest(flags, '/model', { timeoutMs: modelCheckHttpTimeoutMs });
+    } catch (recoveryError) {
+      throw new Error(
+        `Ответ на запуск проверки не получен (${error.message}); восстановить job через GET /model не удалось (${recoveryError.message}). Повторный POST не выполнялся`,
+      );
+    }
+    if (!snapshot?.checkJob)
+      throw new Error(
+        `Ответ на запуск проверки не получен (${error.message}), а GET /model не вернул checkJob. Исход запуска неизвестен; повторный POST не выполнялся`,
+      );
+    job = validModelCheckJob(snapshot.checkJob);
+    console.error(
+      `Ответ на запуск проверки не получен; наблюдаю текущий/последний jobId ${job.jobId}. Повторный POST не выполнялся`,
+    );
+  }
+  return job;
+}
+
+/**
+ * Опрос ограничен серверным deadlineAt, а каждый запрос — ещё и транспортным таймаутом. После дедлайна делается
+ * ровно одно последнее короткое чтение: завершившийся только что job не будет ошибочно показан как running.
+ */
+async function waitModelCheck(flags, initial) {
+  let current = initial;
+  let finalRead = false;
+  let lastReadFailed = false;
+  while (true) {
+    if (current.status !== 'running' && Object.hasOwn(current, 'result')) return { job: current, lastReadFailed };
+    const remaining = current.deadlineAt - Date.now();
+    if (remaining <= 0) {
+      if (finalRead) return { job: current, lastReadFailed };
+      finalRead = true;
+    }
+    try {
+      const next = validModelCheckJob(
+        await apiRequest(flags, current.statusUrl, {
+          timeoutMs: finalRead
+            ? modelCheckFinalHttpTimeoutMs
+            : Math.max(1, Math.min(modelCheckHttpTimeoutMs, remaining)),
+        }),
+      );
+      if (next.jobId !== current.jobId) throw new Error('API воркера сменил jobId во время опроса');
+      current = next;
+      lastReadFailed = false;
+      if (current.status !== 'running') return { job: current, lastReadFailed };
+    } catch (error) {
+      // 404/401 и неверный контракт не маскируем ожиданием; временный обрыв чтения не отменяет серверный job.
+      if ((error.httpStatus && error.httpStatus < 500) || /API воркера/.test(error.message)) throw error;
+      lastReadFailed = true;
+    }
+    if (finalRead) return { job: current, lastReadFailed };
+    const pauseMs = Math.min(current.pollIntervalMs, Math.max(0, current.deadlineAt - Date.now()));
+    if (pauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pauseMs));
+  }
+}
+
+/** model --check: success сохраняет прежний modelState; running и failed отдают наблюдаемый статус job. */
+async function checkModel(flags) {
+  const started = await startModelCheck(flags);
+  if (!flags.json && started.status === 'running')
+    console.error(`Проверка моделей запущена: jobId ${started.jobId}. Ожидаю завершения…`);
+  const { job, lastReadFailed } = await waitModelCheck(flags, started);
+  if (job.status === 'succeeded') {
+    if (!job.result || typeof job.result !== 'object')
+      throw new Error(`Проверка ${job.jobId} завершилась, но получить modelState по ${job.statusUrl} не удалось`);
+    console.log(JSON.stringify(job.result, null, 2));
+    return;
+  }
+  console.log(JSON.stringify(job, null, 2));
+  if (job.status === 'failed') {
+    console.error(`Проверка моделей не удалась: jobId ${job.jobId}. ${job.error ?? 'Неизвестная ошибка'}`);
+    console.error(`Статус и результат: ${job.statusUrl}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.error(`Проверка продолжается: jobId ${job.jobId}. Ожидание CLI завершено, серверная проверка не отменена.`);
+  console.error(
+    `Статус: ${job.statusUrl}${lastReadFailed ? ' (последнее чтение не удалось; показан прежний статус running)' : ''}`,
+  );
 }
 
 /** Интервал «10s» / «15m» / «2h» / «1d» в миллисекундах. */
@@ -62,7 +178,7 @@ const help = `Очередь OpenCode Worker
   ocw diff ID [--attempt N] — изменения попытки и связанные worktree
   ocw export ID [--attempt N] [--out FILE] [--include-archive] — архив артефактов попытки
   ocw restore ID [--attempt N] — восстановить worktree отменённой попытки из её архива
-  ocw model [--check] — модель NVIDIA и каталог провайдера; --check — обновить сейчас
+  ocw model [--check] — модель NVIDIA и каталог провайдера; --check — запустить проверку или присоединиться к ней
   ocw admin update --revision SHA [--timeout N] — обновить worker отдельной службой и дождаться результата
   ocw admin self-update --revision SHA [--timeout N] — то же обновление через привилегированный сервис
   ocw add-next [--current ID] — поставить следующую задачу из очереди после указанной (или текущей running)
@@ -300,10 +416,8 @@ async function main() {
   else if (['status', 'resources', 'pause', 'resume'].includes(command)) {
     route = '/' + command;
     if (['pause', 'resume'].includes(command)) method = 'POST';
-  } else if (command === 'model') {
-    route = flags.check ? '/model/check' : '/model';
-    if (flags.check) method = 'POST';
-  } else if (['show', 'logs', 'cancel', 'retry', 'diagnose', 'diff', 'export', 'restore'].includes(command)) {
+  } else if (command === 'model') route = '/model';
+  else if (['show', 'logs', 'cancel', 'retry', 'diagnose', 'diff', 'export', 'restore'].includes(command)) {
     if (!id) throw new Error('Нужен ID задачи очереди');
     route = '/tasks/' + encodeURIComponent(id) + (command === 'show' ? '' : '/' + command);
     const query = new URLSearchParams();
@@ -325,6 +439,10 @@ async function main() {
       };
     if (command === 'restore') data = { attempt: flags.attempt ? Number(flags.attempt) : undefined };
   } else throw new Error(`Неизвестная команда ${command}`);
+  if (command === 'model' && flags.check) {
+    await checkModel(flags);
+    return;
+  }
   const response = await fetch(new URL(route, base), {
     method,
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
