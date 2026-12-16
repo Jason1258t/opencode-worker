@@ -974,6 +974,46 @@ FreeLLMAPI (`freellmapi.mjs`, задача #671) зарегистрирован 
 Подписчик настраивается через `onTelemetry(fn)`. Пока подписчиков нет — хук только объявляется и
 вызывается, ничего не хранит (хранение — задача #672).
 
+### Телеметрия генерации и аналитика (#672)
+
+Коллектор событий генерации (`collector.mjs`) подписан на `onTelemetry` и сохраняет каждое
+физическое обращение к модели в локальную SQLite-таблицу `generation_events` (спецификация
+`doc:118`):
+
+- `schema_version`, `producer_id`, `event_id`, `event_type` (start/update/end),
+  `occurred_at`/`received_at`, `project`, `task_id`/`task_revision`, `attempt_id`, `executor`,
+  `config_json` (только несекретное),
+  `session_id`/`parent_session_id`/`role` (ведущий, исполнители),
+  `logical_request_id`, `physical_call_id`, `retry_index`,
+  модель/субпровайдер/конечная точка, `origin` (live|probe|benchmark),
+  `outcome`, `error_class`,
+  токены `input`/`output`/`reasoning`/`cacheRead`/`cacheWrite` + `usage_semantics`,
+  `reported_estimated`, `tokenizer_id`, `duration_ms`, `ttft_ms`.
+
+Идемпотентность гарантируется ограничением `UNIQUE(producer_id, event_id)` — повтор
+live/replay не удваивает итоги. Токены суммируются в SQL (не в JSON одной строки), поэтому
+дерево с двумя фактическими моделями даёт точные раздельные суммы по `model`/`endpoint`/`executor`.
+
+Локальная durable outbox (`outbox`) удерживает события при недоступности Supabase:
+запись при сбое доставки, фоновый дренаж с backoff, ripetizione, dead-letter при исчерпании
+попыток; initial failure не стирается. Таблица hältтся bounded (очистка старых terminal
+записей).
+
+Доставка в Supabase идёт через analysis repo adapter #761 (`analytics.mjs`):
+`POST /v1/analytics/events` с `Authorization: Bearer <service-role ключ>`. Ключ хранится
+только на сервере ворка (`ocwAnalyticsServiceRoleKey`) — не в браузер, не в логи. Настройки:
+`ocwAnalyticsUrl`, `ocwAnalyticsServiceRoleKey`, `ocwAnalyticsOutboxDir`,
+`ocwAnalyticsOutboxMax`, `ocwAnalyticsRetryBaseMs`, `ocwAnalyticsRetryMaxMs` (config/ENV
+`OCW_ANALYTICS_*`). Pack server не становится центральной базой статистики.
+
+При отсутствии credentials работа не блокируется: честный статус в снимке (`/status` →
+`analytics`), события накапливаются в outbox. Аналитика никогда не прерывает выполнение задачи —
+ошибки доставки пишутся в outbox, не в outcome задачи.
+
+Агрегаты по `model`/`endpoint`/`executor`/`role`/`origin` читаются SQL по событиям
+(`store.generationAggregates()`) и отдаются через `GET /stats`; старая таблица `model_stats`
+сохранена для обратной совместимости, но более не является источником токенов.
+
 ### Режим выбора модели
 
 При заполненном `modelTier` включён режим ведущего: `ocw-advisor` принимает задачу, декомпозирует,
@@ -1097,6 +1137,58 @@ S-задачи (см. [MODEL-TIERS.md](MODEL-TIERS.md)).
 
 Выгода не объявляется. Скорость, качество и стоимость второго слота не измерены: любое сравнение с NVIDIA —
 гипотеза до измерений на одинаковых задачах.
+
+## Зонд скорости моделей (#673)
+
+Зонд скорости моделей — периодический стрим-бенч по каждой разрешённой chat-модели через контракт провайдера.
+Он работает обёрткой, без агентских инструкций, в паузе между задачами и расходует квоту в пределах бюджета.
+
+### Что меряет
+
+На каждый прогон по модели отправляется стрим-запрос фиксированной длины
+(`max_tokens` = `speedProbeMaxOutputTokens`, `temperature: 0`, `stream: true`) и замеряются:
+
+- **TTFT** — время до первого токена (первый chunk любого вида).
+- **first answer** — время до первого content chunk (для reasoning моделей отдельно от reasoning chunk).
+- **decode TPS** — générated tokens / (последний chunk − первый токен), только если известны токены, границы и положительный интервал.
+- **end-to-end TPS** — générated tokens / (конец − отправка запроса).
+- **Полная длительность** запроса.
+
+Токены не считаются из chunks — `usageSemantics = 'estimated'`, значения оценочные. Запрос всегда fresh HTTP, без кэша.
+
+### Конфигурация
+
+Все поля в `config.json` (секция верхнего уровня):
+
+| Поле                        | По умолчанию      | Назначение                                    |
+| --------------------------- | ----------------- | --------------------------------------------- |
+| `speedProbeEnabled`         | `true`            | Включить зонд                                 |
+| `speedProbeIntervalMs`      | `3600000` (1 ч)   | Интервал между прогонами                      |
+| `speedProbeMaxTokens`       | `2000`            | Бюджет токенов на один прогон по всем моделям |
+| `speedProbeMaxDailyTokens`  | `10000`           | Суточный бюджет токенов                       |
+| `speedProbeMinRuns`         | `3`               | Минимум прогонов на модель для n              |
+| `speedProbeTtlMs`           | `86400000` (24 ч) | TTL измерения                                 |
+| `speedProbeMaxOutputTokens` | `512`             | Потолок токенов выхода на запрос              |
+
+Квота резервируется до старта: проверяются `speedProbeMaxTokens` и `speedProbeMaxDailyTokens` (сумма по уже сделанным сегодня прогонам). Если бюджета нет — прогон пропускается, об этом честно пишется в лог. Новое измерение не берётся из кеша.
+
+### Ручной запуск
+
+Команда через API (требует Bearer token, как остальные маршруты):
+
+```
+POST /model/probe
+```
+
+Ответ — сводка прогона: `{ ran, skipped, tokensUsed, results: [...] }`.
+Если в этот момент выполняется рабочая попытка, запуск пропускается (`skipped: true`) — зонд не прерывает задачи.
+
+### Где смотреть результаты
+
+- `GET /status` — поле `speedProbe` с последними показателями по моделям (last measured, ttft, tps, n, TTL, бюджет).
+- `GET /snapshot` (в снимке воркера для сайта) — то же самое в разделе `speedProbe`.
+- События зонда пишутся в телеметрию (#672) с признаком `origin='probe'`, `kind='probe'` и полями `n`/`ttl`/`budget`, `ttftMs`/`decodeTps`/`endToEndTps` раздельно.
+- События хранятся в таблице `generation_events` и дублируются в локальную outbox для доставки в Supabase.
 
 ## Задачи по стенду на этом же сервере
 

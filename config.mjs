@@ -56,6 +56,18 @@ export function loadConfig(file = defaultConfigPath()) {
     modelAvailabilityDeadlineMs: 60000,
     /** Второй слот FreeLLMAPI: по умолчанию выключен — старый конфиг запускает только NVIDIA-поток. */
     freellmapiEnabled: false,
+    /** Аналитика генерации (задача #672): базовый URL analysis repo adapter #761 в Supabase. */
+    ocwAnalyticsUrl: '',
+    /** Service-role ключ только на сервере ворка — не в браузер, не в логи. */
+    ocwAnalyticsServiceRoleKey: '',
+    /** Директория локальной durable outbox (по умолчанию stateDir/outbox). */
+    ocwAnalyticsOutboxDir: '',
+    /** Лимит записей в outbox (держит таблицу bounded). */
+    ocwAnalyticsOutboxMax: 10000,
+    /** Базовая задержка повтора доставки (мс). */
+    ocwAnalyticsRetryBaseMs: 5000,
+    /** Максимальная задержка повтора (мс). */
+    ocwAnalyticsRetryMaxMs: 3600000,
     /** Базовый URL FreeLLMAPI: https или http на loopback (по умолчанию локальный роутер). */
     freellmapiUrl: 'http://127.0.0.1:3001',
     /** Client-profile inference ключ исполнителя: секрет, в Git не попадает. */
@@ -64,10 +76,24 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiControlTimeoutMs: 120000,
     /** Период перепроверки каталога и модели FreeLLMAPI. */
     freellmapiCheckMs: 900000,
-    /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
-    freellmapiCooldownMs: 60000,
     /** Тир слота FreeLLMAPI: только A/B/C — обязательный S остаётся у NVIDIA. */
     freellmapiModelTier: 'A',
+    /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
+    freellmapiCooldownMs: 60000,
+    /** Зонд скорости моделей (#673): включён по умолчанию. */
+    speedProbeEnabled: true,
+    /** Интервал между прогонами зонда (мс): 1 час. */
+    speedProbeIntervalMs: 3600000,
+    /** Бюджет токенов на один прогон по всем моделям. */
+    speedProbeMaxTokens: 2000,
+    /** Суточный бюджет токенов. */
+    speedProbeMaxDailyTokens: 10000,
+    /** Минимум прогонов на модель для n. */
+    speedProbeMinRuns: 3,
+    /** TTL измерения (мс): 24 ч. */
+    speedProbeTtlMs: 86400000,
+    /** Потолок токенов выхода на запрос. */
+    speedProbeMaxOutputTokens: 512,
     agentName: 'OCWorker',
     trackerPollMs: 15000,
     /** Как часто планировщик проверяет наступившие задания (ocw schedule) */
@@ -154,6 +180,20 @@ export function loadConfig(file = defaultConfigPath()) {
     if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value)) continue;
     throw new Error(`${key}: нужен https или http на loopback`);
   }
+  // Зонд скорости моделей (#673): стрим-бенч по каждой разрешённой модели.
+  if (typeof config.speedProbeEnabled !== 'boolean') throw new Error('speedProbeEnabled: boolean');
+  if (!Number.isFinite(config.speedProbeIntervalMs) || config.speedProbeIntervalMs <= 0)
+    throw new Error('speedProbeIntervalMs: число > 0');
+  if (!Number.isFinite(config.speedProbeMaxTokens) || config.speedProbeMaxTokens <= 0)
+    throw new Error('speedProbeMaxTokens: число > 0');
+  if (!Number.isFinite(config.speedProbeMaxDailyTokens) || config.speedProbeMaxDailyTokens <= 0)
+    throw new Error('speedProbeMaxDailyTokens: число > 0');
+  if (!Number.isInteger(config.speedProbeMinRuns) || config.speedProbeMinRuns < 1)
+    throw new Error('speedProbeMinRuns: целое число >= 1');
+  if (!Number.isFinite(config.speedProbeTtlMs) || config.speedProbeTtlMs <= 0)
+    throw new Error('speedProbeTtlMs: число > 0');
+  if (!Number.isFinite(config.speedProbeMaxOutputTokens) || config.speedProbeMaxOutputTokens <= 0)
+    throw new Error('speedProbeMaxOutputTokens: число > 0');
   // Второй слот FreeLLMAPI: все поля опциональны, старый конфиг без них остаётся только-NVIDIA.
   if (typeof config.freellmapiEnabled !== 'boolean') throw new Error('freellmapiEnabled: boolean');
   if (!/^https:\/\//.test(config.freellmapiUrl)) {
@@ -164,6 +204,18 @@ export function loadConfig(file = defaultConfigPath()) {
   if (config.freellmapiEnabled && config.freellmapiKey.length < 16)
     throw new Error('freellmapiKey: нужен ключ не менее 16 символов');
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
+  // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
+  if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
+    if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');
+  }
+  if (typeof config.ocwAnalyticsServiceRoleKey !== 'string') throw new Error('ocwAnalyticsServiceRoleKey: строка');
+  if (typeof config.ocwAnalyticsOutboxDir !== 'string') throw new Error('ocwAnalyticsOutboxDir: строка');
+  if (!Number.isFinite(config.ocwAnalyticsOutboxMax) || config.ocwAnalyticsOutboxMax <= 0)
+    throw new Error('ocwAnalyticsOutboxMax: число > 0');
+  if (!Number.isFinite(config.ocwAnalyticsRetryBaseMs) || config.ocwAnalyticsRetryBaseMs <= 0)
+    throw new Error('ocwAnalyticsRetryBaseMs: число > 0');
+  if (!Number.isFinite(config.ocwAnalyticsRetryMaxMs) || config.ocwAnalyticsRetryMaxMs <= 0)
+    throw new Error('ocwAnalyticsRetryMaxMs: число > 0');
   if (config.networkProbeUrl) {
     const value = config.networkProbeUrl;
     if (!/^https:\/\//.test(value) && !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value))

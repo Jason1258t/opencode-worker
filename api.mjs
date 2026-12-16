@@ -55,7 +55,7 @@ export function createApi(worker, scheduler = null) {
           if (!job) return reply(404, { error: 'Проверка моделей не найдена' });
           return reply(200, job);
         }
-        if (url.pathname === '/stats') return reply(200, worker.store.modelStats());
+        if (url.pathname === '/stats') return reply(200, worker.store.generationAggregates());
         if (url.pathname === '/tasks') {
           const status = url.searchParams.get('status');
           return reply(
@@ -188,6 +188,10 @@ export function createApi(worker, scheduler = null) {
         if (url.pathname === '/model/check') {
           // Проверка продолжается после ответа; повтор присоединяется к активному job внутри worker.
           return reply(202, worker.startModelCheck());
+        }
+        if (url.pathname === '/model/probe') {
+          // Ручной запуск зонда скорости моделей (#673).
+          return reply(200, await worker.runSpeedProbe());
         }
         if (['/admin/update', '/admin/self-update'].includes(url.pathname)) {
           const data = validateUpdateRequest(await body(req));

@@ -52,13 +52,16 @@ import {
   providerOfModel,
   tierCandidatesMulti,
 } from './model-picker.mjs';
-import { listProviders, modelKey, register } from './providers.mjs';
+import { listProviders, modelKey, register, getProvider, emitTelemetry } from './providers.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
 import { Instance, readProgress, REASONS } from './instance.mjs';
 import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs';
 import { updaterRequest, updaterSocket } from './updater-client.mjs';
 import { withMainCloneLock } from './workspaces.mjs';
+import { AnalysisClient } from './analytics.mjs';
+import { Collector, attemptContext } from './collector.mjs';
+import { SpeedProbe } from './speed-probe.mjs';
 
 /** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
 let versionCache;
@@ -227,7 +230,10 @@ export class Worker {
     this.workerUpdate = {
       enabled: Boolean(config.workerUpdate?.enabled),
       targetVersion: config.workerUpdate?.targetVersion ?? null,
-      repo: config.workerUpdate?.repo ?? 'https://github.com/Jason1258t/opencode-worker.git',
+      repo:
+        config.workerUpdate?.repo === undefined
+          ? 'https://github.com/Jason1258t/opencode-worker.git'
+          : config.workerUpdate?.repo,
       autoApply: config.workerUpdate?.autoApply ?? true,
       checkedAt: null,
       current: null,
@@ -253,6 +259,55 @@ export class Worker {
           readLog: (id, number) => this.logs(id, number),
         })
       : null;
+    // Аналитика генерации (#672): клиент доставки в Supabase + коллектор событий.
+    // service-role ключ только на сервере ворка; без credentials — работа не блокируется.
+    const env = this.environment();
+    this.analytics = new AnalysisClient({
+      baseUrl: this.config.ocwAnalyticsUrl,
+      serviceRoleKey: this.config.ocwAnalyticsServiceRoleKey ?? env.OCW_ANALYTICS_SERVICE_ROLE_KEY ?? '',
+      store: this.store,
+      producerId: `${this.config.agentName ?? 'ocw'}:${this.config.host ?? '127.0.0.1'}:${this.config.port}`,
+      retryBaseMs: this.config.ocwAnalyticsRetryBaseMs,
+      retryMaxMs: this.config.ocwAnalyticsRetryMaxMs,
+      log: (message) => console.error(`analytika: ${message}`),
+    });
+    this.collector = new Collector({
+      store: this.store,
+      analysisClient: this.analytics,
+      producerId: this.analytics.producerId,
+      contextFor: (event) => {
+        const attempt = this._currentAttempt();
+        return attemptContext({
+          project: attempt?.project ?? '',
+          taskId: attempt?.taskId ?? '',
+          attemptNumber: attempt?.number,
+          attempt,
+          sessionId: event.session ?? null,
+          role: event.role ?? 'ведущий',
+          origin: event.origin ?? 'live',
+        });
+      },
+      log: (message) => console.error(`collector: ${message}`),
+    });
+    this.collector.subscribe();
+    // Зонд скорости моделей (#673): стрим-бенч между задачами, не прерывает рабочую попытку.
+    this.speedProbe = new SpeedProbe({
+      config: this.config,
+      providerAdapter: getProvider,
+      emitter: emitTelemetry,
+      store: this.store,
+      log: (message) => this.log(`speed-probe: ${message}`),
+    });
+  }
+
+  /** Текущая running-попытка (одна в слоте maxTasks: 1), или null. */
+  _currentAttempt() {
+    const running = this.store.list().find((t) => t.status === 'running');
+    return running ? (running.attempts.at(-1) ?? null) : null;
+  }
+
+  log(message) {
+    console.error(`ocw: ${String(message).slice(0, 1000)}`);
   }
   serial(operation) {
     const result = this.mutating.then(operation);
@@ -286,6 +341,7 @@ export class Worker {
       activeByProvider: this.activeByProvider(tasks),
       freellmapi: this.freellmapiQuotaState(),
       opencode: this.opencodeUpdateState(),
+      speedProbe: this.speedProbe.status(),
     };
   }
   /**
@@ -544,6 +600,18 @@ export class Worker {
       }
     });
     return this.modelCheckState();
+  }
+  /** Ручной запуск зонда скорости моделей (POST /model/probe). Не прерывает рабочую попытку. */
+  async runSpeedProbe() {
+    const running = this.store.list().find((t) => t.status === 'running');
+    if (running) {
+      return {
+        skipped: true,
+        reason: 'рабочая попытка выполняется',
+        running: { devId: running.devId, id: running.id },
+      };
+    }
+    return this.speedProbe.run({ force: true });
   }
   modelState() {
     return {
@@ -969,6 +1037,8 @@ export class Worker {
           : null,
       activeByProvider,
       freellmapi: this.freellmapiSnapshotState(),
+      analytics: this.analytics ? this.analytics.status() : { configured: false },
+      speedProbe: this.speedProbe.status(),
       evaluation: this.lastEvaluation ?? null,
       waiting: tasks
         .filter((t) => ['pending', 'blocked'].includes(t.status))
@@ -2206,7 +2276,7 @@ export class Worker {
       const currentRevision = readRevisionFile();
       let latestRevision = null;
       let lsRemoteError = null;
-      if (state.repo) {
+      if (state.repo !== null && state.repo !== undefined) {
         try {
           const listed = await run('git', ['ls-remote', state.repo, 'refs/heads/main'], { timeout: 20000 });
           const match = String(listed.stdout).match(/^([0-9a-f]{40})\s+refs\/heads\/main$/m);
@@ -2706,6 +2776,25 @@ export class Worker {
         durationMs: modelStats.durationMs,
         outcome: result.ok ? 'completed' : 'failed',
       });
+    }
+    // Генерация-события по дереву сессий (doc:118): отдельная строка на шаг модели/сессию
+    // с actual model, sessionId, role, physicalCallId/logicalRequestId/retryIndex.
+    try {
+      await this.collector.recordUsageTree({
+        attemptDir: attempt.dir,
+        context: attemptContext({
+          project: task.project,
+          taskId: task.id,
+          taskRevision: task.text ?? '',
+          attemptNumber: attempt.number,
+          attempt,
+          sessionId: attempt.sessionId ?? null,
+          role: 'ведущий',
+          origin: 'live',
+        }),
+      });
+    } catch {
+      /* Коллектор не меняет исход попытки. */
     }
     const unitResult = state.Result ?? '';
     const outcome = result.ok ? 'completed' : 'failed';
@@ -3496,6 +3585,21 @@ export class Worker {
           }
         }
         await this.launch(next.task, provider.name, { reason: next.pair?.reason ?? null });
+      }
+      // Фоновая доставка из локальной durable outbox в Supabase (analysis repo adapter #761).
+      // Не блокирует тик/задачу: сбои доставки остаются в outbox на повтор.
+      try {
+        const drained = await this.analytics.drainOutbox({
+          limit: 50,
+          now: Date.now(),
+        });
+        if (drained.drained && (drained.sent || drained.deadLetter)) {
+          this.log?.(
+            `analytika outbox: drained=${drained.drained} sent=${drained.sent} dead_letter=${drained.deadLetter}`,
+          );
+        }
+      } catch {
+        /* outbox дренаж не прерывает тик воркера. */
       }
     });
   }
