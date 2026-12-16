@@ -10,9 +10,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { loadConfig } from './config.mjs';
 import { checkWriteAccess, prepareMain, prepareTools, prepareWorkspaces, setAsideUntracked } from './workspaces.mjs';
 import { fileURLToPath } from 'node:url';
@@ -793,6 +794,515 @@ try {
         else process.env.NO_PROXY = oldBypass;
         server.closeAllConnections();
         await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  );
+
+  await step(
+    'Модели',
+    'HTTP 202 не ждёт проверку: один job, наблюдаемый прогресс, отказ и повтор без дублей',
+    async () => {
+      const deferred = () => {
+        let resolve;
+        const promise = new Promise((r) => {
+          resolve = r;
+        });
+        return { promise, resolve };
+      };
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const wait = async (promise) => {
+        let timer;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error('HTTP-проверка моделей не дошла до ожидаемой границы')), 5000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      const until = (predicate) =>
+        wait(
+          (async () => {
+            while (!predicate()) await delay(5);
+          })(),
+        );
+      const fx = makeWorker(path.join(temp, 'model-check-api'), {
+        repo,
+        extra: { modelCheckDeadlineMs: 2000, modelAvailabilityDeadlineMs: 1500, pollMs: 250 },
+      });
+      const w = fx.worker;
+      const { createApi } = await import('./api.mjs');
+      const server = createApi(w);
+      const disconnectSeen = deferred();
+      server.on('request', (req) => {
+        if (req.headers['x-contract-disconnect'] === '1') disconnectSeen.resolve();
+      });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      const base = `http://127.0.0.1:${address.port}`;
+      const request = async (method, route) => {
+        const response = await fetch(base + route, {
+          method,
+          headers: { Authorization: `Bearer ${fx.config.token}` },
+        });
+        return { status: response.status, data: await response.json() };
+      };
+      const waitJob = (jobId, status) =>
+        wait(
+          (async () => {
+            let last;
+            for (let i = 0; i < 200; i++) {
+              const response = await request('GET', `/model/check/${jobId}`);
+              assert.equal(response.status, 200);
+              last = response.data;
+              if (last.status === status) return last;
+              await delay(5);
+            }
+            throw new Error(`Job ${jobId} не достиг ${status}: ${JSON.stringify(last)}`);
+          })(),
+        );
+      const modelGate = deferred();
+      const availabilityGate = deferred();
+      const availabilityEntered = deferred();
+      let modelCalls = 0,
+        availabilityCalls = 0,
+        availabilityRuns = 0,
+        failModel = false;
+      w.ensureModel = async ({ force } = {}) => {
+        modelCalls++;
+        assert.equal(force, true);
+        if (failModel) throw new Error('локальный сбой контрольной пробы');
+        await modelGate.promise;
+        return { ok: true, model: w.config.model };
+      };
+      // Настоящий single-flight ensureAvailability поверх медленного локального stub прохода.
+      const ensureAvailability = w.ensureAvailability.bind(w);
+      w.ensureAvailability = (...args) => {
+        availabilityCalls++;
+        return ensureAvailability(...args);
+      };
+      w._refreshAvailability = async () => {
+        availabilityRuns++;
+        availabilityEntered.resolve();
+        await availabilityGate.promise;
+        w.availability = { ...w.availability, checking: false, error: null };
+        return w.availability;
+      };
+      let disconnected;
+      try {
+        // Уже идущий фоновый проход доступности ручной job обязан дождаться, а не обойти.
+        const existingAvailability = w.ensureAvailability({ force: true });
+        await wait(availabilityEntered.promise);
+        assert.equal(availabilityCalls, 1);
+        assert.equal(availabilityRuns, 1);
+
+        const first = await request('POST', '/model/check');
+        assert.equal(first.status, 202, 'ответ получен, хотя модель ещё удерживается');
+        assert.equal(first.data.status, 'running');
+        assert.match(first.data.jobId, /^[0-9a-f]{32}$/);
+        assert.equal(first.data.statusUrl, `/model/check/${first.data.jobId}`);
+        assert.equal(first.data.progress.phase, 'model');
+        assert.equal(first.data.result, null);
+        assert.equal(first.data.deadlineMs, 3500);
+        assert.equal(first.data.deadlineAt, first.data.startedAt + first.data.deadlineMs);
+        assert.ok(first.data.pollIntervalMs > 0 && first.data.pollIntervalMs <= first.data.deadlineMs);
+        const jobId = first.data.jobId;
+
+        const repeatedModel = await request('POST', '/model/check');
+        assert.equal(repeatedModel.status, 202);
+        assert.equal(repeatedModel.data.jobId, jobId);
+        assert.equal(modelCalls, 1, 'повтор не запускает второй ensureModel');
+        assert.equal(availabilityCalls, 1, 'повтор не запускает ensureAvailability');
+        assert.equal(availabilityRuns, 1);
+        const runningModel = await request('GET', first.data.statusUrl);
+        assert.equal(runningModel.status, 200);
+        assert.equal(runningModel.data.status, 'running');
+        assert.equal(runningModel.data.progress.phase, 'model');
+        const unknown = await request('GET', '/model/check/00000000000000000000000000000000');
+        assert.equal(unknown.status, 404);
+
+        modelGate.resolve();
+        await until(() => availabilityCalls === 2);
+        assert.equal(availabilityRuns, 1, 'ручной job присоединился к уже идущему проходу доступности');
+        const repeatedAvailability = await request('POST', '/model/check');
+        assert.equal(repeatedAvailability.data.jobId, jobId);
+        assert.equal(modelCalls, 1);
+        assert.equal(availabilityCalls, 2, 'повтор не добавляет вызов ensureAvailability');
+        assert.equal(availabilityRuns, 1, 'и не запускает параллельный проход');
+        const runningAvailability = await request('GET', first.data.statusUrl);
+        assert.equal(runningAvailability.data.progress.phase, 'availability');
+
+        // Недочитанное HTTP-тело и разрыв TCP-соединения не являются отменой серверного job.
+        disconnected = net.connect(address.port, '127.0.0.1');
+        disconnected.on('error', () => {});
+        await new Promise((resolve) => disconnected.once('connect', resolve));
+        disconnected.write(
+          [
+            'POST /model/check HTTP/1.1',
+            `Host: 127.0.0.1:${address.port}`,
+            `Authorization: Bearer ${fx.config.token}`,
+            'X-Contract-Disconnect: 1',
+            'Content-Length: 128',
+            'Connection: keep-alive',
+            '',
+            '{',
+          ].join('\r\n'),
+        );
+        await wait(disconnectSeen.promise);
+        disconnected.destroy();
+        assert.equal(disconnected.destroyed, true);
+        const afterDisconnect = await request('GET', first.data.statusUrl);
+        assert.equal(afterDisconnect.data.status, 'running');
+        assert.equal(afterDisconnect.data.jobId, jobId);
+        assert.equal(modelCalls, 1);
+        assert.equal(availabilityCalls, 2);
+        assert.equal(availabilityRuns, 1);
+
+        availabilityGate.resolve();
+        await existingAvailability;
+        const succeeded = await waitJob(jobId, 'succeeded');
+        assert.equal(succeeded.error, null);
+        assert.equal(succeeded.progress.phase, 'done');
+        assert.ok(succeeded.finishedAt >= succeeded.startedAt);
+        assert.equal(succeeded.result.model, w.config.model, 'terminal result содержит modelState');
+        assert.equal(succeeded.result.checkJob.jobId, jobId);
+        const modelWithJob = await request('GET', '/model');
+        assert.equal(modelWithJob.data.checkJob.jobId, jobId);
+        assert.equal(modelWithJob.data.checkJob.status, 'succeeded');
+
+        failModel = true;
+        const failedPost = await request('POST', '/model/check');
+        assert.equal(failedPost.status, 202);
+        assert.notEqual(failedPost.data.jobId, jobId);
+        const failed = await waitJob(failedPost.data.jobId, 'failed');
+        assert.match(failed.error, /локальный сбой контрольной пробы/);
+        assert.equal(failed.progress.phase, 'failed');
+        assert.equal(failed.result.model, w.config.model, 'и ошибка оставляет наблюдаемый modelState');
+        const modelAfterFailure = await request('GET', '/model');
+        assert.equal(modelAfterFailure.data.checkJob.status, 'failed', 'failed job больше не активен');
+
+        failModel = false;
+        const retry = await request('POST', '/model/check');
+        assert.equal(retry.status, 202);
+        assert.notEqual(retry.data.jobId, failedPost.data.jobId, 'после ошибки разрешён новый job');
+        await waitJob(retry.data.jobId, 'succeeded');
+        const oldFailure = await request('GET', failedPost.data.statusUrl);
+        assert.equal(oldFailure.status, 200);
+        assert.equal(oldFailure.data.status, 'failed');
+        return 'быстрый 202; join без дублей; running/result по HTTP; обрыв безопасен; failed и новый job; 404';
+      } finally {
+        modelGate.resolve();
+        availabilityGate.resolve();
+        disconnected?.destroy();
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+        w.store.close();
+      }
+    },
+  );
+
+  await step(
+    'Модели',
+    'CLI model --check: настоящий процесс, медленный provider, дедлайн и восстановление без второго POST',
+    async () => {
+      const deferred = () => {
+        let resolve;
+        const promise = new Promise((r) => {
+          resolve = r;
+        });
+        return { promise, resolve };
+      };
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const until = async (predicate, label) => {
+        for (let i = 0; i < 500; i++) {
+          if (predicate()) return;
+          await delay(10);
+        }
+        throw new Error(`Не дождались: ${label}`);
+      };
+      const modelId = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+      const answerChat = (res, ok = true) => {
+        if (res.destroyed) return;
+        res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify(ok ? { choices: [{ message: { content: 'OK' } }] } : { error: 'локальный отказ модели' }),
+        );
+      };
+      let chatCalls = 0,
+        catalogCalls = 0;
+      let chatBehavior = async (res) => answerChat(res);
+      const provider = http.createServer((req, res) => {
+        if (req.url === '/models') {
+          catalogCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ id: modelId }] }));
+          return;
+        }
+        const chunks = [];
+        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('end', () => {
+          chatCalls++;
+          void chatBehavior(res).catch((error) => {
+            if (!res.destroyed) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: error.message }));
+            }
+          });
+        });
+      });
+      await new Promise((resolve) => provider.listen(0, '127.0.0.1', resolve));
+      const providerBase = `http://127.0.0.1:${provider.address().port}`;
+      const fx = makeWorker(path.join(temp, 'model-check-cli'), {
+        repo,
+        extra: {
+          model: `nvidia/${modelId}`,
+          modelTier: 'S',
+          modelCatalogUrl: `${providerBase}/models`,
+          modelChatUrl: `${providerBase}/chat`,
+          modelCatalogTimeoutMs: 3000,
+          modelControlTimeoutMs: 3000,
+          modelCheckDeadlineMs: 3000,
+          modelAvailabilityDeadlineMs: 3000,
+          modelProbeConcurrency: 1,
+        },
+      });
+      const w = fx.worker;
+      const { createApi } = await import('./api.mjs');
+      const api = createApi(w);
+      await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve));
+      const apiBase = `http://127.0.0.1:${api.address().port}`;
+      const apiRequest = async (route) => {
+        const response = await fetch(apiBase + route, {
+          headers: { Authorization: `Bearer ${fx.config.token}` },
+          signal: AbortSignal.timeout(1000),
+        });
+        return { status: response.status, data: await response.json() };
+      };
+      const waitApiJob = async (jobId, wanted = 'succeeded') => {
+        let last;
+        for (let i = 0; i < 500; i++) {
+          const response = await apiRequest(`/model/check/${jobId}`);
+          assert.equal(response.status, 200);
+          last = response.data;
+          if (last.status === wanted) return last;
+          await delay(10);
+        }
+        throw new Error(`Job ${jobId} не достиг ${wanted}: ${JSON.stringify(last)}`);
+      };
+
+      // Узкий loopback-proxy управляет только транспортом: POST уже принят API, но его ответ клиенту потерян.
+      let postCount = 0,
+        dropPostAfterTerminal = false,
+        lastPostJob = null,
+        lostPostJobId = null;
+      const statusReads = [];
+      const proxy = http.createServer((req, res) => {
+        void (async () => {
+          const upstream = await fetch(apiBase + req.url, {
+            method: req.method,
+            headers: { Authorization: req.headers.authorization },
+            signal: AbortSignal.timeout(5000),
+          });
+          const text = await upstream.text();
+          const data = JSON.parse(text);
+          if (req.method === 'POST' && req.url === '/model/check') {
+            postCount++;
+            lastPostJob = data;
+          }
+          if (req.method === 'GET' && req.url.startsWith('/model/check/')) statusReads.push(data);
+          if (req.method === 'POST' && req.url === '/model/check' && dropPostAfterTerminal) {
+            dropPostAfterTerminal = false;
+            lostPostJobId = data.jobId;
+            await waitApiJob(data.jobId);
+            req.socket.destroy();
+            return;
+          }
+          res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(text);
+        })().catch((error) => {
+          if (!res.destroyed) {
+            res.writeHead(502, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: error.message }));
+          }
+        });
+      });
+      await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+      const proxyBase = `http://127.0.0.1:${proxy.address().port}`;
+      const root = path.dirname(fileURLToPath(import.meta.url));
+      const children = new Set();
+      const startCli = (...args) => {
+        const child = spawn(process.execPath, [path.join(root, 'ocw.mjs'), ...args], {
+          cwd: root,
+          env: {
+            ...process.env,
+            OCW_URL: proxyBase,
+            OCW_TOKEN: fx.config.token,
+            OCW_CLIENT_CONFIG: path.join(temp, 'model-check-cli-no-client.json'),
+            NO_PROXY: 'localhost,127.0.0.1,::1',
+            no_proxy: 'localhost,127.0.0.1,::1',
+            HTTPS_PROXY: 'http://127.0.0.1:1',
+            HTTP_PROXY: 'http://127.0.0.1:1',
+            https_proxy: 'http://127.0.0.1:1',
+            http_proxy: 'http://127.0.0.1:1',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        children.add(child);
+        let stdout = '',
+          stderr = '',
+          exited = false;
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => (stdout += chunk));
+        child.stderr.on('data', (chunk) => (stderr += chunk));
+        let timer;
+        const done = new Promise((resolve, reject) => {
+          child.on('error', reject);
+          child.on('close', (code, signal) => {
+            clearTimeout(timer);
+            exited = true;
+            children.delete(child);
+            if (signal) reject(new Error(`CLI завершился сигналом ${signal}: ${stderr}`));
+            else resolve({ code, stdout, stderr });
+          });
+        });
+        timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error(`CLI не завершился за 10 секунд: ${stderr}`));
+        }, 10000);
+        return { child, done, hasExited: () => exited };
+      };
+
+      let firstGate = deferred(),
+        heldGate = deferred();
+      let background = null;
+      try {
+        // Сквозной успех: 202 и первый running наблюдаются, пока настоящий provider ещё удерживает контрольный ответ.
+        const firstEntered = deferred();
+        chatBehavior = async (res) => {
+          firstEntered.resolve();
+          await firstGate.promise;
+          answerChat(res);
+        };
+        const first = startCli('model', '--check', '--json');
+        await until(() => lastPostJob?.status === 'running', 'быстрый POST 202');
+        const firstJobId = lastPostJob.jobId;
+        await until(
+          () => statusReads.some((job) => job.jobId === firstJobId && job.status === 'running'),
+          'первый GET running',
+        );
+        await firstEntered.promise;
+        assert.equal(first.hasExited(), false, 'CLI не ждёт медленный provider внутри POST');
+        firstGate.resolve();
+        const firstResult = await first.done;
+        assert.equal(firstResult.code, 0, firstResult.stderr);
+        const firstState = JSON.parse(firstResult.stdout);
+        assert.equal(firstState.checkJob.jobId, firstJobId);
+        assert.equal(firstState.checkJob.status, 'succeeded');
+        assert.equal(firstState.model, `nvidia/${modelId}`);
+        assert.ok(
+          statusReads.filter((job) => job.jobId === firstJobId).length >= 2,
+          'есть polling до terminal success',
+        );
+        assert.ok(chatCalls >= 2 && catalogCalls >= 2, 'проверка прошла через реальный локальный mock-provider');
+
+        // Длинная серверная проверка уже идёт; у нового job искусственно короткий только клиентский срок ожидания.
+        const heldEntered = deferred();
+        chatBehavior = async (res) => {
+          heldEntered.resolve();
+          await heldGate.promise;
+          answerChat(res);
+        };
+        background = w.ensureModel({ force: true });
+        await heldEntered.promise;
+        w.config.modelCheckDeadlineMs = 80;
+        w.config.modelAvailabilityDeadlineMs = 70;
+        const callsBeforeHeld = { chat: chatCalls, catalog: catalogCalls };
+        const held = startCli('model', '--check', '--json');
+        const heldResult = await held.done;
+        assert.equal(heldResult.code, 0, heldResult.stderr);
+        const heldJob = JSON.parse(heldResult.stdout);
+        assert.equal(heldJob.status, 'running');
+        assert.match(heldResult.stderr, /Проверка продолжается/);
+        assert.ok(heldResult.stderr.includes(heldJob.jobId));
+        assert.doesNotMatch(
+          `${heldResult.stdout}\n${heldResult.stderr}`,
+          /aborted due to timeout|operation was aborted/i,
+        );
+        assert.deepEqual(
+          { chat: chatCalls, catalog: catalogCalls },
+          callsBeforeHeld,
+          'ручной job присоединился к удерживаемой серверной проверке',
+        );
+
+        const repeated = startCli('model', '--check', '--json');
+        const repeatedResult = await repeated.done;
+        assert.equal(repeatedResult.code, 0, repeatedResult.stderr);
+        assert.equal(JSON.parse(repeatedResult.stdout).jobId, heldJob.jobId);
+        assert.deepEqual(
+          { chat: chatCalls, catalog: catalogCalls },
+          callsBeforeHeld,
+          'повторный CLI во время running не создал вторую проверку',
+        );
+        w.config.modelCheckDeadlineMs = 3000;
+        w.config.modelAvailabilityDeadlineMs = 3000;
+        heldGate.resolve();
+        await background;
+        background = null;
+        const released = await waitApiJob(heldJob.jobId);
+        assert.equal(released.result.checkJob.jobId, heldJob.jobId, 'результат остался доступен по прежнему jobId');
+
+        // Ответ POST потерян после terminal: восстановление идёт через GET /model и GET statusUrl, нового POST нет.
+        chatBehavior = async (res) => answerChat(res);
+        dropPostAfterTerminal = true;
+        const postsBeforeLoss = postCount;
+        const chatsBeforeLoss = chatCalls;
+        const recovered = startCli('model', '--check', '--json');
+        const recoveredResult = await recovered.done;
+        assert.equal(recoveredResult.code, 0, recoveredResult.stderr);
+        const recoveredState = JSON.parse(recoveredResult.stdout);
+        assert.ok(lostPostJobId, 'API принял POST, ответ которого потерян');
+        assert.equal(recoveredState.checkJob.jobId, lostPostJobId);
+        assert.equal(recoveredState.checkJob.status, 'succeeded');
+        assert.equal(postCount, postsBeforeLoss + 1, 'не было слепого второго POST после terminal');
+        assert.ok(chatCalls > chatsBeforeLoss, 'потерянный POST действительно запустил provider-проверку');
+        assert.match(recoveredResult.stderr, /Повторный POST не выполнялся/);
+
+        // Terminal failed — понятная ошибка и ненулевой исход, а обычный model не запускает новую проверку.
+        chatBehavior = async (res) => answerChat(res, false);
+        const failed = startCli('model', '--check', '--json');
+        const failedResult = await failed.done;
+        assert.equal(failedResult.code, 1);
+        const failedJob = JSON.parse(failedResult.stdout);
+        assert.equal(failedJob.status, 'failed');
+        assert.ok(failedResult.stderr.includes(failedJob.jobId));
+        assert.match(failedResult.stderr, /Проверка моделей не удалась/);
+        const postsBeforePlain = postCount;
+        const plain = startCli('model', '--json');
+        const plainResult = await plain.done;
+        assert.equal(plainResult.code, 0, plainResult.stderr);
+        assert.equal(JSON.parse(plainResult.stdout).checkJob.jobId, failedJob.jobId);
+        assert.equal(postCount, postsBeforePlain);
+        return 'spawned CLI: 202/poll/success; deadline=running с jobId; join без дублей; lost POST восстановлен; failed=1';
+      } finally {
+        firstGate.resolve();
+        heldGate.resolve();
+        w.config.modelCheckDeadlineMs = 3000;
+        w.config.modelAvailabilityDeadlineMs = 3000;
+        if (background) await background;
+        for (const child of children) child.kill('SIGKILL');
+        proxy.closeAllConnections();
+        api.closeAllConnections();
+        provider.closeAllConnections();
+        await Promise.all([
+          new Promise((resolve) => proxy.close(resolve)),
+          new Promise((resolve) => api.close(resolve)),
+          new Promise((resolve) => provider.close(resolve)),
+        ]);
+        w.store.close();
       }
     },
   );

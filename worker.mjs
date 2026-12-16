@@ -10,6 +10,7 @@ import { assessTask, eligiblePairs, selectAssignment } from './assessment.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { Store, SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
@@ -196,6 +197,9 @@ export class Worker {
       records: [],
       catalog: [],
     };
+    /** Ручная проверка живёт независимо от HTTP-запроса; активная всегда одна, история ограничена. */
+    this._modelCheckJob = null;
+    this._modelCheckJobs = new Map();
     /** Последняя оценка задачи целиком (assessment): тир, признаки, причина и бюджет. */
     this.lastEvaluation = null;
     this.snapshotFingerprint = null;
@@ -334,11 +338,22 @@ export class Worker {
    * в снимке отдельно от подбора.
    */
   async ensureAvailability({ force = false, now = Date.now() } = {}) {
-    if (this.availability.checking) return this.availability;
+    // Ручной запрос ждёт уже идущий проход, а не возвращает промежуточное состояние и не запускает дубль.
+    if (this._availabilityCheckPromise) return this._availabilityCheckPromise;
     if (!force && this.availability.checkedAt && now - this.availability.checkedAt < this.config.modelAvailabilityTtlMs)
       return this.availability;
     this.availability.checking = true;
     this.availability.error = null;
+    const pending = Promise.resolve()
+      .then(() => this._refreshAvailability({ now }))
+      .finally(() => {
+        this.availability.checking = false;
+        this._availabilityCheckPromise = null;
+      });
+    this._availabilityCheckPromise = pending;
+    return pending;
+  }
+  async _refreshAvailability({ now }) {
     try {
       const env = this.environment();
       const nvidiaKey = await readProviderKey({ opencode: this.config.opencode, home: this.config.agentHome, env });
@@ -465,6 +480,71 @@ export class Worker {
       catalog: this.availability.catalog,
     };
   }
+  /**
+   * Снимок ручной проверки. В /model результат не вкладываем: там только ссылка на полный статус,
+   * иначе terminal result с modelState рекурсивно содержал бы сам себя.
+   */
+  modelCheckState(jobId = null, { includeResult = true } = {}) {
+    const job = jobId === null ? this._modelCheckJob : this._modelCheckJobs.get(String(jobId));
+    if (!job) return null;
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      statusUrl: `/model/check/${job.jobId}`,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      // Общий бюджет двух последовательных серверных проверок; CLI прекращает ожидание по deadlineAt.
+      deadlineMs: job.deadlineMs,
+      deadlineAt: job.deadlineAt,
+      pollIntervalMs: job.pollIntervalMs,
+      progress: { ...job.progress },
+      error: job.error,
+      ...(includeResult ? { result: job.result } : {}),
+    };
+  }
+  /** Начать или присоединиться к ручной проверке; HTTP transport в жизненный цикл job не входит. */
+  startModelCheck() {
+    if (this._modelCheckJob?.status === 'running') return this.modelCheckState();
+    const startedAt = Date.now();
+    const deadlineMs = this.config.modelCheckDeadlineMs + this.config.modelAvailabilityDeadlineMs;
+    const job = {
+      jobId: randomBytes(16).toString('hex'),
+      status: 'running',
+      startedAt,
+      finishedAt: null,
+      deadlineMs,
+      deadlineAt: startedAt + deadlineMs,
+      pollIntervalMs: 1000,
+      progress: { phase: 'model', percent: 0 },
+      error: null,
+      result: null,
+    };
+    this._modelCheckJob = job;
+    this._modelCheckJobs.set(job.jobId, job);
+    while (this._modelCheckJobs.size > 20) this._modelCheckJobs.delete(this._modelCheckJobs.keys().next().value);
+    // Работа начинается после ответа маршрута и не привязана к req/res: обрыв клиента её не отменяет.
+    void Promise.resolve().then(async () => {
+      try {
+        const model = await this.ensureModel({ force: true });
+        job.progress = { phase: 'availability', percent: 50 };
+        const availability = await this.ensureAvailability({ force: true });
+        const errors = [];
+        if (!model?.ok) errors.push(model?.error || 'Доступность выбранной модели не подтверждена');
+        if (availability?.error) errors.push(availability.error);
+        if (errors.length) throw new Error(errors.join('; '));
+        job.status = 'succeeded';
+        job.progress = { phase: 'done', percent: 100 };
+      } catch (e) {
+        job.status = 'failed';
+        job.error = e?.message || String(e);
+        job.progress = { phase: 'failed', percent: 100 };
+      } finally {
+        job.finishedAt = Date.now();
+        job.result = this.modelState();
+      }
+    });
+    return this.modelCheckState();
+  }
   modelState() {
     return {
       requestedTier: this.config.modelTier || null,
@@ -483,6 +563,7 @@ export class Worker {
       replaced: this.model.replaced,
       freellmapi: this.freellmapiState(),
       availability: this.availabilityState(),
+      checkJob: this.modelCheckState(null, { includeResult: false }),
     };
   }
   /** Состояние второго провайдера: своя модель, своя готовность, своя пауза после сбоя. */
