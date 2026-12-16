@@ -227,7 +227,10 @@ export class Worker {
     this.workerUpdate = {
       enabled: Boolean(config.workerUpdate?.enabled),
       targetVersion: config.workerUpdate?.targetVersion ?? null,
-      repo: config.workerUpdate?.repo ?? 'https://github.com/Jason1258t/opencode-worker.git',
+      repo:
+        config.workerUpdate?.repo === undefined
+          ? 'https://github.com/Jason1258t/opencode-worker.git'
+          : config.workerUpdate?.repo,
       autoApply: config.workerUpdate?.autoApply ?? true,
       checkedAt: null,
       current: null,
@@ -2206,7 +2209,7 @@ export class Worker {
       const currentRevision = readRevisionFile();
       let latestRevision = null;
       let lsRemoteError = null;
-      if (state.repo) {
+      if (state.repo !== null && state.repo !== undefined) {
         try {
           const listed = await run('git', ['ls-remote', state.repo, 'refs/heads/main'], { timeout: 20000 });
           const match = String(listed.stdout).match(/^([0-9a-f]{40})\s+refs\/heads\/main$/m);

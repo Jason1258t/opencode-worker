@@ -25,7 +25,7 @@ import { createTrackerClient } from './tracker.mjs';
 import { restoreCancelledAttempt } from './artifacts.mjs';
 import { createUpdater } from './updater.mjs';
 import { updateApiUrl } from './update.mjs';
-import { runScoped } from './process.mjs';
+import { run, runScoped } from './process.mjs';
 import { TokenUsage, totalTokens } from './token-usage.mjs';
 import { OpenCodeTree } from './opencode-tree.mjs';
 import { confirmedExecution } from './opencode-session.mjs';
@@ -1671,6 +1671,64 @@ try {
     noTarget.worker.store.close();
     return `версия ${current}, цель 99.0.0 — обновление доступно; без цели и без флага — не предлагается`;
   });
+
+  await step(
+    'Обновление',
+    'repo: null отключает git ls-remote и updater даже при autoApply: true; без поля — доверенный GitHub URL',
+    async () => {
+      const gitCalls = [];
+      const updaterCalls = [];
+      const originalRun = run.getImplementation();
+      run.setImplementation(async (_command, args) => {
+        gitCalls.push([_command, ...args].join(' '));
+        throw new Error('git/ls-remote не должен вызываться при workerUpdate.repo === null');
+      });
+      const dir = path.join(temp, 'update-no-network');
+      let w = null;
+      try {
+        w = makeWorker(dir, {
+          repo,
+          extra: {
+            workerUpdate: {
+              enabled: true,
+              autoApply: true,
+              targetVersion: '99.0.0',
+              checkMs: 3600000,
+              repo: null,
+            },
+          },
+        }).worker;
+        // Заглушка на отправку задания в ocw-updater: реальный сокет /run/ocw-updater/updater.sock не задействуется.
+        w.submitWorkerUpdate = async (_revision) => {
+          updaterCalls.push({ revision: _revision });
+          return { ok: false, error: 'stubbed: не должно вызываться при repo: null' };
+        };
+        const result = await w.checkWorkerUpdate();
+        const st = w.status().update;
+        assert.equal(gitCalls.length, 0, 'при repo: null git ls-remote не вызывается — 0 вызовов');
+        assert.deepEqual(updaterCalls, [], 'при repo: null задание в updater не отправляется');
+        assert.equal(w.workerUpdate.repo, null, 'состояние хранит repo: null, а не доверенный GitHub URL');
+        assert.equal(st.enabled, true);
+        assert.equal(st.available, true, 'legacy-сравнение: цель новее текущей — обновление доступно');
+        assert.equal(st.latestRevision, null, 'без сверки с origin/main ревизия отсутствует');
+        assert.equal(st.error, null, 'нет ошибки сети при отключённом репозитории');
+        assert.match(st.message ?? '', /99\.0\.0/, 'в сообщении видна целевая версия');
+        assert.equal(result.available, true, 'checkWorkerUpdate вернул available');
+
+        // Отсутствие поля workerUpdate.repo: используется доверенный GitHub URL, сеть не задействуется.
+        const noField = makeWorker(path.join(dir, 'no-field'), { repo });
+        const defaultUrl = 'https://github.com/Jason1258t/opencode-worker.git';
+        assert.equal(noField.config.workerUpdate.repo, defaultUrl, 'без поля repo — доверенный GitHub URL');
+        assert.equal(noField.worker.workerUpdate.repo, defaultUrl, 'в состоянии — доверенный GitHub URL');
+        assert.equal(noField.worker.status().update.enabled, false, 'без раздела workerUpdate проверка выключена');
+        noField.worker.store.close();
+        return 'repo: null — нет вызовов git и updater, доступность через targetVersion; без поля — доверенный URL';
+      } finally {
+        run.setImplementation(originalRun);
+        if (w) w.store.close();
+      }
+    },
+  );
 
   await step('Обновление', 'ls-remote недоступен — откат на legacy-сравнение, ошибка в состоянии', async () => {
     const failed = makeWorker(path.join(temp, 'update-lsremote-fail'), {

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 
-export function run(command, args, options = {}) {
+let runImpl = (command, args, options = {}) => {
   return new Promise((resolve, reject) => {
     const { timeout = 0, allowFailure, ...spawnOptions } = options;
     // У каждой команды своя группа: таймаут снимает также clone/ssh/index-pack и унаследованные ими pipes.
@@ -65,7 +65,19 @@ export function run(command, args, options = {}) {
       finish();
     });
   });
-}
+};
+
+export const run = Object.assign((command, args, options = {}) => runImpl(command, args, options), {
+  /** Подменить реализацию run (например, счётчиком вызовов git/ls-remote в контрактах). */
+  setImplementation(impl) {
+    runImpl = impl;
+  },
+  /** Текущая реализация run (для восстановления после подмены в тестах). */
+  getImplementation() {
+    return runImpl;
+  },
+});
+
 export const git = (repo, ...args) => run('git', ['-C', repo, ...args], { timeout: 120000 });
 
 let scopeCounter = 0;
