@@ -52,7 +52,7 @@ import {
   providerOfModel,
   tierCandidatesMulti,
 } from './model-picker.mjs';
-import { listProviders, modelKey, register } from './providers.mjs';
+import { listProviders, modelKey, register, getProvider, emitTelemetry } from './providers.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
 import { Instance, readProgress, REASONS } from './instance.mjs';
@@ -61,6 +61,7 @@ import { updaterRequest, updaterSocket } from './updater-client.mjs';
 import { withMainCloneLock } from './workspaces.mjs';
 import { AnalysisClient } from './analytics.mjs';
 import { Collector, attemptContext } from './collector.mjs';
+import { SpeedProbe } from './speed-probe.mjs';
 
 /** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
 let versionCache;
@@ -289,6 +290,14 @@ export class Worker {
       log: (message) => console.error(`collector: ${message}`),
     });
     this.collector.subscribe();
+    // Зонд скорости моделей (#673): стрим-бенч между задачами, не прерывает рабочую попытку.
+    this.speedProbe = new SpeedProbe({
+      config: this.config,
+      providerAdapter: getProvider,
+      emitter: emitTelemetry,
+      store: this.store,
+      log: (message) => this.log(`speed-probe: ${message}`),
+    });
   }
 
   /** Текущая running-попытка (одна в слоте maxTasks: 1), или null. */
@@ -332,6 +341,7 @@ export class Worker {
       activeByProvider: this.activeByProvider(tasks),
       freellmapi: this.freellmapiQuotaState(),
       opencode: this.opencodeUpdateState(),
+      speedProbe: this.speedProbe.status(),
     };
   }
   /**
@@ -590,6 +600,18 @@ export class Worker {
       }
     });
     return this.modelCheckState();
+  }
+  /** Ручной запуск зонда скорости моделей (POST /model/probe). Не прерывает рабочую попытку. */
+  async runSpeedProbe() {
+    const running = this.store.list().find((t) => t.status === 'running');
+    if (running) {
+      return {
+        skipped: true,
+        reason: 'рабочая попытка выполняется',
+        running: { devId: running.devId, id: running.id },
+      };
+    }
+    return this.speedProbe.run({ force: true });
   }
   modelState() {
     return {
@@ -1016,6 +1038,7 @@ export class Worker {
       activeByProvider,
       freellmapi: this.freellmapiSnapshotState(),
       analytics: this.analytics ? this.analytics.status() : { configured: false },
+      speedProbe: this.speedProbe.status(),
       evaluation: this.lastEvaluation ?? null,
       waiting: tasks
         .filter((t) => ['pending', 'blocked'].includes(t.status))

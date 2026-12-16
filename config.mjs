@@ -76,10 +76,24 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiControlTimeoutMs: 120000,
     /** Период перепроверки каталога и модели FreeLLMAPI. */
     freellmapiCheckMs: 900000,
-    /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
-    freellmapiCooldownMs: 60000,
     /** Тир слота FreeLLMAPI: только A/B/C — обязательный S остаётся у NVIDIA. */
     freellmapiModelTier: 'A',
+    /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
+    freellmapiCooldownMs: 60000,
+    /** Зонд скорости моделей (#673): включён по умолчанию. */
+    speedProbeEnabled: true,
+    /** Интервал между прогонами зонда (мс): 1 час. */
+    speedProbeIntervalMs: 3600000,
+    /** Бюджет токенов на один прогон по всем моделям. */
+    speedProbeMaxTokens: 2000,
+    /** Суточный бюджет токенов. */
+    speedProbeMaxDailyTokens: 10000,
+    /** Минимум прогонов на модель для n. */
+    speedProbeMinRuns: 3,
+    /** TTL измерения (мс): 24 ч. */
+    speedProbeTtlMs: 86400000,
+    /** Потолок токенов выхода на запрос. */
+    speedProbeMaxOutputTokens: 512,
     agentName: 'OCWorker',
     trackerPollMs: 15000,
     /** Как часто планировщик проверяет наступившие задания (ocw schedule) */
@@ -166,6 +180,20 @@ export function loadConfig(file = defaultConfigPath()) {
     if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value)) continue;
     throw new Error(`${key}: нужен https или http на loopback`);
   }
+  // Зонд скорости моделей (#673): стрим-бенч по каждой разрешённой модели.
+  if (typeof config.speedProbeEnabled !== 'boolean') throw new Error('speedProbeEnabled: boolean');
+  if (!Number.isFinite(config.speedProbeIntervalMs) || config.speedProbeIntervalMs <= 0)
+    throw new Error('speedProbeIntervalMs: число > 0');
+  if (!Number.isFinite(config.speedProbeMaxTokens) || config.speedProbeMaxTokens <= 0)
+    throw new Error('speedProbeMaxTokens: число > 0');
+  if (!Number.isFinite(config.speedProbeMaxDailyTokens) || config.speedProbeMaxDailyTokens <= 0)
+    throw new Error('speedProbeMaxDailyTokens: число > 0');
+  if (!Number.isInteger(config.speedProbeMinRuns) || config.speedProbeMinRuns < 1)
+    throw new Error('speedProbeMinRuns: целое число >= 1');
+  if (!Number.isFinite(config.speedProbeTtlMs) || config.speedProbeTtlMs <= 0)
+    throw new Error('speedProbeTtlMs: число > 0');
+  if (!Number.isFinite(config.speedProbeMaxOutputTokens) || config.speedProbeMaxOutputTokens <= 0)
+    throw new Error('speedProbeMaxOutputTokens: число > 0');
   // Второй слот FreeLLMAPI: все поля опциональны, старый конфиг без них остаётся только-NVIDIA.
   if (typeof config.freellmapiEnabled !== 'boolean') throw new Error('freellmapiEnabled: boolean');
   if (!/^https:\/\//.test(config.freellmapiUrl)) {

@@ -104,6 +104,27 @@ function scheduleCycle() {
     });
 }
 scheduleCycle();
+// Зонд скорости моделей (#673): отдельный таймер между задачами,
+// не прерывает работающую попытку.
+let speedProbeTimer;
+let speedProbeRunning = false;
+function speedProbeCycle() {
+  if (worker.stopping) return;
+  const running = worker.store.list().find((t) => t.status === 'running');
+  if (running || speedProbeRunning) {
+    // Пропускаем этот запуск: есть работающая попытка или зонд уже идёт.
+  } else {
+    speedProbeRunning = true;
+    worker.speedProbe
+      .run()
+      .catch((e) => console.error(`Ошибка зонда скорости: ${e.message}`))
+      .finally(() => {
+        speedProbeRunning = false;
+      });
+  }
+  if (!worker.stopping) speedProbeTimer = setTimeout(speedProbeCycle, config.speedProbeIntervalMs);
+}
+speedProbeCycle();
 // Канал сессий для сайта: соединение с сервером сборки и хвосты транскриптов смотрящих задач (session.mjs)
 worker.sessions?.start();
 console.log(`OpenCode Worker: http://${config.host}:${config.port}${tracker ? ', трекер подключён' : ''}`);
@@ -117,6 +138,7 @@ async function shutdown() {
   clearTimeout(snapshotTimer);
   clearTimeout(scheduleTimer);
   clearTimeout(updateTimer);
+  clearTimeout(speedProbeTimer);
   server.close();
   server.closeIdleConnections();
   await worker.shutdown();
