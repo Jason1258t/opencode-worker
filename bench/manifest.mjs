@@ -186,6 +186,7 @@ export function validateManifest(manifest) {
       'isolation',
       'skipReason',
       'tasks',
+      'tests',
     ];
     if (!known.includes(key)) errors.push(`${key}: неизвестное поле манифеста`);
   }
