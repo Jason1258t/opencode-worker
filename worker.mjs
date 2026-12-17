@@ -1,3 +1,4 @@
+import { projectProfile, projectChecks } from './project-profiles.mjs';
 import { modelTiers } from './model-tiers.mjs';
 import {
   AVAILABILITY_STATUS,
@@ -1459,6 +1460,11 @@ export class Worker {
     }
     for (const t of queued) {
       const mine = this.store.list().filter((x) => x.devId === t.id);
+      const pending = mine.find((x) => ['pending', 'blocked'].includes(x.status));
+      const targetProject = t.project || 'unassigned';
+      if (pending && pending.project !== targetProject && !pending.attempts.length) {
+        this.store.update(pending.id, { project: targetProject });
+      }
       if (mine.some((x) => ['pending', 'blocked', 'running'].includes(x.status))) continue;
       const lastGeneration = Math.max(0, ...mine.map((x) => x.queueGeneration ?? 0));
       // Повторная постановка с сайта (вырос queueGeneration) важнее отложенного итога прошлой попытки:
@@ -1467,16 +1473,16 @@ export class Worker {
       if (mine.some((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note') && !requeued) continue;
       if (mine.length && (t.queueGeneration ?? 0) <= lastGeneration) continue;
       try {
-        // Проект задачи — из карточки dev-трекера (поле project), иначе общий pullProject.
-        const projectForTask = t && t.project && this.config.projects[t.project] ? t.project : this.pullProjectName();
+        // Проект берётся точно из карточки; неизвестный или пропущенный project не заменяется сайтом.
+        const projectForTask = t.project || 'unassigned';
         const created = this.store.add(
           projectForTask,
           TrackerClient.taskText(t, this.tracker.siteUrl),
           t.queuedAt ?? null,
           t.queueGeneration ?? null,
         );
-        if (t.project && !this.config.projects[t.project])
-          this.store.update(created.id, { blockedReason: `Проект ${t.project} недоступен воркеру` });
+        if (!t.project || !this.config.projects[t.project])
+          this.store.update(created.id, { blockedReason: `Проект ${t.project || '(не задан)'} недоступен воркеру` });
         else if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
         await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
       } catch (e) {
@@ -1540,9 +1546,19 @@ export class Worker {
         t.id,
         t.workerMayTake === false
           ? 'Воркеру запрещено брать задачу'
-          : t.project && !this.config.projects[t.project]
-            ? `Проект ${t.project} недоступен воркеру`
-            : (t.blockedReason ?? null),
+          : !t.project || !this.config.projects[t.project]
+            ? `Проект ${t.project || '(не задан)'} недоступен воркеру`
+            : this.store
+                  .list()
+                  .some(
+                    (x) =>
+                      x.devId === t.id &&
+                      ['pending', 'blocked'].includes(x.status) &&
+                      x.project !== t.project &&
+                      x.attempts.length,
+                  )
+              ? 'Смена project требует явной миграции попыток'
+              : (t.blockedReason ?? null),
       ]),
     );
     this.queueOrderAt = Date.now();
@@ -2637,6 +2653,10 @@ export class Worker {
   /** Запуск попытки перенесён в инстанс исполнения (instance.mjs, Instance#start). Этот метод
    * остаётся публичной точкой входа для API и контрактов, но не дублирует логику запуска. */
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
+    if (!this.config.projects[task.project]) {
+      this.store.update(task.id, { blockedReason: `Неизвестный project ${task.project}` });
+      return;
+    }
     const started = await this.instanceFor(provider).start(task, {
       reason,
       delegation: this.model.delegation ?? {},
@@ -3103,6 +3123,7 @@ export class Worker {
       return { ready: false, reason: 'Попытка не завершена успешно' };
     }
     const project = this.config.projects[task.project];
+    if (!project) return { ready: false, reason: 'Неизвестный project' };
     const repo = project.repo;
     const worktree = attempt.worktree;
     const branch = attempt.branch ?? result.branch ?? null;
@@ -3134,27 +3155,15 @@ export class Worker {
           const changed = (await git(worktree, 'diff', '--name-only', base, 'HEAD')).stdout
             .trim()
             .split('\n')
-            .filter(Boolean)
-            .map((f) => path.relative(repo, path.join(worktree, f)))
             .filter(Boolean);
           // Набор проверок релиза зависит от проекта задачи: у репозитория воркера — свои
           // проверки (контракты, smoke, дистрибутив) без tsc и без деплоя сайта; у tfc-plans —
-          // старый набор (lint, prettier, tsc, deploy:site). Свой релиз профиль — без site deploy.
-          const isOwnRepo = task.project === 'opencode-worker';
-          const releaseChecks = isOwnRepo
-            ? [
-                ['npm', ['run', 'contracts'], 600000],
-                ['npm', ['run', 'smoke'], 600000],
-                ['node', ['check-distribution.mjs', '.'], 600000],
-              ]
-            : [
-                ['npm', ['run', 'lint'], 600000],
-                ...(changed.length ? [['npx', ['prettier', '--check', ...changed], 300000]] : []),
-                ['npx', ['tsc', '-b'], 600000],
-              ];
+          // профиль site; самостоятельные подготовки и npm-библиотеки никогда не деплоят сайт.
+          const profile = projectProfile(task.project, project);
           try {
+            const releaseChecks = projectChecks(task.project, project, worktree, changed);
             for (const [cmd, args, timeout] of releaseChecks) {
-              await runScoped(cmd, args, { cwd: repo, timeout });
+              await runScoped(cmd, args, { cwd: worktree, timeout });
             }
           } catch (e) {
             return { ready: false, reason: `Проверки не пройдены: ${e.message}` };
@@ -3166,7 +3175,7 @@ export class Worker {
             try {
               await run('git', ['merge', '--no-ff', branch], { cwd: repo, timeout: 120000 });
               await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
-              if (!isOwnRepo) {
+              if (profile === 'site') {
                 await runScoped('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
                 appendJournal(attempt.dir, {
                   stage: 'release',

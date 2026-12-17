@@ -1,3 +1,4 @@
+import { projectProfile } from './project-profiles.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -130,6 +131,7 @@ export function loadConfig(file = defaultConfigPath()) {
     if (!/^[a-z][a-z0-9-]{0,40}$/.test(name) || !path.isAbsolute(project.repo ?? ''))
       throw new Error('Неверный проект');
     project.repo = fs.realpathSync(project.repo);
+    projectProfile(name, project);
   }
   for (const key of [
     'pollMs',

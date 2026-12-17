@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { projectProfile } from './project-profiles.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
@@ -31,6 +32,9 @@ import { claimsStandUnavailable, standFactsText, standPreflight, standToolTouche
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { task, attempt, project, config, provider, model } = input;
+const executionProfile = projectProfile(task.project, project);
+const preparationProfile = executionProfile === 'preparation';
+const standaloneProfile = ['preparation', 'npm-library'].includes(executionProfile);
 /** Провайдер слота: NVIDIA по умолчанию, FreeLLMAPI — второй слот со своим окружением. */
 const slot = provider ?? config.provider ?? 'nvidia';
 const resultFile = path.join(attempt.dir, 'result.json');
@@ -698,8 +702,15 @@ async function main() {
         const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
         if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
         preparingGit = false;
-        await prepareMain(project.repo, env);
-        appendJournal(attempt.dir, { stage: 'git', event: 'dependencies', status: 'ok', detail: 'npm ci' });
+        if (!preparationProfile) await prepareMain(project.repo, env);
+        appendJournal(attempt.dir, {
+          stage: 'git',
+          event: 'dependencies',
+          status: 'ok',
+          detail: preparationProfile
+            ? 'Подготовка: установка зависимостей по правилам целевого repo выполняется агентом'
+            : 'npm ci',
+        });
       },
       {
         // Под тем же замоком идёт подготовка выпуска (worker.mjs, releaseStage): её проверки
@@ -812,16 +823,31 @@ async function main() {
 
   const links = await prepareWorkspaces(project.repo, attempt.worktree);
   if (links) appendJournal(attempt.dir, { stage: 'git', event: 'workspaces', status: 'ok', detail: links });
+  if (executionProfile === 'npm-library') await prepareMain(attempt.worktree, env);
   const workflowRepo = config.workflowRepo ?? project.repo;
+  const trackerArgs =
+    config.trackerCommand ??
+    (config.workflowRepo ? ['node', path.join(config.workflowRepo, 'scripts/mcp-call.mjs'), 'tfc-plans-dev'] : null);
+  if (
+    standaloneProfile &&
+    (!Array.isArray(trackerArgs) || !trackerArgs.length || trackerArgs.some((x) => typeof x !== 'string'))
+  )
+    throw new Error('Самостоятельному профилю нужна явная trackerCommand либо workflowRepo для внешнего трекера');
+  const trackerCommand = trackerArgs
+    ? trackerArgs.map((x) => "'" + x.replaceAll("'", "'\\''") + "'").join(' ')
+    : `node ${workflowRepo}/scripts/mcp-call.mjs tfc-plans-dev`;
   // Факты стенда собирает воркер, а не модель: иначе «стенд недоступен» пишется без единого вызова.
-  const stand = await standSelfCheck(attempt, workflowRepo, env);
+  const stand = standaloneProfile
+    ? { skipped: true, reason: 'Подготовка самостоятельного репозитория не требует игрового стенда' }
+    : await standSelfCheck(attempt, workflowRepo, env);
   const instructions = `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
 ${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и выпуск.` : ''}
 ${attempt.recovery?.note === 'false-blocker' ? 'Прошлая попытка заявила недоступность стенда, не вызвав ни одного стендового инструмента, хотя самопроверка воркера прошла. Это не факт, а незавершённая работа: выполни инструмент и приложи его вывод, повторять заявление без вызова нельзя.' : ''}
 Текущее устройство: ${os.hostname()} (${process.platform}), а не компьютер владельца.
 ${config.hostContext ?? ''}
+${standaloneProfile ? 'Самостоятельный профиль: только подготовка кода, собственные проверки, merge/push. Не выполняй npm publish, deploy:site, установку/перезапуск production или смену хостовых конфигов. Общие процедуры TFC не заменяют правила целевого repo.' : ''}
 Работай по AGENTS.md целевого репозитория и стандартным навыкам проекта, включая dev-session, проверки, ship, merge, push и deploy.
-Общие навыки TFC доступны в ${workflowRepo}/.claude/skills. Исходники отдельного ядра стенда: ${config.standRepo ?? 'не настроены'}.
+${preparationProfile ? 'Общие навыки TFC для справки, действуют правила AGENTS.md выбранного repo.' : `Общие навыки TFC доступны в ${workflowRepo}/.claude/skills.`} Исходники отдельного ядра стенда: ${config.standRepo ?? 'не настроены'}.
 Для задач по SDK стенда читай его собственные AGENTS.md, README.md, INSTALL.md и MIGRATION.md; не правь установленный read-only выпуск.
 ${stand?.skipped ? '' : 'Живая приёмка идёт через мост отправителя: stand_runtime, stand_jobs, stand_submit, stand_wait, stand_log,\npack_client, addon_stand — тем же путём, что у воркера, без SSH к master и без socket/CAS.\n'}
 ${standFactsText(stand)}
@@ -835,7 +861,7 @@ ${
     ? `Перед запуском из основной копии в ${strayDir} перенесены чужие незакоммиченные файлы: ${strayFiles.slice(0, 20).join(', ')}${strayFiles.length > 20 ? ', …' : ''}. Если они нужны этой задаче — скопируй их к себе в worktree; обратно в основную копию не возвращай.
 `
     : ''
-}Для dev tracker используй shell MCP: node ${workflowRepo}/scripts/mcp-call.mjs tfc-plans-dev <tool> '<json>'.
+}Для dev tracker используй shell MCP: ${trackerCommand} <tool> '<json>'.
 План работы — пункты чек-листа dev-задачи: до делегирования зафиксируй крупные подзадачи пунктами
 (dev_check add/edit), отмечай пункт (dev_check done) сразу после приёмки. По этим пунктам сайт показывает прогресс.
 Git-инструменты этого MCP относятся только к TFC clone ${workflowRepo}. Для другого репозитория выполняй Git по его AGENTS.md

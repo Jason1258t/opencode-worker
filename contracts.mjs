@@ -3366,6 +3366,7 @@ export function linkWorkspaces(wt) {
       const pw = makeWorker(path.join(temp, 'write-paused'), { repo, tracker });
       const task = pw.worker.store.add('tfc-plans', 'Dev-задача #701 «Запись» — dev_get id=701');
       tracker.seed(701, 'queued', 'OpenCode');
+      tracker.tasks.get(701).project = 'tfc-plans';
       await pw.worker.launch(pw.worker.store.get(task.id));
       const attempt = pw.worker.store.get(task.id).attempts.at(-1);
       pw.executor.state[attempt.unit] = {
@@ -3587,9 +3588,9 @@ export function linkWorkspaces(wt) {
 
   await step('Очередь', 'Подготовка цепочки выбирает корень и сохраняет хвост', async () => {
     let rows = [
-      { id: 44, title: 'd', queuedAt: 100, queueGeneration: 1, blockedReason: 'Зависимость #43' },
-      { id: 45, title: 'tail', queuedAt: 200, queueGeneration: 1 },
-      { id: 46, title: 'denied', queuedAt: 300, queueGeneration: 1, workerMayTake: false },
+      { id: 44, project: 'tfc-plans', title: 'd', queuedAt: 100, queueGeneration: 1, blockedReason: 'Зависимость #43' },
+      { id: 45, project: 'tfc-plans', title: 'tail', queuedAt: 200, queueGeneration: 1 },
+      { id: 46, project: 'tfc-plans', title: 'denied', queuedAt: 300, queueGeneration: 1, workerMayTake: false },
     ];
     let prepares = 0;
     const tracker = {
@@ -3601,9 +3602,23 @@ export function linkWorkspaces(wt) {
         assert.equal(id, 44);
         prepares++;
         rows = [
-          { id: 41, title: 'a', queuedAt: 1, queueGeneration: 1 },
-          { id: 42, title: 'b', queuedAt: 2, queueGeneration: 1, blockedReason: 'Зависимость #41' },
-          { id: 43, title: 'c', queuedAt: 3, queueGeneration: 1, blockedReason: 'Зависимость #42' },
+          { id: 41, project: 'tfc-plans', title: 'a', queuedAt: 1, queueGeneration: 1 },
+          {
+            id: 42,
+            project: 'tfc-plans',
+            title: 'b',
+            queuedAt: 2,
+            queueGeneration: 1,
+            blockedReason: 'Зависимость #41',
+          },
+          {
+            id: 43,
+            project: 'tfc-plans',
+            title: 'c',
+            queuedAt: 3,
+            queueGeneration: 1,
+            blockedReason: 'Зависимость #42',
+          },
           { ...rows[0], queuedAt: 4 },
           rows[1],
         ];

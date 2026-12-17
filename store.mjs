@@ -462,7 +462,9 @@ export class Store {
   }
   update(id, fields) {
     const task = { ...this.get(id), ...fields, updatedAt: Date.now() };
-    this.db.prepare('UPDATE tasks SET status=?,data=? WHERE id=?').run(task.status, JSON.stringify(task), id);
+    this.db
+      .prepare('UPDATE tasks SET project=?,status=?,data=? WHERE id=?')
+      .run(task.project, task.status, JSON.stringify(task), id);
     return task;
   }
   paused() {
