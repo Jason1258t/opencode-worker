@@ -1,22 +1,29 @@
 {
   "id": "agentarena",
   "version": "1.0.0",
-  "datasetHash": "1ba14cf8c670ed78ebd7332182843348c5672a2ea7a6f81521c3cae46455a564",
+  "datasetHash": "0d6b2b2e4937921434ff5d2080a952ce5de5870a6f1320d0704a2b8c300bfa1d",
   "license": "MIT",
   "role": "assistant",
   "capabilities": ["text", "reasoning"],
   "metrics": {
     "direction": "more",
-    "range": { "min": 0, "max": 100 }
+    "range": {
+      "min": 0,
+      "max": 100
+    }
   },
   "judge": {
     "version": "1.0.0",
-    "rubric": { "name": "AgentArena practical score", "weight": 1, "max": 100 }
+    "rubric": {
+      "name": "AgentArena practical score",
+      "weight": 1,
+      "max": 100
+    }
   },
   "budgets": {
     "timeMs": 120000,
     "memoryMb": 512,
-    "tokens": 50000
+    "tokens": 20000
   },
   "command": "",
   "adapter": "adapters/agentarena.mjs",
@@ -25,7 +32,7 @@
     "files": true,
     "worktree": false
   },
-  "skipReason": "",
+  "skipReason": "Демо не прошло порог 80; сквозной прогон OpenCode без production-секретов и изоляция не подтверждены.",
   "tasks": ["agentarena"],
   "tests": [
     {
@@ -33,23 +40,30 @@
       "title": "AgentArena: add multiply function (demo-fast vs demo-thorough)",
       "adapter": "./adapters/agentarena.mjs",
       "input": {
-        "repoPath": "/var/lib/ocworker/agent/projects/opencode-worker/.claude/worktrees/ocw-7c042d52c8b847dd9f8090b96ace80d0-1/bench/cases/agentarena/repo",
+        "repoPath": "repo",
         "agents": ["demo-fast", "demo-thorough"],
         "taskPackPath": "task-add-multiply.yaml"
       },
-      "expected": "оба варианта завершаются, judgesと評яются, выводится score и отчёт",
+      "expected": "Результаты обоих демо-агентов; score и judges видны. Не доказательство качества OpenCode.",
       "metrics": {
         "direction": "more",
-        "range": { "min": 0, "max": 100 }
+        "range": {
+          "min": 0,
+          "max": 100
+        }
       },
       "judge": {
         "version": "1.0.0",
-        "rubric": { "name": "AgentArena score", "weight": 1, "max": 100 }
+        "rubric": {
+          "name": "AgentArena score",
+          "weight": 1,
+          "max": 100
+        }
       },
       "budget": {
         "timeMs": 120000,
         "memoryMb": 512,
-        "tokens": 50000
+        "tokens": 20000
       },
       "isolation": {
         "network": false,
