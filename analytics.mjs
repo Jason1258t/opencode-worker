@@ -78,6 +78,68 @@ export class AnalysisClient {
     };
   }
 
+  /** Доставить сводку оценки исполнителя (#683) как отдельное событие аналитики.
+   * Не бросает: сбой → outbox. task_id/executor несут личность исполнителя,
+   * а поля оценки (firstPassRate, utility, статус, n, coverage и т.п.) — в теле.
+   */
+  async deliverExecutorSummary({ executor, assessment, producerId = 'worker', taskId = null, attemptId = null } = {}) {
+    const event = {
+      eventId: `${producerId}:executor-summary:${executor}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+      eventType: 'end',
+      occurredAt: Date.now(),
+      receivedAt: Date.now(),
+      executor,
+      taskId,
+      attemptId,
+      origin: 'live',
+      outcome: assessment.status,
+      errorClass: null,
+      tokens: null,
+      usageSemantics: 'estimated',
+      reportedEstimated: 'estimated',
+      durationMs: null,
+      ttftMs: null,
+      // Поля оценки исполнителя #683 (не секреты).
+      _assessment: {
+        policyVersion: assessment.policyVersion,
+        executor: assessment.executor,
+        harness: assessment.harness,
+        taskBucket: assessment.taskBucket,
+        configVersion: assessment.configVersion,
+        taskProfile: assessment.taskProfile,
+        complexity: assessment.complexity,
+        status: assessment.status,
+        n: assessment.n,
+        nAccepted: assessment.nAccepted,
+        nFirstPass: assessment.nFirstPass,
+        nRegressed: assessment.nRegressed,
+        firstPassRate: assessment.firstPassRate,
+        acceptanceRate: assessment.acceptanceRate,
+        regressionRate: assessment.regressionRate,
+        avgAttempts: assessment.avgAttempts,
+        tokensPerAccepted: assessment.tokensPerAccepted,
+        timePerAcceptedMs: assessment.timePerAcceptedMs,
+        avgModelMs: assessment.avgModelMs,
+        avgToolMs: assessment.avgToolMs,
+        avgQueueMs: assessment.avgQueueMs,
+        qLocal: assessment.qLocal,
+        qLocalLower: assessment.qLocalLower,
+        rRaw: assessment.rRaw,
+        rLower: assessment.rLower,
+        utility: assessment.utility,
+        passesGate: assessment.passesGate,
+        stableEnough: assessment.stableEnough,
+        confidence: assessment.confidence,
+        coverage: assessment.coverage,
+        measuredAt: assessment.measuredAt,
+        dataAsOf: assessment.dataAsOf,
+        stale: assessment.stale,
+        sources: assessment.sources,
+      },
+    };
+    return this.deliver(event);
+  }
+
   /** Доставить одно событие. Nunca не бросает: сбой → outbox, runner не прерывается. */
   async deliver(event = {}) {
     if (!this.enabled()) {

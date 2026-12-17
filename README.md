@@ -1096,6 +1096,36 @@ live/replay не удваивает итоги. Токены суммируют�
 
 Реестр инстансов и адресация (#680), тестовые инстансы (#681) и другой агент (#682) — отдельные карточки, не здесь.
 
+## Оценка исполнителя (#683)
+
+Оценка исполнителя (executor) для распределения задач считается по `executorConfig + harness + taskProfile`
+и сложности, а не по общей средней по модели. Для каждого исполнителя (провайдер + harness + версия конфига)
+и task bucket (профиль задачи) отдельно:
+
+- **first-pass acceptance** — доля задач, подтверждённых приёмкой с первой попытки (production evidence #696);
+- **regression/reopen** — доля возвратов после приёмки;
+- **retries** — среднее число попыток на задачу;
+- **queue/tool/model time** — время в очереди, в инструментах и у модели;
+- **tokens/cost/time per accepted result** — токены, цена и время на один принятый результат;
+- **CI/coverage** — прохождение проверок и покрытие.
+
+Источники: telemetry #672 (`generation_events`: модель/endpoint/исполнитель/роль, исход, токены,
+длительность, `retry_index`, `origin`) и исходы задач из трекера (`attempt_results`: `outcome`, `attempts`,
+`firstAccepted`, `regressed`). Модуль `executor-assessment.mjs` собирает сырьё (`collectExecutorMetrics`)
+и считает итоговую оценку (`assessExecutor`).
+
+Неизвестное не превращается в 0/100: без данных — статус `insufficient` (`null`, не ноль), мало наблюдений —
+`provisional`, устарело — `stale`, достаточно — `measured`, с `n`, `coverage`, `confidence` и `dataAsOf`.
+Качественные gate по профилю задачи (doc:118): обычное code — `QlocalLower≥70` и `Rlower≥90`, сложное/ведущий/
+review — `QlocalLower≥80` и `Rlower≥95`. Утилитарная функция `U` по профилю (`code`/`interactive`/`review`/
+`research`) с весами из doc:118; отсутствующий компонент не нормируется в 100.
+
+Оценки участвуют в decision trace #763 (`executorTrace`: кандидаты, отказы с причинами, выбранный/fallback,
+`policyVersion`, `dataAsOf`, неопределённость) и передаются в Supabase через analysis adapter #761
+(`AnalysisClient#deliverExecutorSummary`). Статус `done` без evidence не даёт ложного преимущества исполнителю.
+
+Локальная проверка: `node smoke-executor-assessment.mjs` (6 сценариев, без сети).
+
 ## Второй слот FreeLLMAPI
 
 Второй провайдер — FreeLLMAPI: отдельный слот со своей моделью, ключом и сессией. По умолчанию он выключен
