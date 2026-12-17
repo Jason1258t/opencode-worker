@@ -1047,8 +1047,9 @@ export class Worker {
           const fit = this.waitingFit(t);
           return {
             ...entry(t),
+            project: t.project,
             status: t.status,
-            reason: t.error ?? null,
+            reason: t.blockedReason ?? t.error ?? null,
             provider: fit.provider,
             providerReason: fit.reason,
           };
