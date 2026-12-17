@@ -108,6 +108,8 @@ export function loadConfig(file = defaultConfigPath()) {
      * Сколько её не трогать: трекер сам снимет блокировку, когда предшественник завершится.
      */
     blockedDeferMs: 600000,
+    /** Предел раундов арены итеративного улучшения (#688). */
+    arenaMaxRounds: 3,
     trackerSiteUrl: '',
     /** Ожидание сети: чем проверять связь (пусто — адрес трекера), и таймаут проверки */
     networkProbeUrl: '',
@@ -173,6 +175,8 @@ export function loadConfig(file = defaultConfigPath()) {
     'networkProbeTimeoutMs',
   ])
     if (!Number.isFinite(config[key]) || config[key] <= 0) throw new Error(`Неверный ${key}`);
+  if (!Number.isInteger(config.arenaMaxRounds) || config.arenaMaxRounds < 1)
+    throw new Error('arenaMaxRounds: целое число >= 1');
   if (!['auto', 'manual'].includes(config.modelSource)) throw new Error('modelSource: auto или manual');
   if (config.modelTier && !['S', 'A', 'B', 'C'].includes(config.modelTier)) throw new Error('modelTier: S, A, B или C');
   if (typeof config.model !== 'string') throw new Error('Нужна строка model');
