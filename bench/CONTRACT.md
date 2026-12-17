@@ -214,3 +214,21 @@ gateway, cache, judgeFn: judge, datasetVersion })`. Ожидаемый итог�
 (`manifest.json` + адаптер `bench/adapters/demo.mjs`, `id: demo`),
 зарегистрирован в реестре и проходит `runPipeline` с вердиктом `passed`
 (см. `bench/connect-bench.mjs`).
+
+### AgentArena (#687, #928)
+
+Опциональный демо-кейс с двумя demo-агентами (`demo-fast`, `demo-thorough`). Входы указывают на поставляемые
+`bench/cases/agentarena/repo` и `task-add-multiply.yaml`; рабочий репозиторий и его `.git` не используются.
+`datasetHash` — SHA-256 строк `<sha256 файла><два пробела><относительный путь><LF>` в порядке
+`repo/package.json`, `repo/src/index.js`, `repo/src/math.js`, `task-add-multiply.yaml`.
+
+Для отдельного ручного демо нужен уже установленный проверенный `@agentarena/cli@0.2.1` из npm
+(архив `sha512-1LnAvlTZngFmSM1Z/kQ+Rd1ZcV/9kRYyvcyub9ryea+lLtemWNb2uLMU1x8T2EMKfmUXhJ4hyf1CU3IKpET8QQ==`).
+`AGENTARENA_BIN` — абсолютный путь к его `bin`; адаптер проверяет метаданные пакета, не скачивает CLI и
+не передаёт переменные процесса или операторские конфиги: у каждого прогона свой HOME. Это не сетевой или
+файловый sandbox ОС. Не используйте без внешней изоляции и заранее проверенного CLI.
+
+Манифест отключён через `skipReason`: отчёт #687 показал демо 66,8/100 при пороге 80 и 0/2 критичных judges.
+Это не приёмка OpenCode или реальных провайдеров; fixtures в CI проверяют контракт адаптера, а не качество
+моделей, токены или стоимость. Для включения нужен воспроизводимый сквозной прогон с двумя конфигурациями
+реального OpenCode без production-секретов, с проверяемой изоляцией, вердиктом и артефактами.

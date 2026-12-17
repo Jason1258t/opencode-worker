@@ -1,0 +1,76 @@
+{
+  "id": "agentarena",
+  "version": "1.0.0",
+  "datasetHash": "0d6b2b2e4937921434ff5d2080a952ce5de5870a6f1320d0704a2b8c300bfa1d",
+  "license": "MIT",
+  "role": "assistant",
+  "capabilities": ["text", "reasoning"],
+  "metrics": {
+    "direction": "more",
+    "range": {
+      "min": 0,
+      "max": 100
+    }
+  },
+  "judge": {
+    "version": "1.0.0",
+    "rubric": {
+      "name": "AgentArena practical score",
+      "weight": 1,
+      "max": 100
+    }
+  },
+  "budgets": {
+    "timeMs": 120000,
+    "memoryMb": 512,
+    "tokens": 20000
+  },
+  "command": "",
+  "adapter": "adapters/agentarena.mjs",
+  "isolation": {
+    "network": false,
+    "files": true,
+    "worktree": false
+  },
+  "skipReason": "Демо не прошло порог 80; сквозной прогон OpenCode без production-секретов и изоляция не подтверждены.",
+  "tasks": ["agentarena"],
+  "tests": [
+    {
+      "id": "agentarena.multiply",
+      "title": "AgentArena: add multiply function (demo-fast vs demo-thorough)",
+      "adapter": "./adapters/agentarena.mjs",
+      "input": {
+        "repoPath": "repo",
+        "agents": ["demo-fast", "demo-thorough"],
+        "taskPackPath": "task-add-multiply.yaml"
+      },
+      "expected": "Результаты обоих демо-агентов; score и judges видны. Не доказательство качества OpenCode.",
+      "metrics": {
+        "direction": "more",
+        "range": {
+          "min": 0,
+          "max": 100
+        }
+      },
+      "judge": {
+        "version": "1.0.0",
+        "rubric": {
+          "name": "AgentArena score",
+          "weight": 1,
+          "max": 100
+        }
+      },
+      "budget": {
+        "timeMs": 120000,
+        "memoryMb": 512,
+        "tokens": 20000
+      },
+      "isolation": {
+        "network": false,
+        "files": true,
+        "worktree": false
+      },
+      "skipReason": ""
+    }
+  ]
+}
