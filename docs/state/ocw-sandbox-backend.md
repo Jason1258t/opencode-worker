@@ -8,11 +8,11 @@
 
 Песочницы принадлежат исполняющему воркеру. Ниже зафиксированы три независимые границы, которые не смешиваются:
 
-| Граница | Что входит | Кем управляется | Граница против |
-|---------|------------|-----------------|----------------|
-| **Локальный worker/runtime** | opencode-worker, systemd user unit `ocw`, hardened systemd-executor, dev-песочницы (`ocw-proto-<taskId>-<attemptId>.service`), worktree, защищённые пути (`protected-paths.mjs`) | Исполняющий владелец воркеру (`ocworker`) | Не является OCW server; не отдаёт HTTP на `127.0.0.1:8791` |
-| **Независимый OCW server** | `tfc-ocw.service` (`User=tfcocw`, `PORT=8791`, `HOST=127.0.0.1`, `DATA_DIR=/var/lib/tfc-ocw`), план доставки в `tfc-plans/docs/plans/ocw-deploy.md` | Отдельная служба, свой пользователь `tfcocw` | Не запускает задачи воркеру, не управляет песочницами задач |
-| **Внешние исполнители целевых операций** | Профильные агенты (по мотивам Agency Agents: frontend, security, performance), их текст инструкции, операции site/CLI/addon/worker | Получают текст инструкции, но не права; действия валидируются до запуска (аналогично `protected-paths.mjs`) | Произвольный SSH/shell/systemctl через мост не допускается |
+| Граница                                  | Что входит                                                                                                                                                                       | Кем управляется                                                                                             | Граница против                                              |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| **Локальный worker/runtime**             | opencode-worker, systemd user unit `ocw`, hardened systemd-executor, dev-песочницы (`ocw-proto-<taskId>-<attemptId>.service`), worktree, защищённые пути (`protected-paths.mjs`) | Исполняющий владелец воркеру (`ocworker`)                                                                   | Не является OCW server; не отдаёт HTTP на `127.0.0.1:8791`  |
+| **Независимый OCW server**               | `tfc-ocw.service` (`User=tfcocw`, `PORT=8791`, `HOST=127.0.0.1`, `DATA_DIR=/var/lib/tfc-ocw`), план доставки в `tfc-plans/docs/plans/ocw-deploy.md`                              | Отдельная служба, свой пользователь `tfcocw`                                                                | Не запускает задачи воркеру, не управляет песочницами задач |
+| **Внешние исполнители целевых операций** | Профильные агенты (по мотивам Agency Agents: frontend, security, performance), их текст инструкции, операции site/CLI/addon/worker                                               | Получают текст инструкции, но не права; действия валидируются до запуска (аналогично `protected-paths.mjs`) | Произвольный SSH/shell/systemctl через мост не допускается  |
 
 Полномочия сервиса ограничены операциями SandboxBackend. Текст агента ≠ полномочия.
 
@@ -20,20 +20,20 @@
 
 Проверено по коду (клонированы репозитории, прочитаны README/ARCHITECTURE/VALIDATORS), а не только по описанию.
 
-| Критерий | Paperclip | Agency Agents | OpenSandbox | DevPod | Docker rootless (усиление текущего) |
-|----------|-----------|---------------|-------------|--------|-------------------------------------|
-| **URL** | github.com/paperclipai/paperclip | github.com/msitarzewski/agency-agents | github.com/opensandbox-group/OpenSandbox | github.com/loft-sh/devpod | docs.docker.com/engine/security/rootless |
-| **Проверенная версия** | master (декабрь 2026) | master (декабрь 2026) | main (декабрь 2026) | main (декабрь 2026) | Docker 29.8.1 |
-| **Лицензия** | MIT | MIT | Apache-2.0 | MPL-2.0 | Apache-2.0 (Docker) |
-| **Что это** | Control plane для команды AI агентов (задачи, орг-чарт, бюджеты, trust-policy, tool-access, approvals) | Коллекция определений профильных агентов (промпты), не runtime | Готовый backend песочниц: lifecycle API, JS SDK, Docker/Kubernetes/Firecracker, egress policy, Credential Vault | Клиент-only инструмент для devcontainer-сред, provider-модель, нет серверной защиты хоста | Контрольный вариант лёгкого backend на systemd + контейнеры |
-| **Sandbox-изоляция** | Нет (оркестратор, не среда выполнения) | Нет (определения агентов) | Да: контейнеры, Kata, Firecracker microVM, gVisor, PeerPods, сетевые политики, egress | Контейнеры через devcontainer, изоляция уровня контейнера | Да: systemd user unit + ProtectSystem/ProtectHome/PrivateTmp/NoNewPrivileges + InaccessiblePaths |
-| **Lifecycle API** | Задачи агента, не песочницы | Нет | Да: create/inspect/renew/pause/resume/snapshot/delete, OpenAPI specs, SDK (Py/JS/Kotlin/Go/C#) | Нет (клиент создаёт среды через провайдеры) | Нет (unit-level) |
-| **JS SDK** | Нет | Нет | Да (@opensandbox/sandbox) | Нет | Нет |
-| **Локальный запуск без root** | Нет (требует Docker, Postgres) | N/A (определения) | Docker backend требует root к Docker сокету; на этом хосте Docker недоступен без root | Клиент-only, но требует Docker backend | Да: systemd user units работают без root |
-| **Безопасность хоста** | Встроена RBAC/budgets/trust | N/A | Встроена: egress policy, Credential Vault, изоляция runtime | Нет (фокус на удобство dev, не на защиту хоста) | Частично: systemd hardening есть, но ReadWritePaths открывает весь репозиторий и общий agentHome |
-| **Обслуживание** | Тяжёлое: Node + React + Postgres + Docker, own control plane | N/A (определения) | Среднее: Python FastAPI + Docker/Kubernetes | Низкое: клиент Go, но нет серверной части | Низкое: усиление существующего systemd executor |
-| **Стоимость внедрения** | Высокая (новая платформа, второй task manager) | Низкая (копировать определения агентов) | Средняя (новый сервер + SDK, но готовый lifecycle) | Низкая (клиент), но не решает защиту хоста | Низкая (усиление имеющегося) |
-| **Подходит для офиса агентов** | Да (источник контрактов: роли, бюджеты, approvals) | Да (источник определений профильных агентов) | Частично (песочница, не офис) | Нет | Нет |
+| Критерий                       | Paperclip                                                                                              | Agency Agents                                                  | OpenSandbox                                                                                                     | DevPod                                                                                    | Docker rootless (усиление текущего)                                                              |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| **URL**                        | github.com/paperclipai/paperclip                                                                       | github.com/msitarzewski/agency-agents                          | github.com/opensandbox-group/OpenSandbox                                                                        | github.com/loft-sh/devpod                                                                 | docs.docker.com/engine/security/rootless                                                         |
+| **Проверенная версия**         | master (декабрь 2026)                                                                                  | master (декабрь 2026)                                          | main (декабрь 2026)                                                                                             | main (декабрь 2026)                                                                       | Docker 29.8.1                                                                                    |
+| **Лицензия**                   | MIT                                                                                                    | MIT                                                            | Apache-2.0                                                                                                      | MPL-2.0                                                                                   | Apache-2.0 (Docker)                                                                              |
+| **Что это**                    | Control plane для команды AI агентов (задачи, орг-чарт, бюджеты, trust-policy, tool-access, approvals) | Коллекция определений профильных агентов (промпты), не runtime | Готовый backend песочниц: lifecycle API, JS SDK, Docker/Kubernetes/Firecracker, egress policy, Credential Vault | Клиент-only инструмент для devcontainer-сред, provider-модель, нет серверной защиты хоста | Контрольный вариант лёгкого backend на systemd + контейнеры                                      |
+| **Sandbox-изоляция**           | Нет (оркестратор, не среда выполнения)                                                                 | Нет (определения агентов)                                      | Да: контейнеры, Kata, Firecracker microVM, gVisor, PeerPods, сетевые политики, egress                           | Контейнеры через devcontainer, изоляция уровня контейнера                                 | Да: systemd user unit + ProtectSystem/ProtectHome/PrivateTmp/NoNewPrivileges + InaccessiblePaths |
+| **Lifecycle API**              | Задачи агента, не песочницы                                                                            | Нет                                                            | Да: create/inspect/renew/pause/resume/snapshot/delete, OpenAPI specs, SDK (Py/JS/Kotlin/Go/C#)                  | Нет (клиент создаёт среды через провайдеры)                                               | Нет (unit-level)                                                                                 |
+| **JS SDK**                     | Нет                                                                                                    | Нет                                                            | Да (@opensandbox/sandbox)                                                                                       | Нет                                                                                       | Нет                                                                                              |
+| **Локальный запуск без root**  | Нет (требует Docker, Postgres)                                                                         | N/A (определения)                                              | Docker backend требует root к Docker сокету; на этом хосте Docker недоступен без root                           | Клиент-only, но требует Docker backend                                                    | Да: systemd user units работают без root                                                         |
+| **Безопасность хоста**         | Встроена RBAC/budgets/trust                                                                            | N/A                                                            | Встроена: egress policy, Credential Vault, изоляция runtime                                                     | Нет (фокус на удобство dev, не на защиту хоста)                                           | Частично: systemd hardening есть, но ReadWritePaths открывает весь репозиторий и общий agentHome |
+| **Обслуживание**               | Тяжёлое: Node + React + Postgres + Docker, own control plane                                           | N/A (определения)                                              | Среднее: Python FastAPI + Docker/Kubernetes                                                                     | Низкое: клиент Go, но нет серверной части                                                 | Низкое: усиление существующего systemd executor                                                  |
+| **Стоимость внедрения**        | Высокая (новая платформа, второй task manager)                                                         | Низкая (копировать определения агентов)                        | Средняя (новый сервер + SDK, но готовый lifecycle)                                                              | Низкая (клиент), но не решает защиту хоста                                                | Низкая (усиление имеющегося)                                                                     |
+| **Подходит для офиса агентов** | Да (источник контрактов: роли, бюджеты, approvals)                                                     | Да (источник определений профильных агентов)                   | Частично (песочница, не офис)                                                                                   | Нет                                                                                       | Нет                                                                                              |
 
 **Вывод:** geen единого готового решения, которое закрывает и песочницу, и офис агентов "из коробки". Paperclip — источник контрактов офиса (задачи, роли, бюджеты, trust-policy), но не песочница. OpenSandbox — готовый backend песочниц, но требует Docker с root-доступом, что недоступно на этом хосте без прав root, и не решает "офис агентов". Усиление текущего systemd-executor исполняющего воркеру — минимальный и рабочий путь для песочниц без root.
 
@@ -165,14 +165,14 @@ destroy({ taskId, attemptId }) → { removed, taskId, attemptId }
 
 Операции site/CLI/addon/worker, которые может выполнять агент в песочнице, и их границы:
 
-| Операция | Разрешено в песочнице | Запрещено (граница) |
-|----------|----------------------|---------------------|
-| Чтение файлов репозитория | Да (свой worktree, read-only для защищённых путей) | Запись в защищённые пути хоста (/etc, /opt, /usr, /var/lib) |
-| Запуск сборки/линтера | Да (в своём unit, с лимитами CPU/Memory) | systemctl без --user, sudo/doas/pkexec, nft/iptables/ufw |
-| Сетевой доступ | Нет отдельного сетевого периметра (ограничение systemd-user) | Закрытие/открытие портов хоста, изменение системных unit |
-| Доступ к секретам | Нет (секреты хоста в InaccessiblePaths) | Чтение .ssh, .config/opencode хоста |
-| Запись результатов | Да (в artDir попытки) | Запись вне каталогов попытки |
-| Самообновление воркера | Нет | /opt/opencode-worker, updater-скрипты (protected-paths) |
+| Операция                  | Разрешено в песочнице                                        | Запрещено (граница)                                         |
+| ------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------- |
+| Чтение файлов репозитория | Да (свой worktree, read-only для защищённых путей)           | Запись в защищённые пути хоста (/etc, /opt, /usr, /var/lib) |
+| Запуск сборки/линтера     | Да (в своём unit, с лимитами CPU/Memory)                     | systemctl без --user, sudo/doas/pkexec, nft/iptables/ufw    |
+| Сетевой доступ            | Нет отдельного сетевого периметра (ограничение systemd-user) | Закрытие/открытие портов хоста, изменение системных unit    |
+| Доступ к секретам         | Нет (секреты хоста в InaccessiblePaths)                      | Чтение .ssh, .config/opencode хоста                         |
+| Запись результатов        | Да (в artDir попытки)                                        | Запись вне каталогов попытки                                |
+| Самообновление воркера    | Нет                                                          | /opt/opencode-worker, updater-скрипты (protected-paths)     |
 
 ### 5.4 Границы workspace manager и профильных агентов
 
@@ -232,3 +232,61 @@ SandboxBackend (изолированный systemd user unit)
 - Блокирует: #815 (жизненный цикл песочниц, контракт #679), #816 (офис агентов, мосты).
 - Связано с: #679 (инстанс исполнителя), #680 (реестр инстансов), #681 (тестовые исполнители), #764 (сетевой мост), #793 (агенты и инструкции для крупных работ — готово).
 - Не дублирует: #681 (экспериментальные исполнители, не инфраструктура песочниц), #793 (планирование крупных работ, не брокер привилегий).
+- #815 (статус: doing) реализует этап 2 плана миграции (раздел 7.3): SandboxBackend в рабочем воркере opencode-worker — см. раздел 9.
+
+## 9. Внедрение SandboxBackend в рабочий воркере (задача #815)
+
+### 9.1 Интерфейс
+
+Реализовано в `opencode-worker/sandbox-backend.mjs` (クラсс `SandboxBackend`, версия интерфейса `SANDBACKEND_INTERFACE_VERSION = 1`). Бизнес-логика (каталоги, meta, валидация) отделена от runtime — запуск выделен в этап `run`.
+
+```
+create({ taskId, attemptId, repoPath, branch }) → meta
+prepare({ taskId, attemptId }) → { env, dirs }
+run({ taskId, attemptId, inputJson }) → { unit, started }
+collect({ taskId, attemptId }) → { meta, state, journal, artifacts, artDir }
+destroy({ taskId, attemptId }) → { removed, taskId, attemptId }
+selfcheck() → { ok, details[] }
+```
+
+- `meta` содержит статус, пути (taskDir, attemptDir, sandboxDir, workspaceDir, artDir, input), время создания, branch, версию интерфейса.
+- `inputJson` — произвольный ввод задачи (`{ command, args[] }`), передаётся в sandbox-runner.
+- `state` — `systemctl --user show` unit (LoadState, ActiveState, SubState, Result, ExecMainStatus, MemoryMax и т.д.).
+- `journal` — хвост журнала unit (`journalctl --user -u <unit>`).
+- `artifacts` — проверяемые файлы артефактов попытки (`artifactList`).
+
+### 9.2 Изоляция и защита
+
+Каждая попытка получает свой systemd user unit `ocw-sandbox-<taskId>-<attemptId>.service` со свойствами:
+
+- `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `ProtectKernelTunables=yes`, `PrivateUsers=yes`, `ProtectControlGroups=yes`.
+- `ReadWritePaths` только для каталогов попытки (workspace, attempt, sandbox, artifacts).
+- `InaccessiblePaths`: `/etc`, `/var/lib`, `/opt`, `/usr`, `agentHome/.ssh`, `agentHome/.config/opencode`, файлы `stateDir` (`queue.db*`, `client.json`, `config.json`).
+- Лимиты: `CPUQuota=20%`, `MemoryMax=1G`, `TasksMax=256`, `IOWeight=10`, `TimeoutStopSec=10s`, `OOMPolicy=kill`, `KillMode=control-group`.
+
+Перед запуском команда валидируется `protected-paths.mjs` (`checkCommand`): запрещены `sudo/doas/pkexec`, `systemctl` без `--user`, `nft/iptables`, деструктив в защищённых путях. Секреты хоста, установленный OCW (`/opt/opencode-worker`), управляющие сокеты (`/run/ocw-updater`) и состояние очереди не попадают в unit.
+
+### 9.3 Жизненный цикл Attempt
+
+- `create` — отдельные каталоги Attempt под `stateDir/sandboxes/<taskId>/<attempt>/`.
+- `prepare` — отдельный `HOME`/`XDG_CACHE_HOME`/`XDG_CONFIG_HOME`/`XDG_DATA_HOME` внутри `sandboxDir`.
+- `run` — запуск unit; при повторном `run` для того же `taskId/attempt` старый unit останавливается перед новым (restart/resume).
+- `collect` — состояние, журнал и артефакты attempts перед уборкой.
+- `destroy` — остановка unit, удаление worktree (если зарегистрирован), архив отменённой попытки (`archiveAndRemove`: `cancelled-worktree.tar.gz`, `refs/ocw/archive/<unit>`, `commits.bundle`), рекурсивное удаление каталогов Attempt.
+
+### 9.4 Canary (проверка)
+
+Выполнено `selfcheck()` — весь цикл `create → prepare → run → collect → destroy` на тестовой попытке:
+
+- отдельные `HOME`/`XDG_*` Attempt;
+- запись в свой `workspaceDir` выполняется;
+- запись в контрольный ресурс `/etc/hostname` внутри unit завершается `EACCES` (`ActiveState=failed`, `Result=exit-code`, код 2, статус 2);
+- после `destroy` каталоги Attempt удалены.
+
+Проверки пункта 5 (запрещённые действия, независимость соседних попыток, ресурсный лимит `MemoryMax=1G`, уборка без следов) пройдены.
+
+### 9.5 План отката
+
+- Изменения вносятся только в рабочий worktree `feat/ocw-815-3d814571-1` репозитория `opencode-worker`; основной `clone` на `main` и production не затрагиваются.
+- `sandbox-backend.mjs` экспортируется, но пока не подключён к циклу `worker.tick()` — никакого воздействия на выполняющиеся попытки.
+- Откат — не вливать ветку в `main` и не применять в production; при необходимости удалить worktree.
