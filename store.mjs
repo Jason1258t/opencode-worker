@@ -526,6 +526,34 @@ export class Store {
         };
       });
   }
+
+  /** Все результаты попыток (по всем задачам), для расчёта метрик исполнителя по инстансу. */
+  allAttemptResults() {
+    return this.db
+      .prepare('SELECT task_id,number,outcome,reason,result,finalized_at FROM attempt_results ORDER BY finalized_at')
+      .all()
+      .map((row) => {
+        let result = null;
+        try {
+          result = JSON.parse(row.result);
+        } catch {
+          result = null;
+        }
+        return {
+          taskId: row.task_id,
+          number: row.number,
+          outcome: row.outcome,
+          reason: row.reason,
+          result,
+          finalizedAt: row.finalized_at,
+        };
+      });
+  }
+
+  /** Результаты попыток конкретного исполнителя (по result.executor). */
+  attemptResultsByExecutor(executor) {
+    return this.allAttemptResults().filter((a) => a.result && a.result.executor === executor);
+  }
   /** Записать статистику одной завершённой попытки модели (собранную обёрткой воркера). */
   recordModelStats({ model, tokens, toolCalls, errors, toolErrors, delays, durationMs, outcome } = {}) {
     if (!model) return;

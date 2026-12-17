@@ -2814,6 +2814,16 @@ export class Worker {
       ...(result.error ? { error: { message: result.error, ...(result.network ?? {}) } } : {}),
     });
     const retries = task.retryCount ?? 0;
+    // Эксплуатационный контекст исполнителя для оценки #683 (не меняет исход попытки).
+    // firstAccepted/regressed/accepted пишутся внешней приёмкой (#696); если их нет —
+    // оценка считает их неизвестными (null), а не 0/100.
+    result.executor = result.executor || attempt.provider || this.taskProvider(task);
+    result.harness = result.harness || 'opencode';
+    result.attemptNumber = attempt.number;
+    result.queueMs = typeof result.queueMs === 'number' ? result.queueMs : null;
+    result.toolMs = typeof result.toolMs === 'number' ? result.toolMs : null;
+    result.modelMs = typeof result.modelMs === 'number' ? result.modelMs : null;
+    result.tokens = typeof result.tokens === 'number' ? result.tokens : null;
     const updated = this.store.update(task.id, {
       status: result.ok ? 'completed' : 'pending',
       recovery: attempt.recovery ?? null,
