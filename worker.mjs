@@ -18,7 +18,7 @@ import { classifyResources, memoryPolicy, readResources } from './resources.mjs'
 import { retryDelay } from './retry.mjs';
 import { commandVersion, git, run, runScoped } from './process.mjs';
 import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
-import { readEnvironment, saveModelChoice } from './config.mjs';
+import { isolateProviderEnvironment, readEnvironment, resolveFreellmapiKey, saveModelChoice } from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
 import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
 import { artifactList, diffSummary, exportAttempt, relatedWorktrees, restoreCancelledAttempt } from './artifacts.mjs';
@@ -40,7 +40,6 @@ import {
   controlRequest as freellmControlRequest,
   fetchCatalog as freellmFetchCatalog,
   providerModel as freellmProviderModel,
-  readProviderKey as freellmReadProviderKey,
   candidates as freellmCandidates,
   createFreellmapiAdapter,
   freellmapiCooldownMs,
@@ -163,7 +162,7 @@ export class Worker {
     register(nvidiaProviderAdapter);
     // FreeLLMAPI регистрируется как второй провайдер (задача #671): шлюз — подпровайдер.
     // Ключ читается лениво из окружения при первом вызове адаптера.
-    const freellmReadKey = () => freellmReadProviderKey({ env: this.environment() });
+    const freellmReadKey = () => resolveFreellmapiKey(this.config, this.environment());
     register(createFreellmapiAdapter({ url: this.config.freellmapiUrl, readKey: freellmReadKey }));
     this.model = {
       checkedAt: 0,
@@ -413,8 +412,12 @@ export class Worker {
   async _refreshAvailability({ now }) {
     try {
       const env = this.environment();
-      const nvidiaKey = await readProviderKey({ opencode: this.config.opencode, home: this.config.agentHome, env });
-      const freellmKey = this.config.freellmapiKey || env.FREELLMAPI_API_KEY || null;
+      const nvidiaKey = await readProviderKey({
+        opencode: this.config.opencode,
+        home: this.config.agentHome,
+        env: isolateProviderEnvironment({ ...env }, this.config, SLOT_NVIDIA),
+      });
+      const freellmKey = resolveFreellmapiKey(this.config, env);
       const providers = [
         {
           name: PROVIDER_NVIDIA,
@@ -844,7 +847,7 @@ export class Worker {
       providers.push({
         name: SLOT_FREELLM,
         enabled: true,
-        key: Boolean(this.config.freellmapiKey || this.environment().FREELLMAPI_API_KEY),
+        key: Boolean(resolveFreellmapiKey(this.config, this.environment())),
         ready: Boolean(this.freellm.model) && !this.freellm.failed,
         slot: 1,
         tier: flTier,
@@ -1594,12 +1597,16 @@ export class Worker {
       const { stdout } = await runScoped(this.config.opencode, ['auth', 'list', '--standalone', '--format', 'json'], {
         cwd: this.config.agentHome,
         timeout: 20000,
-        env: {
-          ...process.env,
-          HOME: this.config.agentHome,
-          XDG_CONFIG_HOME: path.join(this.config.agentHome, '.config'),
-          XDG_DATA_HOME: path.join(this.config.agentHome, '.local/share'),
-        },
+        env: isolateProviderEnvironment(
+          {
+            ...process.env,
+            HOME: this.config.agentHome,
+            XDG_CONFIG_HOME: path.join(this.config.agentHome, '.config'),
+            XDG_DATA_HOME: path.join(this.config.agentHome, '.local/share'),
+          },
+          this.config,
+          SLOT_NVIDIA,
+        ),
       });
       const entries = JSON.parse(stdout);
       this.providerAvailable = entries.some(
@@ -1619,7 +1626,7 @@ export class Worker {
     this.freellm.checkedAt = Date.now();
     try {
       const env = this.environment();
-      const key = await freellmReadProviderKey({ env });
+      const key = resolveFreellmapiKey(this.config, env);
       if (!key) {
         this.freellm = {
           ...this.freellm,
@@ -1754,10 +1761,10 @@ export class Worker {
     const nvidiaKey = await readProviderKey({
       opencode: this.config.opencode,
       home: this.config.agentHome,
-      env,
+      env: isolateProviderEnvironment({ ...env }, this.config, SLOT_NVIDIA),
       timeoutMs: budget(20000),
     });
-    const freellmKey = this.config.freellmapiEnabled ? await freellmReadProviderKey({ env }) : null;
+    const freellmKey = this.config.freellmapiEnabled ? resolveFreellmapiKey(this.config, env) : null;
     fresh();
     this.model = {
       ...this.model,
@@ -3458,7 +3465,7 @@ export class Worker {
       const freellmapiEnabled = Boolean(this.config.freellmapiEnabled);
       const freellmReady = freellmapiEnabled ? await this.freellmapiReady() : false;
       const env = this.environment();
-      const freellmKey = Boolean(this.config.freellmapiKey || env.FREELLMAPI_API_KEY);
+      const freellmKey = Boolean(resolveFreellmapiKey(this.config, env));
       if (!freellmapiEnabled) {
         // Старая логика: один NVIDIA-слот, обратная совместимость.
         // Пока задача выполняется, следующую не берём: иначе каждый тик запускает ещё одну

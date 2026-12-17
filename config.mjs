@@ -207,8 +207,13 @@ export function loadConfig(file = defaultConfigPath()) {
       throw new Error('freellmapiUrl: нужен https или http на loopback');
   }
   if (typeof config.freellmapiKey !== 'string') throw new Error('freellmapiKey: строка');
-  if (config.freellmapiEnabled && config.freellmapiKey.length < 16)
-    throw new Error('freellmapiKey: нужен ключ не менее 16 символов');
+  if (config.freellmapiEnabled) {
+    const env = readOptionalEnvironment(config.environmentFile);
+    if (!resolveFreellmapiKey(config, env))
+      throw new Error(
+        'FreeLLMAPI: нужен ключ профиля не менее 16 символов (FREELLMAPI_API_KEY в worker.env или freellmapiKey в config.json)',
+      );
+  }
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
   // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
@@ -297,6 +302,35 @@ export function readEnvironment(file) {
     result[m[1]] = value;
   }
   return result;
+}
+
+/**
+ * worker.env имеет приоритет над прежним полем config.json. Секрет из worker.env
+ * не копируется в config: этот объект сериализуется для запуска попыток.
+ */
+export function resolveFreellmapiKey(config, env) {
+  const value = env.FREELLMAPI_API_KEY?.trim() || config.freellmapiKey?.trim() || '';
+  return value.length >= 16 ? value : null;
+}
+
+export function readOptionalEnvironment(file) {
+  try {
+    return readEnvironment(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+}
+
+/** Передаём исполнителю только ключ его слота, не полагаясь на отсутствие лишних переменных. */
+export function isolateProviderEnvironment(env, config, provider) {
+  const key = provider === 'freellmapi' ? resolveFreellmapiKey(config, env) : null;
+  delete env.FREELLMAPI_API_KEY;
+  if (provider === 'freellmapi') {
+    delete env.NVIDIA_API_KEY;
+    if (key) env.FREELLMAPI_API_KEY = key;
+  }
+  return env;
 }
 
 /**

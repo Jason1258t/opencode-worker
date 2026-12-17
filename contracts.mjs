@@ -2483,6 +2483,29 @@ export function linkWorkspaces(wt) {
     return 'тишина 10 минут обнаружена; keepalive и replay не продлевают срок; активный инструмент защищён';
   });
 
+  await step('Инстанс', 'Legacy-ключ FreeLLMAPI исключён из файла запуска NVIDIA', async () => {
+    const key = 'sk-cp-contract-legacy-key';
+    const { worker: w } = makeWorker(path.join(temp, 'instance-provider-key'), {
+      repo,
+      extra: { freellmapiKey: key },
+    });
+    try {
+      for (const [provider, devId] of [
+        ['nvidia', 95],
+        ['freellmapi', 96],
+      ]) {
+        const task = w.store.add('tfc-plans', `Dev-задача #${devId} «Контракт ключа ${provider}»`);
+        const result = await w.instanceFor(provider).start(task);
+        assert.equal(result.ok, true, provider);
+        const input = JSON.parse(fs.readFileSync(path.join(result.dir, 'input.json'), 'utf8'));
+        assert.equal(input.config.freellmapiKey, provider === 'freellmapi' ? key : undefined, provider);
+      }
+      return 'input.json содержит legacy-ключ только в попытке FreeLLMAPI';
+    } finally {
+      w.store.close();
+    }
+  });
+
   await step('Инстанс', 'Проверенный запасной тир запускается вместо недоступного исходного', async () => {
     const { worker: w } = makeWorker(path.join(temp, 'instance-fallback'), { repo, extra: { modelTier: 'A' } });
     try {

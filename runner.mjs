@@ -15,7 +15,7 @@ import {
   withMainCloneLock,
 } from './workspaces.mjs';
 import { git, run } from './process.mjs';
-import { readEnvironment } from './config.mjs';
+import { isolateProviderEnvironment, readOptionalEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
 import { startOpenCodeSession, confirmedExecution } from './opencode-session.mjs';
 import { compactEvents } from './opencode-events.mjs';
@@ -439,9 +439,11 @@ async function main() {
   if (!fs.existsSync(sshConfig)) fs.writeFileSync(sshConfig, '', { mode: 0o600 });
   const quotedConfig = "'" + sshConfig.replaceAll("'", "'\\''") + "'";
   process.env.GIT_SSH_COMMAND = `ssh -F ${quotedConfig} -o BatchMode=yes -o StrictHostKeyChecking=yes`;
+  const fileEnv = readOptionalEnvironment(config.environmentFile);
   const env = {
     ...process.env,
-    ...readEnvironment(config.environmentFile),
+    ...fileEnv,
+    FREELLMAPI_API_KEY: fileEnv.FREELLMAPI_API_KEY,
     TFC_AGENT_NICK: config.agentName,
     OCW_AGENT_NAME: config.agentName,
     HOME: agentHome,
@@ -451,12 +453,7 @@ async function main() {
     GIT_TERMINAL_PROMPT: '0',
     CI: '1',
   };
-  if (slot === SLOT_FREELLM) {
-    // Слот FreeLLMAPI изолирован: в его окружении только его ключ — ключ NVIDIA остаётся у NVIDIA-слота.
-    delete env.NVIDIA_API_KEY;
-    const key = config.freellmapiKey || env.FREELLMAPI_API_KEY;
-    if (key) env.FREELLMAPI_API_KEY = key;
-  }
+  isolateProviderEnvironment(env, config, slot);
   secrets = Object.entries(env)
     .filter(([k]) => /TOKEN|KEY|SECRET|PASSWORD|PROXY/.test(k))
     .map(([, v]) => v);

@@ -128,6 +128,12 @@ export function resolveModel({ catalog, model, source = 'auto', preferred = pref
   };
 }
 
+// Не публикуем ключ, даже если прокси или провайдер отразил его в теле ответа.
+function safeResponseText(body, key) {
+  const text = body ?? '';
+  return key ? text.replaceAll(key, '[REDACTED]') : text;
+}
+
 /** Каталог провайдера: список идентификаторов. Ошибка с кодом — отдельно от пустого каталога. */
 export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
   if (!url) {
@@ -155,7 +161,7 @@ export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
     });
   }
   if (response.status !== 200) {
-    const text = response.body ?? '';
+    const text = safeResponseText(response.body, key);
     let code;
     if (response.status === 401 || response.status === 403) code = 'unauthorized';
     else if (response.status === 404) code = 'notFound';
@@ -175,7 +181,7 @@ export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
       },
     );
   }
-  const data = JSON.parse(response.body || '{}');
+  const data = JSON.parse(safeResponseText(response.body, key) || '{}');
   const ids = Array.isArray(data?.data) ? data.data.map((item) => item?.id).filter((id) => typeof id === 'string') : [];
   if (!ids.length) throw Object.assign(new Error('Каталог FreeLLMAPI: пустой ответ'), { code: 'empty' });
   return ids;
@@ -211,7 +217,7 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
     };
   }
   if (response.status !== 200) {
-    const text = response.body ?? '';
+    const text = safeResponseText(response.body, key);
     let code;
     if (response.status === 401 || response.status === 403) code = 'unauthorized';
     else if (response.status === 404) code = 'notFound';
@@ -231,7 +237,7 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
       durationMs: Date.now() - started,
     };
   }
-  const data = JSON.parse(response.body || '{}');
+  const data = JSON.parse(safeResponseText(response.body, key) || '{}');
   const message = data?.choices?.[0]?.message;
   const answer = typeof message?.content === 'string' ? message.content.trim() : '';
   if (answer) return { ok: true, detail: answer.slice(0, 80), durationMs: Date.now() - started };
@@ -262,7 +268,7 @@ export async function fetchGateways({ url, key, timeoutMs = 20000 } = {}) {
     return [];
   }
   if (response.status !== 200) {
-    const text = response.body ?? '';
+    const text = safeResponseText(response.body, key);
     // 401/403 — ключ не позволяет читать шлюзы; 404 — эндпоинт не существует; не фатально.
     if (response.status === 401 || response.status === 403 || response.status === 404) return [];
     const failure = networkFailure({
@@ -276,7 +282,7 @@ export async function fetchGateways({ url, key, timeoutMs = 20000 } = {}) {
       { code: 'http', network: failure },
     );
   }
-  const data = JSON.parse(response.body || '{}');
+  const data = JSON.parse(safeResponseText(response.body, key) || '{}');
   const items = Array.isArray(data?.data) ? data.data : [];
   return items.map((item) => ({
     id: String(item?.id ?? '').trim(),
@@ -322,7 +328,7 @@ export async function gatewayCatalog({ url, key, timeoutMs = 20000 } = {}) {
     });
   }
   if (response.status !== 200) {
-    const text = response.body ?? '';
+    const text = safeResponseText(response.body, key);
     let code;
     if (response.status === 401 || response.status === 403) code = 'unauthorized';
     else if (response.status === 404) code = 'notFound';
@@ -339,7 +345,7 @@ export async function gatewayCatalog({ url, key, timeoutMs = 20000 } = {}) {
       { code, network: failure },
     );
   }
-  const data = JSON.parse(response.body || '{}');
+  const data = JSON.parse(safeResponseText(response.body, key) || '{}');
   const items = Array.isArray(data?.data) ? data.data : [];
 
   // Шлюзы: пробуем отдельный эндпоинт; при ошибке — пусто (модели без шлюза).
@@ -627,12 +633,6 @@ function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
     if (body) request.write(body);
     request.end();
   });
-}
-
-/** Ключ FreeLLMAPI: FREELLMAPI_API_KEY из worker.env (клиент-профиль исполнителя), не unified key. */
-export async function readProviderKey({ env = {} } = {}) {
-  if (env.FREELLMAPI_API_KEY) return env.FREELLMAPI_API_KEY;
-  return null;
 }
 
 /**

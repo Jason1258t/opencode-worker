@@ -235,6 +235,7 @@ export class Instance {
       modelDelegation: delegation,
       token: undefined,
       projects: undefined,
+      freellmapiKey: this.provider === SLOT_FREELLM ? this.config.freellmapiKey : undefined,
       provider: this.provider,
       model,
     };

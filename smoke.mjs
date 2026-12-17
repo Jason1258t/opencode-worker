@@ -14,7 +14,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { loadConfig } from './config.mjs';
+import { isolateProviderEnvironment, loadConfig, readOptionalEnvironment } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { providerFetch } from './model.mjs';
 import { AVAILABILITY_STATUS, catalogSummary, planAvailability, probeAvailability } from './model-availability.mjs';
@@ -68,7 +68,7 @@ async function step(group, name, fn) {
 }
 
 /** Каталог и контрольный запрос провайдера на loopback: наружу не ходим. */
-function startProvider({ catalog = CATALOG, answering = new Set(CATALOG), failChat = false } = {}) {
+function startProvider({ catalog = CATALOG, answering = new Set(CATALOG), failChat = false, echoAuth = false } = {}) {
   const state = { requests: [] };
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -76,10 +76,10 @@ function startProvider({ catalog = CATALOG, answering = new Set(CATALOG), failCh
     req.on('end', () => {
       const body = Buffer.concat(chunks).toString('utf8');
       state.requests.push({ url: req.url, method: req.method, auth: req.headers.authorization, body });
-      if (req.url.endsWith('/models')) {
+      if (req.url.split('?')[0].endsWith('/models')) {
         if (catalog === null) {
           res.writeHead(503, { 'Content-Type': 'application/json' });
-          res.end('{"error":"недоступно"}');
+          res.end(JSON.stringify({ error: echoAuth ? req.headers.authorization : 'недоступно' }));
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -90,7 +90,7 @@ function startProvider({ catalog = CATALOG, answering = new Set(CATALOG), failCh
         const model = JSON.parse(body || '{}').model;
         if (failChat) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end('{"error":"провайдер недоступен"}');
+          res.end(JSON.stringify({ error: echoAuth ? req.headers.authorization : 'провайдер недоступен' }));
           return;
         }
         if (!answering.has(model)) {
@@ -144,12 +144,12 @@ function startConnectProxy({ status = '200 Connection Established', close = true
 }
 
 /** Изолированный worker: своя очередь, свой конфиг, свой каталог OpenCode. */
-function makeWorker(temp, { base, model, source = 'auto' }) {
+function makeWorker(temp, { base, model, source = 'auto', extra = {}, envText = 'NVIDIA_API_KEY=smoke-key\n' }) {
   const stateDir = path.join(temp, 'control');
   const agentHome = path.join(temp, 'agent');
   fs.mkdirSync(path.join(agentHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
   const environmentFile = path.join(temp, 'worker.env');
-  fs.writeFileSync(environmentFile, 'NVIDIA_API_KEY=smoke-key\n', { mode: 0o600 });
+  if (envText !== null) fs.writeFileSync(environmentFile, envText, { mode: 0o600 });
   const file = path.join(temp, 'config.json');
   fs.writeFileSync(
     file,
@@ -168,6 +168,7 @@ function makeWorker(temp, { base, model, source = 'auto' }) {
         modelCatalogTimeoutMs: 5000,
         modelControlTimeoutMs: 5000,
         projects: { 'tfc-plans': { repo: temp } },
+        ...extra,
       },
       null,
       2,
@@ -183,6 +184,93 @@ let provider;
 try {
   provider = await startProvider();
   const { base, stop } = provider;
+
+  await step('FreeLLMAPI', 'Один ключ worker.env или legacy config: запуск, диагностика и изоляция', async () => {
+    const mock = await startProvider({ answering: new Set([...CATALOG, ...CATALOG.map((id) => `freellmapi/${id}`)]) });
+    const enabled = { freellmapiEnabled: true, freellmapiUrl: mock.base.replace(/\/v1$/, '') };
+    const envKey = 'sk-cp-smoke-env-000001';
+    const legacyKey = 'sk-cp-smoke-json-00001';
+    const nvidiaKey = 'smoke-nvidia-key';
+    const options = { base, model: '' };
+    let worker;
+    try {
+      for (const [label, envText, extra, expected] of [
+        ['env-only', `NVIDIA_API_KEY=${nvidiaKey}\nFREELLMAPI_API_KEY="${envKey}"\n`, enabled, envKey],
+        ['config-only', null, { ...enabled, freellmapiKey: legacyKey }, legacyKey],
+        ['precedence', `FREELLMAPI_API_KEY=${envKey}\n`, { ...enabled, freellmapiKey: legacyKey }, envKey],
+      ]) {
+        const fixture = fs.mkdtempSync(path.join(temp, 'freellm-key-'));
+        worker = makeWorker(fixture, { ...options, envText, extra });
+        assert.equal(await worker.freellmapiReady(), true, label);
+        const recently = mock.state.requests.splice(0);
+        assert.ok(
+          recently.some((r) => r.url.includes('/models')),
+          label,
+        );
+        assert.ok(
+          recently.some((r) => r.url.endsWith('/chat/completions')),
+          label,
+        );
+        assert.ok(
+          recently.every((r) => r.auth === `Bearer ${expected}`),
+          label,
+        );
+        const fileEnv = readOptionalEnvironment(worker.config.environmentFile);
+        const NVIDIA = isolateProviderEnvironment({ NVIDIA_API_KEY: nvidiaKey, ...fileEnv }, worker.config, 'nvidia');
+        const free = isolateProviderEnvironment({ NVIDIA_API_KEY: nvidiaKey, ...fileEnv }, worker.config, 'freellmapi');
+        assert.equal(NVIDIA.FREELLMAPI_API_KEY, undefined, label);
+        assert.equal(NVIDIA.NVIDIA_API_KEY, nvidiaKey, label);
+        assert.equal(free.FREELLMAPI_API_KEY, expected, label);
+        assert.equal(free.NVIDIA_API_KEY, undefined, label);
+        // Не запускаем nvidia auth-команду в config-only, где NVIDIA ключа нет.
+        worker.providerReady = async () => false;
+        const snapshot = JSON.stringify(await worker.snapshot());
+        assert.ok(!snapshot.includes(expected), label);
+        assert.ok(!snapshot.includes(nvidiaKey), label);
+        if (label === 'env-only') {
+          assert.equal(JSON.parse(fs.readFileSync(worker.config.file, 'utf8')).freellmapiKey, undefined);
+          assert.equal(worker.config.freellmapiKey, '');
+        }
+        worker.store.close();
+        worker = null;
+      }
+      for (const envText of ['', 'FREELLMAPI_API_KEY=short-mock\n']) {
+        const fixture = fs.mkdtempSync(path.join(temp, 'freellm-invalid-'));
+        assert.throws(() => makeWorker(fixture, { ...options, envText, extra: enabled }), {
+          message: /^(?!.*short-mock).*FREELLMAPI_API_KEY/,
+        });
+      }
+      const fixture = fs.mkdtempSync(path.join(temp, 'freellm-disabled-'));
+      worker = makeWorker(fixture, { ...options, envText: null });
+      assert.equal(await worker.freellmapiReady(), false);
+      return 'env-only, legacy-only, приоритет env, ошибка без ключа, без NVIDIA-утечки';
+    } finally {
+      worker?.store.close();
+      await mock.stop();
+    }
+  });
+
+  await step('FreeLLMAPI', 'Ключ из ответа провайдера не попадает в снимок', async () => {
+    const mock = await startProvider({ failChat: true, echoAuth: true });
+    const fixture = fs.mkdtempSync(path.join(temp, 'freellm-redaction-'));
+    const key = 'sk-cp-smoke-echo-00001';
+    const worker = makeWorker(fixture, {
+      base,
+      model: '',
+      envText: `FREELLMAPI_API_KEY=${key}\n`,
+      extra: { freellmapiEnabled: true, freellmapiUrl: mock.base.replace(/\/v1$/, '') },
+    });
+    try {
+      assert.equal(await worker.freellmapiReady(), false);
+      assert.match(worker.freellmapiState().error, /HTTP 500/);
+      worker.providerReady = async () => false;
+      assert.ok(!JSON.stringify(await worker.snapshot()).includes(key));
+      return 'HTTP 500 сохранён, секрет из ответа удалён';
+    } finally {
+      worker.store.close();
+      await mock.stop();
+    }
+  });
 
   await step('Каталог', 'Модель из каталога выбирается автоматически', async () => {
     const worker = makeWorker(temp, { base, model: '' });

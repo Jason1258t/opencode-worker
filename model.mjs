@@ -410,6 +410,7 @@ export async function readProviderKey({ opencode, home, env = {}, timeoutMs = 20
       timeout: timeoutMs,
       env: {
         ...process.env,
+        FREELLMAPI_API_KEY: undefined,
         HOME: home,
         XDG_CONFIG_HOME: path.join(home, '.config'),
         XDG_DATA_HOME: path.join(home, '.local/share'),
