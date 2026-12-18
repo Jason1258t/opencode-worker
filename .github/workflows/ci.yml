@@ -43,7 +43,7 @@ jobs:
             -p ProtectSystem=strict -p ProtectHome=yes -p ProtectKernelTunables=yes \
             -p ProtectKernelModules=yes -p ProtectControlGroups=yes -p ProtectProc=invisible \
             -p 'InaccessiblePaths=-/var/lib/ocworker -/run/user -/run/docker.sock -/run/systemd/private -/run/ocw-updater' \
-            -p 'CapabilityBoundingSet=' -p UMask=0077 -p MemoryMax=1G -p TasksMax=128 \
+            -p 'CapabilityBoundingSet=' -p UMask=0077 -p MemoryMax=1G -p TasksMax=256 \
             -p LimitCORE=0 -p RuntimeMaxSec=100 -p TimeoutStopSec=5 -p KillMode=control-group \
             /usr/bin/env -i HOME=/tmp TMPDIR=/tmp PATH=/usr/bin:/bin CHROME_PATH=/opt/google/chrome/chrome \
               OCW_TEST_BROWSER_REAL=1 OCW_TEST_BROWSER_LINUX_SANDBOX=1 BASE_NET="$base_net" \
