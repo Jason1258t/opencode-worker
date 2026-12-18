@@ -68,7 +68,7 @@ import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs'
 import { updaterRequest, updaterSocket } from './updater-client.mjs';
 import { withMainCloneLock } from './workspaces.mjs';
 import { AnalysisClient } from './analytics.mjs';
-import { Collector, attemptContext } from './collector.mjs';
+import { Collector, attemptContext, GENERATION_EVENT_PREFIX } from './collector.mjs';
 import { SpeedProbe } from './speed-probe.mjs';
 
 /** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
@@ -287,20 +287,7 @@ export class Worker {
     });
     this.collector = new Collector({
       store: this.store,
-      analysisClient: this.analytics,
       producerId: this.analytics.producerId,
-      contextFor: (event) => {
-        const attempt = this._currentAttempt();
-        return attemptContext({
-          project: attempt?.project ?? '',
-          taskId: attempt?.taskId ?? '',
-          attemptNumber: attempt?.number,
-          attempt,
-          sessionId: event.session ?? null,
-          role: event.role ?? 'ведущий',
-          origin: event.origin ?? 'live',
-        });
-      },
       log: (message) => console.error(`collector: ${message}`),
     });
     this.collector.subscribe();
@@ -312,12 +299,6 @@ export class Worker {
       store: this.store,
       log: (message) => this.log(`speed-probe: ${message}`),
     });
-  }
-
-  /** Текущая running-попытка (одна в слоте maxTasks: 1), или null. */
-  _currentAttempt() {
-    const running = this.store.list().find((t) => t.status === 'running');
-    return running ? (running.attempts.at(-1) ?? null) : null;
   }
 
   log(message) {
@@ -3426,15 +3407,12 @@ export class Worker {
     try {
       await this.collector.recordUsageTree({
         attemptDir: attempt.dir,
+        terminalEvidence: !crashed,
         context: attemptContext({
           project: task.project,
           taskId: task.id,
-          taskRevision: task.text ?? '',
           attemptNumber: attempt.number,
           attempt,
-          sessionId: attempt.sessionId ?? null,
-          role: 'ведущий',
-          origin: 'live',
         }),
       });
     } catch {
@@ -3462,9 +3440,22 @@ export class Worker {
     // firstAccepted/regressed/accepted пишутся внешней приёмкой (#696); если их нет —
     // оценка считает их неизвестными (null), а не 0/100.
     result.executor = result.executor || attempt.provider || this.taskProvider(task);
+    result.executorId = this.attemptExecutorId(attempt);
+    result.project = task.project;
+    result.model = typeof attempt.model === 'string' ? attempt.model : null;
+    result.runnerOutcome = crashed || typeof result.ok !== 'boolean' ? 'unknown' : result.ok ? 'completed' : 'failed';
     result.harness = result.harness || 'opencode';
     result.attemptNumber = attempt.number;
-    result.queueMs = typeof result.queueMs === 'number' ? result.queueMs : null;
+    const elapsed = (end, start) =>
+      Number.isSafeInteger(end) && Number.isSafeInteger(start) && start > 0 && end >= start ? end - start : null;
+    result.queueMs =
+      typeof result.queueMs === 'number'
+        ? result.queueMs
+        : attempt.number === 1
+          ? elapsed(attempt.startedAt, task.createdAt)
+          : null;
+    result.activeMs = Number.isFinite(attempt.activeMs) && attempt.activeMs > 0 ? Math.round(attempt.activeMs) : null;
+    result.wallMs = elapsed(result.finishedAt, attempt.startedAt);
     result.toolMs = typeof result.toolMs === 'number' ? result.toolMs : null;
     result.modelMs = typeof result.modelMs === 'number' ? result.modelMs : null;
     result.tokens = typeof result.tokens === 'number' ? result.tokens : null;
@@ -4499,6 +4490,7 @@ export class Worker {
       // Не блокирует тик/задачу: сбои доставки остаются в outbox на повтор.
       try {
         const drained = await this.analytics.drainOutbox({
+          eventIdPrefix: GENERATION_EVENT_PREFIX,
           limit: 50,
           now: Date.now(),
         });
