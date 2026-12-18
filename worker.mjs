@@ -1,3 +1,4 @@
+import { createWorkspaceHygiene } from './workspace-hygiene.mjs';
 import {
   ordinaryCandidate,
   BOUNDED_DOCS_PROFILE,
@@ -158,6 +159,7 @@ export class Worker {
     this.sensor = sensor;
     this.tracker = tracker;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
+    this.workspaceHygiene = createWorkspaceHygiene();
     this.sample = { mode: 'unknown' };
     this.error = null;
     this.syncError = null;
@@ -181,6 +183,7 @@ export class Worker {
       config: this.config,
       store: this.store,
       executor: this.executor,
+      workspaceHygiene: this.workspaceHygiene,
       onEvent: this._onInstanceEvent.bind(this),
     });
     this.instances.set(SLOT_NVIDIA, mainInstance);
@@ -865,6 +868,7 @@ export class Worker {
         config: this.config,
         store: this.store,
         executor: this.executor,
+        workspaceHygiene: this.workspaceHygiene,
         onEvent: this._onInstanceEvent.bind(this),
       });
       this.instances.set(provider, inst);
@@ -3639,6 +3643,20 @@ export class Worker {
       });
     } catch {
       /* Коллектор не меняет исход попытки. */
+    }
+    // Never trust a runner-provided audit or let audit change the terminal outcome.
+    delete result.workspaceHygiene;
+    if (!alreadyFinalized) {
+      try {
+        result.workspaceHygiene = await this.workspaceHygiene({
+          phase: 'post',
+          task,
+          project: this.config.projects[task.project],
+          rows: this.store.list(),
+        });
+      } catch {
+        /* Audit is auxiliary; preserve the primary outcome. */
+      }
     }
     const unitResult = state.Result ?? '';
     const outcome = result.ok ? 'completed' : 'failed';

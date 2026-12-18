@@ -81,6 +81,7 @@ export class Instance {
     store,
     executor,
     onEvent,
+    workspaceHygiene,
   } = {}) {
     this.id = id;
     this.label = label;
@@ -93,6 +94,7 @@ export class Instance {
     this.store = store;
     this.executor = executor;
     this.onEvent = onEvent;
+    this.workspaceHygiene = workspaceHygiene;
     this.state = 'idle';
     this.current = null;
   }
@@ -303,6 +305,21 @@ export class Instance {
         };
     fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify(input), { mode: 0o600 });
     try {
+      if (this.workspaceHygiene) {
+        try {
+          const audit = await this.workspaceHygiene({ phase: 'pre', task, project, rows: this.store.list() });
+          if (audit)
+            appendJournal(dir, {
+              stage: 'workspace-hygiene',
+              event: 'preflight',
+              status: audit.finding === 'clear' ? 'ok' : 'info',
+              detail: audit.advisor ? audit.finding + ': ' + audit.advisor.nextAction : audit.finding,
+              attempt: n,
+            });
+        } catch {
+          /* The runner still owns the locked mandatory base guard, recovery and release semantics. */
+        }
+      }
       if (ordinaryAdmission) await beforeStart(task, attempt);
       await this.executor.start(task, attempt, project);
       appendJournal(dir, { stage: 'systemd', event: 'start', status: 'ok', detail: unit, attempt: n });
