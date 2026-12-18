@@ -50,9 +50,14 @@ jobs:
           test "$(/usr/bin/node --version)" = v24.22.3
           sudo useradd --create-home --shell /bin/bash ocworker
           uid=$(id -u ocworker)
+          echo 'start disposable user bus'
           sudo loginctl enable-linger ocworker
+          sudo systemctl start "user-runtime-dir@$uid.service" "user@$uid.service"
           for i in {1..30}; do test -S "/run/user/$uid/bus" && break; sleep 1; done
-          test -S "/run/user/$uid/bus"
+          if ! test -S "/run/user/$uid/bus"; then
+            sudo systemctl status "user@$uid.service" --no-pager || :
+            exit 1
+          fi
           live=$(sudo mktemp -d /run/ocw971-service-ci.XXXXXX)
           sudo chmod 755 "$live"
           sudo install -d -m 700 -o ocworker -g ocworker "$live/controller"
@@ -60,9 +65,13 @@ jobs:
           user_run() {
             sudo -u ocworker env -i PATH=/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid"               DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
           }
+          echo "start disposable ocw.service under UID $uid"
           user_run systemd-run --user --unit=ocw --service-type=exec --quiet             /usr/bin/node "$live/controller.mjs" "$live/controller"
+          user_run systemctl --user show ocw.service -p ActiveState -p MainPID -p ControlGroup
+          echo 'run exact installer twice'
           sudo /bin/bash -c '
             set -euo pipefail
+            set -x
             umask 077
             d=$(mktemp -d /run/ocw971-package.XXXXXX)
             trap "rm -rf -- $d" EXIT
@@ -73,6 +82,7 @@ jobs:
             /bin/bash "$d/screenshot-service/install.sh"
             /bin/bash "$d/screenshot-service/install.sh"
           ' ocw971 "$RUNNER_TEMP/service-971.tar" f6c3363f20522763a82ebeaf65da00af5db184bacf4c3eea3e90c973395466d2
+          echo "test denied peer and release controller"
           user_run /usr/bin/node "$live/controller.mjs" --outsider
           sudo touch "$live/controller/ready"
           for i in {1..45}; do sudo test -f "$live/controller/verified.json" && break; sleep 1; done
