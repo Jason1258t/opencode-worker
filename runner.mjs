@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { hasUnknownBaseChanges } from './registered-worktrees.mjs';
 import { runOrdinaryCode } from './ordinary-runtime.mjs';
 import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
@@ -539,9 +540,7 @@ async function main() {
       project.repo,
       async () => {
         // Из неизвестной грязной копии ничего не переносим, даже при отсутствии службы гигиены.
-        const dirtyBefore = (
-          await git(project.repo, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
-        ).stdout.trim();
+        const dirtyBefore = await hasUnknownBaseChanges(project.repo, input.recordedWorktrees);
         if (dirtyBefore) {
           if (!project.ownedMainCleanup)
             throw new Error('В основной копии есть изменения без подтверждённого происхождения; ничего не трогаю');

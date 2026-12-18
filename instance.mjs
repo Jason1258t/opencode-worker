@@ -1,3 +1,4 @@
+import { recordedProjectWorktrees } from './registered-worktrees.mjs';
 import { ordinaryContract } from './ordinary-execution.mjs';
 /**
  * Инстанс исполнения на стороне OCW: ведёт одну задачу от приёмки до запуска попытки
@@ -293,7 +294,13 @@ export class Instance {
             logMaxBytes: config.logMaxBytes,
           },
         }
-      : { task, attempt, project, config };
+      : {
+          task,
+          attempt,
+          project,
+          config,
+          recordedWorktrees: recordedProjectWorktrees(this.store.list(), task.project, project.repo),
+        };
     fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify(input), { mode: 0o600 });
     try {
       if (ordinaryAdmission) await beforeStart(task, attempt);
