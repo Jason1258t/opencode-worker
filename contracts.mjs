@@ -1376,6 +1376,19 @@ try {
       assert.equal(released, 33);
       assert.equal(worker.store.get(later.id).status, 'pending');
       assert.equal(worker.store.get(alt.id).status, 'running');
+      const mainState = worker.store.get(main.id);
+      worker.store.update(main.id, {
+        status: 'completed',
+        attempts: mainState.attempts.map((attempt) => ({ ...attempt, outcome: 'completed', finishedAt: Date.now() })),
+      });
+      const secondaryOnly = await worker.snapshot();
+      assert.equal(secondaryOnly.currentByExecutor.main, null);
+      assert.equal(secondaryOnly.currentByExecutor.freellmapi.queueId, alt.id);
+      assert.equal(secondaryOnly.history.find((row) => row.queueId === main.id).executorId, 'main');
+      await post('/executors/main/resume');
+      assert.equal(worker.executorPaused('freellmapi'), true);
+      assert.equal(worker.store.get(alt.id).status, 'running');
+      await post('/executors/main/pause');
     } finally {
       await new Promise((resolve) => server.close(resolve));
       await worker.shutdown();
