@@ -31,6 +31,8 @@ const REQUIRED = [
   'serve.mjs',
   'ocw.mjs',
   'worker.mjs',
+  'browser-preflight.mjs',
+  'browser-runtime.mjs',
   'package.json',
   'protected-paths.json',
   'protected-paths.mjs',
