@@ -299,6 +299,7 @@ export class Worker {
     const probeOptions = {
       config: this.config,
       emitter: emitTelemetry,
+      persistSample: (sample) => this.store.recordProbeSample(sample),
       canMeasure,
       log: (message) => this.log(`speed-probe: ${message}`),
     };
@@ -688,7 +689,14 @@ export class Worker {
   }
   speedProbeStatus() {
     const main = this.speedProbe.status();
-    return { ...main, byExecutor: { main, freellmapi: this.freellmSpeedProbe.status() } };
+    return {
+      ...main,
+      byExecutor: { main, freellmapi: this.freellmSpeedProbe.status() },
+      latestByExecutor: {
+        main: this.store.probeSamples('main', 1)[0] ?? null,
+        freellmapi: this.store.probeSamples('freellmapi', 1)[0] ?? null,
+      },
+    };
   }
   modelState() {
     return {

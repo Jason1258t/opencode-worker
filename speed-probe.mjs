@@ -78,6 +78,7 @@ export class SpeedProbe {
     manualOptIn = () => config.speedProbeManualOptIn === true,
     selectModel = null,
     endpoint = CHAT_ENDPOINT,
+    persistSample = null,
     log = () => {},
   } = {}) {
     this.config = config;
@@ -92,6 +93,7 @@ export class SpeedProbe {
     this.manualOptIn = manualOptIn;
     this.selectModel = selectModel;
     this.endpoint = endpoint;
+    this.persistSample = persistSample;
     this.log = typeof log === 'function' ? log : () => {};
 
     // Учёт дневного бюджета в памяти (сброс каждые 24 ч от запуска).
@@ -303,6 +305,8 @@ export class SpeedProbe {
     const observedModels = new Set();
     let errorClass = null;
     let errorMessage = null;
+    let httpStatus = null;
+    let physicalCallId = null;
 
     if (!key) {
       errorClass = 'auth';
@@ -314,6 +318,7 @@ export class SpeedProbe {
       try {
         const timeout = AbortSignal.timeout(Math.max(100, Math.min(20_000, config.modelControlTimeoutMs ?? 20_000)));
         const signal = this._cancellation ? AbortSignal.any([timeout, this._cancellation.signal]) : timeout;
+        physicalCallId = telemetryUUID();
         response = await this.fetcher(this.endpoint, {
           method: 'POST',
           redirect: 'error',
@@ -330,13 +335,21 @@ export class SpeedProbe {
           }),
           signal,
         });
+        httpStatus = response.status ?? null;
         if (!response.ok || !response.body) {
-          errorClass = 'http';
-          errorMessage = `HTTP ${response.status ?? 0}`;
+          errorClass =
+            httpStatus === 401 || httpStatus === 403
+              ? 'auth'
+              : httpStatus === 429
+                ? 'rate-limited'
+                : httpStatus >= 500
+                  ? 'upstream'
+                  : 'http';
+          errorMessage = errorClass;
         }
       } catch (e) {
-        errorClass = 'network';
-        errorMessage = String(e?.message ?? e);
+        errorClass = e?.name === 'TimeoutError' ? 'timeout' : e?.name === 'AbortError' ? 'aborted' : 'network';
+        errorMessage = errorClass;
       }
     }
 
@@ -413,6 +426,7 @@ export class SpeedProbe {
         : null;
 
     const outcome = errorClass ? 'failed' : 'completed';
+    const sampleId = telemetryUUID();
     const event = {
       id: probeId(this.providerId + ':' + model, runAt) + ':' + telemetryUUID(),
       at: runAt,
@@ -430,14 +444,14 @@ export class SpeedProbe {
       taskRevision: null,
       attemptId: null,
       logicalRequestId: probeId(model, runAt),
-      physicalCallId: telemetryUUID(),
+      physicalCallId,
       retryIndex: 0,
       model,
       subprovider: '',
       endpoint: this.endpoint,
       outcome,
       errorClass: errorClass ?? null,
-      error: errorClass ? { class: errorClass, status: null, message: errorMessage ?? null } : null,
+      error: errorClass ? { class: errorClass, status: httpStatus } : null,
       tokens: {
         input: inputTokensEst,
         output: generatedTokensEst,
@@ -474,6 +488,8 @@ export class SpeedProbe {
     }
 
     const result = {
+      sampleId,
+      physicalCallId,
       model,
       provider: this.providerId,
       executorId: this.executorId,
@@ -484,6 +500,7 @@ export class SpeedProbe {
       outcome,
       errorClass: errorClass ?? null,
       errorMessage,
+      httpStatus,
       durationMs,
       ttftMs,
       firstAnswerMs,
@@ -492,6 +509,15 @@ export class SpeedProbe {
       tokens: event.tokens,
       usageSemantics: 'estimated',
     };
+    if (this.persistSample) {
+      try {
+        this.persistSample(result);
+        result.persisted = true;
+      } catch {
+        result.persisted = false;
+        this.log('speed-probe sample persistence failed');
+      }
+    }
     this._results.set(model, result);
     return result;
   }

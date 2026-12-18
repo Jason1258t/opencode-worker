@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
+import { Store } from '../store.mjs';
 import { Worker } from '../worker.mjs';
 import { createApi } from '../api.mjs';
 import { SpeedProbe } from '../speed-probe.mjs';
@@ -143,9 +144,21 @@ test('actual authenticated worker HTTP probes route to exact slots with separate
         body: JSON.parse(init.body),
         redirect: init.redirect,
       });
-      return new Response('data: {"choices":[{"delta":{"content":"fixture"}}]}\n\ndata: [DONE]\n\n');
+      return new Response(
+        'data: {"model":"actual/upstream-v1","choices":[{"delta":{"content":"fixture"}}]}\n\ndata: [DONE]\n\n',
+      );
     };
   }
+  worker.store.recordGenerationEvent({
+    producerId: 'legacy-fixture',
+    eventId: 'legacy-unaltered',
+    sessionId: 'legacy-session',
+    model: 'legacy-model',
+    logicalRequestId: 'legacy-request',
+    physicalCallId: 'legacy-physical',
+    origin: 'live',
+  });
+  const old = worker.store.db.prepare('select * from generation_events order by id').all();
   const api = createApi(worker).listen(0, '127.0.0.1');
   await once(api, 'listening');
   const route = async (name, headers = { Authorization: 'Bearer fixture-only' }, method = 'POST') => {
@@ -183,6 +196,31 @@ test('actual authenticated worker HTTP probes route to exact slots with separate
     assert.equal(result.status, 200, JSON.stringify(result.json));
     assert.equal(result.json.speedProbe.byExecutor.main.dailyUsed, 5);
     assert.equal(result.json.speedProbe.byExecutor.freellmapi.dailyUsed, 5);
+    assert.equal(result.json.speedProbe.latestByExecutor.freellmapi.actualModel, 'actual/upstream-v1');
+    assert.equal((await route('/model/probe/freellmapi', {}, 'GET')).status, 401);
+    assert.equal((await route('/model/probe/freellmapi?limit=101', undefined, 'GET')).status, 400);
+    assert.equal((await route('/model/probe/freellmapi?limit=1&limit=2', undefined, 'GET')).status, 400);
+    const history = (await route('/model/probe/freellmapi?limit=1', undefined, 'GET')).json;
+    assert.equal(history.samples.length, 1);
+    const [durable] = history.samples;
+    assert.equal(durable.physicalCallId, free.physicalCallId);
+    assert.equal(durable.requestedModel, 'owner/free-model');
+    assert.equal(durable.actualModel, 'actual/upstream-v1');
+    assert.equal(durable.upstreamGateway, null);
+    assert.equal(durable.executorId, 'freellmapi');
+    assert.equal(durable.usageSemantics, 'estimated');
+    assert.doesNotMatch(JSON.stringify(history), /fixture|127\.0\.0\.1|Bearer/);
+    const reopened = new Store(path.join(root, 'queue.db'));
+    try {
+      assert.deepEqual(reopened.probeSamples('freellmapi', 10), [durable]);
+      assert.equal(reopened.probeSamples('main', 10).length, 1);
+      assert.equal(reopened.recordProbeSample(free), false); // deterministic replay of same physical call
+    } finally {
+      reopened.close();
+    }
+    assert.deepEqual(worker.store.db.prepare('select * from generation_events order by id').all(), old);
+    assert.equal(worker.store.db.prepare('select count(*) as n from outbox').get().n, 0);
+
     let notifyStarted;
     const started = new Promise((resolve) => (notifyStarted = resolve));
     worker.freellmSpeedProbe.fetcher = async (_url, init) => {

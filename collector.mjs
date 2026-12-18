@@ -51,6 +51,8 @@ export class Collector {
 
   /** Физический вызов несёт ID от источника. Пробы не принадлежат ни одной текущей попытке. */
   handleTelemetry(event = {}) {
+    // Dedicated probe history is local and never enters generation analytics or dispatch.
+    if (event.kind === 'probe' && event.workload === 'speed-probe') return 'separate-speed-probe';
     const origin = event.origin ?? (event.kind === 'probe' ? 'probe' : null);
     const physical = id(event.physicalCallId);
     const model = id(event.model ?? event.key);

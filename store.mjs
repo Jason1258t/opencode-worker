@@ -1,3 +1,4 @@
+import { prepareProbeStorage, insertProbeSample, readProbeSamples } from './probe-samples.mjs';
 import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
@@ -43,6 +44,7 @@ export class Store {
         receipt TEXT NOT NULL, PRIMARY KEY (task_id, number));
       CREATE TABLE IF NOT EXISTS attempt_release_intent (task_id TEXT NOT NULL, number INTEGER NOT NULL,
         intent TEXT NOT NULL, PRIMARY KEY (task_id, number));`);
+    prepareProbeStorage(this.db);
     // Агрегированная статистика по моделям: собрана обёрткой воркера (не агентскими инструкциями).
     // Одна запись на завершённую попытку; ключ агрегации — модель.
     if (
@@ -835,6 +837,14 @@ export class Store {
   }
 
   /** Запись события генерации (doc:118). Идемпотентна по (producer_id, event_id). */
+  recordProbeSample(row) {
+    return insertProbeSample(this.db, row);
+  }
+
+  probeSamples(executorId, limit) {
+    return readProbeSamples(this.db, executorId, limit);
+  }
+
   recordGenerationEvent(event = {}) {
     const {
       schemaVersion = 1,
