@@ -3058,6 +3058,8 @@ export function linkWorkspaces(wt) {
       ['no-push', 'not-requested'],
       ['rejected', 'push-failed'],
       ['mismatch', 'blocked'],
+      ['site-hold', 'site-hold'],
+      ['historical', null],
     ]) {
       const fixture = path.join(temp, 'delivery-' + mode);
       const repo = makeRepo(fixture);
@@ -3069,7 +3071,7 @@ export function linkWorkspaces(wt) {
       if (mode === 'rejected')
         fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
       const { worker: w, config } = makeWorker(fixture, { repo });
-      config.projects['tfc-plans'].profile = 'preparation';
+      config.projects['tfc-plans'].profile = mode === 'site-hold' ? 'site' : 'preparation';
       w.providerReady = async () => true;
       w.backgroundActivity = async () => null;
       let next = 0;
@@ -3089,6 +3091,17 @@ export function linkWorkspaces(wt) {
         commits.push(git(attempt.worktree, 'rev-parse', 'HEAD'));
       }
       try {
+        if (mode === 'historical')
+          w.store.finalizeAttempt(job.id, 1, {
+            outcome: 'completed',
+            result: { ok: true, commits, result: 'синтетическое выполнение' },
+          });
+        const pilot = await w.releaseStage({
+          task: job,
+          attempt: { ...attempt, pilot: true },
+          result: { ok: true, commits },
+        });
+        assert.equal(pilot.delivery, 'pilot-hold');
         await finishAttempt(w, job.id, {
           ok: true,
           commits: mode === 'mismatch' ? [] : commits,
@@ -3098,7 +3111,13 @@ export function linkWorkspaces(wt) {
         const release = w.store.attemptRelease(job.id, 1);
         assert.equal(execution.outcome, 'completed');
         assert.equal(execution.result.result, 'синтетическое выполнение');
-        assert.equal(release.checks, mode === 'mismatch' ? 'not-run' : 'passed');
+        if (mode === 'historical') {
+          assert.equal(release, null);
+          assert.equal(next, 0);
+          assert.equal(git(bare, 'rev-parse', 'main'), base);
+          continue;
+        }
+        assert.equal(release.checks, ['mismatch', 'site-hold'].includes(mode) ? 'not-run' : 'passed');
         assert.equal(release.delivery, expected);
         const deliveredOrNotNeeded = mode === 'push' || mode === 'no-push';
         assert.equal(release.ready, deliveredOrNotNeeded);

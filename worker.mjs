@@ -3080,6 +3080,7 @@ export class Worker {
   async reconcile(task) {
     const attempt = task.attempts.at(-1);
     if (!attempt) throw new Error('Running без попытки');
+    const alreadyFinalized = this.store.attemptResult(task.id, attempt.number);
     const observedAt = Date.now();
     const previous = attempt.systemdObservation;
     if (previous?.nextAt > observedAt) return;
@@ -3515,7 +3516,7 @@ export class Worker {
       await this.verifyTrackerClosure(final, attempt);
       // attempt.result is not the runner payload. Keep execution and delivery in separate durable records.
       let receipt = this.store.attemptRelease(task.id, attempt.number);
-      if (!receipt) {
+      if (!receipt && !alreadyFinalized) {
         try {
           receipt = await this.releaseStage({ task, attempt, result, provider: attempt.provider });
         } catch {
@@ -3662,6 +3663,7 @@ export class Worker {
       checkedAt: Date.now(),
       ...extra,
     });
+    if (attempt.pilot) return receipt('not-run', 'pilot-hold', 'Пилот оставляет только локальный результат.');
     if (!result?.ok) return receipt('not-run', 'blocked', 'Попытка не завершена успешно.');
     const project = this.config.projects[task.project];
     if (!project) return receipt('not-run', 'blocked', 'Неизвестный project.');
@@ -3698,6 +3700,8 @@ export class Worker {
           if (commits.length !== observedCommits.length || commits.some((hash, i) => hash !== observedCommits[i]))
             return receipt('not-run', 'blocked', 'Фактические коммиты worktree не совпали с результатом попытки.');
           const profile = projectProfile(task.project, project);
+          if (commits.length && profile === 'site' && project.autoDeploySite !== true)
+            return receipt('not-run', 'site-hold', 'Автовыпуск сайта не включён; Git push и деплоя не было.');
           try {
             for (const [cmd, args, timeout] of projectChecks(task.project, project, worktree, changed))
               await runScoped(cmd, args, { cwd: worktree, timeout });
