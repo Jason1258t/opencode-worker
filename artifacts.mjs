@@ -21,6 +21,7 @@ export function artifactList(dir) {
     'prompt.txt',
     'base.txt',
     'ordinary-review.json',
+    'ordinary-docs-review.md',
     'cancelled-worktree.tar.gz',
     'commits.bundle',
   ];

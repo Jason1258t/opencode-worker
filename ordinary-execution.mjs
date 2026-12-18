@@ -1,7 +1,26 @@
 import { createHash } from 'node:crypto';
+import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 
 export const LOCAL_CODE_PROFILE = 'ordinary-local-code-v1';
+export const BOUNDED_DOCS_PROFILE = 'bounded-docs-review-v1';
+export const PUBLIC_DOCS_AREA = 'public-docs-review';
+export const isBoundedDocs = (profile) => profile?.profile === BOUNDED_DOCS_PROFILE;
+export function qualifiesBoundedDocs(row) {
+  return row?.kind === 'docs' && row.area === PUBLIC_DOCS_AREA;
+}
+export function ordinaryProfileAssessment(profile, existing) {
+  if (!profile) return existing;
+  if (!isBoundedDocs(profile)) return { ...existing, noCloseWatch: true };
+  return {
+    ...existing,
+    tier: 'C',
+    requiresS: false,
+    noCloseWatch: true,
+    budget: { tokens: [2000, 15000], timeMs: [60000, 300000] },
+    reason: 'Строгий публичный Markdown-обзор: только утверждённые файлы и один локальный артефакт.',
+  };
+}
 export const LOCAL_CODE_TOOLS = Object.freeze(['read', 'edit', 'glob', 'grep']);
 const MAX_FILES = 32;
 const routeName = /^auto:[a-z0-9][a-z0-9-]{0,19}$/;
@@ -40,11 +59,22 @@ export function ordinarySourcePath(value) {
 export function validatedOrdinaryProfile(name, project, config) {
   const p = project?.ordinaryFree;
   if (p === undefined) return null;
+  const docs = isBoundedDocs(p);
   if (
     !p ||
     typeof p !== 'object' ||
-    Object.keys(p).sort().join(',') !== 'dataPolicy,files,profile,requiredTools,route,sourceCommit' ||
-    p.profile !== LOCAL_CODE_PROFILE ||
+    Object.keys(p).sort().join(',') !==
+      (docs
+        ? 'dataPolicy,expectedFile,files,profile,requiredTools,route,sourceCommit'
+        : 'dataPolicy,files,profile,requiredTools,route,sourceCommit') ||
+    (!docs && p.profile !== LOCAL_CODE_PROFILE) ||
+    (docs &&
+      (!config.freellmapiModelAllowlist?.includes(p.route) ||
+        !pilotArtifactName(p.expectedFile) ||
+        p.requiredTools?.length !== 2 ||
+        !p.files?.every?.(
+          (file) => pilotDocPath(file) && file.split('/')[0].toLowerCase() !== p.expectedFile.toLowerCase(),
+        ))) ||
     p.dataPolicy !== 'public-source-and-card' ||
     !['preparation', 'site', 'worker', 'npm-library'].includes(projectProfile(name, project)) ||
     !config.freellmapiEnabled ||
@@ -60,7 +90,7 @@ export function validatedOrdinaryProfile(name, project, config) {
     new Set(p.requiredTools).size !== p.requiredTools.length ||
     !Array.isArray(p.files) ||
     p.files.length < 1 ||
-    p.files.length > MAX_FILES ||
+    p.files.length > (docs ? 6 : MAX_FILES) ||
     new Set(p.files).size !== p.files.length ||
     !p.files.every(ordinarySourcePath)
   )
@@ -84,6 +114,7 @@ export function ordinaryScopeDigest(project, profile) {
         profile.sourceCommit,
         profile.requiredTools,
         profile.files,
+        profile.expectedFile ?? null,
       ]),
     )
     .digest('hex');
@@ -101,6 +132,7 @@ export function ordinaryContract({ config, project, task, attempt, slot, key }) 
     task.recovery ||
     proof.executorId !== slot ||
     proof.profileId !== profile.profile ||
+    (isBoundedDocs(profile) && !qualifiesBoundedDocs({ kind: proof.trackerKind, area: proof.trackerArea })) ||
     proof.generation !== task.queueGeneration ||
     !Number.isSafeInteger(proof.generation) ||
     proof.generation < 1 ||
@@ -123,6 +155,7 @@ export function ordinaryContract({ config, project, task, attempt, slot, key }) 
 export function ordinaryCandidate(profile, task, assignment, legacyPilot) {
   return Boolean(
     profile &&
+    (!isBoundedDocs(profile) || qualifiesBoundedDocs({ kind: task.trackerKind, area: task.trackerArea })) &&
     !legacyPilot &&
     !assignment.requiresPilot &&
     ['shared', 'freellmapi'].includes(assignment.executorId) &&

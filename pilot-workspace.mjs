@@ -158,7 +158,7 @@ export async function createReviewedWorkspace({
 }
 
 /** Inspect the final sandbox output (no symlinks, special files, modified inputs or extra paths). */
-export async function verifyPilotArtifact({ workspace, inputs }, name) {
+export async function verifyPilotArtifact({ workspace, inputs }, name, { maxLines = artifactLines } = {}) {
   if (!pilotArtifactName(name) || inputs.has(name)) throw new Error('ожидался один новый Markdown-файл');
   const directories = new Set(['']);
   for (const file of inputs.keys()) {
@@ -213,8 +213,8 @@ export async function verifyPilotArtifact({ workspace, inputs }, name) {
           .replace(/\r\n|\r/g, '\n')
           .replace(/\n$/, '')
           .split('\n').length;
-        if (!text.trim() || text.includes('\0') || lines > artifactLines)
-          throw new Error('итоговый Markdown пуст, не текст или превышает 200 строк');
+        if (!text.trim() || text.includes('\0') || lines > maxLines)
+          throw new Error(`итоговый Markdown пуст, не текст или превышает ${maxLines} строк`);
         artifact = { file: name, bytes: size, lines, sha256 };
       } finally {
         await fd.close();

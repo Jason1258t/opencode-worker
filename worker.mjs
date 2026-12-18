@@ -1,5 +1,9 @@
 import {
   ordinaryCandidate,
+  BOUNDED_DOCS_PROFILE,
+  isBoundedDocs,
+  ordinaryProfileAssessment,
+  qualifiesBoundedDocs,
   ordinaryScopeDigest,
   ordinaryRouteFingerprint,
   probeOrdinaryToolRoute,
@@ -999,7 +1003,7 @@ export class Worker {
     try {
       return eligiblePairs({
         task,
-        assessment: this.ordinaryFreeCandidate(task) ? { ...assessment, noCloseWatch: true } : assessment,
+        assessment: ordinaryProfileAssessment(this.ordinaryFreeCandidate(task), assessment),
         providers: this.ordinaryProviders(task, this.providerProfiles()).filter(
           (p) =>
             this.queueAssignmentAllowsProvider(task, p.name) &&
@@ -1777,6 +1781,7 @@ export class Worker {
           t.queuedAt ?? null,
           t.queueGeneration ?? null,
         );
+        this.store.update(created.id, { trackerKind: t.kind ?? null, trackerArea: t.area ?? null });
         if (!t.project || !this.config.projects[t.project])
           this.store.update(created.id, { blockedReason: `Проект ${t.project || '(не задан)'} недоступен воркеру` });
         else if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
@@ -1800,11 +1805,14 @@ export class Worker {
     return this.freellmPilotActive() && this.config.freellmapiPilotDevIds.includes(task.devId);
   }
   freellmPilotAssessment(task) {
-    if (!this.freellmPilotTask(task)) return null;
+    if (!this.freellmPilotTask(task) || !this.boundedReviewHistoryClear(task)) return null;
+    return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
+  }
+  boundedReviewHistoryClear(task) {
     for (const row of this.store.list()) {
       if (row.devId !== task.devId) continue;
       for (const attempt of row.attempts ?? []) {
-        if (attempt.pilot !== true) continue;
+        if (attempt.pilot !== true && !attempt.ordinaryAdmission) continue;
         const saved = this.store.attemptResult(row.id, attempt.number);
         const preRecorded =
           saved?.result?.pre === true ||
@@ -1823,17 +1831,24 @@ export class Worker {
           !preRecorded ||
           this.agentStarted(attempt)
         )
-          return null;
+          return false;
       }
     }
-    return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
+    return true;
   }
   ordinaryFreePool() {
     return Object.values(this.config.projects ?? {}).some((project) => project.ordinaryFree);
   }
+  boundedReviewRequested(task) {
+    return (
+      isBoundedDocs(this.config.projects?.[task.project]?.ordinaryFree) &&
+      qualifiesBoundedDocs({ kind: task.trackerKind, area: task.trackerArea })
+    );
+  }
   ordinaryFreeCandidate(task, assignment = queueAssignmentState(task)) {
     const profile = validatedOrdinaryProfile(task.project, this.config.projects?.[task.project], this.config);
-    return ordinaryCandidate(profile, task, assignment, this.queueAssignmentNeedsPilot(task)) ? profile : null;
+    if (!ordinaryCandidate(profile, task, assignment, this.queueAssignmentNeedsPilot(task))) return null;
+    return !isBoundedDocs(profile) || this.boundedReviewHistoryClear(task) ? profile : null;
   }
   ordinaryRouteState(profile) {
     const key = readOptionalEnvironment(this.config.environmentFile).FREELLMAPI_API_KEY;
@@ -1869,6 +1884,7 @@ export class Worker {
   queueAssignmentAllowsProvider(task, provider) {
     const { executorId } = queueAssignmentState(task);
     if (executorId !== 'shared' && executorId !== this.executorId(provider)) return false;
+    if (provider === SLOT_NVIDIA && this.boundedReviewRequested(task)) return false;
     if (this.queueAssignmentNeedsPilot(task)) return provider === SLOT_FREELLM && this.freellmPilotTask(task);
     if (provider === SLOT_FREELLM && this.ordinaryFreePool()) {
       return this.ordinaryRouteReady(this.ordinaryFreeCandidate(task));
@@ -1904,7 +1920,7 @@ export class Worker {
       assertQueueAssignmentTask(task, request);
       const requiresPilot = Boolean(this.queueAssignmentNeedsPilot(task));
       if (
-        (request.executorId === 'main' && requiresPilot) ||
+        (request.executorId === 'main' && (requiresPilot || this.boundedReviewRequested(task))) ||
         (request.executorId === 'freellmapi' &&
           !this.ordinaryFreeCandidate(task, { executorId: 'freellmapi', requiresPilot }) &&
           (!requiresPilot ||
@@ -1937,7 +1953,7 @@ export class Worker {
     if (options.provider === SLOT_FREELLM && this.ordinaryFreePool()) {
       options.providersForTask = (task, providers) => this.ordinaryProviders(task, providers);
       options.assessmentForTask = (task, assessment) =>
-        this.ordinaryFreeCandidate(task) ? { ...assessment, noCloseWatch: true } : assessment;
+        ordinaryProfileAssessment(this.ordinaryFreeCandidate(task), assessment);
     }
     if (this.freellmPilotActive() && options.provider) {
       const previousFilter = options.taskFilter;
@@ -1997,6 +2013,23 @@ export class Worker {
   /** Порядок трекера (queued_at) — ждущим записям очереди; запоминаем момент, чтобы запуск брал свежий */
   refreshQueueOrder(queued) {
     for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
+    if (this.ordinaryFreePool()) {
+      const current = new Map(queued.map((t) => [t.id, t]));
+      for (const local of this.store.list()) {
+        const row = current.get(local.devId);
+        if (
+          !row ||
+          !['pending', 'blocked'].includes(local.status) ||
+          row.project !== local.project ||
+          row.queueGeneration !== local.queueGeneration
+        )
+          continue;
+        const trackerKind = row.kind ?? null,
+          trackerArea = row.area ?? null;
+        if (local.trackerKind !== trackerKind || local.trackerArea !== trackerArea)
+          this.store.update(local.id, { trackerKind, trackerArea });
+      }
+    }
     // Незавершённый предшественник (связи blocks) приходит в списке очереди: отдельный запрос не нужен.
     this.store.setBlockedReasons(
       queued.map((t) => [
@@ -3169,7 +3202,10 @@ export class Worker {
 
   /** Зарезервировать квоту пула на оценочный бюджет задачи. null — резерв не применим (неизвестный лимит). */
   async reserveTaskQuota(task, provider) {
-    const assessment = this.evaluateTask(task);
+    const assessment = ordinaryProfileAssessment(
+      provider === SLOT_FREELLM ? this.ordinaryFreeCandidate(task) : null,
+      this.evaluateTask(task),
+    );
     const budget = (assessment && assessment.budget) || { tokens: [10000, 40000] };
     const tokens = Math.max(1, Math.round(Number(budget.tokens?.[0] ?? 0) * FREE_LLM_QUOTA_RESERVE));
     const pool = this.quotaPoolForProvider(provider);
@@ -3205,7 +3241,8 @@ export class Worker {
         const row = await this.requireQueueAssignmentTracker(task);
         if (ordinary) {
           if (!Number.isSafeInteger(row?.rev) || row.rev < 1 || !this.ordinaryRouteReady(ordinary)) return;
-          const assessment = { ...this.evaluateTask(task), noCloseWatch: true };
+          if (isBoundedDocs(ordinary) && !qualifiesBoundedDocs(row)) return;
+          const assessment = ordinaryProfileAssessment(ordinary, this.evaluateTask(task));
           const quotas = this.providerQuotas();
           const providers = this.ordinaryProviders(task, this.providerProfiles());
           if (
@@ -3222,6 +3259,7 @@ export class Worker {
             project: task.project,
             generation: task.queueGeneration,
             trackerRev: row.rev,
+            ...(isBoundedDocs(ordinary) && { trackerKind: row.kind, trackerArea: row.area }),
             executorId: 'freellmapi',
             profileId: ordinary.profile,
             digest: ordinaryScopeDigest(task.project, ordinary),
@@ -3781,7 +3819,9 @@ export class Worker {
           /^pilot-review-[a-zA-Z0-9]+$/.test(review) &&
           fs.existsSync(path.join(attempt.dir, review));
         const detail = attempt.ordinaryAdmission
-          ? 'Изолированный код: подготовлены локальные изменения, требуется ручная проверка; публикации нет.'
+          ? attempt.ordinaryAdmission.profileId === BOUNDED_DOCS_PROFILE
+            ? 'Подготовлен локальный Markdown для ручной проверки; публикации нет.'
+            : 'Изолированный код: подготовлены локальные изменения, требуется ручная проверка; публикации нет.'
           : snapshot
             ? 'Пилот: локальная копия для ручной проверки. Задача в трекере не закрыта и публикации не было.'
             : 'Пилот: выполнение завершилось без подтверждённой локальной копии. Задача остаётся открытой.';
@@ -4530,9 +4570,12 @@ export class Worker {
         pilot ? Math.min(30000, this.config.freellmapiCheckMs) : 30000,
         async () => ((await this.freellmapiReady()) ? { model: this.freellm.model } : null),
       );
-      const ordinaryPending = this.store
-        .list()
-        .filter((task) => ['pending', 'blocked'].includes(task.status) && this.ordinaryFreeCandidate(task));
+      const knownOrdinaryQuota = !this.providerQuotas().freellmapi.unknown;
+      const ordinaryPending = this.store.list().filter((task) => {
+        if (!['pending', 'blocked'].includes(task.status)) return false;
+        const profile = this.ordinaryFreeCandidate(task);
+        return Boolean(profile && (!isBoundedDocs(profile) || knownOrdinaryQuota));
+      });
       const ordinaryProfiles = new Map(
         ordinaryPending.map((task) => {
           const profile = this.ordinaryFreeCandidate(task);

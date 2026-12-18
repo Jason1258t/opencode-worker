@@ -288,6 +288,7 @@ export class Instance {
             opencode: config.opencode,
             agentName: config.agentName,
             freellmapiEnabled: config.freellmapiEnabled,
+            freellmapiModelAllowlist: config.freellmapiModelAllowlist,
             childIdleTimeoutMs: config.childIdleTimeoutMs,
             logMaxBytes: config.logMaxBytes,
           },

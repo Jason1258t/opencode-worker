@@ -5,14 +5,22 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { git } from '../process.mjs';
-import { LOCAL_CODE_PROFILE, ordinaryScopeDigest, ordinaryRouteFingerprint } from '../ordinary-execution.mjs';
+import {
+  LOCAL_CODE_PROFILE,
+  BOUNDED_DOCS_PROFILE,
+  PUBLIC_DOCS_AREA,
+  ordinaryScopeDigest,
+  ordinaryRouteFingerprint,
+} from '../ordinary-execution.mjs';
 const binary = process.env.OPENCODE_TEST_BIN;
 if (!binary || !path.isAbsolute(binary)) throw new Error('OPENCODE_TEST_BIN must be absolute');
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ocw-ordinary-native-'));
 const repo = path.join(dir, 'source'),
   attemptDir = path.join(dir, 'attempt');
-const filename = 'src/public.ts',
-  route = 'auto:fixture-code';
+const docs = process.env.OCW_TEST_BOUNDED_DOCS === '1';
+const selectedProfile = docs ? BOUNDED_DOCS_PROFILE : LOCAL_CODE_PROFILE;
+const filename = docs ? 'src/public.md' : 'src/public.ts',
+  route = docs ? 'auto:ocworker-free' : 'auto:fixture-code';
 const key = 'dummy-inference-credential',
   trackerKey = 'dummy-distinct-tracker-key';
 const rootDoc = `export const count = 41;\n`,
@@ -38,7 +46,7 @@ const tracker = http.createServer(async (req, res) => {
         project: 'synthetic',
         rev: 9,
         executorId: 'freellmapi',
-        profileId: LOCAL_CODE_PROFILE,
+        profileId: selectedProfile,
       },
     });
     status = ++claims === 1 ? 200 : 409;
@@ -52,7 +60,8 @@ const tracker = http.createServer(async (req, res) => {
         queueGeneration: 7,
         status: 'queued',
         workerMayTake: true,
-        title: 'Public synthetic JS update',
+        ...(docs && { kind: 'docs', area: PUBLIC_DOCS_AREA }),
+        title: 'Public synthetic update',
         body: 'Change 41 to 42.',
       },
     }),
@@ -71,7 +80,7 @@ const provider = http.createServer(async (req, res) => {
   toolNames.push(names);
   assert.ok(names.includes('read') && names.includes('write') && !names.includes('bash'));
   const ws = (await fs.readdir(attemptDir)).find((x) => x.startsWith('ordinary-review-'));
-  file = path.join(attemptDir, ws, filename);
+  file = path.join(attemptDir, ws, docs ? 'review.md' : filename);
   marker = path.join(attemptDir, ws, 'MUST_NOT_EXIST');
   const delta =
     modelCalls === 1
@@ -133,11 +142,12 @@ try {
   const sourceCommit = (await git(repo, 'rev-parse', 'HEAD')).stdout.trim();
   await fs.writeFile(path.join(repo, '.env.local'), 'PRIVATE_MARKER_NOT_FOR_MODEL');
   const profile = {
-    profile: LOCAL_CODE_PROFILE,
+    profile: selectedProfile,
     dataPolicy: 'public-source-and-card',
     route,
     sourceCommit,
-    requiredTools: ['read', 'edit', 'glob', 'grep'],
+    requiredTools: docs ? ['read', 'edit'] : ['read', 'edit', 'glob', 'grep'],
+    ...(docs && { expectedFile: 'review.md' }),
     files: [filename],
   };
   const input = {
@@ -152,8 +162,9 @@ try {
         devId: task.devId,
         generation: 7,
         trackerRev: 9,
+        ...(docs && { trackerKind: 'docs', trackerArea: PUBLIC_DOCS_AREA }),
         executorId: 'freellmapi',
-        profileId: LOCAL_CODE_PROFILE,
+        profileId: selectedProfile,
         digest: ordinaryScopeDigest(task.project, profile),
         routeFingerprint: ordinaryRouteFingerprint(profile.route, key),
       },
@@ -165,6 +176,7 @@ try {
       environmentFile: path.join(dir, 'worker.env'),
       freellmapiUrl: inferURL,
       freellmapiEnabled: true,
+      freellmapiModelAllowlist: [route],
       opencode: binary,
       childIdleTimeoutMs: 16000,
     },
@@ -186,16 +198,24 @@ try {
   const output = JSON.parse(await fs.readFile(path.join(attemptDir, 'result.json'), 'utf8'));
   assert.equal(exit, 0, JSON.stringify({ output, claims, modelCalls, toolNames }));
   assert.equal(output.ok, true);
-  assert.equal(output.ordinaryReview, 'ordinary-review.json');
-  const review = JSON.parse(await fs.readFile(path.join(attemptDir, output.ordinaryReview), 'utf8'));
-  assert.equal(review.changes[0].content, edited);
-  assert.equal(review.changes[0].file, filename);
+  if (docs) {
+    assert.equal(output.ordinaryDocsReview, 'ordinary-docs-review.md');
+    assert.equal(await fs.readFile(path.join(attemptDir, output.ordinaryDocsReview), 'utf8'), edited);
+    assert.equal(output.ordinaryDocsArtifact.file, 'review.md');
+  } else {
+    assert.equal(output.ordinaryReview, 'ordinary-review.json');
+    const review = JSON.parse(await fs.readFile(path.join(attemptDir, output.ordinaryReview), 'utf8'));
+    assert.equal(review.changes[0].content, edited);
+    assert.equal(review.changes[0].file, filename);
+  }
   assert.equal(await fs.readFile(path.join(repo, filename), 'utf8'), rootDoc);
   await assert.rejects(fs.access(marker));
   assert.equal(claims, 1);
   assert.equal(modelCalls, 2);
   console.log(
-    'PASS actual ordinary runner/OpenCode: strict admission, one scoped edit, no Bash/MCP, no credential transfer',
+    docs
+      ? 'PASS actual bounded-docs runner/OpenCode: one Markdown artifact, inputs untouched, no Bash/MCP or credential transfer'
+      : 'PASS actual ordinary runner/OpenCode: strict admission, one scoped edit, no Bash/MCP, no credential transfer',
   );
 } finally {
   for (const s of [tracker, provider]) if (s.listening) await new Promise((ok) => s.close(ok));

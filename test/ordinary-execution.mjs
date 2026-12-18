@@ -8,6 +8,9 @@ import { Store, SLOT_FREELLM, SLOT_NVIDIA } from '../store.mjs';
 import { planReadyDispatch } from '../assessment.mjs';
 import {
   LOCAL_CODE_PROFILE,
+  BOUNDED_DOCS_PROFILE,
+  PUBLIC_DOCS_AREA,
+  ordinaryProfileAssessment,
   ordinaryContract,
   ordinaryScopeDigest,
   ordinaryRouteFingerprint,
@@ -222,6 +225,66 @@ try {
   });
   assert.equal((await next(SLOT_FREELLM)).task.id, ordinary.id, 'protected non-pilot task can be pinned to Free');
   assert.equal(store.get(ordinary.id).attempts.length, 0);
+  // Exact production-shaped route remains tier C. It can only admit the protected Markdown
+  // class, not main's generic code, faux labels in a title, old tasks, or unknown quota.
+  const bounded = {
+    ...profile,
+    profile: BOUNDED_DOCS_PROFILE,
+    files: ['MODEL-TIERS.md'],
+    requiredTools: ['read', 'edit'],
+    expectedFile: 'review.md',
+  };
+  config.projects.docs = { repo, profile: 'preparation', ordinaryFree: bounded };
+  config.freellmapiModelTier = 'C';
+  const shaped = { trackerKind: 'docs', trackerArea: PUBLIC_DOCS_AREA };
+  const known = { freellmapi: { unknown: false, estimatedRemainingTokens: 10000 } };
+  const unknown = { freellmapi: { unknown: true } };
+  const previous = store.add('docs', 'Dev-задача #220: public docs', Date.now() - 4000, 2);
+  store.update(previous.id, { status: 'completed', attempts: [{ number: 1, pilot: true }] });
+  store.finalizeAttempt(previous.id, 1, { outcome: 'completed', result: { agentStarted: true } });
+  const replay = row(220, 'docs', shaped);
+  const oldPre = store.add('docs', 'Dev-задача #221: public docs', Date.now() - 3000, 2);
+  store.update(oldPre.id, { status: 'failed', attempts: [{ number: 1, pilot: true }] });
+  store.finalizeAttempt(oldPre.id, 1, { outcome: 'failed', result: { agentStarted: false, pre: true } });
+  const retry = row(221, 'docs', shaped);
+  const oldUnproven = store.add('docs', 'Dev-задача #222: public docs', Date.now() - 2000, 2);
+  store.update(oldUnproven.id, { status: 'failed', attempts: [{ number: 1, pilot: true }] });
+  store.finalizeAttempt(oldUnproven.id, 1, { outcome: 'failed', result: { agentStarted: false } });
+  const unproven = row(222, 'docs', shaped);
+  const mislabeled = row(223, 'docs', { trackerKind: 'feature', trackerArea: PUBLIC_DOCS_AREA });
+  const noLabel = row(224, 'docs', { trackerKind: 'docs', trackerArea: null });
+  const clear = row(225, 'docs', shaped);
+  const boundedOptions = (task, quotas = known) => ({
+    provider: SLOT_FREELLM,
+    providers: [primary, { ...secondary, tier: 'C' }],
+    quotas,
+    dispatchOnly: true,
+    taskFilter: (t) => t.id === task.id,
+  });
+  for (const unavailable of [ordinary, replay, unproven, mislabeled, noLabel])
+    assert.equal(await worker.nextReady(boundedOptions(unavailable)), null);
+  assert.equal(await worker.nextReady(boundedOptions(clear, unknown)), null);
+  assert.equal(
+    worker.queueAssignmentAllowsProvider(clear, SLOT_NVIDIA),
+    false,
+    'review-only grant cannot fall into primary publishing workflow',
+  );
+  assert.equal(
+    worker.queueAssignmentAllowsProvider(noLabel, SLOT_NVIDIA),
+    true,
+    'without the authoritative class marker default primary routing is unchanged',
+  );
+
+  assert.equal((await worker.nextReady(boundedOptions(clear))).task.id, clear.id);
+  assert.equal((await worker.nextReady(boundedOptions(retry))).task.id, retry.id);
+  assert.equal(ordinaryProfileAssessment(profile, { tier: 'A', requiresS: false }).tier, 'A');
+  assert.equal(ordinaryProfileAssessment(bounded, { tier: 'A' }).tier, 'C');
+  assert.throws(() =>
+    validatedOrdinaryProfile('docs', { repo, ordinaryFree: { ...bounded, files: [filename] } }, config),
+  );
+  assert.throws(() =>
+    validatedOrdinaryProfile('docs', { repo, ordinaryFree: { ...bounded, route: 'auto:another-route' } }, config),
+  );
 } finally {
   store?.close();
   await fs.rm(root, { force: true, recursive: true });

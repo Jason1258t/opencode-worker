@@ -1209,7 +1209,7 @@ main().catch(async (e) => {
   save({
     ok: false,
     error: message,
-    ...(attempt.pilot && !agentStarted && { pre: true }),
+    ...((attempt.pilot || attempt.ordinaryAdmission) && !agentStarted && { pre: true }),
     ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
     ...(e.falseBlocker ? { falseBlocker: true } : {}),
     ...(e.pilotArtifactFailed ? { pilotArtifactFailed: true } : {}),
