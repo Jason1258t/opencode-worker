@@ -2864,7 +2864,7 @@ export function linkWorkspaces(wt) {
   await step('Инстанс', 'Legacy-ключ FreeLLMAPI исключён из файла запуска NVIDIA', async () => {
     const key = 'sk-cp-contract-legacy-key';
     const { worker: w } = makeWorker(path.join(temp, 'instance-provider-key'), {
-      repo,
+      repo: makeRepo(path.join(temp, 'instance-provider-clean-repo')),
       extra: { freellmapiKey: key },
     });
     try {
