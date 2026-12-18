@@ -34,6 +34,7 @@ import { detectLoop } from './loop.mjs';
 import { failureText, probeNetwork, isNetworkFailure } from './net.mjs';
 import {
   applyProxyEnv,
+  chatUrl as nvidiaChatUrl,
   catalogId as nvidiaCatalogId,
   controlRequest,
   ensureOpencodeModel,
@@ -46,6 +47,7 @@ import {
 } from './model.mjs';
 import {
   controlRequest as freellmControlRequest,
+  catalogId as freellmCatalogId,
   fetchCatalog as freellmFetchCatalog,
   providerModel as freellmProviderModel,
   candidates as freellmCandidates,
@@ -60,7 +62,7 @@ import {
   providerOfModel,
   tierCandidatesMulti,
 } from './model-picker.mjs';
-import { listProviders, modelKey, register, getProvider, emitTelemetry } from './providers.mjs';
+import { listProviders, modelKey, register, emitTelemetry } from './providers.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
 import { Instance, readProgress, REASONS } from './instance.mjs';
@@ -305,12 +307,45 @@ export class Worker {
     });
     this.collector.subscribe();
     // Зонд скорости моделей (#673): стрим-бенч между задачами, не прерывает рабочую попытку.
-    this.speedProbe = new SpeedProbe({
+    const canMeasure = () =>
+      !this.stopping && this.store.paused() && !this.store.list().some((task) => task.status === 'running');
+    const probeOptions = {
       config: this.config,
-      providerAdapter: getProvider,
       emitter: emitTelemetry,
-      store: this.store,
+      canMeasure,
       log: (message) => this.log(`speed-probe: ${message}`),
+    };
+    this.speedProbe = new SpeedProbe({
+      ...probeOptions,
+      providerId: SLOT_NVIDIA,
+      selectModel: () =>
+        providerOfModel(this.config.model) === SLOT_NVIDIA ? nvidiaCatalogId(this.config.model) : null,
+      // NVIDIA always uses its fixed adapter endpoint, never the secondary key or URL.
+      endpoint: nvidiaChatUrl,
+      keyReader: (parameters) =>
+        this.environment().NVIDIA_API_KEY ||
+        readProviderKey({
+          ...parameters,
+          env: isolateProviderEnvironment(this.environment(), this.config, SLOT_NVIDIA),
+        }),
+    });
+    this.freellmSpeedProbe = new SpeedProbe({
+      ...probeOptions,
+      executorId: 'freellmapi',
+      providerId: SLOT_FREELLM,
+      manualOptIn: () => this.config.speedProbeFreeLLMOptIn === true && this.config.freellmapiEnabled === true,
+      // Only the already-selected exact route. This never refreshes readiness or scans the catalogue.
+      selectModel: () =>
+        !this.freellm.failed &&
+        this.freellm.model &&
+        providerOfModel(this.freellm.model) === SLOT_FREELLM &&
+        !(this.freellm.cooldownUntil > Date.now()) &&
+        (!this.freellmPilotActive() ||
+          this.config.freellmapiModelAllowlist.includes(freellmCatalogId(this.freellm.model)))
+          ? freellmCatalogId(this.freellm.model)
+          : null,
+      endpoint: `${String(this.config.freellmapiUrl ?? '').replace(/\/$/, '')}/v1/chat/completions`,
+      keyReader: freellmReadKey,
     });
   }
 
@@ -359,7 +394,7 @@ export class Worker {
       // читает тот же снимок и подаёт его в существующий taskPairs → eligiblePairs.
       quotaSnapshot: this.quotaSnapshot(),
       opencode: this.opencodeUpdateState(),
-      speedProbe: this.speedProbe.status(),
+      speedProbe: this.speedProbeStatus(),
     };
   }
   /**
@@ -647,7 +682,7 @@ export class Worker {
     return this.modelCheckState();
   }
   /** Ручной запуск зонда скорости моделей (POST /model/probe). Не прерывает рабочую попытку. */
-  async runSpeedProbe() {
+  async runSpeedProbe(executorId = 'main') {
     const running = this.store.list().find((t) => t.status === 'running');
     if (running) {
       return {
@@ -656,7 +691,23 @@ export class Worker {
         running: { devId: running.devId, id: running.id },
       };
     }
-    return this.speedProbe.run({ force: true });
+    if (this._speedProbeRunning) return { skipped: true, reason: 'probe-busy' };
+    const probe = executorId === 'main' ? this.speedProbe : executorId === 'freellmapi' ? this.freellmSpeedProbe : null;
+    if (!probe) return { skipped: true, reason: 'unknown-executor' };
+    this._speedProbeRunning = true;
+    try {
+      return await probe.run({ force: true });
+    } finally {
+      this._speedProbeRunning = false;
+    }
+  }
+  cancelSpeedProbe() {
+    this.speedProbe.cancel();
+    this.freellmSpeedProbe.cancel();
+  }
+  speedProbeStatus() {
+    const main = this.speedProbe.status();
+    return { ...main, byExecutor: { main, freellmapi: this.freellmSpeedProbe.status() } };
   }
   modelState() {
     return {
@@ -1265,7 +1316,7 @@ export class Worker {
       activeByProvider,
       freellmapi: this.freellmapiSnapshotState(),
       analytics: this.analytics ? this.analytics.status() : { configured: false },
-      speedProbe: this.speedProbe.status(),
+      speedProbe: this.speedProbeStatus(),
       evaluation: this.lastEvaluation ?? null,
       waiting,
       opencode: this.opencodeUpdateState(),
@@ -4298,6 +4349,10 @@ export class Worker {
       }
       await this.recoverDeliveryIntents();
       if (this.store.paused()) return;
+      if (this._speedProbeRunning) {
+        this.cancelSpeedProbe();
+        return; // Обработка новой задачи продолжится после остановки ручного зонда.
+      }
       const freellmapiEnabled = Boolean(this.config.freellmapiEnabled);
       if (!freellmapiEnabled) {
         if (this.executorPaused('main')) return;
@@ -4514,6 +4569,7 @@ export class Worker {
   }
   async shutdown() {
     this.stopping = true;
+    this.cancelSpeedProbe();
     this.sessions?.stop();
     await this.mutating;
     await this.releaseChain;
