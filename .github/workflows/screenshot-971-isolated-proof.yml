@@ -1,0 +1,79 @@
+name: Exact protected #971 operator archive
+on:
+  push:
+    branches: [review/chromium-sandbox-attestation-971]
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-plans
+          ref: 21bb9eee1b924e644141910a6ffefd1e3a250f7f
+          path: fixture-site
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Rebuild public reviewed static fixture and verify exact archive bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-site rev-parse HEAD)" = 21bb9eee1b924e644141910a6ffefd1e3a250f7f
+          (cd fixture-site && npm ci --ignore-scripts --no-audit --fund=false)
+          node fixture-site/test/ui-fixtures/build.mjs "$RUNNER_TEMP/fixture-971"
+          python3 test/pack-reviewed-screenshot-proof.py "$RUNNER_TEMP/fixture-971" "$RUNNER_TEMP/operator-971.tar"
+          printf '%s  %s\n' 4f7b1fb578b5e3ea90527b7284b96b1af1f16d39398356659e2bd4f2856f5154 "$RUNNER_TEMP/operator-971.tar" | sha256sum -c
+      - name: Verify and install exact published Chrome package (ephemeral CI only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # SHA from Google InRelease (pinned primary EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796) via verified Packages.
+          deb="$RUNNER_TEMP/google-chrome-stable_159.0.8154.112-1_amd64.deb"
+          curl -fSs --retry 2 --max-time 180 https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_159.0.8154.112-1_amd64.deb -o "$deb"
+          printf '%s  %s\n' 41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84 "$deb" | sha256sum -c
+          sudo apt-get -y --no-install-recommends install "$deb"
+          test "$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}' google-chrome-stable)" = 'ii  159.0.8154.112-1'
+      - name: Exact one-shot archive, both route PNGs and Chromium sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The live vendor path is /usr/bin/node; expose the same exact approved Node version here.
+          node_exec=$(command -v node)
+          sudo ln -sfn "$node_exec" /usr/bin/node
+          test "$(/usr/bin/node --version)" = v24.22.3
+          sudo /bin/bash -c '
+            set -euo pipefail
+            umask 077
+            d=$(mktemp -d /run/ocw971-probe.XXXXXX)
+            trap "rm -rf -- $d" EXIT
+            install -m 0600 -- "$1" "$d/source.tar"
+            printf "%s  %s\n" "$2" "$d/source.tar" | sha256sum --status -c
+            tar --no-same-owner --no-same-permissions -xf "$d/source.tar" -C "$d"
+            rm -- "$d/source.tar"
+            find "$d" -type d -exec chmod 755 {} +
+            find "$d" -type f -exec chmod 644 {} +
+            /bin/bash "$d/screenshot-one-shot-unit.sh"
+          ' ocw971 "$RUNNER_TEMP/operator-971.tar" 4f7b1fb578b5e3ea90527b7284b96b1af1f16d39398356659e2bd4f2856f5154 | tee "$RUNNER_TEMP/receipts-971.jsonl"
+          node --input-type=module - "$RUNNER_TEMP/receipts-971.jsonl" <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const rows = readFileSync(process.argv[2], 'utf8').trim().split('\n').map(JSON.parse);
+          assert.equal(rows.length, 5);
+          for (const row of rows.slice(0, 4)) {
+            assert.equal(row.ok, true);
+            assert.equal(row.chromiumSandbox, 'PID namespaces + Seccomp-BPF');
+            assert.match(row.pngSha256, /^[a-f0-9]{64}$/);
+          }
+          assert.deepEqual(rows.slice(2, 4).map(({route,width,height}) => [route,width,height]), [
+            ['/dev/freellmapi',390,844],
+            ['/dev',1440,900],
+          ]);
+          assert.deepEqual(rows[4], {ok:true,stage:'complete',captures:4,resources:{tasksMax:256,taskRejections:0,outOfMemory:0}});
+          JS

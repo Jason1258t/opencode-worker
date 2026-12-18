@@ -21,6 +21,6 @@ systemd-run --system --unit="$unit" --service-type=exec --pipe --wait --collect 
   -p ProtectKernelModules=yes -p ProtectControlGroups=yes -p ProtectProc=invisible \
   -p 'InaccessiblePaths=-/var/lib/ocworker -/run/user -/run/docker.sock -/run/systemd/private -/run/ocw-updater' \
   -p 'CapabilityBoundingSet=' -p UMask=0077 -p MemoryMax=1G -p TasksMax=256 \
-  -p LimitCORE=0 -p RuntimeMaxSec=100 -p TimeoutStopSec=5 -p KillMode=control-group \
+  -p LimitCORE=0 -p RuntimeMaxSec=90 -p TimeoutStopSec=5 -p KillMode=control-group \
   /usr/bin/env -i HOME=/tmp TMPDIR=/tmp PATH=/usr/bin:/bin OCW_PROBE_HOST_NET_NAMESPACE="$host_ns" \
   /usr/bin/node "$dir/screenshot-isolated-probe.mjs"
