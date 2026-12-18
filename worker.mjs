@@ -169,7 +169,13 @@ export class Worker {
     // FreeLLMAPI регистрируется как второй провайдер (задача #671): шлюз — подпровайдер.
     // Ключ читается лениво из окружения при первом вызове адаптера.
     const freellmReadKey = () => resolveFreellmapiKey(this.config, this.environment());
-    register(createFreellmapiAdapter({ url: this.config.freellmapiUrl, readKey: freellmReadKey }));
+    register(
+      createFreellmapiAdapter({
+        url: this.config.freellmapiUrl,
+        readKey: freellmReadKey,
+        providersUrl: this.config.freellmapiProvidersUrl,
+      }),
+    );
     this.model = {
       checkedAt: 0,
       failed: false,
@@ -683,6 +689,14 @@ export class Worker {
       candidates: (this.freellm.candidates ?? []).slice(0, 12),
       error: this.freellm.error ?? null,
       cooldownUntil: this.freellm.cooldownUntil ?? null,
+      /** URL безопасной проекции метаданных провайдеров (шлюзов) из конфига (пусто — без проекции). */
+      providersUrl: this.config.freellmapiProvidersUrl || null,
+      /** Источник шлюзов: 'projection' — безопасная проекция, 'endpoint' — /v1/gateways, 'none' — без источника. */
+      gatewaysSource: this.config.freellmapiProvidersUrl
+        ? 'projection'
+        : this.config.freellmapiEnabled
+          ? 'endpoint'
+          : 'none',
       /** Шлюзы (подпровайдеры) с доступностью, причиной, моделями и квотами. */
       gateways: (this.freellm.gateways ?? []).map((g) => ({
         id: g.id,
@@ -730,6 +744,8 @@ export class Worker {
       candidates: state.candidates,
       error: state.error,
       cooldownUntil: state.cooldownUntil,
+      providersUrl: state.providersUrl,
+      gatewaysSource: state.gatewaysSource,
       tier: this.config.freellmapiModelTier ?? null,
       quota: {
         limit: quota.limit,

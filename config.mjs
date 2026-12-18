@@ -100,6 +100,8 @@ export function loadConfig(file = defaultConfigPath()) {
     ocwAnalyticsRetryMaxMs: 3600000,
     /** Базовый URL FreeLLMAPI: https или http на loopback (по умолчанию локальный роутер). */
     freellmapiUrl: 'http://127.0.0.1:3001',
+    /** URL безопасной проекции метаданных провайдеров (шлюзов), которую публикует диспетчер отдельным credential. Без секретов, без unified-key. */
+    freellmapiProvidersUrl: '',
     /** Client-profile inference ключ исполнителя: секрет, в Git не попадает. */
     freellmapiKey: '',
     freellmapiCatalogTimeoutMs: 45000,
@@ -237,6 +239,14 @@ export function loadConfig(file = defaultConfigPath()) {
   if (!/^https:\/\//.test(config.freellmapiUrl)) {
     if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(config.freellmapiUrl))
       throw new Error('freellmapiUrl: нужен https или http на loopback');
+  }
+  if (config.freellmapiProvidersUrl) {
+    const providersUrl = config.freellmapiProvidersUrl;
+    if (
+      !providersUrl.startsWith('https://') &&
+      !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(providersUrl)
+    )
+      throw new Error('freellmapiProvidersUrl: нужен https или http на loopback');
   }
   if (typeof config.freellmapiKey !== 'string') throw new Error('freellmapiKey: строка');
   if (config.freellmapiEnabled) {
