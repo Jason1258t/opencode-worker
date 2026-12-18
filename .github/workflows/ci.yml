@@ -20,3 +20,41 @@ jobs:
           OCW_TEST_BROWSER_REAL: '1'
           OCW_TEST_BROWSER_LINUX_SANDBOX: '1'
         run: node test/browser-preflight.mjs && node test/screenshot-fixture-runtime.mjs
+      - name: Изолированный временный systemd-контур для #971
+        if: github.ref == 'refs/heads/review/chromium-sandbox-attestation-971'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x /opt/google/chrome/chrome
+          /opt/google/chrome/chrome --version
+          test "$(ps -p 1 -o comm=)" = systemd
+          node_exec=$(command -v node)
+          d=$(sudo mktemp -d /run/ocw971-ci.XXXXXX)
+          trap 'sudo rm -rf -- "$d"' EXIT
+          sudo chmod 755 "$d"
+          sudo install -d -m 755 "$d/test"
+          sudo install -m 644 browser-preflight.mjs browser-runtime.mjs screenshot-job-contract.mjs screenshot-fixture-runtime.mjs "$d/"
+          sudo install -m 644 test/screenshot-fixture-runtime.mjs "$d/test/"
+          unit="ocw971-ci-${d##*.}"
+          base_net=$(readlink /proc/self/ns/net)
+          sudo systemd-run --system --unit="$unit" --service-type=exec --pipe --wait --collect --quiet \
+            -p "User=$unit" -p DynamicUser=yes -p PrivateNetwork=yes -p IPAddressDeny=any -p IPAddressAllow=localhost \
+            -p PrivateTmp=yes -p PrivateDevices=yes -p NoNewPrivileges=yes -p RestrictSUIDSGID=yes \
+            -p ProtectSystem=strict -p ProtectHome=yes -p ProtectKernelTunables=yes \
+            -p ProtectKernelModules=yes -p ProtectControlGroups=yes -p ProtectProc=invisible \
+            -p 'InaccessiblePaths=-/var/lib/ocworker -/run/user -/run/docker.sock -/run/systemd/private -/run/ocw-updater' \
+            -p 'CapabilityBoundingSet=' -p UMask=0077 -p MemoryMax=1G -p TasksMax=128 \
+            -p LimitCORE=0 -p RuntimeMaxSec=100 -p TimeoutStopSec=5 -p KillMode=control-group \
+            /usr/bin/env -i HOME=/tmp TMPDIR=/tmp PATH=/usr/bin:/bin CHROME_PATH=/opt/google/chrome/chrome \
+              OCW_TEST_BROWSER_REAL=1 OCW_TEST_BROWSER_LINUX_SANDBOX=1 BASE_NET="$base_net" \
+              "$node_exec" --input-type=module -e '
+                import os from "node:os";
+                import fs from "node:fs";
+                import assert from "node:assert/strict";
+                import { pathToFileURL } from "node:url";
+                assert.notEqual(fs.readlinkSync("/proc/self/ns/net"), process.env.BASE_NET);
+                assert.ok(Object.values(os.networkInterfaces()).flat().every(a => a.internal));
+                assert.equal(fs.existsSync("/run/docker.sock"), false);
+                console.log("separate netns with loopback only, no host control sockets");
+                await import(pathToFileURL(process.argv[1]));
+              ' "$d/test/screenshot-fixture-runtime.mjs"
