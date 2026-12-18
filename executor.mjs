@@ -9,26 +9,59 @@ export class Executor {
     this.config = config;
   }
   async inspect(unit) {
-    const { stdout, code } = await run(
+    const { stdout, code, signal, timedOut } = await run(
       'systemctl',
       [
         '--user',
         'show',
         unit,
-        '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp',
+        '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp',
       ],
       { allowFailure: true, timeout: 10000 },
     );
-    if (code) throw new Error('Не удалось получить состояние systemd');
-    return Object.fromEntries(
-      stdout
-        .trim()
-        .split('\n')
-        .map((l) => {
-          const i = l.indexOf('=');
-          return [l.slice(0, i), l.slice(i + 1)];
-        }),
+    const state = Object.fromEntries(
+      stdout.split('\n').flatMap((line) => {
+        const i = line.indexOf('=');
+        return i > 0 ? [[line.slice(0, i), line.slice(i + 1).trim()]] : [];
+      }),
     );
+    // show может вернуть код 1 с явным отрицательным ответом о ненайденном unit.
+    const notFound = state.LoadState === 'not-found' && state.ActiveState === 'inactive' && state.SubState === 'dead';
+    if (timedOut || signal || (code !== 0 && !(code === 1 && notFound)))
+      throw new Error('Не удалось получить состояние systemd');
+    return state;
+  }
+  /** true: процесс есть, false: /proc просмотрен, null: нет надёжного наблюдения. */
+  runnerPresence(attempt, state) {
+    if (process.platform !== 'linux') return null;
+    const input = path.join(attempt.dir, 'input.json');
+    try {
+      const controlGroup = state.ControlGroup || attempt.unitControlGroup;
+      if (controlGroup?.startsWith('/')) {
+        const group = path.resolve('/sys/fs/cgroup', `.${controlGroup}`, 'cgroup.events');
+        if (!group.startsWith('/sys/fs/cgroup/')) return null;
+        try {
+          const populated = /^populated ([01])$/m.exec(fs.readFileSync(group, 'utf8'));
+          if (!populated) return null;
+          if (populated[1] === '1') return true;
+        } catch (e) {
+          if (e.code !== 'ENOENT') return null;
+        }
+      }
+      for (const pid of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(pid)) continue;
+        const dir = `/proc/${pid}`;
+        try {
+          if (fs.statSync(dir).uid !== process.getuid()) continue;
+          if (fs.readFileSync(`${dir}/cmdline`, 'utf8').split('\0').includes(input)) return true;
+        } catch (e) {
+          if (!['ENOENT', 'ESRCH'].includes(e.code)) return null;
+        }
+      }
+      return false;
+    } catch {
+      return null;
+    }
   }
   /** Системный журнал unit: причина завершения видна по записи systemd, а не по догадкам. */
   async journal(unit, { lines = 2000 } = {}) {
@@ -109,8 +142,15 @@ export class Executor {
     // Остановка работает и для замороженного unit; systemd размораживает его перед SIGTERM.
     await run('systemctl', ['--user', 'stop', unit], { timeout: 25000 });
     const state = await this.inspect(unit);
-    if (['active', 'activating', 'deactivating'].includes(state.ActiveState))
+    if (['active', 'activating', 'deactivating', 'reloading', 'refreshing'].includes(state.ActiveState))
       throw new Error('Процессы задачи ещё работают');
+    if (
+      state.MainPID !== '0' ||
+      !['loaded', 'not-found'].includes(state.LoadState) ||
+      !['inactive', 'failed'].includes(state.ActiveState) ||
+      !['dead', 'failed'].includes(state.SubState)
+    )
+      throw new Error('systemd не подтвердил остановку процессов задачи');
     // Дерево дочерних инструментов: systemd останавливает всю cgroup, но если процесс пережил stop —
     // добиваем его явно, иначе следующая попытка стартует поверх старой.
     if (state.ControlGroup && fs.existsSync('/sys/fs/cgroup' + state.ControlGroup + '/cgroup.events')) {
