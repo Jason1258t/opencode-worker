@@ -1,3 +1,4 @@
+import { validateScreenshotApproval } from './trusted-screenshot.mjs';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import fs from 'node:fs';
@@ -376,6 +377,7 @@ export function loadConfig(file = defaultConfigPath()) {
   config.file = path.resolve(file);
   config.stateDir = path.resolve(config.stateDir);
   fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
+  config.trustedScreenshot = validateScreenshotApproval(config.trustedScreenshot, config.projects);
   return config;
 }
 

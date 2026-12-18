@@ -53,6 +53,22 @@ export function createApi(worker, scheduler = null) {
         return reply(200, await worker.assignExecutor(queueId, parseQueueAssignment(await body(req))));
       }
       if (req.method === 'GET') {
+        const screenshot =
+          /^\/tasks\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/attempts\/([1-9][0-9]{0,8})\/trusted-screenshot$/.exec(
+            url.pathname,
+          );
+        if (screenshot && !url.search) {
+          const [, id, number] = screenshot;
+          const ready = store.attemptResult(id, Number(number))?.result?.trustedScreenshot?.status === 'captured';
+          const png = ready ? worker.trustedScreenshot.png(id, Number(number)) : null;
+          if (!png) return reply(404, { error: 'Доверенный снимок не найден' });
+          res.writeHead(200, {
+            'Content-Type': 'image/png',
+            'Content-Length': png.length,
+            'Content-Disposition': 'attachment; filename="trusted-screenshot.png"',
+          });
+          return res.end(png);
+        }
         if (url.pathname === '/status') return reply(200, worker.status());
         if (url.pathname === '/resources') return reply(200, worker.resources());
         if (url.pathname === '/model') return reply(200, worker.modelState());

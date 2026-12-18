@@ -2739,6 +2739,56 @@ export function linkWorkspaces(wt) {
     },
   );
 
+  await step('Снимок #971', 'Только завершённая согласованная попытка получает доверенный артефакт', async () => {
+    const { worker: w, executor: ex } = makeWorker(path.join(temp, 'trusted-screenshot'), { repo });
+    try {
+      const row = w.store.add('tfc-plans', 'Dev-задача #971 «Synthetic screenshot» — dev_get id=971');
+      w.store.update(row.id, { queueGeneration: 4 });
+      await w.launch(w.store.get(row.id));
+      const running = w.store.get(row.id);
+      const attempt = running.attempts.at(-1);
+      const fixtureId = 'worker-dashboard';
+      const manifestSha256 = 'a'.repeat(64);
+      w.trustedScreenshot.approval = {
+        queueId: row.id,
+        project: row.project,
+        devId: row.devId,
+        generation: 4,
+        attempt: attempt.number,
+        fixtureId,
+        manifestSha256,
+        expiresAt: Date.now() + 60_000,
+      };
+      let launches = 0;
+      w.trustedScreenshot.capture = async (payload) => {
+        launches++;
+        assert.equal(payload.fixtureId, fixtureId);
+        assert.equal(payload.manifestSha256, manifestSha256);
+        return { receipt: { ...payload, pngSha256: 'b'.repeat(64) }, bytes: Buffer.from('mock transport result') };
+      };
+      fs.writeFileSync(
+        path.join(attempt.dir, 'result.json'),
+        JSON.stringify({
+          ok: true,
+          trustedScreenshot: { fixtureId: 'runner-forged' },
+        }),
+      );
+      await w.reconcile(running);
+      assert.equal(launches, 0, 'active runner must not capture');
+      ex.state[attempt.unit] = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' };
+      await w.reconcile(w.store.get(row.id));
+      assert.equal(launches, 1);
+      const result = w.store.attemptResult(row.id, attempt.number).result;
+      assert.equal(result.trustedScreenshot.status, 'captured');
+      assert.equal(result.trustedScreenshot.fixtureId, fixtureId);
+      assert.equal(w.store.get(row.id).status, 'completed');
+      assert.equal(w.trustedScreenshot.get(row.id, attempt.number).status, 'captured');
+      return 'active unit не делает запрос, результат runner не подменяет доверенные метаданные';
+    } finally {
+      w.store.close();
+    }
+  });
+
   await step('Ожидание стенда', 'Давление памяти не сокращает ожидание стенда, общие пределы сохраняются', async () => {
     const scenarios = [
       { name: 'stand', signal: true, mode: 'pressure', ageMs: 360000, expected: 'running' },
