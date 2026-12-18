@@ -1356,6 +1356,8 @@ capability адаптера не заменяется локальной пер�
 
 ## Профили самостоятельных проектов
 
+Для первого подключения используйте [приёмку точного маршрута проекта](docs/project-registration-acceptance.md).
+
 `projects.<имя>.profile`: `site` (только `tfc-plans`), `worker`, `preparation`, `npm-library`.
 Без поля используются `site` для сайта, `worker` для `opencode-worker`, `preparation` для остальных.
 
