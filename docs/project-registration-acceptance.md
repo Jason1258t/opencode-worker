@@ -1,5 +1,7 @@
 # #862 — приёмка точного маршрута проекта
+
 Документ для оператора, не команда менять live. Дополняет план doc:142 и не заменяет штатные профили.
+
 1. Зафиксировать точный task.project (slug, не выводить из текста/заголовка), канонический GitHub repo, branch main и SHA; для npm сверить утвердившийся version/SRI и CI на том же SHA.
 2. В отдельном checkout повторить clone → worktree → npm ci → npm run check → npm pack --dry-run --ignore-scripts. Никаких deploy:site или npm publish для npm-library. Для site/worker и preparation действуют их собственные профильные проверки, не эти команды.
 3. Под рабочим пользователем проверить отдельный клон, происхождение origin без вывода URL с credentials; сравнить local HEAD и git ls-remote origin refs/heads/main. Только при совпадении разрешён read-only receive-pack smoke: git push --dry-run --porcelain origin HEAD:refs/heads/main. Это не доказательство возможности реального пуша нового коммита при branch protection.
