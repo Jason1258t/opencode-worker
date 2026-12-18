@@ -129,27 +129,20 @@ try {
     const result = await browserPreflight(runtime);
     assert.ok(result.ok && result.width === 256 && result.height === 128 && result.bytes > 60);
     console.log(`real Chromium/CDP/PNG: ${result.version}, ${result.bytes} B, pixel fixture passed`);
-    const script = path.join(tmp, 'scripts', 'ui', 'shots.mjs');
-    fs.mkdirSync(path.dirname(script), { recursive: true });
-    fs.writeFileSync(
-      script,
-      "if (!process.env.CHROME_PATH) process.exit(44); console.error('Firebase/App Check fixture'); process.exit(23);",
-    );
-    const invoked = spawnSync(
-      process.execPath,
-      [fileURLToPath(new URL('../browser-preflight.mjs', import.meta.url)), '--shots', 'fixture'],
-      {
-        env: process.env,
-        cwd: tmp,
-        encoding: 'utf8',
-        timeout: 20_000,
-      },
-    );
-    assert.equal(invoked.status, 23, invoked.stderr);
-    assert.equal(JSON.parse(invoked.stdout).ok, true);
-    assert.match(invoked.stderr, /Firebase\/App Check fixture/);
-    console.log('shots wrapper: preflight success does not reclassify downstream auth failure');
   }
+  const script = path.join(tmp, 'scripts', 'ui', 'shots.mjs');
+  const marker = path.join(tmp, 'delegated');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, "import fs from 'node:fs'; fs.writeFileSync('delegated', 'unexpected');");
+  const invoked = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL('../browser-preflight.mjs', import.meta.url)), '--shots', 'fixture'],
+    { env: process.env, cwd: tmp, encoding: 'utf8', timeout: 5000 },
+  );
+  assert.equal(invoked.status, 1, invoked.stderr);
+  assert.equal(invoked.stdout, '');
+  assert.equal(JSON.parse(invoked.stderr).stage, 'usage');
+  assert.equal(fs.existsSync(marker), false);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

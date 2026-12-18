@@ -205,31 +205,10 @@ export async function browserPreflight(
 }
 
 async function main() {
-  const args = process.argv.slice(2);
-  if (args.length && args[0] !== '--shots')
-    throw new BrowserPreflightError('usage', 'usage', 'Используйте без аргументов или --shots <аргументы shots.mjs>.');
-  const runtime = await resolveBrowser();
-  const result = await browserPreflight(runtime);
+  if (process.argv.length !== 2)
+    throw new BrowserPreflightError('usage', 'usage', 'Browser preflight не принимает аргументы.');
+  const result = await browserPreflight(await resolveBrowser());
   console.log(JSON.stringify(result));
-  if (args[0] !== '--shots') return;
-  const script = path.resolve('scripts/ui/shots.mjs');
-  if (!fs.existsSync(script)) {
-    console.error('Browser preflight пройден; scripts/ui/shots.mjs не найден в этом проекте.');
-    process.exitCode = 2;
-    return;
-  }
-  // Это явно запрошенная браузерная приёмка, не аппаратный preflight: сохраняем её исходное окружение и код выхода.
-  const child = spawn(process.execPath, [fs.realpathSync(script), ...args.slice(1)], {
-    stdio: 'inherit',
-    env: { ...process.env, CHROME_PATH: runtime.binary, LD_LIBRARY_PATH: runtime.libraryPath },
-  });
-  child.once('error', () => {
-    console.error('Browser preflight пройден; не удалось запустить scripts/ui/shots.mjs.');
-    process.exitCode = 2;
-  });
-  child.once('close', (code) => {
-    process.exitCode = code ?? 2;
-  });
 }
 
 function invokedDirectly() {
