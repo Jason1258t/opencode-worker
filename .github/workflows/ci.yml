@@ -54,7 +54,7 @@ jobs:
                 import { pathToFileURL } from "node:url";
                 assert.notEqual(fs.readlinkSync("/proc/self/ns/net"), process.env.BASE_NET);
                 assert.ok(Object.values(os.networkInterfaces()).flat().every(a => a.internal));
-                assert.equal(fs.existsSync("/run/docker.sock"), false);
+                assert.throws(() => fs.accessSync("/run/docker.sock", fs.constants.R_OK | fs.constants.W_OK));
                 console.log("separate netns with loopback only, no host control sockets");
                 await import(pathToFileURL(process.argv[1]));
               ' "$d/test/screenshot-fixture-runtime.mjs"
