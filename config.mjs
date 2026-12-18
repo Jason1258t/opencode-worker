@@ -142,7 +142,12 @@ export function loadConfig(file = defaultConfigPath()) {
     if (!/^[a-z][a-z0-9-]{0,40}$/.test(name) || !path.isAbsolute(project.repo ?? ''))
       throw new Error('Неверный проект');
     project.repo = fs.realpathSync(project.repo);
-    projectProfile(name, project);
+    const profile = projectProfile(name, project);
+    if (
+      project.autoDeploySite !== undefined &&
+      (typeof project.autoDeploySite !== 'boolean' || (project.autoDeploySite && profile !== 'site'))
+    )
+      throw new Error('projects.<имя>.autoDeploySite — boolean; true разрешён только профилю site');
   }
   for (const key of [
     'pollMs',

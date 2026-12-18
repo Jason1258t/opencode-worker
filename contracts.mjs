@@ -3227,6 +3227,112 @@ export function linkWorkspaces(wt) {
     return attempt;
   }
 
+  await step('Выпуск', 'Проверяемая доставка, no-push и отказ push не меняют итог модели', async () => {
+    for (const [mode, expected] of [
+      ['push', 'pushed'],
+      ['no-push', 'not-requested'],
+      ['rejected', 'push-failed'],
+      ['mismatch', 'blocked'],
+      ['site-hold', 'site-hold'],
+      ['historical', null],
+    ]) {
+      const fixture = path.join(temp, 'delivery-' + mode);
+      const repo = makeRepo(fixture);
+      const bare = path.join(fixture, 'origin.git');
+      git(repo, 'clone', '--bare', repo, bare);
+      git(repo, 'remote', 'add', 'origin', bare);
+      git(repo, 'fetch', 'origin');
+      const base = git(bare, 'rev-parse', 'main');
+      if (mode === 'rejected')
+        fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+      const { worker: w, config } = makeWorker(fixture, { repo });
+      config.projects['tfc-plans'].profile = mode === 'site-hold' ? 'site' : 'preparation';
+      w.providerReady = async () => true;
+      w.backgroundActivity = async () => null;
+      let next = 0;
+      w.queueNext = async () => {
+        next++;
+      };
+      const job = w.store.add('tfc-plans', 'Dev-задача #6968');
+      await w.launch(job);
+      const attempt = w.store.get(job.id).attempts[0];
+      fs.mkdirSync(path.dirname(attempt.worktree), { recursive: true });
+      git(repo, 'worktree', 'add', '-b', attempt.branch, attempt.worktree, 'main');
+      const commits = [];
+      if (mode !== 'no-push') {
+        fs.writeFileSync(path.join(attempt.worktree, 'candidate.md'), 'synthetic change');
+        git(attempt.worktree, 'add', 'candidate.md');
+        git(attempt.worktree, 'commit', '-m', 'fixture change');
+        commits.push(git(attempt.worktree, 'rev-parse', 'HEAD'));
+      }
+      try {
+        if (mode === 'historical')
+          w.store.finalizeAttempt(job.id, 1, {
+            outcome: 'completed',
+            result: { ok: true, commits, result: 'синтетическое выполнение' },
+          });
+        const pilot = await w.releaseStage({
+          task: job,
+          attempt: { ...attempt, pilot: true },
+          result: { ok: true, commits },
+        });
+        assert.equal(pilot.delivery, 'pilot-hold');
+        await finishAttempt(w, job.id, {
+          ok: true,
+          commits: mode === 'mismatch' ? [] : commits,
+          result: 'синтетическое выполнение',
+        });
+        const execution = w.store.attemptResult(job.id, 1);
+        const release = w.store.attemptRelease(job.id, 1);
+        assert.equal(execution.outcome, 'completed');
+        assert.equal(execution.result.result, 'синтетическое выполнение');
+        if (mode === 'historical') {
+          assert.equal(release, null);
+          assert.equal(next, 0);
+          assert.equal(git(bare, 'rev-parse', 'main'), base);
+          continue;
+        }
+        assert.equal(release.checks, ['mismatch', 'site-hold'].includes(mode) ? 'not-run' : 'passed');
+        assert.equal(release.delivery, expected);
+        const deliveredOrNotNeeded = mode === 'push' || mode === 'no-push';
+        assert.equal(release.ready, deliveredOrNotNeeded);
+        const remote = git(bare, 'rev-parse', 'main');
+        if (mode === 'push') {
+          assert.equal(release.ref, 'refs/heads/main');
+          assert.equal(release.commit, remote);
+          assert.notEqual(remote, base);
+          git(bare, 'merge-base', '--is-ancestor', commits[0], remote);
+        } else {
+          assert.equal(remote, base);
+          assert.equal(release.commit, undefined);
+        }
+        assert.equal(next, deliveredOrNotNeeded ? 1 : 0);
+        if (mode === 'rejected') {
+          assert.match(w.store.get(job.id).notice, /доставка не подтверждена/);
+          assert.notEqual(git(repo, 'rev-parse', 'main'), base);
+          fs.rmSync(path.join(bare, 'hooks', 'pre-receive'));
+          const held = await w.releaseStage({ task: job, attempt, result: execution.result });
+          assert.equal(held.delivery, 'blocked');
+          assert.match(held.reason, /повторная отправка запрещена/);
+          assert.equal(git(bare, 'rev-parse', 'main'), base);
+        }
+        assert.equal((await w.snapshot()).history.find((item) => item.queueId === job.id).release.delivery, expected);
+        await w.shutdown();
+        const reopened = new Worker(config, new FakeExecutor());
+        try {
+          reopened.store.finalizeAttempt(job.id, 1, { outcome: 'failed' });
+          reopened.store.recordAttemptRelease(job.id, 1, { delivery: 'blocked' });
+          assert.deepEqual(reopened.store.attemptResult(job.id, 1), execution);
+          assert.deepEqual(reopened.store.attemptRelease(job.id, 1), release);
+        } finally {
+          await reopened.shutdown();
+        }
+      } finally {
+        if (!w.stopping) await w.shutdown();
+      }
+    }
+  });
+
   await step('Трекер', 'Успешная попытка при не закрытой агентом задаче оставляет владельцу заметку', async () => {
     const tracker = makeFakeTracker();
     const cl = makeWorker(path.join(temp, 'closure'), { repo, tracker });
