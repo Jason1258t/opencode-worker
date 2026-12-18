@@ -42,13 +42,7 @@ test('a fresh clone keeps #954 intact and admits #955 only with exact controller
   await assert.rejects(prepareMain(repo, process.env, { recordedWorktrees: approvals }), /npm ci оставил изменения/);
   fs.rmSync(path.join(repo, child + '-nearby'));
   fs.writeFileSync(path.join(repo, 'base.txt'), 'staged');
-  const pkg = { name: 'exact-worktree-fixture', version: '1.0.0' };
-  fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify(pkg));
-  fs.writeFileSync(
-    path.join(repo, 'package-lock.json'),
-    JSON.stringify({ ...pkg, lockfileVersion: 3, packages: { '': pkg } }),
-  );
-  git('add', 'base.txt', 'package.json', 'package-lock.json');
+  git('add', 'base.txt');
   assert.equal(await hasUnknownBaseChanges(repo, approvals), true);
   git('restore', '--staged', '--worktree', 'base.txt');
   const relocated = path.join(repo, '.claude', 'relocated');
