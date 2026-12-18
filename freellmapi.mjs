@@ -12,6 +12,8 @@ import net from 'node:net';
 import tls from 'node:tls';
 import https from 'node:https';
 import { failureText, networkFailure } from './net.mjs';
+import { emitTelemetry, modelKey } from './providers.mjs';
+import { retryAfter } from './retry.mjs';
 
 export const provider = 'freellmapi';
 export const catalogBaseUrl = 'http://127.0.0.1:3001/v1/models';
@@ -49,6 +51,69 @@ const nonChat = [
 /** Явные признаки coding-модели: владелец каталога или имя. */
 const codingOwners = new Set(['bigcode', 'poolside']);
 const codingName = /(^|[-_/])(code|coder|coding)([-_/]|$)/i;
+
+/** Cooldown с TTL на провайдер/модель: ключ — идентификатор модели, значение — время истечения. */
+const cooldowns = new Map();
+
+/** Записать cooldown для модели (ms с текущего момента). */
+function setCooldown(model, retryAfterMs) {
+  if (!retryAfterMs || retryAfterMs <= 0) return;
+  const until = Date.now() + retryAfterMs;
+  const existing = cooldowns.get(model);
+  cooldowns.set(model, { cooldownUntil: existing ? Math.max(existing.cooldownUntil, until) : until });
+}
+
+/** Получить активный cooldown для модели (ms до истечения) или null. Истёвшие записи удаляются. */
+function getCooldown(model) {
+  const entry = cooldowns.get(model);
+  if (!entry) return null;
+  const now = Date.now();
+  if (now >= entry.cooldownUntil) {
+    cooldowns.delete(model);
+    return null;
+  }
+  return entry.cooldownUntil - now;
+}
+
+/** Есть ли любой активный cooldown у провайдера (по любым моделям). Возвращает ms до истечения или null. */
+function anyCooldown() {
+  let earliest = null;
+  for (const model of cooldowns.keys()) {
+    const remaining = getCooldown(model);
+    if (remaining !== null && (earliest === null || remaining < earliest)) earliest = remaining;
+  }
+  return earliest;
+}
+
+/** Нормализовать ошибку провайдера в единую схему. */
+function normalizeProviderError({ status, message, retryAfterHeader, isNetwork }) {
+  if (isNetwork) {
+    return { class: 'network', status: null, message, retryAfterMs: null };
+  }
+  let cls;
+  let retryAfterMs = null;
+  if (status === 429) {
+    const isQuota = /quota|exhausted|limit/i.test(message ?? '');
+    cls = isQuota ? 'quota_exhausted' : 'rate_limited';
+    if (retryAfterHeader !== undefined && retryAfterHeader !== null && retryAfterHeader !== '') {
+      retryAfterMs = retryAfter(retryAfterHeader);
+    } else {
+      retryAfterMs = 60 * 1000; // дефолтный TTL при отсутствии Retry-After
+    }
+  } else if (status !== null && status >= 502 && status <= 504) {
+    cls = 'capacity';
+    if (retryAfterHeader !== undefined && retryAfterHeader !== null && retryAfterHeader !== '') {
+      retryAfterMs = retryAfter(retryAfterHeader);
+    }
+  } else if (status === 401 || status === 403) {
+    cls = 'auth';
+  } else if (status) {
+    cls = 'unknown';
+  } else {
+    cls = 'unknown';
+  }
+  return { class: cls, status: status ?? null, message, retryAfterMs };
+}
 
 /** Идентификатор каталога из полного имени модели OpenCode: freellmapi/x/y → x/y. */
 export function catalogId(model) {
@@ -234,6 +299,7 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
       detail: `HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`,
       network: failure,
       code,
+      headers: response.headers,
       durationMs: Date.now() - started,
     };
   }
@@ -591,7 +657,7 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
   if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
     const response = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
-    return { status: response.status, body: await response.text() };
+    return { status: response.status, body: await response.text(), headers: response.headers };
   }
   const port = Number(target.port || 443);
   // Прокси изредка не поднимает туннель с первого раза: одна попытка повтора без ответа провайдера.
@@ -625,7 +691,7 @@ function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
         request.setTimeout(0);
-        resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') });
+        resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), headers: res.headers });
       });
       res.on('error', reject);
     });
@@ -659,6 +725,10 @@ export function createFreellmapiAdapter({ url, readKey } = {}) {
       return models;
     },
     async readiness() {
+      const remaining = anyCooldown();
+      if (remaining !== null) {
+        return { ready: false, reason: `cooldown until ${new Date(Date.now() + remaining).toISOString()}` };
+      }
       return providerReadiness({ url: base, key: await (readKey ? readKey() : null) });
     },
     async check(model) {
@@ -668,9 +738,43 @@ export function createFreellmapiAdapter({ url, readKey } = {}) {
       const started = Date.now();
       const result = await controlRequest({ url: `${base}/v1/chat/completions`, key, model, timeoutMs: 120000 });
       const latencyMs = Date.now() - started;
+      const isNetwork = Boolean(result.network) && result.network.status === null;
       const error = result.ok
         ? null
-        : { class: result.network ? 'network' : 'http', status: null, message: result.detail };
+        : normalizeProviderError({
+            status: result.network?.status ?? null,
+            message: result.detail,
+            retryAfterHeader: result.headers ? result.headers.get('retry-after') : null,
+            isNetwork,
+          });
+      // Cooldown с TTL при ошибках квоты/лимита/ёмкости.
+      if (
+        error &&
+        (error.class === 'quota_exhausted' || error.class === 'rate_limited' || error.class === 'capacity')
+      ) {
+        setCooldown(model, error.retryAfterMs);
+      }
+      const event = {
+        id: modelKey('freellmapi', '', model),
+        at: started,
+        kind: 'probe',
+        key: modelKey('freellmapi', '', model),
+        executor: 'worker',
+        devId: null,
+        attempt: null,
+        session: null,
+        role: 'chat',
+        tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        durationMs: latencyMs,
+        ttftMs: null,
+        error: error ? { class: error.class, status: error.status } : null,
+        retryAfterMs: error?.retryAfterMs ?? null,
+      };
+      try {
+        emitTelemetry(event);
+      } catch {
+        // Подписчик не должен ломать вызов провайдера.
+      }
       return { ok: result.ok, latencyMs, error };
     },
     opencodeConfig(model) {

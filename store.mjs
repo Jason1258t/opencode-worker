@@ -132,6 +132,109 @@ export class Store {
         CREATE INDEX IF NOT EXISTS idx_outbox_status_next ON outbox(status, next_at);
         CREATE INDEX IF NOT EXISTS idx_outbox_producer_event ON outbox(producer_id, event_id);`,
       );
+    // Долговечный учёт квотных пулов, наблюдений, резервов и расхода (задача #818, этап 2).
+    // Версионизированные таблицы: создаются один раз, читаются из SQLite после рестарта.
+    if (
+      !this.db
+        .prepare('pragma table_info(quota_pools)')
+        .all()
+        .some((c) => c.name === 'id')
+    )
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS quota_pools (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          provider TEXT NOT NULL,
+          account TEXT NOT NULL,
+          endpoint TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT '',
+          unit TEXT NOT NULL DEFAULT 'tokens',
+          window_ms INTEGER NOT NULL DEFAULT 0,
+          reset_at INTEGER NOT NULL DEFAULT 0,
+          "limit" INTEGER NOT NULL DEFAULT 0,
+          used INTEGER NOT NULL DEFAULT 0,
+          remaining INTEGER NOT NULL DEFAULT 0,
+          source TEXT NOT NULL DEFAULT 'estimated' CHECK (source IN ('explicit','observed','estimated')),
+          observed_at INTEGER NOT NULL DEFAULT 0,
+          ttl_ms INTEGER NOT NULL DEFAULT 0,
+          trust TEXT NOT NULL DEFAULT 'unknown' CHECK (trust IN ('known','estimated','unknown')),
+          created_at INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL DEFAULT 0,
+          UNIQUE(provider, account, endpoint, scope)
+        );
+        CREATE INDEX IF NOT EXISTS idx_quota_pools_provider ON quota_pools(provider);
+        CREATE INDEX IF NOT EXISTS idx_quota_pools_updated ON quota_pools(updated_at);`,
+      );
+    if (
+      !this.db
+        .prepare('pragma table_info(quota_observations)')
+        .all()
+        .some((c) => c.name === 'id')
+    )
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS quota_observations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          pool_id INTEGER NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'measured' CHECK (kind IN ('measured','reported','header')),
+          tokens_json TEXT NOT NULL DEFAULT '{}',
+          total INTEGER NOT NULL DEFAULT 0,
+          remaining INTEGER NOT NULL DEFAULT 0,
+          source TEXT NOT NULL DEFAULT '',
+          at INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (pool_id) REFERENCES quota_pools(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_quota_observations_pool ON quota_observations(pool_id);
+        CREATE INDEX IF NOT EXISTS idx_quota_observations_at ON quota_observations(at);`,
+      );
+    if (
+      !this.db
+        .prepare('pragma table_info(quota_reservations)')
+        .all()
+        .some((c) => c.name === 'id')
+    )
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS quota_reservations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          pool_id INTEGER NOT NULL,
+          task_id TEXT NOT NULL DEFAULT '',
+          attempt_id TEXT NOT NULL DEFAULT '',
+          tokens INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','settled','released','expired')),
+          created_at INTEGER NOT NULL DEFAULT 0,
+          settled_at INTEGER DEFAULT NULL,
+          released_at INTEGER DEFAULT NULL,
+          expires_at INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (pool_id) REFERENCES quota_pools(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_quota_reservations_pool ON quota_reservations(pool_id);
+        CREATE INDEX IF NOT EXISTS idx_quota_reservations_task ON quota_reservations(task_id);
+        CREATE INDEX IF NOT EXISTS idx_quota_reservations_status ON quota_reservations(status);
+        CREATE INDEX IF NOT EXISTS idx_quota_reservations_expires ON quota_reservations(expires_at);`,
+      );
+    if (
+      !this.db
+        .prepare('pragma table_info(quota_usage)')
+        .all()
+        .some((c) => c.name === 'id')
+    )
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS quota_usage (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          pool_id INTEGER NOT NULL,
+          task_id TEXT NOT NULL DEFAULT '',
+          attempt_id TEXT NOT NULL DEFAULT '',
+          physical_call_id TEXT NOT NULL DEFAULT '',
+          tokens_json TEXT NOT NULL DEFAULT '{}',
+          total INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL DEFAULT '' CHECK (kind IN ('input','output','reasoning','cacheRead','cacheWrite','')),
+          origin TEXT NOT NULL DEFAULT 'live' CHECK (origin IN ('live','replay')),
+          at INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (pool_id) REFERENCES quota_pools(id),
+          UNIQUE(physical_call_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_quota_usage_pool ON quota_usage(pool_id);
+        CREATE INDEX IF NOT EXISTS idx_quota_usage_task ON quota_usage(task_id);
+        CREATE INDEX IF NOT EXISTS idx_quota_usage_physical_call ON quota_usage(physical_call_id);`,
+      );
     // Порядок очереди — queued_at из трекера; колонка добавляется базам, созданным до синхронизации порядка
     if (
       !this.db
@@ -149,6 +252,9 @@ export class Store {
     this._quotas = opts.quotas ?? {};
     this._readiness = opts.readiness ?? {};
     this._providers = opts.providers ?? null;
+    // In-memory кэш квотных пулов, перестраивается из SQLite при создании Store.
+    this._quotaPools = new Map();
+    this._rebuildQuotaPoolCache();
     this._loadSettings();
   }
 
@@ -846,5 +952,506 @@ export class Store {
       )
       .run(keepDeadLetter).changes;
     return removed;
+  }
+
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // Квотные пулы, наблюдения, резервы, расход (задача #818, этап 2)
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  /** Перестроить in-memory кэш пулов из SQLite (вызывается в конструкторе). */
+  _rebuildQuotaPoolCache() {
+    this._quotaPools.clear();
+    const rows = this.db.prepare('SELECT * FROM quota_pools ORDER BY id').all();
+    for (const row of rows) {
+      this._quotaPools.set(row.id, {
+        id: row.id,
+        provider: row.provider,
+        account: row.account,
+        endpoint: row.endpoint,
+        scope: row.scope,
+        unit: row.unit,
+        windowMs: row.window_ms,
+        resetAt: row.reset_at,
+        limit: row.limit,
+        used: row.used,
+        remaining: row.remaining,
+        source: row.source,
+        observedAt: row.observed_at,
+        ttlMs: row.ttl_ms,
+        trust: row.trust,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      });
+    }
+  }
+
+  /** Ключ уникальности пула: (provider, account, endpoint, scope). */
+  _quotaPoolKey({ provider, account, endpoint, scope }) {
+    return `${provider}\0${account}\0${endpoint}\0${scope ?? ''}`;
+  }
+
+  /** Создать или обновить квотный пул. Upsert по (provider, account, endpoint, scope). */
+  setQuotaPool({
+    provider,
+    account,
+    endpoint,
+    scope = '',
+    unit = 'tokens',
+    limit = 0,
+    windowMs = 0,
+    resetAt = 0,
+    source = 'estimated',
+    trust = 'unknown',
+    ttlMs = 0,
+  } = {}) {
+    if (!provider || !account || !endpoint) {
+      throw Object.assign(new Error('setQuotaPool: provider, account и endpoint обязательны'), {
+        statusCode: 400,
+      });
+    }
+    const now = Date.now();
+    const existing = this._findPoolByKey(provider, account, endpoint, scope);
+    const row = {
+      provider,
+      account,
+      endpoint,
+      scope,
+      unit,
+      limit: Number(limit) || 0,
+      windowMs: Number(windowMs) || 0,
+      resetAt: Number(resetAt) || 0,
+      used: existing ? existing.used : 0,
+      remaining: existing ? existing.remaining : 0,
+      source,
+      observedAt: now,
+      ttlMs: Number(ttlMs) || 0,
+      trust,
+      createdAt: existing ? existing.createdAt : now,
+      updatedAt: now,
+    };
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE quota_pools SET
+            unit=?, window_ms=?, reset_at=?, "limit"=?, used=?, remaining=?, source=?, observed_at=?, ttl_ms=?, trust=?, updated_at=?
+          WHERE id=?`,
+        )
+        .run(
+          row.unit,
+          row.windowMs,
+          row.resetAt,
+          row.limit,
+          row.used,
+          row.remaining,
+          row.source,
+          row.observedAt,
+          row.ttlMs,
+          row.trust,
+          row.updatedAt,
+          existing.id,
+        );
+      this._quotaPools.set(existing.id, { ...row, id: existing.id });
+      return { ...row, id: existing.id };
+    }
+    const info = this.db
+      .prepare(
+        `INSERT INTO quota_pools
+          (provider,account,endpoint,scope,unit,window_ms,reset_at,"limit",used,remaining,source,observed_at,ttl_ms,trust,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        row.provider,
+        row.account,
+        row.endpoint,
+        row.scope,
+        row.unit,
+        row.windowMs,
+        row.resetAt,
+        row.limit,
+        row.used,
+        row.remaining,
+        row.source,
+        row.observedAt,
+        row.ttlMs,
+        row.trust,
+        row.createdAt,
+        row.updatedAt,
+      );
+    const id = info.lastInsertRowid;
+    this._quotaPools.set(id, { ...row, id });
+    return { ...row, id };
+  }
+
+  /** Найти пул по ключу (provider, account, endpoint, scope) в кэше. */
+  _findPoolByKey(provider, account, endpoint, scope) {
+    for (const pool of this._quotaPools.values()) {
+      if (
+        pool.provider === provider &&
+        pool.account === account &&
+        pool.endpoint === endpoint &&
+        pool.scope === (scope ?? '')
+      ) {
+        return pool;
+      }
+    }
+    return null;
+  }
+
+  /** Получить квотный пул по ключу или null. */
+  getQuotaPool(provider, account, endpoint, scope = '') {
+    const pool = this._findPoolByKey(provider, account, endpoint, scope);
+    if (!pool) return null;
+    return this._poolSnapshot(pool);
+  }
+
+  /** Список всех квотных пулов. */
+  listQuotaPools() {
+    return [...this._quotaPools.values()].map((pool) => this._poolSnapshot(pool));
+  }
+
+  /** Удалить квотный пул по id. */
+  removeQuotaPool(id) {
+    const pool = this._quotaPools.get(Number(id));
+    if (!pool) return false;
+    this.db.prepare('DELETE FROM quota_pools WHERE id=?').run(Number(id));
+    this._quotaPools.delete(Number(id));
+    return true;
+  }
+
+  /** Краткая запись пула для отдачи наружу (без внутренних полей кэша). */
+  _poolSnapshot(pool) {
+    return {
+      id: pool.id,
+      provider: pool.provider,
+      account: pool.account,
+      endpoint: pool.endpoint,
+      scope: pool.scope,
+      unit: pool.unit,
+      windowMs: pool.windowMs,
+      resetAt: pool.resetAt,
+      limit: pool.limit,
+      used: pool.used,
+      remaining: pool.remaining,
+      source: pool.source,
+      observedAt: pool.observedAt,
+      ttlMs: pool.ttlMs,
+      trust: pool.trust,
+      createdAt: pool.createdAt,
+      updatedAt: pool.updatedAt,
+    };
+  }
+
+  /** Записать наблюдение расхода/остатка квоты для пула. */
+  observeQuota(poolId, { kind = 'measured', tokens = {}, remaining = null, source = '', at = Date.now() } = {}) {
+    const pool = this._quotaPools.get(Number(poolId));
+    if (!pool) {
+      throw Object.assign(new Error(`quota pool ${poolId} не найден`), { statusCode: 404 });
+    }
+    const total =
+      Number(tokens.input ?? 0) +
+      Number(tokens.output ?? 0) +
+      Number(tokens.reasoning ?? 0) +
+      Number(tokens.cacheRead ?? 0) +
+      Number(tokens.cacheWrite ?? 0);
+    this.db
+      .prepare(
+        `INSERT INTO quota_observations
+          (pool_id,kind,tokens_json,total,remaining,source,at)
+        VALUES (?,?,?,?,?,?,?)`,
+      )
+      .run(
+        Number(poolId),
+        kind,
+        JSON.stringify(tokens),
+        total,
+        remaining === null ? null : Number(remaining),
+        source,
+        Number(at),
+      );
+    // Обновить observed_at/trust пула при fraîche наблюдении.
+    if (source) {
+      const trust = source === 'explicit' ? 'known' : source === 'observed' ? 'estimated' : pool.trust;
+      this.db
+        .prepare('UPDATE quota_pools SET observed_at=?, trust=COALESCE(?,trust), updated_at=? WHERE id=?')
+        .run(Number(at), trust, Number(at), Number(poolId));
+      pool.observedAt = Number(at);
+      pool.trust = trust;
+      pool.updatedAt = Number(at);
+      this._quotaPools.set(Number(poolId), pool);
+    }
+    return { poolId: Number(poolId), kind, total, remaining, source, at: Number(at) };
+  }
+
+  /** Получить наблюдения пула с момента since (ms). */
+  getQuotaObservation(poolId, since = 0) {
+    const rows = this.db
+      .prepare(`SELECT * FROM quota_observations WHERE pool_id=? AND at >= ? ORDER BY at ASC`)
+      .all(Number(poolId), Number(since));
+    return rows.map((row) => ({
+      id: row.id,
+      poolId: row.pool_id,
+      kind: row.kind,
+      tokens: row.tokens_json ? JSON.parse(row.tokens_json) : {},
+      total: row.total,
+      remaining: row.remaining,
+      source: row.source,
+      at: row.at,
+    }));
+  }
+
+  /** Атомарно зарезервировать квоту пула. Бросает 409 при недостатке/неизвестном лимите. */
+  reserveQuota({ poolId, taskId, attemptId = '', tokens = 0, ttlMs = 0 } = {}) {
+    const pool = this._quotaPools.get(Number(poolId));
+    if (!pool) {
+      throw Object.assign(new Error(`quota pool ${poolId} не найден`), { statusCode: 404 });
+    }
+    const need = Number(tokens) || 0;
+    if (need <= 0) {
+      throw Object.assign(new Error('reserveQuota: токены должны быть больше 0'), { statusCode: 400 });
+    }
+    // Консервативная политика: неизвестный лимит — отказ.
+    if (!Number.isFinite(pool.limit) || pool.limit <= 0) {
+      throw Object.assign(new Error('Неизвестный лимит квоты — консервативный отказ резерва'), {
+        statusCode: 409,
+      });
+    }
+    const now = Date.now();
+    const activeReserved = this._sumActiveReservations(Number(poolId));
+    const available = pool.limit - pool.used - activeReserved;
+    if (available < need) {
+      throw Object.assign(new Error(`Недостаточно квоты: доступно ${available}, нужно ${need}`), {
+        statusCode: 409,
+      });
+    }
+    const expiresAt = ttlMs && Number.isFinite(ttlMs) ? now + Number(ttlMs) : 0;
+    const info = this.db
+      .prepare(
+        `INSERT INTO quota_reservations
+          (pool_id,task_id,attempt_id,tokens,status,created_at,settled_at,released_at,expires_at)
+        VALUES (?,?,?,?,'active',?,NULL,NULL,?)`,
+      )
+      .run(Number(poolId), String(taskId ?? ''), String(attemptId ?? ''), need, now, expiresAt);
+    const id = info.lastInsertRowid;
+    const reservation = {
+      id,
+      poolId: Number(poolId),
+      taskId: String(taskId ?? ''),
+      attemptId: String(attemptId ?? ''),
+      tokens: need,
+      status: 'active',
+      createdAt: now,
+      settledAt: null,
+      releasedAt: null,
+      expiresAt,
+    };
+    return reservation;
+  }
+
+  /** Сумма активных резервов пула (токены). */
+  _sumActiveReservations(poolId) {
+    const row = this.db
+      .prepare("SELECT COALESCE(SUM(tokens),0) AS s FROM quota_reservations WHERE pool_id=? AND status='active'")
+      .get(poolId);
+    return Number(row?.s ?? 0);
+  }
+
+  /** Завершить резерв: статус settled, used пула уменьшается на actualTokens, разница释放. */
+  settleQuota(reservationId, actualTokens) {
+    const reservation = this.db.prepare('SELECT * FROM quota_reservations WHERE id=?').get(Number(reservationId));
+    if (!reservation) {
+      throw Object.assign(new Error(`reservation ${reservationId} не найден`), { statusCode: 404 });
+    }
+    if (reservation.status !== 'active') {
+      throw Object.assign(new Error(`reservation ${reservationId} уже в статусе ${reservation.status}`), {
+        statusCode: 409,
+      });
+    }
+    const actual = Number(actualTokens) || 0;
+    const pool = this._quotaPools.get(Number(reservation.pool_id));
+    if (!pool) {
+      throw Object.assign(new Error(`quota pool ${reservation.pool_id} не найден`), { statusCode: 404 });
+    }
+    const now = Date.now();
+    this.db
+      .prepare("UPDATE quota_reservations SET status='settled', settled_at=? WHERE id=?")
+      .run(now, Number(reservationId));
+    // Уменьшаем used пула на фактически израсходованное, а не на зарезервировано.
+    pool.used = Math.max(0, pool.used + actual);
+    pool.remaining = Math.max(0, pool.limit - pool.used);
+    pool.updatedAt = now;
+    this.db
+      .prepare('UPDATE quota_pools SET used=?, remaining=?, updated_at=? WHERE id=?')
+      .run(pool.used, pool.remaining, pool.updatedAt, pool.id);
+    this._quotaPools.set(pool.id, pool);
+    return {
+      id: Number(reservationId),
+      status: 'settled',
+      actualTokens: actual,
+      reservedTokens: reservation.tokens,
+      releasedTokens: Math.max(0, reservation.tokens - actual),
+    };
+  }
+
+  /** Освободить резерв: статус released, used не меняется. */
+  releaseQuota(reservationId) {
+    const reservation = this.db.prepare('SELECT * FROM quota_reservations WHERE id=?').get(Number(reservationId));
+    if (!reservation) {
+      throw Object.assign(new Error(`reservation ${reservationId} не найден`), { statusCode: 404 });
+    }
+    if (reservation.status !== 'active') {
+      throw Object.assign(new Error(`reservation ${reservationId} уже в статусе ${reservation.status}`), {
+        statusCode: 409,
+      });
+    }
+    const now = Date.now();
+    this.db
+      .prepare("UPDATE quota_reservations SET status='released', released_at=? WHERE id=?")
+      .run(now, Number(reservationId));
+    return { id: Number(reservationId), status: 'released' };
+  }
+
+  /** Пометить истёкшие активные резервы как expired. */
+  expireReservations(now = Date.now()) {
+    const rows = this.db
+      .prepare(`SELECT id FROM quota_reservations WHERE status='active' AND expires_at>0 AND expires_at<=?`)
+      .all(Number(now));
+    for (const row of rows) {
+      this.db.prepare("UPDATE quota_reservations SET status='expired' WHERE id=?").run(row.id);
+    }
+    return rows.length;
+  }
+
+  /** Восстановление резервов после рестарта: активные резервы задач, которые не running
+   *  и без результата попытки —释放 (expired). Живые не трогаем. */
+  reconcileReservations({ liveAttempts = [] } = {}) {
+    const live = new Set(liveAttempts.map(String));
+    const rows = this.db
+      .prepare(`SELECT r.id, r.task_id, r.attempt_id FROM quota_reservations r WHERE r.status='active'`)
+      .all();
+    const released = [];
+    for (const row of rows) {
+      const taskId = String(row.task_id);
+      const attemptId = String(row.attempt_id);
+      // Живой вызов — не трогаем (crash recovery без потери ещё работающего).
+      if (live.has(`${taskId}#${attemptId}`) || live.has(taskId)) continue;
+      // Проверяем, есть ли финализированный результат попытки — тогда резерв уже закрыт.
+      let hasResult = false;
+      if (attemptId) {
+        const attempt = this.db
+          .prepare('SELECT finalized_at FROM attempt_results WHERE task_id=? AND number=?')
+          .get(taskId, Number(attemptId));
+        if (attempt) hasResult = true;
+      }
+      if (hasResult) continue;
+      this.db.prepare("UPDATE quota_reservations SET status='expired' WHERE id=?").run(row.id);
+      released.push({ id: row.id, taskId, attemptId });
+    }
+    return released;
+  }
+
+  /** Записать расход квоты идемпотентно по physical_call_id (replay не удваивает). */
+  recordQuotaUsage({ poolId, taskId, attemptId = '', physicalCallId, tokens = {}, kind = '', origin = 'live' } = {}) {
+    if (!physicalCallId) {
+      throw Object.assign(new Error('recordQuotaUsage: physical_call_id обязателен'), {
+        statusCode: 400,
+      });
+    }
+    const pool = this._quotaPools.get(Number(poolId));
+    if (!pool) {
+      throw Object.assign(new Error(`quota pool ${poolId} не найден`), { statusCode: 404 });
+    }
+    const total =
+      Number(tokens.input ?? 0) +
+      Number(tokens.output ?? 0) +
+      Number(tokens.reasoning ?? 0) +
+      Number(tokens.cacheRead ?? 0) +
+      Number(tokens.cacheWrite ?? 0);
+    const now = Date.now();
+    const info = this.db
+      .prepare(
+        `INSERT INTO quota_usage
+          (pool_id,task_id,attempt_id,physical_call_id,tokens_json,total,kind,origin,at)
+        VALUES (?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(physical_call_id) DO NOTHING`,
+      )
+      .run(
+        Number(poolId),
+        String(taskId ?? ''),
+        String(attemptId ?? ''),
+        String(physicalCallId),
+        JSON.stringify(tokens),
+        total,
+        kind,
+        origin,
+        now,
+      );
+    const inserted = info.changes > 0;
+    if (inserted) {
+      // Увеличить used пула только при новой записи (не при replay).
+      pool.used = Math.max(0, pool.used + total);
+      pool.remaining = Math.max(0, pool.limit - pool.used);
+      pool.updatedAt = now;
+      this.db
+        .prepare('UPDATE quota_pools SET used=?, remaining=?, updated_at=? WHERE id=?')
+        .run(pool.used, pool.remaining, pool.updatedAt, pool.id);
+      this._quotaPools.set(pool.id, pool);
+    }
+    return { inserted, physicalCallId: String(physicalCallId), total, origin };
+  }
+
+  /** Суммарный расход пула с момента since (ms). */
+  getQuotaUsage(poolId, since = 0) {
+    const row = this.db
+      .prepare(
+        `SELECT
+          COALESCE(SUM(total),0) AS total,
+          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.input') ELSE 0 END),0) AS input,
+          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.output') ELSE 0 END),0) AS output,
+          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.reasoning') ELSE 0 END),0) AS reasoning,
+          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheRead') ELSE 0 END),0) AS cacheRead,
+          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheWrite') ELSE 0 END),0) AS cacheWrite
+        FROM quota_usage WHERE pool_id=? AND at >= ?`,
+      )
+      .get(Number(poolId), Number(since));
+    return {
+      poolId: Number(poolId),
+      total: Number(row?.total ?? 0),
+      tokens: {
+        input: Number(row?.input ?? 0),
+        output: Number(row?.output ?? 0),
+        reasoning: Number(row?.reasoning ?? 0),
+        cacheRead: Number(row?.cacheRead ?? 0),
+        cacheWrite: Number(row?.cacheWrite ?? 0),
+      },
+      since: Number(since),
+    };
+  }
+
+  /** Снимок всех пулов для мониторинга: limit, used, remaining, trust, source, ttl, активные резервы, флаг unknown. */
+  quotaSnapshot() {
+    const pools = [];
+    for (const pool of this._quotaPools.values()) {
+      const activeReserved = this._sumActiveReservations(pool.id);
+      const remaining = Math.max(0, pool.limit - pool.used - activeReserved);
+      pools.push({
+        id: pool.id,
+        provider: pool.provider,
+        account: pool.account,
+        endpoint: pool.endpoint,
+        scope: pool.scope,
+        unit: pool.unit,
+        limit: pool.limit,
+        used: pool.used,
+        remaining,
+        source: pool.source,
+        trust: pool.trust,
+        observedAt: pool.observedAt,
+        ttlMs: pool.ttlMs,
+        expired: pool.ttlMs > 0 && pool.observedAt > 0 && Date.now() - pool.observedAt > pool.ttlMs,
+        activeReservations: activeReserved,
+        unknown: pool.trust === 'unknown' || pool.limit <= 0,
+      });
+    }
+    return pools;
   }
 }

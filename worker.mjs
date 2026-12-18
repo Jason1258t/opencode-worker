@@ -7,7 +7,7 @@ import {
   policyModels,
   probeAvailability,
 } from './model-availability.mjs';
-import { assessTask, eligiblePairs, selectAssignment } from './assessment.mjs';
+import { assessTask, eligiblePairs, selectAssignment, FREE_LLM_QUOTA_RESERVE } from './assessment.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -340,6 +340,10 @@ export class Worker {
       model: this.modelState(),
       activeByProvider: this.activeByProvider(tasks),
       freellmapi: this.freellmapiQuotaState(),
+      // Квотные пулы: полный снимок из store (этап 2) — для сайта/#763 (known/estimated/unknown,
+      // общий пул, расход, резервы). Данные для маршрутизации не дублируются: providerQuotas()
+      // читает тот же снимок и подаёт его в существующий taskPairs → eligiblePairs.
+      quotaSnapshot: this.quotaSnapshot(),
       opencode: this.opencodeUpdateState(),
       speedProbe: this.speedProbe.status(),
     };
@@ -676,6 +680,13 @@ export class Worker {
       cooldownUntil: this.freellm.cooldownUntil ?? null,
     };
   }
+  /** Снимок всех квотных пулов из store (этап 2: долговечный учёт пулов/резервов).
+   * Каждый пул: id, provider, account, endpoint, scope, unit, limit, used, remaining, source, trust,
+   * observedAt, ttlMs, expired, activeReservations, unknown. Единственный источник данных о квотах
+   * для status() и providerQuotas() — не дублирует логику store и не создаёт второго планировщика. */
+  quotaSnapshot() {
+    return this.store.quotaSnapshot?.() ?? [];
+  }
   /** Состояние FreeLLMAPI для снимка сайта: модель, готовность, тир слота и квота. */
   freellmapiSnapshotState() {
     const state = this.freellmapiState();
@@ -864,13 +875,38 @@ export class Worker {
       freellmapi: Boolean(this.config.freellmapiEnabled) && !this.freellm.failed && Boolean(this.freellm.model),
     };
   }
-  /** Квоты для подбора пар: остаток FreeLLMAPI известен только при известном лимите. */
+  /** Квоты для подбора пар: актуальные данные из store.quotaSnapshot() (этап 2), без второго планировщика.
+   * providerQuotas() — только входные данные для существующей маршрутизации #763:
+   * taskPairs() → eligiblePairs() → selectAssignment() (через store.next). Не дублирует scheduler
+   * и не дублирует логику store: все лимиты, расход и резервы живут в store, worker лишь читает снимок.
+   *
+   * Выбор такого подключения (а не отдельного планировщика):
+   *   - этапы 2-3 уже построили store.quotaSnapshot(), резервы (reserveQuota/settleQuota) и
+   *     freellmapiQuotaState(); eligibility уже ждёт quotas из providerQuotas() (assessment.mjs);
+   *   - отдельный scheduler означал бы два источника истины для квот и риск расхождения между
+   *     тем, что показано на сайте, и тем, по которому запускается задача;
+   *   - quotaSnapshot — это данные для принятия решений, а не scheduler: решение принимает
+   *     существующий selectAssignment на основе пар из eligiblePairs.
+   *
+   * Оценка бюджета этапа 5: минимальная — несколько строк в worker.mjs (quotaSnapshot(),
+   * статус-поле, переделка providerQuotas() под store), без изменений store.mjs/assessment.mjs/
+   * scheduler.mjs и без нового кода маршрутизации.
+   *
+   * Семантика: unknown — когда пулов FreeLLMAPI нет или хоть один пул с неизвестным/недоверенным
+   * лимитом (не 0, не бесконечность); при исчерпании (remaining <= 0) estimatedRemainingTokens = 0,
+   * и eligiblePairs отсекает такую пару.
+   */
   providerQuotas() {
-    const quota = this.freellmapiQuotaState();
+    const pools = this.store.quotaSnapshot?.() ?? [];
+    const flPools = pools.filter((p) => p.provider === SLOT_FREELLM);
+    const unknown = flPools.length === 0 || flPools.some((p) => p.unknown);
+    const estimatedRemainingTokens = unknown
+      ? undefined
+      : flPools.reduce((sum, p) => sum + Math.max(0, Number(p.remaining) || 0), 0);
     return {
       freellmapi: {
-        estimatedRemainingTokens: quota.remaining ?? undefined,
-        unknown: quota.unknownRemaining,
+        estimatedRemainingTokens,
+        unknown,
       },
     };
   }
@@ -2660,10 +2696,83 @@ export class Worker {
   }
   /** Запуск попытки перенесён в инстанс исполнения (instance.mjs, Instance#start). Этот метод
    * остаётся публичной точкой входа для API и контрактов, но не дублирует логику запуска. */
+  /** Квотный пул провайдера для резерва: NVIDIA — default/unknown пул; FreeLLMAPI — пул шлюза по quotaPoolId. */
+  quotaPoolForProvider(provider) {
+    if (provider === SLOT_FREELLM) {
+      const gateway = (this.freellm.gateways ?? []).find((g) => g.available && g.quotaPoolId);
+      if (gateway) {
+        const pool = (this.store.listQuotaPools?.() ?? []).find((p) => String(p.id) === gateway.quotaPoolId);
+        if (pool) return pool;
+      }
+      const limit = Number.isFinite(this.config.freellmapiQuotaLimit) ? this.config.freellmapiQuotaLimit : 0;
+      return (
+        this.store.getQuotaPool(SLOT_FREELLM, 'default', this.config.freellmapiUrl, 'default') ??
+        this.store.setQuotaPool({
+          provider: SLOT_FREELLM,
+          account: 'default',
+          endpoint: this.config.freellmapiUrl,
+          scope: 'default',
+          limit,
+          trust: limit > 0 ? 'known' : 'unknown',
+        })
+      );
+    }
+    // NVIDIA: default/unknown pool — резерв отслеживается для видимости, но не блокирует запуск при неизвестном лимите.
+    const endpoint = this.config.modelChatUrl;
+    let pool = this.store.getQuotaPool(SLOT_NVIDIA, 'default', endpoint, 'default');
+    if (!pool) {
+      pool = this.store.setQuotaPool({
+        provider: SLOT_NVIDIA,
+        account: 'default',
+        endpoint,
+        scope: 'default',
+        limit: 0,
+        trust: 'unknown',
+        ttlMs: 0,
+      });
+    }
+    return pool;
+  }
+
+  /** Зарезервировать квоту пула на оценочный бюджет задачи. null — резерв не применим (неизвестный лимит). */
+  async reserveTaskQuota(task, provider) {
+    const assessment = this.evaluateTask(task);
+    const budget = (assessment && assessment.budget) || { tokens: [10000, 40000] };
+    const tokens = Math.max(1, Math.round(Number(budget.tokens?.[0] ?? 0) * FREE_LLM_QUOTA_RESERVE));
+    const pool = this.quotaPoolForProvider(provider);
+    if (!pool) return null;
+    // Неизвестный/нулевой лимит — не резервируем и не блокируем запуск (conservative unknown, не 0 и не бесконечность).
+    if (!Number.isFinite(pool.limit) || pool.limit <= 0) return null;
+    const attemptId = String((task.attempts?.length ?? 0) + 1);
+    return this.store.reserveQuota({
+      poolId: pool.id,
+      taskId: task.id,
+      attemptId,
+      tokens,
+      ttlMs: Number.isFinite(this.config.quotaReservationTtlMs) ? this.config.quotaReservationTtlMs : 30 * 60 * 1000,
+    });
+  }
+
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
     if (!this.config.projects[task.project]) {
       this.store.update(task.id, { blockedReason: `Неизвестный project ${task.project}` });
       return;
+    }
+    // Резерв квоты пула перед запуском: при 409 (недостаточно квоты / неизвестный лимит с консервативной политикой)
+    // — не запускать, задача в blocked. Низкий/неизвестный лимит NVIDIA не блокирует (reserveTaskQuota вернёт null).
+    let reservation = null;
+    try {
+      reservation = await this.reserveTaskQuota(task, provider);
+    } catch (e) {
+      if (e?.statusCode === 409) {
+        this.store.update(task.id, {
+          status: 'blocked',
+          error: `Недостаточно квоты пула: ${e.message}`,
+          blockedReason: `Недостаточно квоты пула: ${e.message}`,
+        });
+        return;
+      }
+      throw e;
     }
     const started = await this.instanceFor(provider).start(task, {
       reason,
@@ -2679,6 +2788,31 @@ export class Worker {
       });
       this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
       this.trackOutcome(failed, false);
+    }
+    if (started.ok && reservation) {
+      const t = this.store.get(task.id);
+      const attempt = t.attempts.at(-1);
+      if (attempt) attempt.quotaReservationId = reservation.id;
+      this.store.update(task.id, { attempts: t.attempts });
+    }
+  }
+  /** Суммарные токены попытки по usage.json (пишет runner при завершении): null — файла нет. */
+  sumAttemptUsageTokens(dir) {
+    try {
+      const rows = JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'));
+      if (!Array.isArray(rows)) return null;
+      let total = 0;
+      for (const row of rows) {
+        const tokens = row && typeof row === 'object' && !Array.isArray(row) ? row.tokens : null;
+        if (!tokens) continue;
+        for (const key of ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite']) {
+          const v = Number(tokens[key]) || 0;
+          if (v > 0) total += v;
+        }
+      }
+      return total;
+    } catch {
+      return null;
     }
   }
   /**
@@ -2782,14 +2916,34 @@ export class Worker {
     }
     const file = path.join(attempt.dir, 'result.json');
     let result;
+    let crashed = false;
     try {
       result = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch {
+      crashed = true;
       result = {
         ok: false,
         error: `Попытка прервана без результата (systemd: ${state.Result ?? 'неизвестно'})`,
         retryable: false,
       };
+    }
+    // Crash recovery: попытка прервана без результата — истечь резерв и высвободить зависшие резервы не running-задач.
+    if (crashed) {
+      const now = Date.now();
+      try {
+        this.store.expireReservations(now);
+        const liveAttempts = this.store
+          .list()
+          .filter((t) => t.status === 'running' && t.id !== task.id)
+          .map((t) => {
+            const a = t.attempts.at(-1);
+            return a ? `${t.id}#${a.number}` : null;
+          })
+          .filter(Boolean);
+        this.store.reconcileReservations({ liveAttempts });
+      } catch {
+        /* примирение резервов не меняет исход попытки */
+      }
     }
     // Статистика модели, собранная обёрткой воркера за эту попытку (токены, ошибки, задержки, время).
     const modelStats = result?.modelStats;
@@ -2866,6 +3020,16 @@ export class Worker {
       result,
       error: result.ok ? null : (result.error ?? 'Попытка завершилась ошибкой'),
     });
+    // Завершение попытки: заsettle резерв по фактическим токенам из usage.json, иначе release.
+    if (attempt.quotaReservationId) {
+      const actual = this.sumAttemptUsageTokens(attempt.dir);
+      try {
+        if (actual === null) this.store.releaseQuota(attempt.quotaReservationId);
+        else this.store.settleQuota(attempt.quotaReservationId, actual);
+      } catch {
+        /* резерв уже закрыт или недоступен — не меняем исход попытки */
+      }
+    }
     // Незавершённый предшественник (связи blocks): трекер не отдал задачу в работу. Это не провал
     // попытки и не повод к дропу — задача ждёт зависимость и вернётся в работу сама, когда та завершится.
     if (!result.ok && result.dependencyBlocked) {
@@ -3446,6 +3610,15 @@ export class Worker {
       const running = this.store.list().filter((t) => t.status === 'running');
       const liveUnits = running.map((t) => t.attempts.at(-1)?.unit).filter(Boolean);
       this.store.reconcileAssignments({ liveUnits });
+      // Истечение резервов и высвобождение зависших резервов не running-задач без результата (crash recovery).
+      this.store.expireReservations(Date.now());
+      const liveAttempts = running
+        .map((t) => {
+          const a = t.attempts.at(-1);
+          return a ? `${t.id}#${a.number}` : null;
+        })
+        .filter(Boolean);
+      this.store.reconcileReservations({ liveAttempts });
       // Доступность моделей политики обновляем и на паузе: её видно на сайте и в /model.
       try {
         void this.ensureAvailability().catch((e) => {
