@@ -17,7 +17,7 @@
     "smoke": "node smoke.mjs",
     "contracts": "node contracts.mjs",
     "distribution:check": "node check-distribution.mjs .",
-    "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run test:pilot && node test/queue-assignment.mjs && node test/browser-preflight.mjs && node test/screenshot-job-contract.mjs && npm run distribution:check",
+    "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run test:pilot && node test/queue-assignment.mjs && node test/browser-preflight.mjs && node test/screenshot-job-contract.mjs && node test/screenshot-fixture-runtime.mjs && npm run distribution:check",
     "test:pilot": "node test/pilot-fixture.mjs && node test/pilot-local-preparation.mjs"
   },
   "devDependencies": {

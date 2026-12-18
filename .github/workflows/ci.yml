@@ -18,4 +18,4 @@ jobs:
       - name: Реальный Chromium, CDP и PNG (локальная страница)
         env:
           OCW_TEST_BROWSER_REAL: '1'
-        run: node test/browser-preflight.mjs
+        run: node test/browser-preflight.mjs && node test/screenshot-fixture-runtime.mjs
