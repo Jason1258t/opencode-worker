@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { planMainCloneCleanup, applyMainCloneCleanup, observeOwnedMainFile } from '../main-clone-cleanup.mjs';
+import { withMainCloneLock } from '../workspaces.mjs';
+
+const git = (repo, ...args) =>
+  execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const hash = (content) => createHash('sha256').update(content).digest('hex');
+const original = 'canonical source\n';
+const trace = 'older served bytes\n';
+const newPath = 'generated.txt';
+const tracked = 'src/file.txt';
+
+function fixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-owned-cleanup-')));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const bare = path.join(root, 'bare');
+  const repo = path.join(root, 'repo');
+  const logs = path.join(root, 'run');
+  fs.mkdirSync(logs);
+  git(root, 'init', '--bare', '--initial-branch=main', 'bare');
+  git(root, 'clone', '--', bare, repo);
+  git(repo, 'config', 'user.email', 'fixtures@example.invalid');
+  git(repo, 'config', 'user.name', 'Fixture');
+  fs.mkdirSync(path.join(repo, 'src'));
+  fs.writeFileSync(path.join(repo, tracked), original);
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.claude/worktrees/\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-m', 'base');
+  git(repo, 'push', 'origin', 'main');
+  const worktree = path.join(repo, '.claude/worktrees/ocw-fixture-1');
+  git(repo, 'worktree', 'add', '-b', 'feat/ocw-fixture-1', worktree, 'HEAD');
+  fs.writeFileSync(path.join(worktree, tracked), trace);
+  fs.writeFileSync(path.join(worktree, newPath), trace);
+  git(worktree, 'add', '.');
+  git(worktree, 'commit', '-m', 'fixture trace');
+  fs.writeFileSync(path.join(repo, tracked), trace);
+  fs.writeFileSync(path.join(repo, newPath), trace);
+  const manifest = {
+    version: 1,
+    repo,
+    worktree,
+    baseHead: git(repo, 'rev-parse', 'HEAD'),
+    sourceCommit: git(worktree, 'rev-parse', 'HEAD'),
+    sourceTree: git(worktree, 'rev-parse', 'HEAD^{tree}'),
+    files: [tracked, newPath].map((file) => observeOwnedMainFile(repo, file)),
+  };
+  return {
+    root,
+    repo,
+    worktree,
+    logs,
+    manifest,
+    plan: () => planMainCloneCleanup(repo, manifest),
+    apply: (plan) => withMainCloneLock(repo, () => applyMainCloneCleanup(repo, manifest, plan, logs)),
+    file: (file) => path.join(repo, file),
+  };
+}
+
+test('точный след восстанавливается после сухого плана; индекс, HEAD и архив подтверждены', async (t) => {
+  const f = fixture(t);
+  const index = fs.readFileSync(f.file('.git/index'));
+  const plan = f.plan();
+  assert.equal(plan.files, 2);
+  assert.deepEqual(fs.readdirSync(f.logs), []);
+  assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), trace);
+  assert.equal(fs.readFileSync(f.file(newPath), 'utf8'), trace);
+  assert.deepEqual(fs.readFileSync(f.file('.git/index')), index);
+  assert.throws(() => applyMainCloneCleanup(f.repo, f.manifest, plan, f.logs));
+  assert.equal(await f.apply(plan), 2);
+  assert.equal(git(f.repo, 'status', '--porcelain'), '');
+  assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.manifest.baseHead);
+  assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), original);
+  assert.equal(fs.existsSync(f.file(newPath)), false);
+  assert.equal(fs.readFileSync(path.join(f.logs, fs.readdirSync(f.logs)[0], '0.before'), 'utf8'), trace);
+  assert.equal(await f.apply(f.plan()), 0);
+});
+
+test('чужие tracked/untracked, новый fingerprint и staged не приводят к частичной записи', async (t) => {
+  const f = fixture(t);
+  const initial = f.plan();
+  fs.writeFileSync(f.file('mine.txt'), 'unrelated owner content');
+  await assert.rejects(f.apply(initial));
+  assert.equal(fs.readFileSync(f.file('mine.txt'), 'utf8'), 'unrelated owner content');
+  fs.unlinkSync(f.file('mine.txt'));
+  fs.writeFileSync(f.file(tracked), 'user changed tracked');
+  assert.throws(f.plan, /отпечаток/);
+  assert.equal(fs.readFileSync(f.file(newPath), 'utf8'), trace);
+  fs.writeFileSync(f.file(tracked), trace);
+  git(f.repo, 'add', tracked);
+  await assert.rejects(f.apply(initial));
+  assert.equal(git(f.repo, 'show', ':' + tracked), trace.trim());
+  assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), trace);
+  assert.deepEqual(fs.readdirSync(f.logs), []);
+});
+
+test('другой HEAD/tree, подмена worktree, index.lock и имена вне клона отклоняются', (t) => {
+  const f = fixture(t);
+  const plan = f.plan();
+  assert.throws(() => planMainCloneCleanup(f.repo, { ...f.manifest, sourceTree: 'a'.repeat(40) }));
+  assert.throws(() => planMainCloneCleanup(f.repo, { ...f.manifest, baseHead: f.manifest.sourceCommit }));
+  assert.throws(() => planMainCloneCleanup(f.repo, { ...f.manifest, worktree: f.root }));
+  assert.throws(() =>
+    planMainCloneCleanup(f.repo, {
+      ...f.manifest,
+      files: [...f.manifest.files, { path: '../outside', sha256: hash(trace) }],
+    }),
+  );
+  fs.writeFileSync(f.file('.git/index.lock'), '');
+  assert.throws(f.plan);
+  assert.equal(fs.readFileSync(f.file(newPath), 'utf8'), trace);
+  assert.equal(plan.files, 2);
+});
+
+test('symlink, symlink-родитель, hardlink и отдельный Git-корень не трогаются', async (t) => {
+  const f = fixture(t);
+  const safe = f.plan();
+  const outside = path.join(f.root, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'file.txt'), trace);
+  fs.unlinkSync(f.file(newPath));
+  fs.symlinkSync(path.join(outside, 'file.txt'), f.file(newPath));
+  await assert.rejects(f.apply(safe));
+  assert.equal(fs.lstatSync(f.file(newPath)).isSymbolicLink(), true);
+  fs.unlinkSync(f.file(newPath));
+  fs.linkSync(path.join(outside, 'file.txt'), f.file(newPath));
+  await assert.rejects(f.apply(safe));
+  assert.equal(fs.readFileSync(path.join(outside, 'file.txt'), 'utf8'), trace);
+  fs.unlinkSync(f.file(newPath));
+  fs.writeFileSync(f.file(newPath), trace);
+  fs.renameSync(f.file('src'), f.file('src-local'));
+  fs.symlinkSync(outside, f.file('src'));
+  await assert.rejects(f.apply(safe));
+  assert.equal(fs.readFileSync(path.join(outside, 'file.txt'), 'utf8'), trace);
+  fs.unlinkSync(f.file('src'));
+  fs.renameSync(f.file('src-local'), f.file('src'));
+  git(f.file('src'), 'init');
+  await assert.rejects(f.apply(safe));
+  assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), trace);
+  assert.deepEqual(fs.readdirSync(f.logs), []);
+});
+
+test('последующая правка предка или повторная запись прежних байтов отменяют старый план', async (t) => {
+  const f = fixture(t);
+  const plan = f.plan();
+  fs.renameSync(f.file(tracked), f.file('src/hidden.txt'));
+  fs.copyFileSync(f.file('src/hidden.txt'), f.file(tracked));
+  fs.unlinkSync(f.file('src/hidden.txt'));
+  await assert.rejects(f.apply(plan), /отпечаток|состояние изменилось/);
+  assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), trace);
+  assert.deepEqual(fs.readdirSync(f.logs), []);
+});
