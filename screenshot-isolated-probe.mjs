@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import { readlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { captureReviewedFixture, reviewFixture } from './screenshot-reviewed-fixture.mjs';
 import { createFixtureScreenshotCoordinator, fixtureBuildSha256 } from './screenshot-fixture-runtime.mjs';
 
 async function main() {
@@ -21,15 +23,13 @@ async function main() {
       .every((address) => address.internal),
     'Network is exposed',
   );
-  const doScreenshot = createFixtureScreenshotCoordinator(
-    { binary: '/opt/google/chrome/chrome', version: '159.0.8154.112', source: 'vendor-package' },
-    {
-      browserOptions: {
-        env: { HOME: '/tmp', TMPDIR: '/tmp', PATH: '/usr/bin:/bin' },
-        requireLinuxSandbox: true,
-      },
-    },
+  const runtime = { binary: '/opt/google/chrome/chrome', version: '159.0.8154.112', source: 'vendor-package' };
+  const browserOptions = { env: { HOME: '/tmp', TMPDIR: '/tmp', PATH: '/usr/bin:/bin' }, requireLinuxSandbox: true };
+  const approvedFixture = await reviewFixture(
+    fileURLToPath(new URL('./fixture', import.meta.url)),
+    '64cec8532b1ba6e492682a0868ded1591c8513773943707bed723726f60d317f',
   );
+  const doScreenshot = createFixtureScreenshotCoordinator(runtime, { browserOptions });
   for (const [scenarioId, viewport] of [
     ['fixture.home', 'desktop'],
     ['fixture.tasks', 'mobile'],
@@ -48,6 +48,8 @@ async function main() {
     // No PNG bytes, arbitrary paths, environment or browser stderr leave this operator probe.
     console.log(JSON.stringify({ ok: true, chromiumSandbox: 'PID namespaces + Seccomp-BPF', ...receipt }));
   }
+  const reviewedReceipts = await captureReviewedFixture(approvedFixture, runtime, browserOptions);
+  for (const receipt of reviewedReceipts) console.log(JSON.stringify({ ok: true, ...receipt }));
 }
 main().catch((e) => {
   console.error(JSON.stringify({ ok: false, stage: e?.stage ?? 'operator-isolation', code: e?.code ?? 'not-proven' }));

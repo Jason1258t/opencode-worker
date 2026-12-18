@@ -110,7 +110,7 @@ function connect(child, timeoutMs) {
 async function captureFixture(
   runtime,
   { env = process.env, timeoutMs = 15_000, profileRoot = os.tmpdir(), requireLinuxSandbox = false } = {},
-  { width, height, html },
+  { width, height, html, reviewed = null },
 ) {
   const dir = fs.mkdtempSync(path.join(profileRoot, 'ocw-browser-profile-'));
   let child;
@@ -129,7 +129,8 @@ async function captureFixture(
         '--no-default-browser-check',
         '--password-store=basic',
         '--use-mock-keychain',
-        '--host-resolver-rules=MAP * ~NOTFOUND',
+        reviewed ? '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1' : '--host-resolver-rules=MAP * ~NOTFOUND',
+        '--no-proxy-server',
         'about:blank',
       ],
       { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: browserEnvironment(env, runtime) },
@@ -170,18 +171,25 @@ async function captureFixture(
         );
     }
     await page('cdp', 'Network.enable');
-    await page('cdp', 'Network.setBlockedURLs', { urls: ['http://*', 'https://*', 'ws://*', 'wss://*', 'file://*'] });
+    await page('cdp', 'Network.setBlockedURLs', {
+      urls: [...(reviewed ? [] : ['http://*']), 'https://*', 'ws://*', 'wss://*', 'file://*'],
+    });
     await page('cdp', 'Emulation.setDeviceMetricsOverride', {
       width,
       height,
       deviceScaleFactor: 1,
       mobile: false,
     });
-    await page('cdp', 'Page.navigate', { url: `data:text/html;base64,${Buffer.from(html).toString('base64')}` });
+    await page('cdp', 'Page.navigate', {
+      url: reviewed?.url ?? `data:text/html;base64,${Buffer.from(html).toString('base64')}`,
+    });
     let ready;
     for (let i = 0; i < 30 && !ready; i++) {
       const state = await page('cdp', 'Runtime.evaluate', {
-        expression: `document.title === 'OCW browser preflight' && document.readyState === 'complete'`,
+        expression: reviewed
+          ? `document.querySelector(${JSON.stringify(reviewed.selector)})?.textContent?.includes(${JSON.stringify(reviewed.text)}) === true &&
+            document.readyState === 'complete' && document.documentElement.scrollWidth <= ${width} + 1`
+          : `document.title === 'OCW browser preflight' && document.readyState === 'complete'`,
         returnByValue: true,
       });
       ready = state.result?.value === true;
@@ -209,7 +217,18 @@ async function captureFixture(
         const c = document.createElement('canvas'); c.width = ${width}; c.height = ${height};
         const x = c.getContext('2d'); x.drawImage(i, 0, 0);
         const a = x.getImageData(32,32,1,1).data, b = x.getImageData(${Math.floor(width * 0.75)},32,1,1).data;
-        return i.width === ${width} && i.height === ${height} && a[0] > 170 && a[2] < 100 && b[0] < 100 && b[2] > 150;
+        if (i.width !== ${width} || i.height !== ${height}) return false;
+        ${
+          reviewed
+            ? `const d = x.getImageData(0, 0, c.width, c.height).data;
+        const colors = new Set();
+        for (let k = 0; k < d.length; k += 64) {
+          colors.add(d[k] + (d[k+1] << 8) + (d[k+2] << 16));
+          if (colors.size >= 8) return true;
+        }
+        return false;`
+            : 'return a[0] > 170 && a[2] < 100 && b[0] < 100 && b[2] > 150;'
+        }
       })()`,
       awaitPromise: true,
       returnByValue: true,
@@ -218,7 +237,7 @@ async function captureFixture(
       throw new BrowserPreflightError(
         'screenshot',
         'blank-or-wrong-png',
-        'PNG не содержит ожидаемые цвета локальной страницы.',
+        'PNG не содержит ожидаемое изображение локальной страницы.',
       );
     await call('cdp', 'Target.closeTarget', { targetId });
     // Browser.close normally acknowledges and then shuts down; a close racing its response is also success.
@@ -256,6 +275,27 @@ export async function renderBuiltInScreenshot(runtime, options, scenarioId, view
   if (!size || !label) throw new TypeError('Invalid built-in screenshot target');
   const html = `<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><title>OCW browser preflight</title><style>body{margin:0;display:grid;grid-template-columns:1fr 1fr;height:100vh;background:#2070d0}main{background:#d02030}h1{margin:5rem 1rem;color:white;font:2rem sans-serif}</style><main><h1>${label}</h1></main>`;
   return captureFixture(runtime, options, { width: size[0], height: size[1], html });
+}
+
+// Called by the trusted fixture coordinator only. Both targets are fixed here and in the reviewed manifest.
+export async function renderReviewedScreenshot(runtime, options, scenarioId, internalPort) {
+  const target =
+    scenarioId === 'freellmapi-mobile'
+      ? { width: 390, height: 844, path: '/dev/freellmapi', text: 'Состояние и квота' }
+      : scenarioId === 'worker-dashboard'
+        ? { width: 1440, height: 900, path: '/dev', text: 'Состояние и управление' }
+        : null;
+  if (!target || !Number.isInteger(internalPort) || internalPort < 1024 || internalPort > 65535)
+    throw new TypeError('Invalid reviewed screenshot target');
+  return captureFixture(runtime, options, {
+    width: target.width,
+    height: target.height,
+    reviewed: {
+      url: `http://127.0.0.1:${internalPort}${target.path}`,
+      selector: `[data-ocw-fixture="${scenarioId}"]`,
+      text: target.text,
+    },
+  });
 }
 
 async function main() {
