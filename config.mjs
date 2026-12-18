@@ -1,3 +1,4 @@
+import { pilotDocPath } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -79,6 +80,9 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiCheckMs: 900000,
     /** Тир слота FreeLLMAPI: только A/B/C — обязательный S остаётся у NVIDIA. */
     freellmapiModelTier: 'A',
+    freellmapiModelAllowlist: [],
+    freellmapiPilotDevIds: [],
+    freellmapiPilotFiles: {},
     /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
     freellmapiCooldownMs: 60000,
     /** Зонд скорости моделей (#673): включён по умолчанию. */
@@ -215,6 +219,57 @@ export function loadConfig(file = defaultConfigPath()) {
       );
   }
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
+  const exactModels = config.freellmapiModelAllowlist;
+  if (
+    !Array.isArray(exactModels) ||
+    exactModels.length > 1 ||
+    exactModels.some(
+      (id) =>
+        typeof id !== 'string' ||
+        !/^auto:[a-z0-9][a-z0-9-]{0,62}$/.test(id) ||
+        ['auto:smart', 'auto:default'].includes(id),
+    )
+  ) {
+    throw new Error('freellmapiModelAllowlist: не более одной точной модели из каталога (не общий auto)');
+  }
+  const exactTasks = config.freellmapiPilotDevIds;
+  if (
+    !Array.isArray(exactTasks) ||
+    ![0, 2].includes(exactTasks.length) ||
+    exactTasks.some((id) => !Number.isSafeInteger(id) || id <= 0) ||
+    new Set(exactTasks).size !== exactTasks.length ||
+    Boolean(exactModels.length) !== Boolean(exactTasks.length)
+  )
+    throw new Error('freellmapiPilotDevIds: нужны два разных ID для единственной точной модели');
+  if (
+    exactTasks.length &&
+    config.freellmapiEnabled &&
+    path.resolve(config.agentHome) ===
+      path.resolve(config.freellmapiAgentHome ?? path.join(config.agentHome, 'freellmapi'))
+  )
+    throw new Error('Для пилота FreeLLMAPI нужен отдельный agentHome');
+  if (
+    exactTasks.length &&
+    config.freellmapiEnabled &&
+    !resolveFreellmapiKey({}, readOptionalEnvironment(config.environmentFile))
+  )
+    throw new Error('Пилот FreeLLMAPI: отдельный ключ только через worker.env');
+  const pilotFiles = config.freellmapiPilotFiles;
+  if (
+    !pilotFiles ||
+    Array.isArray(pilotFiles) ||
+    typeof pilotFiles !== 'object' ||
+    Object.keys(pilotFiles).length !== exactTasks.length ||
+    exactTasks.some(
+      (id) =>
+        !Array.isArray(pilotFiles[id]) ||
+        !pilotFiles[id].length ||
+        pilotFiles[id].length > 12 ||
+        new Set(pilotFiles[id]).size !== pilotFiles[id].length ||
+        !pilotFiles[id].every(pilotDocPath),
+    )
+  )
+    throw new Error('freellmapiPilotFiles: для каждой из двух задач укажите точные пути к документам .md/.mdx');
   // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
     if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');

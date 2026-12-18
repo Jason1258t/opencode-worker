@@ -276,7 +276,7 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
 
     // FreeLLMAPI получает только задачи без обязательного S и с допуском «не требует контроля».
     if (name === 'freellmapi') {
-      if (reqS || !nwc) continue;
+      if (reqS || !nwc || (prov.pilotDevIds && !prov.pilotDevIds.includes(task.devId))) continue;
       // Неизвестный остаток квоты — консервативная политика: не берем задачи с высоким бюджетом.
       const q = quotas.freellmapi || {};
       if (q.unknown && budget.tokens[1] > 60000) continue;
@@ -291,7 +291,10 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
 
     // Кандидаты моделей из требуемого тира и ниже (повышение разрешено, понижение — нет:
     // свободный слот не даёт права понизить модель ниже требований задачи).
-    const candidates = tierCandidates(tierReq).filter((c) => catalog.includes(c.id));
+    const candidates =
+      name === 'freellmapi' && Array.isArray(prov.exactModels) && ['A', 'B', 'C'].includes(prov.tier)
+        ? prov.exactModels.filter((id) => catalog.includes(id)).map((id) => ({ id, tier: prov.tier }))
+        : tierCandidates(tierReq).filter((c) => catalog.includes(c.id));
 
     for (const cand of candidates) {
       // Модель запрошенного тира или выше — понижение ниже требований задачи недопустимо.

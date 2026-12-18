@@ -109,7 +109,7 @@ export function tierCandidatesMulti({ requested, providers } = {}) {
     if (name === PROVIDER_FREELLM) {
       // FreeLLMAPI — только свой тир слота, только A/B/C, не S.
       if (!freellmapiTierAllowed(requested) || requested !== tier) continue;
-      ids = modelTiers[requested] ?? [];
+      ids = prov.exactModels ?? modelTiers[requested] ?? [];
     } else {
       ids = modelTiers[requested] ?? [];
     }

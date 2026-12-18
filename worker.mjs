@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto';
 import { Store, SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
-import { retryDelay } from './retry.mjs';
+import { retryDelay, retryAfter } from './retry.mjs';
 import { commandVersion, git, run, runScoped } from './process.mjs';
 import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
 import { isolateProviderEnvironment, readEnvironment, resolveFreellmapiKey, saveModelChoice } from './config.mjs';
@@ -373,7 +373,30 @@ export class Worker {
     for (const g of this.freellm.gateways ?? []) {
       for (const m of g.models ?? []) gatewayByModel.set(m, g.id);
     }
-    return records.map((record) => {
+    const exact = this.freellmPilotActive() ? this.config.freellmapiModelAllowlist[0] : null;
+    const pilotRecord = exact
+      ? [
+          {
+            id: exact,
+            tier: this.config.freellmapiModelTier,
+            owner: PROVIDER_FREELLM,
+            offered: (this.freellm.candidates ?? []).includes(exact) ? [PROVIDER_FREELLM] : [],
+            provider: PROVIDER_FREELLM,
+            checkedAt: this.freellm.checkedAt || null,
+            status: this.freellm.failed
+              ? AVAILABILITY_STATUS.unavailable
+              : this.freellm.model
+                ? AVAILABILITY_STATUS.available
+                : AVAILABILITY_STATUS.unverified,
+            reason: this.freellm.failed
+              ? 'Проверка точного маршрута не пройдена'
+              : this.freellm.model
+                ? 'Точный маршрут проверен'
+                : 'Проверка ещё не выполнялась',
+          },
+        ]
+      : [];
+    return [...records, ...pilotRecord].map((record) => {
       const subprovider = record.provider === PROVIDER_FREELLM ? (gatewayByModel.get(record.id) ?? '') : '';
       return {
         id: record.id,
@@ -435,13 +458,13 @@ export class Worker {
       ];
       // FreeLLMAPI: каталог читается для показа «что предлагается» (даже когда слот выключен),
       // но только при наличии ключа. Подбор и проверки второго слота это не меняет.
-      if (freellmKey) {
+      if (freellmKey && !this.freellmPilotActive()) {
         providers.push({
           name: PROVIDER_FREELLM,
           enabled: Boolean(this.config.freellmapiEnabled),
           key: true,
           ready: Boolean(this.config.freellmapiEnabled) && !this.freellm.failed && Boolean(this.freellm.model),
-          url: `${this.config.freellmapiUrl.replace(/\/+$/, '')}/v1/chat/completions`,
+          url: this.config.freellmapiUrl,
           controlTimeoutMs: this.config.freellmapiControlTimeoutMs,
           catalog: null,
         });
@@ -849,10 +872,11 @@ export class Worker {
     }
     if (this.config.freellmapiEnabled) {
       // FreeLLMAPI получает только модели своего тира слота (A/B/C) — обязательный S остаётся у NVIDIA.
-      const flCatalog = [];
+      const exact = this.freellmPilotActive() ? this.config.freellmapiModelAllowlist : null;
+      const flCatalog = exact ? this.freellm.candidates.filter((id) => exact.includes(id)) : [];
       const flTier = this.config.freellmapiModelTier;
       for (const id of this.freellm.candidates ?? []) {
-        if (modelTiers[flTier]?.includes(id)) flCatalog.push(id);
+        if (!exact && modelTiers[flTier]?.includes(id)) flCatalog.push(id);
       }
       // Шлюзы (подпровайдеры): подборщик учитывает доступность и квоту шлюза при выборе модели.
       providers.push({
@@ -863,6 +887,7 @@ export class Worker {
         slot: 1,
         tier: flTier,
         catalog: flCatalog,
+        ...(exact && { exactModels: exact, pilotDevIds: this.config.freellmapiPilotDevIds }),
         gateways: this.freellm.gateways ?? [],
       });
     }
@@ -1537,7 +1562,24 @@ export class Worker {
    * сначала просит трекер атомарно подготовить разрешённую цепочку. Затем перечитывает очередь и выбирает
    * корень. Если цепочка недоступна, цель откладывается без попытки; причина видна на сайте.
    */
+  freellmPilotActive() {
+    return Boolean(this.config.freellmapiEnabled && this.config.freellmapiPilotDevIds?.length);
+  }
+  freellmPilotTask(task) {
+    return this.freellmPilotActive() && this.config.freellmapiPilotDevIds.includes(task.devId);
+  }
   async nextReady(options = {}) {
+    if (this.freellmPilotActive() && options.provider) {
+      const previousFilter = options.taskFilter;
+      options = {
+        ...options,
+        taskFilter: (task) =>
+          (!previousFilter || previousFilter(task)) &&
+          (options.provider === SLOT_FREELLM
+            ? this.freellmPilotTask(task) && !task.blockedReason && !task.attempts.length
+            : !this.freellmPilotTask(task)),
+      };
+    }
     const preparedTargets = new Set();
     // Защита от длинного хвоста зависимых задач: за один тик больше двухсот не откладываем.
     for (let guard = 0; guard < 200; guard++) {
@@ -1656,9 +1698,14 @@ export class Worker {
   /** Готовность провайдера FreeLLMAPI: ключ + каталог + контрольный запрос. Кэшируется 30 с. */
   async freellmapiReady() {
     if (!this.config.freellmapiEnabled) return false;
-    if (Date.now() - (this.freellm.checkedAt ?? 0) < 30000) return !this.freellm.failed && Boolean(this.freellm.model);
+
     // Пауза после неудачного контрольного запроса: не тратить бюджет повторными пробами.
     if (this.freellm.cooldownUntil && Date.now() < this.freellm.cooldownUntil) return false;
+    if (
+      Date.now() - (this.freellm.checkedAt ?? 0) <
+      (this.freellmPilotActive() ? this.config.freellmapiCheckMs : 30000)
+    )
+      return !this.freellm.failed && Boolean(this.freellm.model);
     this.freellm.checkedAt = Date.now();
     try {
       const env = this.environment();
@@ -1675,9 +1722,10 @@ export class Worker {
       const catalog = await freellmFetchCatalog({
         url: this.config.freellmapiUrl,
         key,
-        timeoutMs: this.config.modelCatalogTimeoutMs,
+        timeoutMs: this.config.freellmapiCatalogTimeoutMs,
       });
-      const ordered = freellmCandidates(catalog).ordered;
+      const exact = this.freellmPilotActive() ? this.config.freellmapiModelAllowlist : null;
+      const ordered = exact ? exact.filter((id) => catalog.includes(id)) : freellmCandidates(catalog).ordered;
       if (!ordered.length) {
         this.freellm = {
           ...this.freellm,
@@ -1685,6 +1733,7 @@ export class Worker {
           failed: true,
           error: 'В каталоге FreeLLMAPI нет подходящих моделей',
           catalogCount: catalog.length,
+          ...(exact && { candidates: [], model: null }),
         };
         return false;
       }
@@ -1693,7 +1742,7 @@ export class Worker {
         url: this.config.freellmapiUrl,
         key,
         model,
-        timeoutMs: this.config.modelControlTimeoutMs,
+        timeoutMs: this.config.freellmapiControlTimeoutMs,
       });
       if (!control.ok) {
         this.freellm = {
@@ -1702,8 +1751,15 @@ export class Worker {
           failed: true,
           error: control.detail,
           catalogCount: catalog.length,
+          ...(exact && { candidates: ordered, model: null }),
           // Контрольный запрос потратил бюджет: следующая проба не раньше паузы.
-          cooldownUntil: Date.now() + freellmapiCooldownMs,
+          cooldownUntil:
+            Date.now() +
+            Math.max(
+              freellmapiCooldownMs,
+              this.config.freellmapiCooldownMs ?? 0,
+              retryAfter(control.headers?.get('retry-after')) ?? 0,
+            ),
         };
         return false;
       }
@@ -1713,7 +1769,7 @@ export class Worker {
         checking: false,
         failed: false,
         catalogCount: catalog.length,
-        candidates: [...catalog],
+        candidates: exact ? ordered : [...catalog],
         model,
         error: null,
         cooldownUntil: null,
@@ -1800,7 +1856,8 @@ export class Worker {
       env: isolateProviderEnvironment({ ...env }, this.config, SLOT_NVIDIA),
       timeoutMs: budget(20000),
     });
-    const freellmKey = this.config.freellmapiEnabled ? resolveFreellmapiKey(this.config, env) : null;
+    const freellmKey =
+      this.config.freellmapiEnabled && !this.freellmPilotActive() ? resolveFreellmapiKey(this.config, env) : null;
     fresh();
     this.model = {
       ...this.model,
@@ -1931,7 +1988,7 @@ export class Worker {
           key: freellmKey,
           ready: Boolean(freellmKey),
           tier: this.config.freellmapiModelTier,
-          chatUrl: `${this.config.freellmapiUrl.replace(/\/+$/, '')}/v1/chat/completions`,
+          chatUrl: this.config.freellmapiUrl,
           controlTimeoutMs: this.config.freellmapiControlTimeoutMs,
         });
       }
@@ -2203,6 +2260,7 @@ export class Worker {
       return Math.max(1, Math.min(limit, deadlineAt - Date.now()));
     };
     const toProvider = fromProvider === PROVIDER_NVIDIA ? PROVIDER_FREELLM : PROVIDER_NVIDIA;
+    if (this.freellmPilotActive()) return null;
     if (toProvider === PROVIDER_FREELLM) {
       if (!this.config.freellmapiEnabled || !freellmKey || !freellmCatalog) return null;
       let flCandidates;
@@ -2754,6 +2812,16 @@ export class Worker {
   }
 
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
+    const pilot = this.freellmPilotActive();
+    if (pilot && (provider === SLOT_FREELLM) !== this.freellmPilotTask(task)) return;
+    if (
+      pilot &&
+      provider === SLOT_FREELLM &&
+      (task.attempts.length ||
+        this.freellm.failed ||
+        this.freellm.model !== freellmProviderModel(this.config.freellmapiModelAllowlist[0]))
+    )
+      return;
     if (!this.config.projects[task.project]) {
       this.store.update(task.id, { blockedReason: `Неизвестный project ${task.project}` });
       return;
@@ -2776,6 +2844,7 @@ export class Worker {
     }
     const started = await this.instanceFor(provider).start(task, {
       reason,
+      ...(pilot && provider === SLOT_FREELLM && { exactModel: this.freellm.model }),
       delegation: this.model.delegation ?? {},
       selection: this.model.selection ?? null,
     });
@@ -3050,7 +3119,7 @@ export class Worker {
       return;
     }
     // Состояние общего clone сломает каждую следующую задачу. Сохраняем очередь до ручного resume.
-    if (!result.ok && result.setupBlocked && !this.agentStarted(attempt, result)) {
+    if (!attempt.pilot && !result.ok && result.setupBlocked && !this.agentStarted(attempt, result)) {
       this.store.pause(true);
       const waiting = this.store.update(task.id, {
         status: 'pending',
@@ -3068,12 +3137,20 @@ export class Worker {
       return;
     }
     // Автоповтор — только если повтор безопасен: без инструментов агента и без зацикливания
+    const pilotAttempt = attempt.pilot === true;
+    if (pilotAttempt && !result.ok && result.network?.status === 429) {
+      this.freellm.failed = true;
+      this.freellm.error = 'FreeLLMAPI 429: превышен лимит, следующий запуск отложен';
+      this.freellm.cooldownUntil =
+        Date.now() + Math.max(freellmapiCooldownMs, this.config.freellmapiCooldownMs ?? 0, result.retryAfterMs ?? 0);
+    }
     const loop = result.ok ? { detected: false } : this.detectLoop(updated);
     // Сетевой сбой после старта агента — не повтор попытки, а продолжение той же сессии (как retry --resume):
     // агент сверит уже сделанное и закончит оставшееся. Заграждения те же: maxAttempts и зацикливание.
     let recovery = null;
     if (
       !result.ok &&
+      !pilotAttempt &&
       !loop.detected &&
       result.resumeable === true &&
       result.sessionId &&
@@ -3096,7 +3173,13 @@ export class Worker {
       }
     }
     const resume = !!recovery;
-    const retry = !result.ok && !resume && result.retryable && !loop.detected && retries + 1 < this.config.maxAttempts;
+    const retry =
+      !result.ok &&
+      !pilotAttempt &&
+      !resume &&
+      result.retryable &&
+      !loop.detected &&
+      retries + 1 < this.config.maxAttempts;
     // Сеть недоступна: повтор не назначается сразу — задача ждёт возврата сети, счётчик попыток не растёт.
     // Сеть на стенде пропадает и возвращается: её надо дождаться, а не сжигать лимит попыток впустую.
     // Сетевой сбой ждёт сеть даже когда продолжение сессии невозможно (нет сессии) и автоповтор не применим —
@@ -3105,6 +3188,7 @@ export class Worker {
     const canAttemptMore = retries + 1 < this.config.maxAttempts;
     const waitNetwork =
       !result.ok &&
+      !pilotAttempt &&
       !loop.detected &&
       (resume || retry || (networkError && canAttemptMore)) &&
       !(await this.networkUp());
@@ -3163,6 +3247,25 @@ export class Worker {
     // Успешная попытка: очередь ничего не меняет в трекере сама, но молчание агента о книге учёта
     // не должно остаться незамеченным
     if (result.ok) {
+      if (pilotAttempt) {
+        const review = result.pilotReviewDirectory;
+        const snapshot =
+          typeof review === 'string' &&
+          /^pilot-review-[a-zA-Z0-9]+$/.test(review) &&
+          fs.existsSync(path.join(attempt.dir, review));
+        const detail = snapshot
+          ? 'Пилот: локальная копия для ручной проверки. Задача в трекере не закрыта и публикации не было.'
+          : 'Пилот: выполнение завершилось без подтверждённой локальной копии. Задача остаётся открытой.';
+        appendJournal(attempt.dir, {
+          stage: 'release',
+          event: 'pilot-hold',
+          status: snapshot ? 'info' : 'error',
+          detail,
+        });
+        this.notice(final, detail);
+        this.sessions?.finished(task.id, attempt.number);
+        return;
+      }
       await this.verifyTrackerClosure(final, attempt);
       try {
         const next = await this.queueNext(task.devId);
@@ -3636,7 +3739,18 @@ export class Worker {
         if (modelRes.ok) nvidiaModel = modelRes.model;
       }
       const freellmapiEnabled = Boolean(this.config.freellmapiEnabled);
-      const freellmReady = freellmapiEnabled ? await this.freellmapiReady() : false;
+      const pilot = this.freellmPilotActive();
+      const freellmReady = pilot
+        ? !this.freellm.failed &&
+          Boolean(this.freellm.model) &&
+          Date.now() - this.freellm.checkedAt < this.config.freellmapiCheckMs &&
+          Date.now() >= (this.freellm.cooldownUntil ?? 0)
+        : freellmapiEnabled && (await this.freellmapiReady());
+      if (pilot && !this._freellmReadiness) {
+        this._freellmReadiness = this.freellmapiReady().finally(() => {
+          this._freellmReadiness = null;
+        });
+      }
       const env = this.environment();
       const freellmKey = Boolean(resolveFreellmapiKey(this.config, env));
       if (!freellmapiEnabled) {
@@ -3727,7 +3841,7 @@ export class Worker {
           key: true,
           ready: nvidiaReady,
           slot: 0,
-          catalog: nvidiaModel ? [nvidiaModel] : [],
+          catalog: nvidiaModel ? [pilot ? nvidiaCatalogId(nvidiaModel) : nvidiaModel] : [],
         },
       ];
       if (freellmapiEnabled) {
@@ -3738,6 +3852,11 @@ export class Worker {
           ready: freellmReady,
           slot: 1,
           catalog: [...(this.freellm.candidates ?? [])],
+          ...(pilot && {
+            tier: this.config.freellmapiModelTier,
+            exactModels: this.config.freellmapiModelAllowlist,
+            pilotDevIds: this.config.freellmapiPilotDevIds,
+          }),
         });
       }
       const busy = this.store._busyProviders();

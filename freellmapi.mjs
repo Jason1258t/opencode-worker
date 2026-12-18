@@ -9,6 +9,7 @@
  * Живой приёмки нет: адаптер пишется как readiness-модуль (флаг freellmapiEnabled = false).
  */
 import net from 'node:net';
+import path from 'node:path';
 import tls from 'node:tls';
 import https from 'node:https';
 import { failureText, networkFailure } from './net.mjs';
@@ -264,7 +265,7 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: String(model ?? '').trim(),
+        model: catalogId(model),
         messages: [{ role: 'user', content: 'Ответь одним словом: OK' }],
         // Рассуждающие модели сначала пишут reasoning: короткий лимит обрывает ответ до content.
         max_tokens: 256,
@@ -522,6 +523,52 @@ export function opencodeConfig(model) {
   };
 }
 
+/** Dedicated pilot config for OpenCode. No credentials in the config, only a slot-local env name. */
+export function pilotOpenCodeConfig({ model, url }) {
+  const id = catalogId(model);
+  return {
+    enabled_providers: [provider],
+    permission: {
+      '*': 'deny',
+      external_directory: 'deny',
+      read: 'allow',
+      edit: 'allow',
+      glob: 'allow',
+      grep: 'allow',
+    },
+    mcp: {},
+    model,
+    small_model: model,
+    provider: {
+      [provider]: {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'FreeLLMAPI',
+        env: ['FREELLMAPI_API_KEY'],
+        options: { baseURL: `${url.replace(/\/+$/, '')}/v1` },
+        models: { [id]: { name: id } },
+      },
+    },
+  };
+}
+
+/** A separate HOME and allowlisted environment: no operator SSH, GitHub, npm or tracker credentials. */
+export function pilotOpenCodeEnvironment({ home, config, key }) {
+  return {
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    XDG_DATA_HOME: path.join(home, '.local/share'),
+    XDG_CACHE_HOME: path.join(home, '.cache'),
+    PATH: '/opt/ocw-tools/bin:/usr/local/bin:/usr/bin:/bin',
+    CI: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    OPENCODE_DISABLE_MODELS_FETCH: '1',
+    OPENCODE_DISABLE_AUTOUPDATE: '1',
+    OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+    FREELLMAPI_API_KEY: key,
+    OPENCODE_CONFIG_CONTENT: JSON.stringify(pilotOpenCodeConfig({ model: config.model, url: config.freellmapiUrl })),
+  };
+}
+
 /** Подпровайдеры (шлюзы): [{ id, label }]. Пусто, если шлюзы неизвестны. */
 export function subproviders(gateways = []) {
   return gateways.map((g) => ({ id: g.id, label: g.label || g.id }));
@@ -691,7 +738,11 @@ function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
         request.setTimeout(0);
-        resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), headers: res.headers });
+        resolve({
+          status: res.statusCode,
+          body: Buffer.concat(chunks).toString('utf8'),
+          headers: new Headers(res.headers),
+        });
       });
       res.on('error', reject);
     });
@@ -736,7 +787,7 @@ export function createFreellmapiAdapter({ url, readKey } = {}) {
       if (!key)
         return { ok: false, latencyMs: 0, error: { class: 'http', status: null, message: 'нет ключа FreeLLMAPI' } };
       const started = Date.now();
-      const result = await controlRequest({ url: `${base}/v1/chat/completions`, key, model, timeoutMs: 120000 });
+      const result = await controlRequest({ url: base, key, model, timeoutMs: 120000 });
       const latencyMs = Date.now() - started;
       const isNetwork = Boolean(result.network) && result.network.status === null;
       const error = result.ok

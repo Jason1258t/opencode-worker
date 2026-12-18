@@ -17,7 +17,8 @@
     "smoke": "node smoke.mjs",
     "contracts": "node contracts.mjs",
     "distribution:check": "node check-distribution.mjs .",
-    "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run distribution:check"
+    "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run test:pilot && npm run distribution:check",
+    "test:pilot": "node test/pilot-fixture.mjs"
   },
   "devDependencies": {
     "oxlint": "^1.81.0",

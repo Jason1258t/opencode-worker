@@ -334,10 +334,10 @@ export class Store {
    * Возвращает { task, pair } или null.
    */
   next(options = {}) {
-    const { provider, providers, quotas, readiness } = options;
+    const { provider, providers, quotas, readiness, taskFilter } = options;
     const now = Date.now();
     const candidates = this.list().filter(
-      (t) => ['pending', 'blocked'].includes(t.status) && (t.notBefore ?? 0) <= now,
+      (t) => ['pending', 'blocked'].includes(t.status) && (t.notBefore ?? 0) <= now && (!taskFilter || taskFilter(t)),
     );
     if (!provider) return candidates[0] ?? null;
 
