@@ -109,7 +109,7 @@ function connect(child, timeoutMs) {
 
 async function captureFixture(
   runtime,
-  { env = process.env, timeoutMs = 15_000, profileRoot = os.tmpdir() } = {},
+  { env = process.env, timeoutMs = 15_000, profileRoot = os.tmpdir(), requireLinuxSandbox = false } = {},
   { width, height, html },
 ) {
   const dir = fs.mkdtempSync(path.join(profileRoot, 'ocw-browser-profile-'));
@@ -147,6 +147,28 @@ async function captureFixture(
     const { targetId } = await call('cdp', 'Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await call('cdp', 'Target.attachToTarget', { targetId, flatten: true });
     const page = (stage, method, params) => call(stage, method, params, sessionId);
+    if (requireLinuxSandbox) {
+      if (process.platform !== 'linux')
+        throw new BrowserPreflightError('sandbox', 'linux-required', 'Проверка изоляции требует Linux.');
+      await page('sandbox', 'Page.navigate', { url: 'chrome://sandbox' });
+      let confirmed = false;
+      for (let i = 0; i < 30 && !confirmed; i++) {
+        const proof = await page('sandbox', 'Runtime.evaluate', {
+          expression: `document.readyState === 'complete' &&
+            /PID namespaces\\s+Yes/i.test(document.body?.innerText ?? '') &&
+            /Seccomp-BPF sandbox\\s+Yes/i.test(document.body?.innerText ?? '')`,
+          returnByValue: true,
+        });
+        confirmed = proof.result?.value === true;
+        if (!confirmed) await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      if (!confirmed)
+        throw new BrowserPreflightError(
+          'sandbox',
+          'sandbox-not-proven',
+          'PID namespaces и Seccomp-BPF не подтверждены.',
+        );
+    }
     await page('cdp', 'Network.enable');
     await page('cdp', 'Network.setBlockedURLs', { urls: ['http://*', 'https://*', 'ws://*', 'wss://*', 'file://*'] });
     await page('cdp', 'Emulation.setDeviceMetricsOverride', {
@@ -205,6 +227,7 @@ async function captureFixture(
     });
     return {
       metadata: {
+        ...(requireLinuxSandbox && { chromiumSandbox: true }),
         ok: true,
         stage: 'screenshot',
         source: runtime.source,
