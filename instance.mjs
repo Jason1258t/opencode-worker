@@ -310,10 +310,11 @@ export class Instance {
           const audit = await this.workspaceHygiene({ phase: 'pre', task, project, rows: this.store.list() });
           if (audit)
             appendJournal(dir, {
-              stage: 'workspace-hygiene',
-              event: 'preflight',
+              stage: 'check',
+              event: 'workspace-hygiene-preflight',
               status: audit.finding === 'clear' ? 'ok' : 'info',
               detail: audit.advisor ? audit.finding + ': ' + audit.advisor.nextAction : audit.finding,
+              ...(audit.remediation && { remediation: audit.remediation }),
               attempt: n,
             });
         } catch {
