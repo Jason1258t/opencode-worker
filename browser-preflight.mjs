@@ -113,6 +113,13 @@ function connect(child, timeoutMs) {
     const error = new BrowserPreflightError(phase, code, message);
     error.cdpMethod = method;
     if (Number.isSafeInteger(protocolError?.code)) error.cdpStatus = protocolError.code;
+    const diagnostics = [
+      ['shared-memory', /shared memory|platform_shared_memory|\/dev\/shm/i],
+      ['renderer-exit', /render.process.gone|renderer.*(terminated|crashed|exited)|zygote.*(fork|ping)/i],
+      ['gpu-process', /gpu process.*(fail|exit|crash)|context lost/i],
+      ['sandbox-refused', /no usable sandbox|sandbox.+(permission denied|not permitted)/i],
+    ];
+    error.chromiumDiagnostic = diagnostics.find(([, pattern]) => pattern.test(stderr))?.[0];
     if (/unable to capture screenshot|surface.*not available|no screencast frames/i.test(protocolError?.message ?? ''))
       error.cdpReason = 'surface-unavailable';
     active?.reject(error);
@@ -196,7 +203,7 @@ async function captureFixture(
       runtime.binary,
       [
         '--headless=new',
-        ...(requireLinuxSandbox ? ['--disable-gpu'] : []),
+        ...(requireLinuxSandbox ? ['--disable-gpu', '--disable-dev-shm-usage', '--mute-audio'] : []),
         '--remote-debugging-pipe',
         `--user-data-dir=${dir}`,
         '--disable-background-networking',
@@ -259,7 +266,8 @@ async function captureFixture(
         captured = await page('screenshot', 'Page.captureScreenshot', { format: 'png', fromSurface: true });
         break;
       } catch (error) {
-        if (error?.cdpReason !== 'surface-unavailable' || i === 2) throw error;
+        if (error?.cdpReason !== 'surface-unavailable' && error?.cdpStatus !== -32603) throw error;
+        if (i === 2) throw error;
         await new Promise((resolve) => setTimeout(resolve, 120 * (i + 1)));
       }
     }

@@ -60,6 +60,7 @@ main().catch((e) => {
       ...(e?.cdpMethod && { method: e.cdpMethod }),
       ...(e?.cdpStatus && { status: e.cdpStatus }),
       ...(e?.cdpReason && { reason: e.cdpReason }),
+      ...(e?.chromiumDiagnostic && { chromiumDiagnostic: e.chromiumDiagnostic }),
     }),
   );
   process.exitCode = 1;
