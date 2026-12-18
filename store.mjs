@@ -574,6 +574,15 @@ export class Store {
       .run(task.project, task.status, JSON.stringify(task), id);
     return task;
   }
+  executorPaused(id) {
+    return this.db.prepare('SELECT value FROM settings WHERE key=?').get(`executor-paused:${id}`)?.value === 'true';
+  }
+  pauseExecutor(id, value) {
+    this.db
+      .prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(`executor-paused:${id}`, String(value));
+  }
+
   paused() {
     return this.db.prepare("SELECT value FROM settings WHERE key='paused'").get()?.value === 'true';
   }

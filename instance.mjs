@@ -200,6 +200,7 @@ export class Instance {
       resourceMode: null,
       provider: this.provider,
       model,
+      executorId: this.id,
       assignmentReason: reason ?? null,
       ...(pilot && { pilot: true }),
     };

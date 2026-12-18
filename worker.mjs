@@ -746,6 +746,25 @@ export class Worker {
     if (attempt?.provider === SLOT_NVIDIA || task?.slot === SLOT_NVIDIA) return SLOT_NVIDIA;
     return SLOT_NVIDIA;
   }
+  executorId(provider) {
+    return provider === SLOT_NVIDIA ? 'main' : provider === SLOT_FREELLM ? 'freellmapi' : null;
+  }
+  executorEnabled(id) {
+    return id === 'main' || (id === 'freellmapi' && Boolean(this.config.freellmapiEnabled));
+  }
+  executorPaused(id) {
+    return this.executorEnabled(id) && this.store.executorPaused(id);
+  }
+  setExecutorPaused(id, paused) {
+    if (!this.executorEnabled(id)) throw Object.assign(new Error('Исполнитель не найден'), { statusCode: 404 });
+    this.store.pauseExecutor(id, paused);
+    return { ok: true, executorId: id, paused };
+  }
+  attemptExecutorId(attempt) {
+    if (attempt?.executorId === 'main' || attempt?.executorId === 'freellmapi') return attempt.executorId;
+    // История: модель или текущий слот задачи не являются доказательством прошлой попытки.
+    return this.executorId(attempt?.provider);
+  }
   /** Модель задачи: модель запущенной попытки, иначе модель её провайдера. */
   taskModel(task) {
     const attempt = task?.attempts?.at(-1);
@@ -967,7 +986,19 @@ export class Worker {
     const evaluation = this.evaluateTask(task);
     const pairs = this.taskPairs(task, evaluation);
     const { assignment, reason } = selectAssignment({ pairs });
-    return { provider: assignment?.provider ?? null, model: assignment?.model ?? null, reason: reason ?? null };
+    return {
+      provider: assignment?.provider ?? null,
+      model: assignment?.model ?? null,
+      reason: reason ?? null,
+      eligibleExecutorIds: [
+        ...new Set(
+          pairs
+            .filter((pair) => pair.eligible && pair.quotaOk !== false)
+            .map((pair) => this.executorId(pair.provider))
+            .filter(Boolean),
+        ),
+      ].sort(),
+    };
   }
   /** Активные задачи по провайдерам: у каждого провайдера свой слот, у задачи — попытка и модель. */
   activeByProvider(tasks = this.store.list()) {
@@ -1061,9 +1092,110 @@ export class Worker {
     const tasks = this.store.list();
     const entry = (t) => ({ devId: t.devId, queueId: t.id, createdAt: t.createdAt, attempts: t.attempts.length });
     const running = tasks.find((t) => t.status === 'running');
-    const attempt = running?.attempts.at(-1);
-    const journal = attempt ? readJournal(attempt.dir, { limit: 60 }) : [];
-    const useful = lastUsefulStep(journal);
+    const describeCurrent = (task) => {
+      const attempt = task?.attempts.at(-1);
+      if (!attempt) return null;
+      const useful = lastUsefulStep(readJournal(attempt.dir, { limit: 60 }));
+      return {
+        ...entry(task),
+        status: task.status,
+        startedAt: task.startedAt,
+        provider: this.taskProvider(task),
+        model: this.taskModel(task),
+        attempt: {
+          number: attempt.number,
+          startedAt: attempt.startedAt,
+          activeMs: Math.round(attempt.activeMs),
+          branch: attempt.branch,
+        },
+        lastUsefulStep: useful
+          ? { at: useful.at, stage: useful.stage, event: useful.event, detail: useful.detail }
+          : null,
+        progress: readProgress(attempt.dir),
+      };
+    };
+    const current = describeCurrent(running);
+    const descriptors = [
+      { id: 'main', name: 'Основной исполнитель', role: 'primary', provider: SLOT_NVIDIA },
+      { id: 'freellmapi', name: 'FreeLLMAPI', role: 'test', provider: SLOT_FREELLM },
+    ].filter(({ id }) => this.executorEnabled(id));
+    const currentByExecutor = Object.fromEntries(descriptors.map(({ id }) => [id, null]));
+    for (const task of tasks.filter((candidate) => candidate.status === 'running')) {
+      const id = this.attemptExecutorId(task.attempts.at(-1));
+      if (id && Object.hasOwn(currentByExecutor, id) && !currentByExecutor[id])
+        currentByExecutor[id] = task === running ? current : describeCurrent(task);
+    }
+    const waiting = tasks
+      .filter((task) => ['pending', 'blocked'].includes(task.status))
+      .map((task) => {
+        const fit = this.waitingFit(task);
+        return {
+          ...entry(task),
+          project: task.project,
+          status: task.status,
+          reason: task.blockedReason ?? task.error ?? null,
+          provider: fit.provider,
+          providerReason: fit.reason,
+          executorId: null,
+          eligibleExecutorIds: fit.eligibleExecutorIds,
+        };
+      });
+    const instances = descriptors.map((descriptor) => {
+      const paused = this.executorPaused(descriptor.id);
+      const active = currentByExecutor[descriptor.id];
+      return {
+        ...descriptor,
+        paused,
+        status: active ? 'busy' : paused || this.store.paused() ? 'paused' : 'idle',
+        current: active ? { devId: active.devId, queueId: active.queueId } : null,
+        queueLen: waiting.filter((task) => task.eligibleExecutorIds.includes(descriptor.id)).length,
+      };
+    });
+    const recentAttempts = tasks
+      .flatMap((t) =>
+        t.attempts
+          .filter((a) => a.outcome)
+          .map((a) => ({
+            devId: t.devId,
+            queueId: t.id,
+            number: a.number,
+            executorId: this.attemptExecutorId(a),
+            startedAt: a.startedAt,
+            finishedAt: a.finishedAt ?? null,
+            durationMs: a.finishedAt ? a.finishedAt - a.startedAt : null,
+            outcome: a.outcome,
+            reason: a.reason ?? null,
+            warning: a.warning ?? null,
+            completionKind: a.completionKind ?? null,
+            error: a.outcome === 'completed' ? null : (a.error ?? t.error ?? '').slice(0, 300) || null,
+          })),
+      )
+      .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+
+    const executorHistory = new Map(descriptors.map(({ id }) => [id, 0]));
+    const seenAttempts = new Map();
+    const history = [];
+    let globalCount = 0;
+    for (const attempt of recentAttempts) {
+      const known = seenAttempts.get(attempt.queueId) ?? new Set();
+      if (known.has(attempt.number)) continue;
+      seenAttempts.set(attempt.queueId, known);
+      known.add(attempt.number);
+      const count = executorHistory.get(attempt.executorId);
+      if (count !== undefined) executorHistory.set(attempt.executorId, count + 1);
+      const globalNewest = globalCount++ < 30;
+      if (!globalNewest && !(count !== undefined && count < 15)) continue;
+      const result =
+        attempt.outcome === 'completed' ? this.store.attemptResult(attempt.queueId, attempt.number)?.result : null;
+      const row = { ...attempt, ...(result ? completionCaveat(result) : {}) };
+      if (!globalNewest) {
+        // Additional rows are compact; full supplemental details stay in the per-attempt report.
+        for (const field of ['reason', 'warning', 'completionKind', 'error'])
+          if (typeof row[field] === 'string') row[field] = row[field].slice(0, 100);
+      }
+      history.push(row);
+      if (globalCount >= 30 && [...executorHistory.values()].every((count) => count >= 15)) break;
+    }
     // Оценка целиком — для текущей задачи, иначе для первой ждущей: её тир и бюджет видны сразу.
     const evaluated = running ?? tasks.find((t) => ['pending', 'blocked'].includes(t.status)) ?? null;
     if (evaluated) this.rememberEvaluation(evaluated);
@@ -1093,70 +1225,18 @@ export class Worker {
         minecraft: this.sample.minecraft,
         checkedAt: this.sample.checkedAt,
       },
-      current:
-        running && attempt
-          ? {
-              ...entry(running),
-              status: running.status,
-              startedAt: running.startedAt,
-              provider: this.taskProvider(running),
-              model: this.taskModel(running),
-              attempt: {
-                number: attempt.number,
-                startedAt: attempt.startedAt,
-                activeMs: Math.round(attempt.activeMs),
-                branch: attempt.branch,
-              },
-              lastUsefulStep: useful
-                ? { at: useful.at, stage: useful.stage, event: useful.event, detail: useful.detail }
-                : null,
-              progress: readProgress(attempt.dir),
-            }
-          : null,
+      current,
+      currentByExecutor,
+      instances,
       activeByProvider,
       freellmapi: this.freellmapiSnapshotState(),
       analytics: this.analytics ? this.analytics.status() : { configured: false },
       speedProbe: this.speedProbe.status(),
       evaluation: this.lastEvaluation ?? null,
-      waiting: tasks
-        .filter((t) => ['pending', 'blocked'].includes(t.status))
-        .map((t) => {
-          const fit = this.waitingFit(t);
-          return {
-            ...entry(t),
-            project: t.project,
-            status: t.status,
-            reason: t.blockedReason ?? t.error ?? null,
-            provider: fit.provider,
-            providerReason: fit.reason,
-          };
-        }),
+      waiting,
       opencode: this.opencodeUpdateState(),
       stats: this.store.modelStats(),
-      history: tasks
-        .flatMap((t) =>
-          t.attempts
-            .filter((a) => a.outcome)
-            .map((a) => ({
-              devId: t.devId,
-              queueId: t.id,
-              number: a.number,
-              startedAt: a.startedAt,
-              finishedAt: a.finishedAt ?? null,
-              durationMs: a.finishedAt ? a.finishedAt - a.startedAt : null,
-              outcome: a.outcome,
-              reason: a.reason ?? null,
-              warning: a.warning ?? null,
-              completionKind: a.completionKind ?? null,
-              error: a.outcome === 'completed' ? null : (a.error ?? t.error ?? '').slice(0, 300) || null,
-            })),
-        )
-        .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
-        .slice(0, 30)
-        .map((a) => ({
-          ...a,
-          ...(a.outcome === 'completed' ? completionCaveat(this.store.attemptResult(a.queueId, a.number)?.result) : {}),
-        })),
+      history,
       updatedAt: Date.now(),
     };
   }
@@ -2859,6 +2939,9 @@ export class Worker {
   }
 
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
+    const id = this.executorId(provider);
+    const paused = () => this.store.paused() || this.executorPaused(id);
+    if (paused()) return;
     const pilot = this.freellmPilotActive();
     if (pilot && (provider === SLOT_FREELLM) !== this.freellmPilotTask(task)) return;
     if (
@@ -2888,6 +2971,10 @@ export class Worker {
         return;
       }
       throw e;
+    }
+    if (paused()) {
+      if (reservation) this.store.releaseQuota(reservation.id);
+      return;
     }
     const started = await this.instanceFor(provider).start(task, {
       reason,
@@ -3801,6 +3888,7 @@ export class Worker {
       const env = this.environment();
       const freellmKey = Boolean(resolveFreellmapiKey(this.config, env));
       if (!freellmapiEnabled) {
+        if (this.executorPaused('main')) return;
         // Старая логика: один NVIDIA-слот, обратная совместимость.
         // Пока задача выполняется, следующую не берём: иначе каждый тик запускает ещё одну
         // и очередь из нескольких задач уходит в параллельный запуск (слот здесь не проверялся).
@@ -3909,7 +3997,8 @@ export class Worker {
       const busy = this.store._busyProviders();
       // По одной задаче на свободный слот/провайдера.
       for (const provider of providers) {
-        if (busy.has(provider.slot)) continue;
+        const executorId = this.executorId(provider.name);
+        if (busy.has(provider.slot) || this.executorPaused(executorId)) continue;
         const next = await this.nextReady({
           provider: provider.name,
           providers,
