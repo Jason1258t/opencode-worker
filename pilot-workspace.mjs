@@ -96,17 +96,32 @@ async function registeredClone(repository) {
 
 /** A fresh snapshot of explicitly reviewed, regular tracked documentation. No Git metadata, symlinks or hooks. */
 export async function makePilotWorkspace({ repository, root, files }) {
+  return createReviewedWorkspace({ repository, root, files, accepts: pilotDocPath });
+}
+
+export async function createReviewedWorkspace({
+  repository,
+  root,
+  files,
+  accepts,
+  expectedCommit,
+  maxFiles = 12,
+  totalLimit = 64 * 1024,
+  prefix = 'pilot-review-',
+}) {
   if (
     !Array.isArray(files) ||
     !files.length ||
-    files.length > 12 ||
+    files.length > maxFiles ||
     new Set(files).size !== files.length ||
-    !files.every(pilotDocPath)
+    !files.every(accepts)
   )
     throw new Error('FreeLLMAPI pilot: exact documentation paths are required');
   const source = await registeredClone(repository);
   const { stdout: revision } = await gitObject(source, ['rev-parse', '--verify', 'HEAD^{commit}']);
   const commit = revision.trim();
+  if (expectedCommit !== undefined && expectedCommit !== commit)
+    throw new Error('ordinaryFree: локальный коммит отличается от проверенного');
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit))
     throw new Error('FreeLLMAPI pilot: cannot pin local committed HEAD');
   const contents = [];
@@ -120,7 +135,7 @@ export async function makePilotWorkspace({ repository, root, files }) {
     const bytes = Number(size.trim());
     if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > maxBytes)
       throw new Error(`FreeLLMAPI pilot: invalid documentation size or exceeds 128 KiB: ${name}`);
-    if (total + bytes > 64 * 1024) throw new Error('FreeLLMAPI pilot: total approved documentation exceeds 64 KiB');
+    if (total + bytes > totalLimit) throw new Error('FreeLLMAPI pilot: total approved documentation exceeds 64 KiB');
     const { stdout: body } = await gitObject(source, ['cat-file', 'blob', entry[1]], 'buffer');
     if (body.length !== bytes) throw new Error(`FreeLLMAPI pilot: Git object size mismatch: ${name}`);
     try {
@@ -133,7 +148,7 @@ export async function makePilotWorkspace({ repository, root, files }) {
     contents.push([name, body]);
   }
   await noEnclosingGit(root);
-  const workspace = await fs.mkdtemp(path.join(root, 'pilot-review-'));
+  const workspace = await fs.mkdtemp(path.join(root, prefix));
   for (const [name, body] of contents) {
     const file = path.join(workspace, name);
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -143,7 +158,7 @@ export async function makePilotWorkspace({ repository, root, files }) {
 }
 
 /** Inspect the final sandbox output (no symlinks, special files, modified inputs or extra paths). */
-export async function verifyPilotArtifact({ workspace, inputs }, name) {
+export async function verifyPilotArtifact({ workspace, inputs }, name, { maxLines = artifactLines } = {}) {
   if (!pilotArtifactName(name) || inputs.has(name)) throw new Error('ожидался один новый Markdown-файл');
   const directories = new Set(['']);
   for (const file of inputs.keys()) {
@@ -198,8 +213,8 @@ export async function verifyPilotArtifact({ workspace, inputs }, name) {
           .replace(/\r\n|\r/g, '\n')
           .replace(/\n$/, '')
           .split('\n').length;
-        if (!text.trim() || text.includes('\0') || lines > artifactLines)
-          throw new Error('итоговый Markdown пуст, не текст или превышает 200 строк');
+        if (!text.trim() || text.includes('\0') || lines > maxLines)
+          throw new Error(`итоговый Markdown пуст, не текст или превышает ${maxLines} строк`);
         artifact = { file: name, bytes: size, lines, sha256 };
       } finally {
         await fd.close();
