@@ -3671,6 +3671,8 @@ export class Worker {
     if (!Array.isArray(result.commits) || result.commits.some((hash) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hash)))
       return receipt('not-run', 'blocked', 'Результат попытки не содержит проверяемого списка коммитов.');
     const { commits } = result;
+    if (!commits.length && (!worktree || !fs.existsSync(worktree)))
+      return receipt('not-run', 'not-requested', 'Выпуск не требовался: в попытке нет коммитов и worktree недоступен.');
     return this.serialRelease(() =>
       withMainCloneLock(
         repo,
