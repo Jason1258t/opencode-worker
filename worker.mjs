@@ -17,7 +17,7 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Store, SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
@@ -1389,7 +1389,8 @@ export class Worker {
    * итог задачи ссылается на актуальную попытку. Причина — timeout, OOM, отмена, сбой запуска.
    */
   finalizeAttempt(task, attempt, { outcome, reason, result = null, error = null }) {
-    const stored = this.store.finalizeAttempt(task.id, attempt.number, { outcome, reason, result });
+    const previous = this.store.attemptResult(task.id, attempt.number);
+    const stored = previous ?? this.store.finalizeAttempt(task.id, attempt.number, { outcome, reason, result });
     const finalized = stored ?? {
       outcome,
       reason,
@@ -1399,7 +1400,7 @@ export class Worker {
     attempt.outcome = finalized.outcome;
     attempt.reason = finalized.reason ?? reason;
     attempt.finishedAt = finalized.finalizedAt;
-    attempt.error = error ?? finalized.result?.error ?? null;
+    attempt.error = previous ? (finalized.result?.error ?? null) : (error ?? finalized.result?.error ?? null);
     attempt.warning = finalized.result?.warning ?? null;
     attempt.completionKind = finalized.result?.completionKind ?? null;
     const summary = {
@@ -1415,14 +1416,15 @@ export class Worker {
     };
     task.result = summary;
     task.error = summary.ok ? null : (attempt.error ?? summary.reason ?? null);
-    appendJournal(attempt.dir, {
-      stage: 'worker',
-      event: 'finalize',
-      status: outcome === 'completed' ? 'ok' : 'error',
-      detail: `${reason}`,
-      attempt: attempt.number,
-      ...(attempt.error ? { error: { message: attempt.error } } : {}),
-    });
+    if (!previous)
+      appendJournal(attempt.dir, {
+        stage: 'worker',
+        event: 'finalize',
+        status: outcome === 'completed' ? 'ok' : 'error',
+        detail: `${reason}`,
+        attempt: attempt.number,
+        ...(attempt.error ? { error: { message: attempt.error } } : {}),
+      });
     return summary;
   }
   async cancelTask(id) {
@@ -1579,6 +1581,15 @@ export class Worker {
           ? `Очередь воркера: ${attempts ? `попытка ${attempts} остановлена, задача возвращена в «Надо»` : 'запуск не состоялся, задача возвращена в «Надо»'} — ${reason}`
           : `Очередь воркера: попытка ${attempts} остановлена — ${reason}`;
       try {
+        const state = await this.devState(t.devId);
+        if (!state?.status) {
+          this.error = `Статус трекера (#${t.devId}) не подтверждён; отчёт отложен`;
+          continue;
+        }
+        if (state.status === 'done' || state.status === 'review') {
+          this.store.update(t.id, { trackerOutcome: 'done' });
+          continue;
+        }
         await (t.trackerOutcome === 'release'
           ? this.tracker.release(t.devId, text, { unlessQueuedAfter: t.updatedAt ?? 0 })
           : this.tracker.note(t.devId, text));
@@ -1630,6 +1641,22 @@ export class Worker {
       .list()
       .filter((t) => ['pending', 'blocked'].includes(t.status) && !ids.has(t.devId))) {
       try {
+        if (task.attempts.length) {
+          const state = await this.devState(task.devId);
+          // Неполный список queued сам по себе не доказывает отмену уже запущенной ранее работы.
+          if (!state?.status) continue;
+          if (state.status === 'done' || state.status === 'review') {
+            this.store.update(task.id, {
+              status: 'cancelled',
+              finishedAt: Date.now(),
+              error: null,
+              trackerOutcome: 'done',
+              trackerDisposition: state.status,
+            });
+            continue;
+          }
+          if (state.status === 'queued' || state.status === 'doing') continue;
+        }
         const cancelled = await this.cancelTask(task.id);
         this.store.update(task.id, { error: 'Снята из очереди: задачи нет в статусе queued' });
         this.trackOutcome(cancelled, this.agentStarted(task.attempts.at(-1)));
@@ -3771,6 +3798,46 @@ export class Worker {
       return { id: devId, error: e.message };
     }
   }
+  /** След позднего результата после старой ложной финализации: только метаданные, без принятия или выпуска. */
+  lateResultEvidence(task, attempt, record) {
+    if (
+      record?.outcome !== 'failed' ||
+      record.result?.error !== 'Попытка прервана без результата (systemd: неизвестно)' ||
+      !Number.isFinite(record.finalizedAt)
+    )
+      return null;
+    let fd;
+    try {
+      fd = fs.openSync(path.join(attempt.dir, 'result.json'), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 256 * 1024 || stat.mtimeMs <= record.finalizedAt) return null;
+      const buffer = Buffer.alloc(stat.size + 1);
+      const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      if (n !== stat.size) return null;
+      const bytes = buffer.subarray(0, n);
+      const result = JSON.parse(bytes.toString('utf8'));
+      if (
+        typeof result?.ok !== 'boolean' ||
+        !Number.isFinite(result.finishedAt) ||
+        result.finishedAt <= record.finalizedAt
+      )
+        return null;
+      const provenance = result.provenance;
+      if (provenance && (provenance.queueId !== task.id || provenance.attemptNumber !== attempt.number)) return null;
+      return {
+        provenance: provenance ? 'attempt-identity' : 'legacy-path-only',
+        outcome: result.ok ? 'completed' : 'failed',
+        finishedAt: result.finishedAt,
+        digest: createHash('sha256').update(bytes).digest('hex'),
+        adopted: false,
+      };
+    } catch {
+      return null;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+
   /**
    * Диагностика задачи: все попытки с причинами, последний полезный шаг, активная команда, длительность,
    * проверяемые артефакты, состояние dev-задачи, повтор шага без прогресса и связанные worktree.
@@ -3798,6 +3865,7 @@ export class Worker {
         reason: attempt.reason ?? record?.reason ?? null,
         error: attempt.error ?? record?.result?.error ?? null,
         result: record?.result ?? null,
+        lateResultEvidence: this.lateResultEvidence(task, attempt, record),
         steps: progress?.steps ?? null,
         toolCalls: progress?.toolCalls ?? null,
         sessionId: progress?.sessionId ?? record?.result?.sessionId ?? null,
@@ -3830,6 +3898,7 @@ export class Worker {
         startedAt: task.startedAt ?? null,
         finishedAt: task.finishedAt ?? null,
         cleanupError: task.cleanupError ?? null,
+        trackerDisposition: task.trackerDisposition ?? null,
       },
       dev: await this.devState(task.devId),
       attempts,

@@ -315,6 +315,7 @@ function save(result) {
     ...result,
     modelStats: modelStats(),
     sessionId,
+    provenance: { queueId: task.id, attemptNumber: attempt.number, rootSessionId: sessionId },
     toolUsed,
     agentStarted,
     finishedAt: Date.now(),
@@ -1023,6 +1024,7 @@ ${JSON.stringify(detail, null, 2)}
   });
   sessionId = nativeSession.sessionId;
   progress.sessionId = sessionId;
+  progress.rootSessionId = sessionId;
   saveProgress(true);
   secrets.push(
     nativeSession.env.OPENCODE_PASSWORD,
@@ -1068,9 +1070,10 @@ ${JSON.stringify(detail, null, 2)}
       if (!structured) return;
       try {
         const event = JSON.parse(line);
-        sessionId = event.sessionID ?? event.sessionId ?? event.session?.id ?? sessionId;
+        const eventSession = event.sessionID ?? event.sessionId ?? event.session?.id ?? event.part?.sessionID;
+        const isRootEvent = !eventSession || eventSession === sessionId;
         if (event.type?.includes('tool') || event.part?.type === 'tool') toolUsed = true;
-        if (event.type === 'error' || event.part?.type === 'error') {
+        if (isRootEvent && (event.type === 'error' || event.part?.type === 'error')) {
           errorEvent = redact(JSON.stringify(event));
           errorInfo = describeFailure(event);
           progress.errors++;
@@ -1082,16 +1085,12 @@ ${JSON.stringify(detail, null, 2)}
             error: { message: errorInfo.message, ...errorInfo.failure },
           });
         }
-        if (event.type === 'text' || event.part?.type === 'text')
+        if (isRootEvent && (event.type === 'text' || event.part?.type === 'text'))
           lastText += (event.part?.text ?? event.text ?? '') + '\n';
         lastText = lastText.slice(-60000);
         // stdout CLI нужен прогрессу/retry; снимки транскрипта идут из нативного канала без дублей.
         // Прогресс попытки для снимка воркера
         const p = event.part ?? event;
-        if (progress.sessionId !== sessionId) {
-          progress.sessionId = sessionId;
-          saveProgress();
-        }
         const tool = p.type === 'tool' || event.type === 'tool-use' ? toolEvent(event) : null;
         if (tool) {
           if (config.modelTier && tool.name === 'subagent') {
@@ -1132,12 +1131,12 @@ ${JSON.stringify(detail, null, 2)}
           // Стендовый вызов (в том числе через shell MCP и addon-stand) — доказательство, что агент проверял.
           if (standToolTouched(tool.name, tool.title, JSON.stringify(p.state?.input ?? ''))) standTouched = true;
         }
-        if (event.type === 'text' || p.type === 'text') {
+        if (isRootEvent && (event.type === 'text' || p.type === 'text')) {
           progress.lastText = lastText;
           saveProgress();
         }
         const retry = event.error?.retryAfter ?? event.retryAfter ?? event.error?.headers?.['retry-after'];
-        if (retry !== undefined) {
+        if (isRootEvent && retry !== undefined) {
           retryAfterMs = retryAfter(retry);
           progress.delays++;
         }

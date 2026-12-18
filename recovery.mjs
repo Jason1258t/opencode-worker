@@ -68,35 +68,61 @@ export async function confirmSession(config, recovery, env = process.env) {
   );
   const session = JSON.parse(stdout).find((s) => s.id === recovery.sessionId);
   if (!session) throw new Error('Сохранённая сессия OpenCode не найдена в проекте');
+  if (session.parentID || session.parentId) throw new Error('Дочерняя сессия не подходит для продолжения');
   if (fs.realpathSync(session.directory) !== fs.realpathSync(recovery.worktree))
     throw new Error('Сессия OpenCode принадлежит другому worktree');
 }
 
-export async function recoverAttempt(project, attempt, config) {
-  if (!attempt) throw new Error('Нет предыдущей попытки для продолжения');
-  let sessionId = attempt.recovery?.sessionId;
+const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
+const validSession = (id) => typeof id === 'string' && SESSION_ID.test(id);
+async function sessionEvents(file, accept) {
+  if (!fs.existsSync(file)) return;
+  const lines = readline.createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity });
+  for await (const line of lines) {
+    try {
+      accept(JSON.parse(line));
+    } catch {
+      /* Не все строки — события OpenCode. */
+    }
+  }
+}
+
+export async function rootSessionForAttempt(attempt) {
+  let progress;
   try {
-    const progress = JSON.parse(fs.readFileSync(path.join(attempt.dir, 'progress.json'), 'utf8'));
-    if (typeof progress.sessionId === 'string' && /^ses_[A-Za-z0-9]+$/.test(progress.sessionId))
-      sessionId = progress.sessionId;
+    progress = JSON.parse(fs.readFileSync(path.join(attempt.dir, 'progress.json'), 'utf8'));
   } catch {
     /* Старые попытки могли не сохранить progress.json. */
   }
-  if (fs.existsSync(path.join(attempt.dir, 'output.log'))) {
-    const lines = readline.createInterface({
-      input: fs.createReadStream(path.join(attempt.dir, 'output.log')),
-      crlfDelay: Infinity,
-    });
-    for await (const line of lines) {
-      try {
-        const event = JSON.parse(line);
-        sessionId = event.sessionID ?? event.sessionId ?? event.session?.id ?? sessionId;
-      } catch {
-        /* Служебные строки журнала не являются событиями OpenCode. */
-      }
-    }
-  }
-  if (!sessionId) throw new Error('В журнале нет сессии OpenCode; используйте обычный retry');
+  const exact = [attempt.recovery?.sessionId, progress?.rootSessionId].filter(validSession);
+  if (new Set(exact).size > 1) throw new Error('Сохранённые идентификаторы ведущей сессии расходятся');
+  if (exact.length) return exact[0];
+
+  const roots = new Set();
+  const children = new Set();
+  await sessionEvents(path.join(attempt.dir, 'session.jsonl'), (event) => {
+    if (!validSession(event.sessionID)) return;
+    if (validSession(event.parentID)) children.add(event.sessionID);
+    else if (event.k === 'session' && event.v === 2) roots.add(event.sessionID);
+  });
+  const verified = [...roots].filter((id) => !children.has(id));
+  if (verified.length === 1) return verified[0];
+  if (verified.length > 1) throw new Error('В транскрипте несколько ведущих сессий; продолжение небезопасно');
+
+  const legacy = new Set([progress?.sessionId].filter(validSession));
+  await sessionEvents(path.join(attempt.dir, 'output.log'), (event) => {
+    const id = event.sessionID ?? event.sessionId ?? event.session?.id ?? event.part?.sessionID;
+    if (validSession(id)) legacy.add(id);
+  });
+  const candidates = [...legacy].filter((id) => !children.has(id));
+  if (candidates.length === 1) return candidates[0];
+  if (!candidates.length) throw new Error('В журнале нет сессии OpenCode; используйте обычный retry');
+  throw new Error('Идентификатор ведущей сессии не доказан; автоматическое продолжение запрещено');
+}
+
+export async function recoverAttempt(project, attempt, config) {
+  if (!attempt) throw new Error('Нет предыдущей попытки для продолжения');
+  const sessionId = await rootSessionForAttempt(attempt);
   // Продолжение остаётся в слоте прошлой попытки: её worktree, ветка и сессия — одни и те же.
   const provider = attemptProvider(attempt);
   const recovery = {
