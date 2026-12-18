@@ -3800,6 +3800,51 @@ export class Worker {
    * подготовка запуска в раннере (workspaces.mjs): иначе npm ci одного слота выбивает
    * node_modules под lint/prettier/tsc другого, а два git fetch делят один ref.
    */
+  async releaseOriginFingerprint(repo) {
+    const options = { cwd: repo, timeout: 5000 };
+    const read = (await run('git', ['remote', 'get-url', '--all', 'origin'], options)).stdout.trim();
+    const write = (await run('git', ['remote', 'get-url', '--push', '--all', 'origin'], options)).stdout.trim();
+    if (!read || read.includes('\n') || read !== write) throw new Error('Адреса чтения и записи origin не совпадают');
+    return createHash('sha256')
+      .update(fs.realpathSync(repo) + '\0' + read)
+      .digest('hex');
+  }
+  async readReleaseRef(repo, ref) {
+    if (ref !== 'refs/heads/main') throw new Error('Неизвестный ref выпуска');
+    return (await run('git', ['ls-remote', '--exit-code', 'origin', ref], { cwd: repo, timeout: 8000 })).stdout.trim();
+  }
+  /** An interrupted release is only observed. There is deliberately no push, deploy, or model replay here. */
+  async recoverDeliveryIntents() {
+    for (const { taskId, number, intent } of this.store.pendingAttemptRelease()) {
+      const project = this.config.projects[intent.project];
+      const receipt = {
+        ready: false,
+        checks: 'passed',
+        delivery: 'verification-failed',
+        checkedAt: Date.now(),
+        reason: 'Исход прерванной доставки не подтверждён; автоматического повтора не было.',
+      };
+      try {
+        if (
+          project &&
+          (await this.releaseOriginFingerprint(project.repo)) === intent.originFingerprint &&
+          (await this.readReleaseRef(project.repo, intent.ref)) === `${intent.commit}\t${intent.ref}`
+        )
+          Object.assign(receipt, {
+            ready: !intent.siteDeployRequested,
+            delivery: intent.siteDeployRequested ? 'deploy-unknown' : 'pushed',
+            ref: intent.ref,
+            commit: intent.commit,
+            reason: intent.siteDeployRequested
+              ? 'Коммит подтверждён чтением Git, но исход деплоя после перезапуска неизвестен; автоматического повтора не было.'
+              : 'Доставка восстановлена чтением точного origin/main; повторного push не было.',
+          });
+      } catch {
+        // Unreachable is not a negative delivery proof. Leave an explicit uncertainty receipt.
+      }
+      this.store.recordAttemptRelease(taskId, number, receipt);
+    }
+  }
   async releaseStage({ task, attempt, result = attempt.result, provider }) {
     const receipt = (checks, delivery, reason, extra = {}) => ({
       ready: ['not-requested', 'pushed', 'deployed'].includes(delivery),
@@ -3827,6 +3872,7 @@ export class Worker {
         async () => {
           await git(repo, 'fetch', 'origin', 'main');
           const base = (await git(repo, 'rev-parse', 'origin/main')).stdout.trim();
+          const source = (await git(worktree, 'rev-parse', '--verify', 'HEAD')).stdout.trim();
           if (commits.length && (await git(repo, 'branch', '--show-current')).stdout.trim() !== 'main')
             return receipt('not-run', 'blocked', 'Основной клон не на main; выпуск не начинался.');
           if (commits.length && (await git(repo, 'rev-parse', 'HEAD')).stdout.trim() !== base)
@@ -3835,17 +3881,17 @@ export class Worker {
               'blocked',
               'Локальный main не совпадает с origin/main; повторная отправка запрещена.',
             );
-          const ancestor = await run('git', ['merge-base', '--is-ancestor', base, 'HEAD'], {
+          const ancestor = await run('git', ['merge-base', '--is-ancestor', base, source], {
             cwd: worktree,
             allowFailure: true,
           });
           if (commits.length && ancestor.code !== 0)
             return receipt('not-run', 'blocked', 'Работа не поверх свежего main: требуется перебазирование.');
-          const changed = (await git(worktree, 'diff', '--name-only', base, 'HEAD')).stdout
+          const changed = (await git(worktree, 'diff', '--name-only', base, source)).stdout
             .trim()
             .split('\n')
             .filter(Boolean);
-          const observedCommits = (await git(worktree, 'log', '--format=%H', `${base}..HEAD`)).stdout
+          const observedCommits = (await git(worktree, 'log', '--format=%H', `${base}..${source}`)).stdout
             .trim()
             .split('\n')
             .filter(Boolean);
@@ -3868,11 +3914,28 @@ export class Worker {
           if (typeof branch !== 'string' || (await git(worktree, 'branch', '--show-current')).stdout.trim() !== branch)
             return receipt('passed', 'blocked', 'Ветка выпуска не совпадает с зарегистрированным worktree.');
           try {
-            await run('git', ['merge', '--no-ff', branch], { cwd: repo, timeout: 120000 });
+            await run('git', ['merge', '--no-ff', source], { cwd: repo, timeout: 120000 });
           } catch {
             return receipt('passed', 'blocked', 'Не удалось слить ветку; отправка не начиналась.');
           }
           const candidate = (await git(repo, 'rev-parse', 'HEAD')).stdout.trim();
+          const ref = 'refs/heads/main';
+          const originFingerprint = await this.releaseOriginFingerprint(repo);
+          if (
+            !this.store.recordAttemptReleaseIntent(task.id, attempt.number, {
+              project: task.project,
+              commit: candidate,
+              ref,
+              originFingerprint,
+              siteDeployRequested: profile === 'site',
+              preparedAt: Date.now(),
+            })
+          )
+            return receipt(
+              'passed',
+              'blocked',
+              'Не подтверждена новая запись намерения доставки; повторной отправки не было.',
+            );
           try {
             await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
           } catch {
@@ -3884,7 +3947,7 @@ export class Worker {
           }
           let observed;
           try {
-            observed = (await git(repo, 'ls-remote', '--exit-code', 'origin', 'refs/heads/main')).stdout.trim();
+            observed = await this.readReleaseRef(repo, ref);
           } catch {
             return receipt(
               'passed',
@@ -3892,13 +3955,13 @@ export class Worker {
               'Отправка завершилась, но прочитать origin/main не удалось.',
             );
           }
-          if (observed !== `${candidate}\trefs/heads/main`)
+          if (observed !== `${candidate}\t${ref}`)
             return receipt(
               'passed',
               'verification-failed',
               'Прочитанный origin/main не совпал с отправленным коммитом.',
             );
-          const verified = { ref: 'refs/heads/main', commit: candidate, base, provider };
+          const verified = { ref, commit: candidate, base, provider };
           if (profile !== 'site')
             return receipt('passed', 'pushed', 'Коммит подтверждён чтением origin/main.', verified);
           try {
@@ -4196,6 +4259,7 @@ export class Worker {
       } catch (e) {
         this.availability.error = e?.message || this.availability.error;
       }
+      await this.recoverDeliveryIntents();
       if (this.store.paused()) return;
       // Готовность провайдеров: NVIDIA — всегда; FreeLLMAPI — только если включён второй слот.
       const nvidiaReady = await this.providerReady();

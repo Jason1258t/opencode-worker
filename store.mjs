@@ -40,7 +40,9 @@ export class Store {
         outcome TEXT NOT NULL, reason TEXT, result TEXT NOT NULL, finalized_at INTEGER NOT NULL,
         PRIMARY KEY (task_id, number));
       CREATE TABLE IF NOT EXISTS attempt_release (task_id TEXT NOT NULL, number INTEGER NOT NULL,
-        receipt TEXT NOT NULL, PRIMARY KEY (task_id, number));`);
+        receipt TEXT NOT NULL, PRIMARY KEY (task_id, number));
+      CREATE TABLE IF NOT EXISTS attempt_release_intent (task_id TEXT NOT NULL, number INTEGER NOT NULL,
+        intent TEXT NOT NULL, PRIMARY KEY (task_id, number));`);
     // Агрегированная статистика по моделям: собрана обёрткой воркера (не агентскими инструкциями).
     // Одна запись на завершённую попытку; ключ агрегации — модель.
     if (
@@ -680,6 +682,26 @@ export class Store {
       )
       .run(JSON.stringify(receipt), taskId, number);
     return this.attemptRelease(taskId, number);
+  }
+  recordAttemptReleaseIntent(taskId, number, intent) {
+    return (
+      this.db
+        .prepare(
+          'INSERT INTO attempt_release_intent (task_id,number,intent) ' +
+            "SELECT task_id,number,? FROM attempt_results WHERE task_id=? AND number=? AND outcome='completed' " +
+            'ON CONFLICT(task_id,number) DO NOTHING',
+        )
+        .run(JSON.stringify(intent), taskId, number).changes === 1
+    );
+  }
+  pendingAttemptRelease(limit = 1) {
+    return this.db
+      .prepare(
+        'SELECT i.task_id,i.number,i.intent FROM attempt_release_intent i ' +
+          'LEFT JOIN attempt_release r USING (task_id,number) WHERE r.task_id IS NULL ORDER BY i.rowid LIMIT ?',
+      )
+      .all(limit)
+      .map((row) => ({ taskId: row.task_id, number: row.number, intent: JSON.parse(row.intent) }));
   }
   attemptRelease(taskId, number) {
     const row = this.db.prepare('SELECT receipt FROM attempt_release WHERE task_id=? AND number=?').get(taskId, number);
