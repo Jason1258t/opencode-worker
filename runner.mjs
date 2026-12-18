@@ -8,14 +8,8 @@ import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import {
-  checkWriteAccess,
-  prepareMain,
-  prepareTools,
-  prepareWorkspaces,
-  setAsideUntracked,
-  withMainCloneLock,
-} from './workspaces.mjs';
+import { checkWriteAccess, prepareMain, prepareTools, prepareWorkspaces, withMainCloneLock } from './workspaces.mjs';
+import { planMainCloneCleanup, applyMainCloneCleanup } from './main-clone-cleanup.mjs';
 import { git, run } from './process.mjs';
 import { isolateProviderEnvironment, PILOT_MODEL, readOptionalEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
@@ -23,9 +17,6 @@ import { startOpenCodeSession, confirmedExecution } from './opencode-session.mjs
 import { compactEvents } from './opencode-events.mjs';
 let nativeSession;
 let preparingGit = false;
-/** Незакоммиченные файлы, перенесённые перед запуском из основной копии в каталог попытки (setAsideUntracked). */
-let strayFiles = [],
-  strayDir = '';
 import { catalogId as freellmCatalogId, pilotOpenCodeEnvironment } from './freellmapi.mjs';
 import { verifyRecovery, confirmSession, slotAgentHome, SLOT_FREELLM } from './recovery.mjs';
 import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
@@ -369,68 +360,6 @@ async function standSelfCheck(attempt, workflowRepo, env) {
   }
 }
 
-/** Перечень путей одной строкой: длинный список не раздувает журнал и запись в задаче. */
-function names(files, limit = 20) {
-  return files.length > limit ? `${files.slice(0, limit).join(', ')} и ещё ${files.length - limit}` : files.join(', ');
-}
-
-/** Таймаут службы гигиены: git-операции по основной копии длятся секунды, дольше — сбой службы. */
-const REPAIR_TIMEOUT_MS = 120000;
-/** Вердикты службы, после которых копия изменилась: именно о них пишут журнал и задача. */
-const REPAIR_VERDICTS = { restored: 'восстановлено', moved: 'перенесено', updated: 'обновлено' };
-
-/**
- * Служба гигиены проекта перед проверкой чистоты основной копии: остатки (старый снимок изменённых файлов,
- * брошенные правки, чужие worktree) она восстанавливает или переносит в архив, и запуск продолжается.
- * Контракт службы: код 0 — чисто или вылечено, 2 — чужие правки (нужна пауза), прочий код — службы нет
- * или она сломана. Стандартный вывод — один отчёт JSON. Вернуть null — службы в клоне проекта нет:
- * тогда действует прежняя проверка чистоты.
- */
-async function repairMainClone(project, env) {
-  const script = path.join(project.repo, 'scripts', 'workspaces.mjs');
-  if (!fs.existsSync(script)) return null;
-  const result = await run(process.execPath, [script, '--repair-main', '--apply', '--json'], {
-    cwd: project.repo,
-    env,
-    timeout: REPAIR_TIMEOUT_MS,
-    allowFailure: true,
-  }).catch((e) => ({ code: null, stdout: '', stderr: e.message, timedOut: false }));
-  return {
-    code: result.code,
-    timedOut: Boolean(result.timedOut),
-    stderr: String(result.stderr ?? '').trim(),
-    report: parseRepairReport(result.stdout),
-  };
-}
-
-/** Отчёт службы — один JSON в stdout; предупреждения вокруг него не должны делать отчёт нечитаемым. */
-function parseRepairReport(stdout) {
-  const text = String(stdout ?? '').trim();
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start < 0 || end <= start) return null;
-    try {
-      return JSON.parse(text.slice(start, end + 1));
-    } catch {
-      return null;
-    }
-  }
-}
-
-/** Что служба сделала по отчёту: перечень изменённого и архив — одной строкой для журнала и dev-задачи. */
-function repairOutcome(report) {
-  const items = Array.isArray(report?.items) ? report.items : [];
-  const changed = items.filter((item) => item?.path && REPAIR_VERDICTS[item.verdict]);
-  const text = changed.length
-    ? `${changed.length}: ${names(changed.map((item) => `${item.path} (${REPAIR_VERDICTS[item.verdict]})`))}`
-    : 'остатков нет';
-  return { changed, text: report?.archive ? `${text}; архив ${report.archive}` : text };
-}
-
 async function main() {
   // Домашний каталог слота: у FreeLLMAPI — свой (HOME/XDG, .ssh, сессии OpenCode), у NVIDIA — общий.
   const agentHome = slotAgentHome(config, slot);
@@ -585,6 +514,35 @@ async function main() {
     await withMainCloneLock(
       project.repo,
       async () => {
+        // Из неизвестной грязной копии ничего не переносим, даже при отсутствии службы гигиены.
+        const dirtyBefore = (
+          await git(project.repo, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
+        ).stdout.trim();
+        if (dirtyBefore) {
+          if (!project.ownedMainCleanup)
+            throw new Error('В основной копии есть изменения без подтверждённого происхождения; ничего не трогаю');
+          try {
+            const plan = planMainCloneCleanup(project.repo, project.ownedMainCleanup);
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'known-cleanup-plan',
+              status: 'info',
+              detail: `Проверено путей для точечной очистки: ${plan.files}`,
+            });
+            const count = applyMainCloneCleanup(project.repo, project.ownedMainCleanup, plan, attempt.dir);
+            appendJournal(attempt.dir, {
+              stage: 'git',
+              event: 'known-cleanup',
+              status: 'ok',
+              detail: `Исправлено подтверждённых путей: ${count}; исходные байты сохранены в каталоге попытки`,
+            });
+          } catch (e) {
+            const message = String(e.message).startsWith('Безопасная очистка основной копии: ')
+              ? e.message
+              : 'Достоверность состояния основной копии не подтверждена; остановка без догадок';
+            throw new Error(message);
+          }
+        }
         appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'info', detail: 'origin main' });
         await git(project.repo, 'fetch', 'origin', 'main');
         appendJournal(attempt.dir, { stage: 'git', event: 'fetch', status: 'ok', detail: 'origin main' });
@@ -595,9 +553,7 @@ async function main() {
           timeout: 120000,
         });
         if (merge.code !== 0) {
-          // После неудачной сдачи main расходится с origin/main: в нём остаётся локальное слияние, а сама работа — в
-          // ветках. Если все коммиты, которых нет в origin/main, есть в какой-то ветке, main можно вернуть к
-          // origin/main; иначе это чужая работа и трогать нельзя. Без этого каждая попытка умирает на merge --ff-only.
+          // История main диагностируется отдельно от очистки файлов (#926); refs и worktree не сбрасываем.
           const base = 'origin/main';
           const refs = await run('git', ['-C', project.repo, 'for-each-ref', '--format=%(refname)', 'refs/heads'], {
             allowFailure: true,
@@ -627,13 +583,10 @@ async function main() {
             throw new Error(
               `Основной clone разошёлся с origin/main, но в нём есть незакоммиченное — не трогаю: ${dirty.slice(0, 300)}`,
             );
-          appendJournal(attempt.dir, {
-            stage: 'git',
-            event: 'merge',
-            status: 'info',
-            detail: 'main расходился с origin/main после неудачной сдачи — возвращаю к origin/main (работа в ветках)',
-          });
-          await git(project.repo, 'reset', '--hard', base);
+          throw new Error(
+            'Основной clone разошёлся с origin/main; локальные коммиты видны в других ветках. ' +
+              'Нужно отдельно согласовать историю main, основная копия не сбрасывалась.',
+          );
         }
         appendJournal(attempt.dir, { stage: 'git', event: 'merge', status: 'ok', detail: 'origin/main' });
         // Сначала заполняем все закреплённые подмодули: scripts тоже может быть gitlink, и нужен уже для npm ci.
@@ -650,95 +603,7 @@ async function main() {
           status: 'ok',
           detail: 'подмодули (основной clone)',
         });
-        // Чужой незакоммиченный файл не должен останавливать всю очередь: агент после сдачи мог записать его прямо
-        // в основную копию. Переносим такие файлы в каталог попытки (ничего не удаляем) и пишем об этом в журнал
-        // и в задачу. Изменённые отслеживаемые файлы — чужая работа: их не трогаем, дальше решает служба гигиены.
-        // Запись в dev-задачу — наблюдение: недоступность трекера не мешает запуску, журнал уже содержит перечень.
-        const noteTask = async (text) => {
-          try {
-            await dev('POST', `tasks/${task.devId}/notes`, { text });
-          } catch {
-            /* Трекер недоступен — перечень остаётся в журнале попытки. */
-          }
-        };
-        strayDir = path.join(attempt.dir, 'main-clone-stray');
-        const { moved, failed } = await setAsideUntracked(project.repo, strayDir);
-        strayFiles = moved;
-        if (failed.length)
-          appendJournal(attempt.dir, {
-            stage: 'git',
-            event: 'stray',
-            status: 'error',
-            detail: `не перенесены из основной копии: ${names(failed.map(([file]) => file))}`,
-          });
-        if (moved.length) {
-          appendJournal(attempt.dir, {
-            stage: 'git',
-            event: 'stray',
-            status: 'ok',
-            detail: `незакоммиченные файлы основной копии → ${strayDir}: ${names(moved)}`,
-          });
-          await noteTask(
-            `Основная копия воркера: перед запуском из неё перенесены незакоммиченные файлы — иначе очередь встала бы на паузу: ${names(moved)}. Сохранены в ${strayDir} с теми же относительными путями; нужный возвращается в основную копию командой mv.`,
-          );
-        }
-        // Служба гигиены проекта лечит остатки основной копии (старый снимок файлов, брошенные правки) сама:
-        // без неё такая копия ставила на паузу всю очередь. Пауза остаётся только для чужих правок — код 2
-        // или непустой unresolved. Нет службы или она сломана — дальше решает прежняя проверка чистоты.
-        const repair = await repairMainClone(project, env);
-        if (repair) {
-          const unresolved = (Array.isArray(repair.report?.unresolved) ? repair.report.unresolved : [])
-            .map((item) => String(item?.path || item?.detail || '').trim())
-            .filter(Boolean);
-          const outcome = repairOutcome(repair.report);
-          // Старый клон проекта знает только аудит worktree: ответ «неизвестный параметр» — службы ещё нет.
-          const unsupported = repair.code === 1 && /неизвестн\S* параметр/i.test(repair.stderr);
-          if (repair.code === 2 || unresolved.length) {
-            const paths = unresolved.length ? names(unresolved) : 'перечень служба не передала';
-            appendJournal(attempt.dir, {
-              stage: 'git',
-              event: 'repair',
-              status: 'error',
-              detail: `чужие правки, пауза: ${paths}${repair.report?.archive ? `; архив ${repair.report.archive}` : ''}`,
-            });
-            await noteTask(
-              `Основная копия воркера: служба гигиены нашла чужие правки и не стала их трогать — ${paths}${repair.report?.archive ? `. Архив службы: ${repair.report.archive}` : ''}. Очередь на паузе до решения: сохраните или удалите эти правки и выполните ocw resume.`,
-            );
-            throw new Error(
-              `Основной clone содержит чужие правки — служба гигиены их не тронула: ${paths}. ` +
-                'Сохраните их вне основной копии и выполните ocw resume.',
-            );
-          }
-          if (repair.code === 0) {
-            appendJournal(attempt.dir, {
-              stage: 'git',
-              event: 'repair',
-              status: outcome.changed.length ? 'ok' : 'info',
-              detail: outcome.text,
-            });
-            if (outcome.changed.length)
-              await noteTask(
-                `Основная копия воркера: служба гигиены вылечила остатки, очередь продолжается — ${outcome.text}.`,
-              );
-          } else if (unsupported) {
-            appendJournal(attempt.dir, {
-              stage: 'git',
-              event: 'repair',
-              status: 'info',
-              detail: 'служба гигиены не поддерживает --repair-main — действует проверка чистоты',
-            });
-          } else {
-            appendJournal(attempt.dir, {
-              stage: 'git',
-              event: 'repair',
-              status: 'error',
-              detail: `служба гигиены не ответила: ${
-                repair.timedOut ? `таймаут ${REPAIR_TIMEOUT_MS} мс` : `код ${repair.code ?? '—'}`
-              }${repair.stderr ? `: ${redact(repair.stderr.replace(/\s+/g, ' ')).slice(-300)}` : ''}`,
-            });
-          }
-        }
-        const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
+        const dirty = (await git(project.repo, 'status', '--porcelain', '--ignore-submodules=none')).stdout.trim();
         if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
         preparingGit = false;
         if (!attempt.pilot && !preparationProfile) await prepareMain(project.repo, env);
@@ -916,12 +781,7 @@ ${standFactsText(stand)}
 Dev-задача уже взята от имени ${config.agentName}; отдельный worktree уже создан: ${attempt.worktree}, ветка ${attempt.branch}.
 Абсолютные пути Mac из примеров навыков заменяй фактическими путями этого сервера.
 Не создавай ещё один worktree. Основной clone ${project.repo} остаётся на main и открыт только для чтения: не создавай и не меняй в нём файлы — ни во время работы, ни после ship; всё новое, включая документацию, вноси в свой worktree до ship. Не бери другие dev-задачи.
-${
-  strayFiles.length
-    ? `Перед запуском из основной копии в ${strayDir} перенесены чужие незакоммиченные файлы: ${strayFiles.slice(0, 20).join(', ')}${strayFiles.length > 20 ? ', …' : ''}. Если они нужны этой задаче — скопируй их к себе в worktree; обратно в основную копию не возвращай.
-`
-    : ''
-}Для dev tracker используй shell MCP: ${trackerCommand} <tool> '<json>'.
+Для dev tracker используй shell MCP: ${trackerCommand} <tool> '<json>'.
 План работы — пункты чек-листа dev-задачи: до делегирования зафиксируй крупные подзадачи пунктами
 (dev_check add/edit), отмечай пункт (dev_check done) сразу после приёмки. По этим пунктам сайт показывает прогресс.
 Git-инструменты этого MCP относятся только к TFC clone ${workflowRepo}. Для другого репозитория выполняй Git по его AGENTS.md
