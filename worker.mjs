@@ -34,6 +34,7 @@ import { detectLoop } from './loop.mjs';
 import { failureText, probeNetwork, isNetworkFailure } from './net.mjs';
 import {
   applyProxyEnv,
+  chatUrl as nvidiaChatUrl,
   catalogId as nvidiaCatalogId,
   controlRequest,
   ensureOpencodeModel,
@@ -46,6 +47,7 @@ import {
 } from './model.mjs';
 import {
   controlRequest as freellmControlRequest,
+  catalogId as freellmCatalogId,
   fetchCatalog as freellmFetchCatalog,
   providerModel as freellmProviderModel,
   candidates as freellmCandidates,
@@ -60,7 +62,7 @@ import {
   providerOfModel,
   tierCandidatesMulti,
 } from './model-picker.mjs';
-import { listProviders, modelKey, register, getProvider, emitTelemetry } from './providers.mjs';
+import { listProviders, modelKey, register, emitTelemetry } from './providers.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { SessionChannel } from './session.mjs';
 import { Instance, readProgress, REASONS } from './instance.mjs';
@@ -278,46 +280,64 @@ export class Worker {
     const env = this.environment();
     this.analytics = new AnalysisClient({
       baseUrl: this.config.ocwAnalyticsUrl,
-      serviceRoleKey: this.config.ocwAnalyticsServiceRoleKey ?? env.OCW_ANALYTICS_SERVICE_ROLE_KEY ?? '',
+      serviceRoleKey: this.config.ocwAnalyticsServiceRoleKey || env.OCW_ANALYTICS_SERVICE_ROLE_KEY || '',
+      sendEnabled: this.config.ocwAnalyticsSendEnabled,
+      approvedReceiver: this.config.ocwAnalyticsApprovedReceiver,
+      outboxMax: this.config.ocwAnalyticsOutboxMax,
       store: this.store,
       producerId: `${this.config.agentName ?? 'ocw'}:${this.config.host ?? '127.0.0.1'}:${this.config.port}`,
       retryBaseMs: this.config.ocwAnalyticsRetryBaseMs,
       retryMaxMs: this.config.ocwAnalyticsRetryMaxMs,
-      log: (message) => console.error(`analytika: ${message}`),
     });
     this.collector = new Collector({
       store: this.store,
-      analysisClient: this.analytics,
       producerId: this.analytics.producerId,
-      contextFor: (event) => {
-        const attempt = this._currentAttempt();
-        return attemptContext({
-          project: attempt?.project ?? '',
-          taskId: attempt?.taskId ?? '',
-          attemptNumber: attempt?.number,
-          attempt,
-          sessionId: event.session ?? null,
-          role: event.role ?? 'ведущий',
-          origin: event.origin ?? 'live',
-        });
-      },
+      outbound: (event) => this.analytics.queueOptions(event),
       log: (message) => console.error(`collector: ${message}`),
     });
     this.collector.subscribe();
     // Зонд скорости моделей (#673): стрим-бенч между задачами, не прерывает рабочую попытку.
-    this.speedProbe = new SpeedProbe({
+    const canMeasure = () =>
+      !this.stopping && this.store.paused() && !this.store.list().some((task) => task.status === 'running');
+    const probeOptions = {
       config: this.config,
-      providerAdapter: getProvider,
       emitter: emitTelemetry,
-      store: this.store,
+      persistSample: (sample) => this.store.recordProbeSample(sample),
+      canMeasure,
       log: (message) => this.log(`speed-probe: ${message}`),
+    };
+    this.speedProbe = new SpeedProbe({
+      ...probeOptions,
+      providerId: SLOT_NVIDIA,
+      selectModel: () =>
+        providerOfModel(this.config.model) === SLOT_NVIDIA ? nvidiaCatalogId(this.config.model) : null,
+      // NVIDIA always uses its fixed adapter endpoint, never the secondary key or URL.
+      endpoint: nvidiaChatUrl,
+      keyReader: (parameters) =>
+        this.environment().NVIDIA_API_KEY ||
+        readProviderKey({
+          ...parameters,
+          env: isolateProviderEnvironment(this.environment(), this.config, SLOT_NVIDIA),
+        }),
     });
-  }
-
-  /** Текущая running-попытка (одна в слоте maxTasks: 1), или null. */
-  _currentAttempt() {
-    const running = this.store.list().find((t) => t.status === 'running');
-    return running ? (running.attempts.at(-1) ?? null) : null;
+    this.freellmSpeedProbe = new SpeedProbe({
+      ...probeOptions,
+      executorId: 'freellmapi',
+      providerId: SLOT_FREELLM,
+      manualOptIn: () => this.config.speedProbeFreeLLMOptIn === true && this.config.freellmapiEnabled === true,
+      // Only the already-selected exact route. This never refreshes readiness or scans the catalogue.
+      selectModel: () =>
+        !this.freellm.failed &&
+        this.freellm.model &&
+        providerOfModel(this.freellm.model) === SLOT_FREELLM &&
+        !(this.freellm.cooldownUntil > Date.now()) &&
+        (!this.freellmPilotActive() ||
+          this.config.freellmapiModelAllowlist.includes(freellmCatalogId(this.freellm.model)))
+          ? freellmCatalogId(this.freellm.model)
+          : null,
+      endpoint: `${String(this.config.freellmapiUrl ?? '').replace(/\/$/, '')}/v1/chat/completions`,
+      keyReader: freellmReadKey,
+    });
   }
 
   log(message) {
@@ -359,7 +379,7 @@ export class Worker {
       // читает тот же снимок и подаёт его в существующий taskPairs → eligiblePairs.
       quotaSnapshot: this.quotaSnapshot(),
       opencode: this.opencodeUpdateState(),
-      speedProbe: this.speedProbe.status(),
+      speedProbe: this.speedProbeStatus(),
     };
   }
   /**
@@ -647,7 +667,7 @@ export class Worker {
     return this.modelCheckState();
   }
   /** Ручной запуск зонда скорости моделей (POST /model/probe). Не прерывает рабочую попытку. */
-  async runSpeedProbe() {
+  async runSpeedProbe(executorId = 'main') {
     const running = this.store.list().find((t) => t.status === 'running');
     if (running) {
       return {
@@ -656,7 +676,30 @@ export class Worker {
         running: { devId: running.devId, id: running.id },
       };
     }
-    return this.speedProbe.run({ force: true });
+    if (this._speedProbeRunning) return { skipped: true, reason: 'probe-busy' };
+    const probe = executorId === 'main' ? this.speedProbe : executorId === 'freellmapi' ? this.freellmSpeedProbe : null;
+    if (!probe) return { skipped: true, reason: 'unknown-executor' };
+    this._speedProbeRunning = true;
+    try {
+      return await probe.run({ force: true });
+    } finally {
+      this._speedProbeRunning = false;
+    }
+  }
+  cancelSpeedProbe() {
+    this.speedProbe.cancel();
+    this.freellmSpeedProbe.cancel();
+  }
+  speedProbeStatus() {
+    const main = this.speedProbe.status();
+    return {
+      ...main,
+      byExecutor: { main, freellmapi: this.freellmSpeedProbe.status() },
+      latestByExecutor: {
+        main: this.store.probeSamples('main', 1)[0] ?? null,
+        freellmapi: this.store.probeSamples('freellmapi', 1)[0] ?? null,
+      },
+    };
   }
   modelState() {
     return {
@@ -1265,7 +1308,7 @@ export class Worker {
       activeByProvider,
       freellmapi: this.freellmapiSnapshotState(),
       analytics: this.analytics ? this.analytics.status() : { configured: false },
-      speedProbe: this.speedProbe.status(),
+      speedProbe: this.speedProbeStatus(),
       evaluation: this.lastEvaluation ?? null,
       waiting,
       opencode: this.opencodeUpdateState(),
@@ -3426,15 +3469,12 @@ export class Worker {
     try {
       await this.collector.recordUsageTree({
         attemptDir: attempt.dir,
+        terminalEvidence: !crashed,
         context: attemptContext({
           project: task.project,
           taskId: task.id,
-          taskRevision: task.text ?? '',
           attemptNumber: attempt.number,
           attempt,
-          sessionId: attempt.sessionId ?? null,
-          role: 'ведущий',
-          origin: 'live',
         }),
       });
     } catch {
@@ -3462,9 +3502,22 @@ export class Worker {
     // firstAccepted/regressed/accepted пишутся внешней приёмкой (#696); если их нет —
     // оценка считает их неизвестными (null), а не 0/100.
     result.executor = result.executor || attempt.provider || this.taskProvider(task);
+    result.executorId = this.attemptExecutorId(attempt);
+    result.project = task.project;
+    result.model = typeof attempt.model === 'string' ? attempt.model : null;
+    result.runnerOutcome = crashed || typeof result.ok !== 'boolean' ? 'unknown' : result.ok ? 'completed' : 'failed';
     result.harness = result.harness || 'opencode';
     result.attemptNumber = attempt.number;
-    result.queueMs = typeof result.queueMs === 'number' ? result.queueMs : null;
+    const elapsed = (end, start) =>
+      Number.isSafeInteger(end) && Number.isSafeInteger(start) && start > 0 && end >= start ? end - start : null;
+    result.queueMs =
+      typeof result.queueMs === 'number'
+        ? result.queueMs
+        : attempt.number === 1
+          ? elapsed(attempt.startedAt, task.createdAt)
+          : null;
+    result.activeMs = Number.isFinite(attempt.activeMs) && attempt.activeMs > 0 ? Math.round(attempt.activeMs) : null;
+    result.wallMs = elapsed(result.finishedAt, attempt.startedAt);
     result.toolMs = typeof result.toolMs === 'number' ? result.toolMs : null;
     result.modelMs = typeof result.modelMs === 'number' ? result.modelMs : null;
     result.tokens = typeof result.tokens === 'number' ? result.tokens : null;
@@ -4232,7 +4285,21 @@ export class Worker {
     return null;
   }
 
+  pollApprovedAnalytics(now = Date.now()) {
+    if (this.stopping || this._analyticsPulse || now < (this._analyticsNextAt ?? 0)) return;
+    this._analyticsNextAt = now + 60_000;
+    this._analyticsPulse = this.analytics
+      .drainOutbox({ limit: 50, now })
+      .catch(() => {
+        this.log('analytika: локальная очистка или доставка недоступна');
+      })
+      .finally(() => {
+        this._analyticsPulse = null;
+      });
+  }
+
   tick() {
+    this.pollApprovedAnalytics(); // Independent of queue pause/dispatch; never waits on the receiver.
     // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
     this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
     return this.serial(async () => {
@@ -4298,6 +4365,10 @@ export class Worker {
       }
       await this.recoverDeliveryIntents();
       if (this.store.paused()) return;
+      if (this._speedProbeRunning) {
+        this.cancelSpeedProbe();
+        return; // Обработка новой задачи продолжится после остановки ручного зонда.
+      }
       const freellmapiEnabled = Boolean(this.config.freellmapiEnabled);
       if (!freellmapiEnabled) {
         if (this.executorPaused('main')) return;
@@ -4495,26 +4566,14 @@ export class Worker {
           if (root) break; // следующий быстрый тик перечитает и запустит корень
         }
       }
-      // Фоновая доставка из локальной durable outbox в Supabase (analysis repo adapter #761).
-      // Не блокирует тик/задачу: сбои доставки остаются в outbox на повтор.
-      try {
-        const drained = await this.analytics.drainOutbox({
-          limit: 50,
-          now: Date.now(),
-        });
-        if (drained.drained && (drained.sent || drained.deadLetter)) {
-          this.log?.(
-            `analytika outbox: drained=${drained.drained} sent=${drained.sent} dead_letter=${drained.deadLetter}`,
-          );
-        }
-      } catch {
-        /* outbox дренаж не прерывает тик воркера. */
-      }
     });
   }
   async shutdown() {
     this.stopping = true;
+    this.cancelSpeedProbe();
+    this.analytics.stop();
     this.sessions?.stop();
+    await this._analyticsPulse;
     await this.mutating;
     await this.releaseChain;
     // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.

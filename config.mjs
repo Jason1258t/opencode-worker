@@ -63,6 +63,9 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiEnabled: false,
     /** Аналитика генерации (задача #672): базовый URL analysis repo adapter #761 в Supabase. */
     ocwAnalyticsUrl: '',
+    ocwAnalyticsSendEnabled: false,
+    /** Exact trusted receiver pathname, independently approved by the operator. */
+    ocwAnalyticsApprovedReceiver: '',
     /** Service-role ключ только на сервере ворка — не в браузер, не в логи. */
     ocwAnalyticsServiceRoleKey: '',
     /** Директория локальной durable outbox (по умолчанию stateDir/outbox). */
@@ -92,6 +95,9 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiCooldownMs: 60000,
     /** Зонд скорости моделей (#673): включён по умолчанию. */
     speedProbeEnabled: true,
+    /** Новый явный opt-in расхода; старый enabled не включает реальные запросы. */
+    speedProbeManualOptIn: false,
+    speedProbeFreeLLMOptIn: false,
     /** Интервал между прогонами зонда (мс): 1 час. */
     speedProbeIntervalMs: 3600000,
     /** Бюджет токенов на один прогон по всем моделям. */
@@ -207,6 +213,8 @@ export function loadConfig(file = defaultConfigPath()) {
   }
   // Зонд скорости моделей (#673): стрим-бенч по каждой разрешённой модели.
   if (typeof config.speedProbeEnabled !== 'boolean') throw new Error('speedProbeEnabled: boolean');
+  if (typeof config.speedProbeManualOptIn !== 'boolean') throw new Error('speedProbeManualOptIn: boolean');
+  if (typeof config.speedProbeFreeLLMOptIn !== 'boolean') throw new Error('speedProbeFreeLLMOptIn: boolean');
   if (!Number.isFinite(config.speedProbeIntervalMs) || config.speedProbeIntervalMs <= 0)
     throw new Error('speedProbeIntervalMs: число > 0');
   if (!Number.isFinite(config.speedProbeMaxTokens) || config.speedProbeMaxTokens <= 0)
@@ -309,6 +317,8 @@ export function loadConfig(file = defaultConfigPath()) {
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
     if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');
   }
+  if (typeof config.ocwAnalyticsSendEnabled !== 'boolean') throw new Error('ocwAnalyticsSendEnabled: boolean');
+  if (typeof config.ocwAnalyticsApprovedReceiver !== 'string') throw new Error('ocwAnalyticsApprovedReceiver: строка');
   if (typeof config.ocwAnalyticsServiceRoleKey !== 'string') throw new Error('ocwAnalyticsServiceRoleKey: строка');
   if (typeof config.ocwAnalyticsOutboxDir !== 'string') throw new Error('ocwAnalyticsOutboxDir: строка');
   if (!Number.isFinite(config.ocwAnalyticsOutboxMax) || config.ocwAnalyticsOutboxMax <= 0)

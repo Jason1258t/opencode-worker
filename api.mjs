@@ -56,6 +56,19 @@ export function createApi(worker, scheduler = null) {
         if (url.pathname === '/status') return reply(200, worker.status());
         if (url.pathname === '/resources') return reply(200, worker.resources());
         if (url.pathname === '/model') return reply(200, worker.modelState());
+        const history = /^\/model\/probe\/(main|freellmapi)$/.exec(url.pathname);
+        if (history) {
+          const inputs = [...url.searchParams.entries()];
+          if (
+            inputs.length > 1 ||
+            (inputs.length === 1 && (inputs[0][0] !== 'limit' || !/^(?:[1-9][0-9]?|100)$/.test(inputs[0][1])))
+          )
+            return reply(400, { error: 'Некорректный лимит истории замеров' });
+          return reply(200, {
+            executorId: history[1],
+            samples: store.probeSamples(history[1], +(inputs[0]?.[1] ?? 20)),
+          });
+        }
         if (parts[0] === 'model' && parts[1] === 'check' && parts.length === 3) {
           const job = worker.modelCheckState(parts[2]);
           if (!job) return reply(404, { error: 'Проверка моделей не найдена' });
@@ -193,6 +206,7 @@ export function createApi(worker, scheduler = null) {
           return reply(200, worker.setExecutorPaused(id, action === 'pause'));
         }
         if (url.pathname === '/pause' || url.pathname === '/resume') {
+          if (url.pathname === '/resume') worker.cancelSpeedProbe?.();
           store.pause(url.pathname === '/pause');
           return reply(200, worker.status());
         }
@@ -200,9 +214,10 @@ export function createApi(worker, scheduler = null) {
           // Проверка продолжается после ответа; повтор присоединяется к активному job внутри worker.
           return reply(202, worker.startModelCheck());
         }
-        if (url.pathname === '/model/probe') {
-          // Ручной запуск зонда скорости моделей (#673).
-          return reply(200, await worker.runSpeedProbe());
+        const speedProbe = /^\/model\/probe(?:\/(main|freellmapi))?$/.exec(url.pathname);
+        if (speedProbe && !url.search) {
+          // Existing Bearer-authenticated control; no caller-supplied model, endpoint, or credentials.
+          return reply(200, await worker.runSpeedProbe(speedProbe[1] ?? 'main'));
         }
         if (['/admin/update', '/admin/self-update'].includes(url.pathname)) {
           const data = validateUpdateRequest(await body(req));
