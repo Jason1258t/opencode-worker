@@ -771,7 +771,7 @@ export class Store {
 
   /** Результаты попыток конкретного исполнителя (по result.executor). */
   attemptResultsByExecutor(executor) {
-    return this.allAttemptResults().filter((a) => a.result && a.result.executor === executor);
+    return this.allAttemptResults().filter((a) => a.result && (a.result.executorId ?? a.result.executor) === executor);
   }
   /** Записать статистику одной завершённой попытки модели (собранную обёрткой воркера). */
   recordModelStats({ model, tokens, toolCalls, errors, toolErrors, delays, durationMs, outcome } = {}) {
@@ -868,7 +868,18 @@ export class Store {
       durationMs = null,
       ttftMs = null,
     } = event;
-    if (!producerId || !eventId || !sessionId || !logicalRequestId || !physicalCallId || !model) return false;
+    if (
+      ![producerId, eventId, sessionId, logicalRequestId, physicalCallId, model, executor].every(
+        (v) => typeof v === 'string' && v.trim() && v.length <= 512,
+      ) ||
+      !['start', 'update', 'end'].includes(eventType) ||
+      !['live', 'probe', 'benchmark'].includes(origin) ||
+      !Number.isSafeInteger(occurredAt) ||
+      occurredAt <= 0 ||
+      !Number.isSafeInteger(receivedAt) ||
+      receivedAt <= 0
+    )
+      throw new TypeError('Неверная схема события генерации');
     const inserted = this.db
       .prepare(
         `INSERT INTO generation_events
@@ -914,9 +925,27 @@ export class Store {
     return inserted.changes > 0;
   }
 
+  /** Новое событие и запись на доставку коммитятся вместе. Дубль не создаёт повторный outbox. */
+  recordGenerationAndEnqueue(event) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const inserted = this.recordGenerationEvent(event);
+      if (
+        inserted &&
+        !this.outboxWrite({ producerId: event.producerId, eventId: event.eventId, payload: JSON.stringify(event) })
+      )
+        throw new Error('Событие не поставлено на доставку');
+      this.db.exec('COMMIT');
+      return inserted;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
   /** Агрегаты по событиям генерации: по модели/конечной точке/исполнителю/профилю (SQL, не model_stats). */
-  generationAggregates({ model, origin, role, since } = {}) {
-    const conditions = [];
+  generationAggregates({ model, origin, role, executor, project, since } = {}) {
+    const conditions = ["event_type = 'end'"];
     const params = [];
     if (model) {
       conditions.push('model = ?');
@@ -930,6 +959,15 @@ export class Store {
       conditions.push('role = ?');
       params.push(role);
     }
+    for (const [field, value] of [
+      ['executor', executor],
+      ['project', project],
+    ]) {
+      if (value) {
+        conditions.push(field + ' = ?');
+        params.push(value);
+      }
+    }
     if (typeof since === 'number' && Number.isFinite(since)) {
       conditions.push('received_at >= ?');
       params.push(since);
@@ -938,8 +976,14 @@ export class Store {
     const rows = this.db
       .prepare(
         `SELECT
-           model, subprovider, endpoint, executor, role, origin,
+           project, model, subprovider, endpoint, executor, role, origin,
+           CASE WHEN event_id LIKE 'g1:session:%' THEN 'session'
+                WHEN event_id LIKE 'g1:call:%' THEN 'physical-call'
+                ELSE 'legacy' END AS sample_kind,
            COUNT(*) AS steps,
+           SUM(CASE WHEN outcome NOT IN ('completed','failed','cancelled') THEN 1 ELSE 0 END) AS unknown,
+           SUM(CASE WHEN outcome='cancelled' THEN 1 ELSE 0 END) AS cancelled,
+           SUM(CASE WHEN event_id LIKE 'g1:call:%' AND retry_index > 0 THEN 1 ELSE 0 END) AS retries,
            SUM(CASE WHEN outcome='completed' THEN 1 ELSE 0 END) AS completed,
            SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END) AS failed,
            SUM(CASE WHEN error_class IS NOT NULL THEN 1 ELSE 0 END) AS errors,
@@ -952,12 +996,15 @@ export class Store {
            MAX(received_at) AS last_at
          FROM generation_events
          ${where}
-         GROUP BY model, subprovider, endpoint, executor, role, origin
+         GROUP BY project, model, subprovider, endpoint, executor, role, origin, sample_kind
          ORDER BY steps DESC`,
       )
       .all(...params);
     return rows.map((row) => ({
+      project: row.project,
       model: row.model,
+      sampleKind: row.sample_kind,
+      samples: row.steps,
       subprovider: row.subprovider,
       endpoint: row.endpoint,
       executor: row.executor,
@@ -966,6 +1013,9 @@ export class Store {
       steps: row.steps,
       completed: row.completed,
       failed: row.failed,
+      unknown: row.unknown,
+      cancelled: row.cancelled,
+      retries: row.retries,
       errors: row.errors,
       tokens: {
         input: row.input_tokens || 0,
@@ -994,16 +1044,16 @@ export class Store {
   }
 
   /** Outbox: pending записи, наступившие к моменту next_at, лимитом. */
-  outboxPending({ limit = 100, now = Date.now() } = {}) {
+  outboxPending({ limit = 100, now = Date.now(), eventIdPrefix = '' } = {}) {
     return this.db
       .prepare(
         `SELECT id,producer_id,event_id,payload,status,attempts,last_error,next_at,created_at,delivered_at
          FROM outbox
-         WHERE status = 'pending' AND next_at <= ?
+         WHERE status = 'pending' AND next_at <= ? AND substr(event_id, 1, length(?)) = ?
          ORDER BY next_at ASC
          LIMIT ?`,
       )
-      .all(now, limit);
+      .all(now, eventIdPrefix, eventIdPrefix, limit);
   }
 
   /** Outbox: пометить отправленным. */
@@ -1039,29 +1089,29 @@ export class Store {
   }
 
   /** Outbox: удалить старые sent/dead_letter записи (держит таблицу bounded). */
-  outboxPrune({ olderThanMs, keepSent = 1000, keepDeadLetter = 200 } = {}) {
+  outboxPrune({ olderThanMs, keepSent = 1000, keepDeadLetter = 200, eventIdPrefix = '' } = {}) {
+    const scope = 'substr(event_id, 1, length(?)) = ?';
+    const prefix = [eventIdPrefix, eventIdPrefix];
     let removed = 0;
     if (typeof olderThanMs === 'number' && Number.isFinite(olderThanMs)) {
       const cut = Date.now() - olderThanMs;
       removed += this.db
         .prepare(
-          "DELETE FROM outbox WHERE status IN ('sent','dead_letter') AND delivered_at IS NOT NULL AND delivered_at < ?",
+          `DELETE FROM outbox WHERE ${scope} AND status IN ('sent','dead_letter') AND delivered_at IS NOT NULL AND delivered_at < ?`,
         )
-        .run(cut).changes;
+        .run(...prefix, cut).changes;
     }
-    // Бound by count: keep only the newest N of each terminal status.
-    removed += this.db
-      .prepare(
-        `DELETE FROM outbox WHERE status='sent' AND id NOT IN (
-          SELECT id FROM outbox WHERE status='sent' ORDER BY id DESC LIMIT ?)`,
-      )
-      .run(keepSent).changes;
-    removed += this.db
-      .prepare(
-        `DELETE FROM outbox WHERE status='dead_letter' AND id NOT IN (
-          SELECT id FROM outbox WHERE status='dead_letter' ORDER BY id DESC LIMIT ?)`,
-      )
-      .run(keepDeadLetter).changes;
+    for (const [status, keep] of [
+      ['sent', keepSent],
+      ['dead_letter', keepDeadLetter],
+    ]) {
+      removed += this.db
+        .prepare(
+          `DELETE FROM outbox WHERE ${scope} AND status=? AND id NOT IN (
+          SELECT id FROM outbox WHERE ${scope} AND status=? ORDER BY id DESC LIMIT ?)`,
+        )
+        .run(...prefix, status, ...prefix, status, keep).changes;
+    }
     return removed;
   }
 

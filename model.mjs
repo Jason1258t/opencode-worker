@@ -1,3 +1,4 @@
+import { randomUUID as telemetryUUID } from 'node:crypto';
 /**
  * Модель NVIDIA для worker: актуальный каталог провайдера, выбор coding-модели и контрольный запрос.
  * Модуль без зависимостей — worker ставится копированием папки.
@@ -569,6 +570,7 @@ export const nvidiaProviderAdapter = {
       id: modelKey('nvidia', '', model),
       at: started,
       kind: 'probe',
+      physicalCallId: telemetryUUID(),
       key: modelKey('nvidia', '', model),
       executor: 'worker',
       devId: null,

@@ -129,6 +129,12 @@ function round2(value) {
  * @param {object} params.coverage — {lines, branches, functions} или null
  * @returns {ExecutorRawMetrics}
  */
+function timings(values) {
+  const valid = values.filter((x) => Number.isFinite(x) && x >= 0).sort((a, b) => a - b);
+  const at = (p) => (valid.length ? valid[Math.ceil(p * valid.length) - 1] : null);
+  return { n: valid.length, p50Ms: at(0.5), p90Ms: at(0.9) };
+}
+
 export function collectExecutorMetrics({
   store,
   executor,
@@ -136,6 +142,8 @@ export function collectExecutorMetrics({
   taskBucket = 'code',
   configVersion = '',
   since = 0,
+  project = null,
+  model = null,
   ci = null,
   coverage = null,
 } = {}) {
@@ -149,15 +157,25 @@ export function collectExecutorMetrics({
     attempts = store.allAttemptResults().filter((a) => a.result && a.result.executor === executor);
   }
   // generation_events агрегируются по executor (store.generationAggregations по executor).
-  const genRows = typeof store.generationAggregates === 'function' ? store.generationAggregates({ executor }) : [];
+  const genRows =
+    typeof store.generationAggregates === 'function'
+      ? store.generationAggregates({ executor, project, model, since })
+      : [];
 
   let nTasks = 0;
   let nAccepted = 0;
+  let nAcceptanceObserved = 0;
+  let nFirstPassObserved = 0;
+  let nRegressionObserved = 0;
+  const stageOutcome = { runner: {}, check: {}, delivery: {}, acceptance: {} };
+  const measure = (stage, value) => (stageOutcome[stage][value] = (stageOutcome[stage][value] ?? 0) + 1);
   let nFirstPass = 0;
   let nRegressed = 0;
   let totalAttempts = 0;
   const attemptCounts = [];
   const queueMs = [];
+  const activeMs = [];
+  const wallMs = [];
   const toolMs = [];
   const modelMs = [];
   const tokensPerTask = [];
@@ -167,11 +185,22 @@ export function collectExecutorMetrics({
 
   for (const attempt of attempts) {
     if (since && attempt.finalizedAt && attempt.finalizedAt < since) continue;
-    nTasks += 1;
     const result = attempt.result || {};
-    const accepted = Boolean(result.accepted);
-    const firstPass = Boolean(result.firstAccepted);
-    const regressed = Boolean(result.regressed);
+    if ((project && result.project !== project) || (model && result.model !== model)) continue;
+    nTasks += 1;
+    const accepted = result.accepted === true;
+    const firstPass = result.firstAccepted === true;
+    const regressed = result.regressed === true;
+    if (typeof result.accepted === 'boolean') nAcceptanceObserved++;
+    if (typeof result.firstAccepted === 'boolean') nFirstPassObserved++;
+    if (typeof result.regressed === 'boolean') nRegressionObserved++;
+    measure('runner', ['completed', 'failed'].includes(result.runnerOutcome) ? result.runnerOutcome : 'unknown');
+    measure('check', typeof result.checkPassed === 'boolean' ? (result.checkPassed ? 'passed' : 'failed') : 'unknown');
+    measure(
+      'delivery',
+      typeof result.delivered === 'boolean' ? (result.delivered ? 'delivered' : 'failed') : 'unknown',
+    );
+    measure('acceptance', typeof result.accepted === 'boolean' ? (accepted ? 'accepted' : 'rejected') : 'unknown');
     if (accepted) nAccepted += 1;
     if (firstPass) nFirstPass += 1;
     if (regressed) nRegressed += 1;
@@ -179,6 +208,8 @@ export function collectExecutorMetrics({
     totalAttempts += count;
     attemptCounts.push(count);
     if (typeof result.queueMs === 'number') queueMs.push(result.queueMs);
+    if (typeof result.activeMs === 'number') activeMs.push(result.activeMs);
+    if (typeof result.wallMs === 'number') wallMs.push(result.wallMs);
     if (typeof result.toolMs === 'number') toolMs.push(result.toolMs);
     if (typeof result.modelMs === 'number') modelMs.push(result.modelMs);
     if (typeof result.tokens === 'number') {
@@ -190,17 +221,19 @@ export function collectExecutorMetrics({
   }
 
   let genSteps = 0;
+  let genRetries = 0;
   let genErrors = 0;
   let genDuration = 0;
   let genTokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
   const generationByOrigin = { live: 0, probe: 0, benchmark: 0 };
-  const generationByOutcome = { completed: 0, failed: 0 };
+  const generationByOutcome = { completed: 0, failed: 0, cancelled: 0, unknown: 0 };
 
   for (const row of genRows) {
     if (since && row.lastAt && row.lastAt < since) continue;
-    genSteps += row.steps || 0;
+    if (row.sampleKind !== 'physical-call' || row.origin !== 'live') continue;
+    genSteps += row.samples || 0;
     genErrors += row.errors || 0;
-    genRetries += 0; // retry_index суммируется в событиях, а не агрегате
+    genRetries += row.retries || 0;
     genDuration += row.durationMs || 0;
     const t = row.tokens || {};
     genTokens.input += t.input || 0;
@@ -209,8 +242,7 @@ export function collectExecutorMetrics({
     genTokens.cacheRead += t.cacheRead || 0;
     genTokens.cacheWrite += t.cacheWrite || 0;
     generationByOrigin[row.origin || 'live'] = (generationByOrigin[row.origin || 'live'] || 0) + (row.steps || 0);
-    generationByOutcome[row.outcome || 'completed'] =
-      (generationByOutcome[row.outcome || 'completed'] || 0) + (row.steps || 0);
+    for (const outcome of Object.keys(generationByOutcome)) generationByOutcome[outcome] += row[outcome] ?? 0;
     if (Number.isFinite(row.lastAt) && row.lastAt > newestObserved) newestObserved = row.lastAt;
   }
 
@@ -223,11 +255,16 @@ export function collectExecutorMetrics({
     configVersion,
     nTasks,
     nAccepted,
+    nAcceptanceObserved,
+    nFirstPassObserved,
+    nRegressionObserved,
+    stageOutcome,
     nFirstPass,
     nRegressed,
     totalAttempts,
     attemptCounts,
     queueMs,
+    timings: { queue: timings(queueMs), active: timings(activeMs), wall: timings(wallMs) },
     toolMs,
     modelMs,
     tokensPerTask,
@@ -239,7 +276,12 @@ export function collectExecutorMetrics({
     totalErrors: genErrors,
     totalRetries: genRetries,
     measuredAt,
-    sources: ['telemetry#672', 'tracker', ci ? 'ci' : null, coverage ? 'coverage' : null].filter(Boolean),
+    sources: [
+      genSteps ? 'telemetry#672' : null,
+      nAcceptanceObserved ? 'acceptance' : null,
+      ci ? 'ci' : null,
+      coverage ? 'coverage' : null,
+    ].filter(Boolean),
     ci,
     coverage,
   };
@@ -257,15 +299,18 @@ export function assessExecutor(raw, opts = {}) {
   const stale = raw.measuredAt && nowTs - raw.measuredAt > freshnessMs;
 
   // Базовые доли (неизвестное — null, не 0/100).
-  const firstPassRate = raw.nTasks ? raw.nFirstPass / raw.nTasks : null;
-  const acceptanceRate = raw.nTasks ? raw.nAccepted / raw.nTasks : null;
-  const regressionRate = raw.nAccepted ? raw.nRegressed / raw.nAccepted : null;
+  const firstPassN = raw.nFirstPassObserved ?? 0;
+  const acceptanceN = raw.nAcceptanceObserved ?? 0;
+  const regressionN = raw.nRegressionObserved ?? 0;
+  const firstPassRate = firstPassN ? raw.nFirstPass / firstPassN : null;
+  const acceptanceRate = acceptanceN ? raw.nAccepted / acceptanceN : null;
+  const regressionRate = regressionN ? raw.nRegressed / regressionN : null;
   const avgAttempts = raw.totalAttempts ? raw.totalAttempts / Math.max(1, raw.nTasks) : null;
 
   // Время и токены на принятый результат.
   const acceptedCount = raw.nAccepted || 0;
-  const tokensPerAccepted = acceptedCount ? raw.totalTokens / acceptedCount : null;
-  const timePerAcceptedMs = acceptedCount ? raw.totalDurationMs / acceptedCount : null;
+  const tokensPerAccepted = acceptedCount && raw.tokensPerTask.length ? raw.totalTokens / acceptedCount : null;
+  const timePerAcceptedMs = acceptedCount && raw.nSteps ? raw.totalDurationMs / acceptedCount : null;
 
   // Оценка скорости (doc:118): S = 0.4·L + 0.3·T + 0.3·D.
   const avgModelMs = raw.modelMs.length ? mean(raw.modelMs) : null;
@@ -273,17 +318,17 @@ export function assessExecutor(raw, opts = {}) {
   const avgQueueMs = raw.queueMs.length ? mean(raw.queueMs) : null;
 
   // Стабильность R = успешные/валидные физические вызовы (telemetry outcome completed).
-  const totalCalls = raw.nSteps || 0;
-  const completedCalls = 0; // заполняется из generation_by_outcome при наличии деталей
-  const rRaw = totalCalls ? genCompletedSafe(raw) / totalCalls : null;
+  const completedCalls = genCompletedSafe(raw);
+  const totalCalls = completedCalls + (raw.generationByOutcome?.failed ?? 0);
+  const rRaw = totalCalls ? completedCalls / totalCalls : null;
 
   // Качество Qlocal = first-pass acceptance (production evidence #696).
   const qLocal = firstPassRate !== null ? firstPassRate * 100 : null;
 
   // Статус измерения.
   let status = ASSESS_STATUS.insufficient;
-  if (raw.nTasks >= MIN_N_MEASURED && !stale) status = ASSESS_STATUS.measured;
-  else if (raw.nTasks >= MIN_N_PROVISIONAL && !stale) status = ASSESS_STATUS.provisional;
+  if (firstPassN >= MIN_N_MEASURED && !stale) status = ASSESS_STATUS.measured;
+  else if (firstPassN >= MIN_N_PROVISIONAL && !stale) status = ASSESS_STATUS.provisional;
   else if (stale && raw.nTasks > 0) status = ASSESS_STATUS.stale;
 
   // Confidence и coverage.
@@ -294,7 +339,7 @@ export function assessExecutor(raw, opts = {}) {
 
   // Gate качества по профилю (doc:118).
   const gate = QUALITY_GATE[taskProfile] || QUALITY_GATE.code;
-  const qLocalLower = qLocal !== null ? wilsonLowerBound(raw.nFirstPass, raw.nTasks) * 100 : null;
+  const qLocalLower = qLocal !== null ? wilsonLowerBound(raw.nFirstPass, firstPassN) * 100 : null;
   const rLower = rRaw !== null ? wilsonLowerBound(completedCalls, totalCalls) * 100 : null;
   const passesGate = qLocalLower !== null ? qLocalLower >= gate.qLocalLower : false;
   const stableEnough = rLower !== null ? rLower >= gate.rLower : false;
@@ -318,6 +363,10 @@ export function assessExecutor(raw, opts = {}) {
     status,
     n: raw.nTasks,
     nAccepted: acceptedCount,
+    nAcceptanceObserved: acceptanceN,
+    nFirstPassObserved: firstPassN,
+    stageOutcome: raw.stageOutcome ?? null,
+    timings: raw.timings ?? null,
     nFirstPass: raw.nFirstPass,
     nRegressed: raw.nRegressed,
     firstPassRate: round2(firstPassRate !== null ? firstPassRate * 100 : null),

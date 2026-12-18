@@ -167,7 +167,7 @@ export class AnalysisClient {
   }
 
   /** Доставить все pending события из outbox (фоновый дренаж с backoff). */
-  async drainOutbox({ limit = 50, now = Date.now() } = {}) {
+  async drainOutbox({ limit = 50, now = Date.now(), eventIdPrefix = '' } = {}) {
     if (!this.enabled() || !this.store) return { drained: 0, sent: 0, deadLetter: 0 };
     if (this.delivering) return { drained: 0, sent: 0, deadLetter: 0, busy: true };
     this.delivering = true;
@@ -176,7 +176,10 @@ export class AnalysisClient {
       drained = 0;
     try {
       let batch;
-      while ((batch = this.store.outboxPending({ limit, now })).length) {
+      while (
+        drained < limit &&
+        (batch = this.store.outboxPending({ limit: limit - drained, now, eventIdPrefix })).length
+      ) {
         drained += batch.length;
         for (const row of batch) {
           let event;
@@ -192,8 +195,7 @@ export class AnalysisClient {
           } catch (e) {
             const action = this.store.outboxMarkAttempt(row.id, {
               error: String(e?.message ?? e),
-              nextAt: now + this.retryBaseMs * Math.min(2 ** (row.attempts ?? 0), 64),
-              retryMaxMs: this.retryMaxMs,
+              nextAt: now + Math.max(1, Math.min(this.retryMaxMs, this.retryBaseMs * 2 ** (row.attempts ?? 0))),
             });
             if (action === 'dead_letter') deadLetter++;
           }
@@ -204,7 +206,7 @@ export class AnalysisClient {
     }
     // Хранить outbox bounded: удалить старые terminal записи.
     try {
-      this.store.outboxPrune({ olderThanMs: 7 * 24 * 60 * 60 * 1000 });
+      this.store.outboxPrune({ olderThanMs: 7 * 24 * 60 * 60 * 1000, eventIdPrefix });
     } catch {
       /* prune не блокирует доставку. */
     }
@@ -256,8 +258,8 @@ export class AnalysisClient {
       signal: AbortSignal.timeout(30000),
     });
     if (!response.ok) {
-      const text = (await response.text()).slice(0, 500);
-      throw new Error(`HTTP ${response.status}: ${text}`);
+      await response.body?.cancel();
+      throw new Error(`HTTP ${response.status}`);
     }
   }
 }

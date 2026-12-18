@@ -144,10 +144,12 @@ export class OpenCodeTree {
       for (const field of USAGE_FIELDS) tokens[field] = sum.tokens[field] ?? 0;
       const root = !info.parentID;
       rows.push({
+        sessionId: id,
+        parentSessionId: info.parentID ?? null,
         role: root ? 'ведущий' : 'исполнитель',
         title: this.usageText(root ? 'Ведущая сессия' : info.title || 'Сессия исполнителя'),
         model: info.model ? this.usageText(info.model) : null,
-        status: this.sessionStatus.get(id) ?? 'completed',
+        status: this.sessionStatus.get(id) ?? 'unknown',
         startedAt: Number.isFinite(sum.startedAt) ? sum.startedAt : null,
         finishedAt: Number.isFinite(sum.finishedAt) ? sum.finishedAt : null,
         tokens,

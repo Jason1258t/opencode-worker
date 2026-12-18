@@ -164,17 +164,10 @@ function saveProgress(force = false) {
  * Итог по сессиям дерева для финального транскрипта: пишется вместе с прогрессом и перед результатом,
  * поэтому переживает и аварийное завершение попытки. Даже при падении агента остаётся последний снимок.
  */
-function saveUsage(ok) {
+function saveUsage() {
   try {
     const rows = nativeSession?.usage?.() ?? [];
     if (!Array.isArray(rows) || !rows.length) return;
-    const now = Date.now();
-    const root = rows.find((row) => row.role === 'ведущий');
-    if (root) {
-      root.startedAt ??= progress.startedAt;
-      root.finishedAt = now;
-      if (ok === false) root.status = 'failed';
-    }
     fs.writeFileSync(usageFile + '.tmp', JSON.stringify(rows), { mode: 0o600 });
     fs.renameSync(usageFile + '.tmp', usageFile);
   } catch {
@@ -313,8 +306,8 @@ function save(result) {
     result: redact(lastText).slice(-60000),
   };
   fs.writeFileSync(resultFile + '.tmp', JSON.stringify(out, null, 2), { mode: 0o600 });
+  saveUsage(); // Метрики записаны до публикации терминального результата.
   fs.renameSync(resultFile + '.tmp', resultFile);
-  saveUsage(result.ok);
 }
 /** Разбор вывода auth export: в слоте без своего хранилища вывод бывает пустым — это не сбой. */
 function parseCredentials(text) {
