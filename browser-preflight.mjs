@@ -8,6 +8,7 @@ import { browserEnvironment, BrowserPreflightError, resolveBrowser } from './bro
 
 const fixture =
   '<!doctype html><meta charset=utf-8><title>OCW browser preflight</title><style>body{margin:0}div{width:128px;height:128px;background:#d02030}div+div{background:#2070d0;position:absolute;left:128px;top:0}</style><div></div><div></div>';
+const maxPngBytes = 1024 * 1024;
 const loaderError =
   /error while loading shared libraries|library not loaded|cannot open shared object file|symbol lookup error/i;
 
@@ -106,9 +107,10 @@ function connect(child, timeoutMs) {
   };
 }
 
-export async function browserPreflight(
+async function captureFixture(
   runtime,
   { env = process.env, timeoutMs = 15_000, profileRoot = os.tmpdir() } = {},
+  { width, height, html },
 ) {
   const dir = fs.mkdtempSync(path.join(profileRoot, 'ocw-browser-profile-'));
   let child;
@@ -145,13 +147,15 @@ export async function browserPreflight(
     const { targetId } = await call('cdp', 'Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await call('cdp', 'Target.attachToTarget', { targetId, flatten: true });
     const page = (stage, method, params) => call(stage, method, params, sessionId);
+    await page('cdp', 'Network.enable');
+    await page('cdp', 'Network.setBlockedURLs', { urls: ['http://*', 'https://*', 'ws://*', 'wss://*', 'file://*'] });
     await page('cdp', 'Emulation.setDeviceMetricsOverride', {
-      width: 256,
-      height: 128,
+      width,
+      height,
       deviceScaleFactor: 1,
       mobile: false,
     });
-    await page('cdp', 'Page.navigate', { url: `data:text/html;base64,${Buffer.from(fixture).toString('base64')}` });
+    await page('cdp', 'Page.navigate', { url: `data:text/html;base64,${Buffer.from(html).toString('base64')}` });
     let ready;
     for (let i = 0; i < 30 && !ready; i++) {
       const state = await page('cdp', 'Runtime.evaluate', {
@@ -164,16 +168,26 @@ export async function browserPreflight(
     if (!ready)
       throw new BrowserPreflightError('cdp', 'fixture-not-ready', 'Локальная страница не загрузилась в Chrome.');
     const { data } = await page('screenshot', 'Page.captureScreenshot', { format: 'png', fromSurface: true });
-    const png = Buffer.from(typeof data === 'string' ? data : '', 'base64');
-    if (png.length < 60 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a')
+    if (typeof data !== 'string' || data.length > Math.ceil(maxPngBytes / 3) * 4)
+      throw new BrowserPreflightError('screenshot', 'png-size', 'CDP превысил допустимый размер PNG.');
+    const png = Buffer.from(data, 'base64');
+    if (
+      png.length < 60 ||
+      png.length > maxPngBytes ||
+      png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' ||
+      png.readUInt32BE(8) !== 13 ||
+      png.subarray(12, 16).toString('ascii') !== 'IHDR' ||
+      png.readUInt32BE(16) !== width ||
+      png.readUInt32BE(20) !== height
+    )
       throw new BrowserPreflightError('screenshot', 'invalid-png', 'CDP не вернул полноценный PNG.');
     const pixels = await page('screenshot', 'Runtime.evaluate', {
       expression: `(async () => {
         const i = new Image(); i.src = ${JSON.stringify('data:image/png;base64,' + data)}; await i.decode();
-        const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+        const c = document.createElement('canvas'); c.width = ${width}; c.height = ${height};
         const x = c.getContext('2d'); x.drawImage(i, 0, 0);
-        const a = x.getImageData(32,32,1,1).data, b = x.getImageData(192,32,1,1).data;
-        return i.width === 256 && i.height === 128 && a[0] > 170 && a[2] < 100 && b[0] < 100 && b[2] > 150;
+        const a = x.getImageData(32,32,1,1).data, b = x.getImageData(${Math.floor(width * 0.75)},32,1,1).data;
+        return i.width === ${width} && i.height === ${height} && a[0] > 170 && a[2] < 100 && b[0] < 100 && b[2] > 150;
       })()`,
       awaitPromise: true,
       returnByValue: true,
@@ -190,18 +204,35 @@ export async function browserPreflight(
       if (!['process-exit', 'pipe'].includes(e?.code)) throw e;
     });
     return {
-      ok: true,
-      stage: 'screenshot',
-      source: runtime.source,
-      version,
-      bytes: png.length,
-      width: 256,
-      height: 128,
+      metadata: {
+        ok: true,
+        stage: 'screenshot',
+        source: runtime.source,
+        version,
+        bytes: png.length,
+        width,
+        height,
+      },
+      png,
     };
   } finally {
     await close(child);
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+export async function browserPreflight(runtime, options) {
+  const { metadata } = await captureFixture(runtime, options, { width: 256, height: 128, html: fixture });
+  return metadata;
+}
+
+// Internal synthetic renderer only. No raw HTML, URL, path, or dimensions accepted.
+export async function renderBuiltInScreenshot(runtime, options, scenarioId, viewport) {
+  const size = viewport === 'desktop' ? [1440, 900] : viewport === 'mobile' ? [390, 844] : null;
+  const label = scenarioId === 'fixture.home' ? 'Home' : scenarioId === 'fixture.tasks' ? 'Tasks' : null;
+  if (!size || !label) throw new TypeError('Invalid built-in screenshot target');
+  const html = `<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><title>OCW browser preflight</title><style>body{margin:0;display:grid;grid-template-columns:1fr 1fr;height:100vh;background:#2070d0}main{background:#d02030}h1{margin:5rem 1rem;color:white;font:2rem sans-serif}</style><main><h1>${label}</h1></main>`;
+  return captureFixture(runtime, options, { width: size[0], height: size[1], html });
 }
 
 async function main() {
