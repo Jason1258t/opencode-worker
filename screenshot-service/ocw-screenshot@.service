@@ -1,0 +1,39 @@
+[Unit]
+Description=OCW sandboxed fixture capture (%i)
+Documentation=man:systemd.socket(5)
+RefuseManualStart=yes
+
+[Service]
+Type=exec
+User=ocw-screenshot
+DynamicUser=yes
+StateDirectory=ocw-screenshot
+StateDirectoryMode=0700
+Environment=HOME=/tmp TMPDIR=/tmp PATH=/usr/bin:/bin
+EnvironmentFile=/etc/ocw-screenshot/controller.conf
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+PrivateNetwork=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+InaccessiblePaths=-/var/lib/ocworker -/run/user -/run/docker.sock -/run/systemd/private -/run/ocw-updater
+CapabilityBoundingSet=
+UMask=0077
+MemoryMax=1G
+TasksMax=256
+LimitCORE=0
+RuntimeMaxSec=90
+TimeoutStopSec=5
+KillMode=control-group
+ExecStart=/usr/bin/python3 -I -B /opt/ocw-screenshot/current/screenshot-service/broker.py

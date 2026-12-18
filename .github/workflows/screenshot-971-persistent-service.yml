@@ -1,0 +1,97 @@
+name: Protected #971 persistent socket package
+on:
+  push:
+    branches: [review/protected-screenshot-service-971]
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-plans
+          ref: 21bb9eee1b924e644141910a6ffefd1e3a250f7f
+          path: fixture-site
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Rebuild public reviewed static fixture and verify exact archive bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C fixture-site rev-parse HEAD)" = 21bb9eee1b924e644141910a6ffefd1e3a250f7f
+          (cd fixture-site && npm ci --ignore-scripts --no-audit --fund=false)
+          node fixture-site/test/ui-fixtures/build.mjs "$RUNNER_TEMP/fixture-971"
+          python3 test/pack-reviewed-screenshot-proof.py "$RUNNER_TEMP/fixture-971" "$RUNNER_TEMP/operator-971.tar"
+          python3 test/pack-persistent-screenshot-service.py "$RUNNER_TEMP/operator-971.tar" "$RUNNER_TEMP/service-971.tar"
+          printf '%s  %s\n' 6e3f1088035c16eae88dd619401238fc023dbcea71e0b34487bedc1d6fd0187f "$RUNNER_TEMP/service-971.tar" | sha256sum -c
+      - name: Verify and install exact published Chrome package (ephemeral CI only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # SHA from Google InRelease (pinned primary EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796) via verified Packages.
+          deb="$RUNNER_TEMP/google-chrome-stable_159.0.8154.112-1_amd64.deb"
+          curl -fSs --retry 2 --max-time 180 https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_159.0.8154.112-1_amd64.deb -o "$deb"
+          printf '%s  %s\n' 41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84 "$deb" | sha256sum -c
+          sudo apt-get -y --no-install-recommends install "$deb"
+          test "$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}' google-chrome-stable)" = 'ii  159.0.8154.112-1'
+      - name: Real protected socket, two route receipts, replay, idempotency and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          node_exec=$(command -v node)
+          sudo ln -sfn "$node_exec" /usr/bin/node
+          test "$(/usr/bin/node --version)" = v24.22.3
+          sudo useradd --create-home --shell /bin/bash ocworker
+          uid=$(id -u ocworker)
+          echo 'start disposable user bus'
+          sudo loginctl enable-linger ocworker
+          sudo systemctl start "user-runtime-dir@$uid.service" "user@$uid.service"
+          for i in {1..30}; do sudo test -S "/run/user/$uid/bus" && break; sleep 1; done
+          if ! sudo test -S "/run/user/$uid/bus"; then
+            sudo systemctl status "user@$uid.service" --no-pager || :
+            exit 1
+          fi
+          live=$(sudo mktemp -d /run/ocw971-service-ci.XXXXXX)
+          sudo chmod 755 "$live"
+          sudo install -d -m 700 -o ocworker -g ocworker "$live/controller"
+          sudo install -m 644 test/persistent-screenshot-controller.mjs "$live/controller.mjs"
+          user_run() {
+            sudo -u ocworker env -i PATH=/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid"               DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+          }
+          echo "start disposable ocw.service under UID $uid"
+          user_run systemd-run --user --unit=ocw --service-type=exec --quiet             /usr/bin/node "$live/controller.mjs" "$live/controller"
+          user_run systemctl --user show ocw.service -p ActiveState -p MainPID -p ControlGroup
+          echo 'run exact installer twice'
+          sudo /bin/bash -c '
+            set -euo pipefail
+            set -x
+            umask 077
+            d=$(mktemp -d /run/ocw971-package.XXXXXX)
+            trap "rm -rf -- $d" EXIT
+            install -m 0600 -- "$1" "$d/source.tar"
+            printf "%s  %s\n" "$2" "$d/source.tar" | sha256sum --status -c
+            tar --no-same-owner --no-same-permissions -xf "$d/source.tar" -C "$d"
+            rm -- "$d/source.tar"
+            /bin/bash "$d/screenshot-service/install.sh"
+            /bin/bash "$d/screenshot-service/install.sh"
+          ' ocw971 "$RUNNER_TEMP/service-971.tar" 6e3f1088035c16eae88dd619401238fc023dbcea71e0b34487bedc1d6fd0187f
+          echo "test denied peer and release controller"
+          user_run /usr/bin/node "$live/controller.mjs" --outsider
+          sudo touch "$live/controller/ready"
+          for i in {1..45}; do sudo test -f "$live/controller/verified.json" && break; sleep 1; done
+          if ! sudo test -f "$live/controller/verified.json"; then
+            sudo journalctl -u "ocw-screenshot@*.service" --since "-2 minutes" --no-pager -o cat | tail -20
+            user_run journalctl --user -u ocw.service --since "-2 minutes" --no-pager -o cat | tail -20
+            exit 1
+          fi
+          sudo cat "$live/controller/verified.json"
+          sudo /bin/bash /opt/ocw-screenshot/current/screenshot-service/install.sh rollback
+          ! sudo systemctl is-active --quiet ocw-screenshot.socket
+          test ! -S /run/ocw-screenshot/capture.sock
