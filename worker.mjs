@@ -3827,9 +3827,9 @@ export class Worker {
         async () => {
           await git(repo, 'fetch', 'origin', 'main');
           const base = (await git(repo, 'rev-parse', 'origin/main')).stdout.trim();
-          if ((await git(repo, 'branch', '--show-current')).stdout.trim() !== 'main')
+          if (commits.length && (await git(repo, 'branch', '--show-current')).stdout.trim() !== 'main')
             return receipt('not-run', 'blocked', 'Основной клон не на main; выпуск не начинался.');
-          if ((await git(repo, 'rev-parse', 'HEAD')).stdout.trim() !== base)
+          if (commits.length && (await git(repo, 'rev-parse', 'HEAD')).stdout.trim() !== base)
             return receipt(
               'not-run',
               'blocked',
@@ -3839,7 +3839,7 @@ export class Worker {
             cwd: worktree,
             allowFailure: true,
           });
-          if (ancestor.code !== 0)
+          if (commits.length && ancestor.code !== 0)
             return receipt('not-run', 'blocked', 'Работа не поверх свежего main: требуется перебазирование.');
           const changed = (await git(worktree, 'diff', '--name-only', base, 'HEAD')).stdout
             .trim()
