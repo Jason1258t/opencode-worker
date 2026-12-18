@@ -9,6 +9,7 @@ export const TERMINAL = ['completed', 'failed', 'cancelled'];
 
 export const SLOT_NVIDIA = 'nvidia';
 export const SLOT_FREELLM = 'freellmapi';
+export const SLOT_OMNIROUTE = 'omniroute';
 
 /** Порог «высокого бюджета» для консервативной политики при неизвестном остатке квоты FreeLLMAPI. */
 const HIGH_BUDGET_TOKENS = 60000;
@@ -245,6 +246,8 @@ export class Store {
       this.db.exec('alter table tasks add column queue_at integer');
     this.file = file;
     this.freellmapiEnabled = Boolean(opts.freellmapiEnabled);
+    this._omnirouteEnabled = Boolean(opts.omnirouteEnabled);
+    this._omnirouteKey = opts.omnirouteKey ?? null;
     this._nvidiaKey = opts.nvidiaKey ?? null;
     this._freellmapiKey = opts.freellmapiKey ?? null;
     // Локальный учёт зарезервированного бюджета FreeLLMAPI (токены). Не складывается с NVIDIA.
@@ -270,6 +273,10 @@ export class Store {
     if (nvidiaKey) this._nvidiaKey = nvidiaKey;
     const freellmapiKey = get('freellmapiKey', null);
     if (freellmapiKey) this._freellmapiKey = freellmapiKey;
+    const omnirouteEnabled = get('omnirouteEnabled', null);
+    if (omnirouteEnabled !== null) this._omnirouteEnabled = omnirouteEnabled === 'true';
+    const omnirouteKey = get('omnirouteKey', null);
+    if (omnirouteKey) this._omnirouteKey = omnirouteKey;
   }
 
   /** Записать флаг/ключ в настройки. */
@@ -278,8 +285,10 @@ export class Store {
       .prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
       .run(key, String(value));
     if (key === 'freellmapiEnabled') this.freellmapiEnabled = String(value) === 'true';
+    else if (key === 'omnirouteEnabled') this._omnirouteEnabled = String(value) === 'true';
     else if (key === 'nvidiaKey') this._nvidiaKey = String(value);
     else if (key === 'freellmapiKey') this._freellmapiKey = String(value);
+    else if (key === 'omnirouteKey') this._omnirouteKey = String(value);
   }
 
   /** Текущий набор провайдеров для eligiblePairs (по умолчанию — один NVIDIA-слот). */
@@ -301,6 +310,16 @@ export class Store {
         key: Boolean(this._freellmapiKey),
         ready: Boolean(this._readiness.freellmapi ?? true),
         slot: 0,
+        catalog: [],
+      });
+    }
+    if (this._omnirouteEnabled) {
+      providers.push({
+        name: SLOT_OMNIROUTE,
+        enabled: true,
+        key: true, // OmniRoute — ключ опционален, как у Ollama
+        ready: Boolean(this._readiness.omniroute ?? true),
+        slot: 2,
         catalog: [],
       });
     }
@@ -491,6 +510,11 @@ export class Store {
   /** Включён ли второй слот FreeLLMAPI. */
   isFreellmapiEnabled() {
     return this.freellmapiEnabled;
+  }
+
+  /** Включён ли слот OmniRoute (третий слот). */
+  isOmnirouteEnabled() {
+    return this._omnirouteEnabled;
   }
 
   lock() {

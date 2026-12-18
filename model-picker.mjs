@@ -8,13 +8,15 @@
  *   (в) скорость ответа — результат контрольного запроса (durationMs).
  * При равных условиях предпочитается провайдер с доступной квотой и более быстрым ответом.
  */
-import { modelTiers, TIER_ORDER, tierRank, freellmapiTierAllowed } from './model-tiers.mjs';
+import { modelTiers, TIER_ORDER, tierRank, freellmapiTierAllowed, omnirouteTierAllowed } from './model-tiers.mjs';
 import { providerModel as freellmProviderModel } from './freellmapi.mjs';
 import { providerModel as nvidiaProviderModel } from './model.mjs';
+import { providerModel as omnirouteProviderModel, isChatModel as omnirouteIsChatModel } from './omniroute.mjs';
 import { getProvider } from './providers.mjs';
 
 export const PROVIDER_NVIDIA = 'nvidia';
 export const PROVIDER_FREELLM = 'freellmapi';
+export const PROVIDER_OMNIROUTE = 'omniroute';
 
 /** Провайдер по полному имени модели OpenCode: nvidia/x/y → nvidia. */
 export function providerOfModel(model) {
@@ -32,6 +34,7 @@ export function fullModel(provider, id) {
       if (key) return `${provider}/${key}`;
     }
   }
+  if (provider === PROVIDER_OMNIROUTE) return omnirouteProviderModel(id);
   return provider === PROVIDER_FREELLM ? freellmProviderModel(id) : nvidiaProviderModel(id);
 }
 
@@ -110,6 +113,11 @@ export function tierCandidatesMulti({ requested, providers } = {}) {
       // FreeLLMAPI — только свой тир слота, только A/B/C, не S.
       if (!freellmapiTierAllowed(requested) || requested !== tier) continue;
       ids = modelTiers[requested] ?? [];
+    } else if (name === PROVIDER_OMNIROUTE) {
+      // OmniRoute — модели из своего живого каталога, тир слота omnirouteModelTier (A/B/C, не S).
+      // Модель добавляет хозяин: OmniRoute не подмешивается в статический тирлист modelTiers.
+      if (!omnirouteTierAllowed(requested) || requested !== tier) continue;
+      ids = catalog.filter(omnirouteIsChatModel);
     } else {
       ids = modelTiers[requested] ?? [];
     }

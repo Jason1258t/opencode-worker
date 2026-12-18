@@ -53,6 +53,10 @@
   "freellmapiCheckMs": 900000,
   "freellmapiCooldownMs": 60000,
   "freellmapiModelTier": "A",
+  "omnirouteEnabled": false,
+  "omnirouteUrl": "http://localhost:3002",
+  "omnirouteKey": "",
+  "omnirouteModelTier": "C",
   "openCodeAutoUpdate": {
     "enabled": false,
     "intervalMs": 86400000,

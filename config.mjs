@@ -81,6 +81,14 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiModelTier: 'A',
     /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
     freellmapiCooldownMs: 60000,
+    /** Слот OmniRoute: по умолчанию выключен. */
+    omnirouteEnabled: false,
+    /** Базовый URL OmniRoute: https или http на loopback (по умолчанию локальный роутер). */
+    omnirouteUrl: 'http://localhost:3002',
+    /** Ключ API OmniRoute: опционален, как у Ollama. */
+    omnirouteKey: '',
+    /** Тир слота OmniRoute: только A/B/C. */
+    omnirouteModelTier: 'C',
     /** Зонд скорости моделей (#673): включён по умолчанию. */
     speedProbeEnabled: true,
     /** Интервал между прогонами зонда (мс): 1 час. */
@@ -215,6 +223,14 @@ export function loadConfig(file = defaultConfigPath()) {
       );
   }
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
+  // Слот OmniRoute: все поля опциональны, старый конфиг без них остаётся только-NVIDIA/FreeLLMAPI.
+  if (typeof config.omnirouteEnabled !== 'boolean') throw new Error('omnirouteEnabled: boolean');
+  if (!config.omnirouteUrl.startsWith('https://')) {
+    if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(config.omnirouteUrl))
+      throw new Error('omnirouteUrl: нужен https или http на loopback');
+  }
+  if (typeof config.omnirouteKey !== 'string') throw new Error('omnirouteKey: строка');
+  if (!['A', 'B', 'C'].includes(config.omnirouteModelTier)) throw new Error('omnirouteModelTier: A, B или C');
   // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
     if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');
@@ -313,6 +329,13 @@ export function resolveFreellmapiKey(config, env) {
   return value.length >= 16 ? value : null;
 }
 
+/** Ключ API OmniRoute читается из env.OMNIROUTE_API_KEY или config.omnirouteKey, обрезается.
+ * Ключ опционален, как у Ollama — отсутствие не ошибка. */
+export function resolveOmnirouteKey(config, env) {
+  const value = env.OMNIROUTE_API_KEY?.trim() || config.omnirouteKey?.trim() || '';
+  return value || null;
+}
+
 export function readOptionalEnvironment(file) {
   try {
     return readEnvironment(file);
@@ -329,6 +352,12 @@ export function isolateProviderEnvironment(env, config, provider) {
   if (provider === 'freellmapi') {
     delete env.NVIDIA_API_KEY;
     if (key) env.FREELLMAPI_API_KEY = key;
+  }
+  if (provider === 'omniroute') {
+    delete env.NVIDIA_API_KEY;
+    delete env.FREELLMAPI_API_KEY;
+    const omniKey = resolveOmnirouteKey(config, env);
+    if (omniKey) env.OMNIROUTE_API_KEY = omniKey;
   }
   return env;
 }

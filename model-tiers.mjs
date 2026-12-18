@@ -12,6 +12,9 @@ export const TIER_ORDER = ['S', 'A', 'B', 'C'];
 /** Типы, доступные второму слоту FreeLLMAPI (обязательный S остаётся у NVIDIA). */
 export const FREELLM_TIERS = ['A', 'B', 'C'];
 
+/** Тиры, доступные слоту OmniRoute (обязательный S остаётся у NVIDIA). */
+export const OMNIRoute_TIERS = ['A', 'B', 'C'];
+
 /** Ранг тира: S=0, A=1, B=2, C=3 (чем меньше — выше качество). */
 export function tierRank(tier) {
   return TIER_ORDER.indexOf(tier) ?? TIER_ORDER.length;
@@ -20,6 +23,11 @@ export function tierRank(tier) {
 /** Тир разрешён для FreeLLMAPI: только A, B, C. */
 export function freellmapiTierAllowed(tier) {
   return FREELLM_TIERS.includes(tier);
+}
+
+/** Тир разрешён для OmniRoute: только A, B, C. */
+export function omnirouteTierAllowed(tier) {
+  return OMNIRoute_TIERS.includes(tier);
 }
 
 /** Сначала вниз; B/C после исчерпания нижних пробуют один тир выше исходного. */

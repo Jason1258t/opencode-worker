@@ -289,6 +289,13 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
       }
     }
 
+    // OmniRoute — готовое решение маршрутизации между многими провайдерами: ключ опционален, квоты провайдера нет, не для обязательного S.
+    if (name === 'omniroute') {
+      if (reqS) continue;
+      // OmniRoute без квоты: ограничений по остатку нет, но не брать задачи с очень высоким бюджетом (консервативно).
+      if (budget.tokens[1] > 60000) continue;
+    }
+
     // Кандидаты моделей из требуемого тира и ниже (повышение разрешено, понижение — нет:
     // свободный слот не даёт права понизить модель ниже требований задачи).
     const candidates = tierCandidates(tierReq).filter((c) => catalog.includes(c.id));
@@ -309,6 +316,9 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
           quotaOk = false;
           reason += ' (квота неизвестна — консервативный лимит)';
         }
+      } else if (name === 'omniroute') {
+        reason = `OmniRoute слот ${slot}, тир ${cand.tier}, модель ${cand.id}`;
+        // OmniRoute без квоты провайдера: ограничений по остатку нет.
       } else {
         reason = `NVIDIA слот ${slot}, тир ${cand.tier}, модель ${cand.id}`;
       }
@@ -380,9 +390,10 @@ export function selectAssignment({ pairs, ownerPriority = false, waitTime = {}, 
       notes.push('cooldown переключения');
     }
 
-    // Если оба слота свободны: S-задача → NVIDIA, простая → FreeLLMAPI.
+    // Если оба слота свободны: S-задача → NVIDIA, простая → FreeLLMAPI или OmniRoute.
     if (p.provider === 'nvidia' && p.tier === 'S') score *= 0.8;
     if (p.provider === 'freellmapi' && p.tier !== 'S') score *= 0.9;
+    if (p.provider === 'omniroute' && p.tier !== 'S') score *= 0.9;
 
     return { ...p, score, notes, completion };
   });

@@ -6,7 +6,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
+import { SLOT_NVIDIA, SLOT_FREELLM, SLOT_OMNIROUTE } from './store.mjs';
 import {
   ensureOpencodeModel,
   fetchCatalog,
@@ -157,7 +157,12 @@ export class Instance {
     // Выбор модели конкретного провайдера.
     let model = this.config.model;
     if (this.config.modelTier) {
-      const tier = this.provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
+      const tier =
+        this.provider === SLOT_FREELLM
+          ? this.config.freellmapiModelTier
+          : this.provider === SLOT_OMNIROUTE
+            ? this.config.omnirouteModelTier
+            : this.config.modelTier;
       const selection = delegation?.[tier];
       const tierSelections = Array.isArray(selection) ? selection : selection ? [selection] : [];
       const candidates =
@@ -210,7 +215,7 @@ export class Instance {
 
     task = this.store.update(task.id, {
       status: 'running',
-      slot: this.provider === SLOT_FREELLM ? 1 : 0,
+      slot: this.provider === SLOT_FREELLM ? 1 : this.provider === SLOT_OMNIROUTE ? 2 : 0,
       recovery: null,
       startedAt: now(),
       error: null,
@@ -236,6 +241,7 @@ export class Instance {
       token: undefined,
       projects: undefined,
       freellmapiKey: this.provider === SLOT_FREELLM ? this.config.freellmapiKey : undefined,
+      omnirouteKey: this.provider === SLOT_OMNIROUTE ? this.config.omnirouteKey : undefined,
       provider: this.provider,
       model,
     };

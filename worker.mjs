@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { Store, SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
+import { Store, SLOT_NVIDIA, SLOT_FREELLM, SLOT_OMNIROUTE } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
 import { retryDelay } from './retry.mjs';
@@ -45,8 +45,16 @@ import {
   freellmapiCooldownMs,
 } from './freellmapi.mjs';
 import {
+  controlRequest as omnirouteControlRequest,
+  fetchCatalog as omnirouteFetchCatalog,
+  providerModel as omnirouteProviderModel,
+  candidates as omnirouteCandidates,
+  createOmnirouteAdapter,
+} from './omniroute.mjs';
+import {
   PROVIDER_NVIDIA,
   PROVIDER_FREELLM,
+  PROVIDER_OMNIROUTE,
   getProviderAdapter,
   pickBest,
   providerOfModel,
@@ -164,6 +172,10 @@ export class Worker {
     // Ключ читается лениво из окружения при первом вызове адаптера.
     const freellmReadKey = () => resolveFreellmapiKey(this.config, this.environment());
     register(createFreellmapiAdapter({ url: this.config.freellmapiUrl, readKey: freellmReadKey }));
+    // OmniRoute регистрируется как третий провайдер (задача #856): готовое решение для маршрутизации между многими провайдерами.
+    // Ключ читается лениво из окружения при первом вызове адаптера.
+    const omnirouteReadKey = () => resolveOmnirouteKey(this.config, this.environment());
+    register(createOmnirouteAdapter({ url: this.config.omnirouteUrl, readKey: omnirouteReadKey }));
     this.model = {
       checkedAt: 0,
       failed: false,
@@ -186,6 +198,19 @@ export class Worker {
       error: null,
       /** Шлюзы (подпровайдеры) FreeLLMAPI и их модели. */
       gateways: [],
+      /** До этого момента контрольный запрос не повторяют: пауза после неудачной пробы. */
+      cooldownUntil: null,
+    };
+    /** Состояние провайдера OmniRoute (третий слот, по умолчанию выключен). */
+    this.omniroute = {
+      checkedAt: 0,
+      failed: false,
+      checking: false,
+      progress: null,
+      catalogCount: 0,
+      candidates: [],
+      model: null,
+      error: null,
       /** До этого момента контрольный запрос не повторяют: пауза после неудачной пробы. */
       cooldownUntil: null,
     };
@@ -638,6 +663,7 @@ export class Worker {
       error: this.model.error,
       replaced: this.model.replaced,
       freellmapi: this.freellmapiState(),
+      omniroute: this.omnirouteState(),
       availability: this.availabilityState(),
       checkJob: this.modelCheckState(null, { includeResult: false }),
     };
@@ -664,6 +690,21 @@ export class Worker {
         quotaPoolId: g.quotaPoolId ?? null,
         limits: g.limits ?? null,
       })),
+    };
+  }
+  /** Состояние провайдера OmniRoute: своя модель, своя готовность, своя пауза после сбоя. */
+  omnirouteState() {
+    return {
+      enabled: Boolean(this.config.omnirouteEnabled),
+      model: this.omniroute.model ?? null,
+      ready: Boolean(this.config.omnirouteEnabled) && !this.omniroute.failed && Boolean(this.omniroute.model),
+      failed: Boolean(this.omniroute.failed),
+      checkedAt: this.omniroute.checkedAt || null,
+      catalogCount: this.omniroute.catalogCount || 0,
+      candidates: (this.omniroute.candidates ?? []).slice(0, 12),
+      error: this.omniroute.error ?? null,
+      cooldownUntil: this.omniroute.cooldownUntil ?? null,
+      tier: this.config.omnirouteModelTier ?? null,
     };
   }
   /** Квота FreeLLMAPI: резерв в локальном учёте, лимит из конфига, остаток — при известном лимите. */
@@ -710,10 +751,27 @@ export class Worker {
       },
     };
   }
+  /** Состояние OmniRoute для снимка сайта: модель, готовность, тир слота. */
+  omnirouteSnapshotState() {
+    const state = this.omnirouteState();
+    return {
+      enabled: state.enabled,
+      model: state.model,
+      ready: state.ready,
+      failed: state.failed,
+      checkedAt: state.checkedAt,
+      catalogCount: state.catalogCount,
+      candidates: state.candidates,
+      error: state.error,
+      cooldownUntil: state.cooldownUntil,
+      tier: state.tier,
+    };
+  }
   /** Провайдер задачи: провайдер запущенной попытки, иначе слот из стора, иначе NVIDIA. */
   taskProvider(task) {
     const attempt = task?.attempts?.at(-1);
     if (attempt?.provider === SLOT_FREELLM || task?.slot === SLOT_FREELLM) return SLOT_FREELLM;
+    if (attempt?.provider === SLOT_OMNIROUTE || task?.slot === SLOT_OMNIROUTE) return SLOT_OMNIROUTE;
     if (attempt?.provider === SLOT_NVIDIA || task?.slot === SLOT_NVIDIA) return SLOT_NVIDIA;
     return SLOT_NVIDIA;
   }
@@ -722,6 +780,7 @@ export class Worker {
     const attempt = task?.attempts?.at(-1);
     if (attempt?.model) return attempt.model;
     if (this.taskProvider(task) === SLOT_FREELLM) return this.freellm.model ?? null;
+    if (this.taskProvider(task) === SLOT_OMNIROUTE) return this.omniroute.model ?? null;
     return this.config.model ?? null;
   }
   /** Инстанс исполнения для провайдера (создаётся при первом обращении, один на слот). */
@@ -835,7 +894,7 @@ export class Worker {
     const providers = [];
     // Провайдеры из реестра контрактов: NVIDIA и остальные. FreeLLMAPI добавляется ниже со своими полями.
     for (const prov of listProviders()) {
-      if (prov.id === SLOT_FREELLM) continue;
+      if (prov.id === SLOT_FREELLM || prov.id === SLOT_OMNIROUTE) continue;
       providers.push({
         name: prov.id,
         enabled: true,
@@ -866,6 +925,24 @@ export class Worker {
         gateways: this.freellm.gateways ?? [],
       });
     }
+    if (this.config.omnirouteEnabled) {
+      // OmniRoute получает только модели своего тира слота (A/B/C) — обязательный S остаётся у NVIDIA.
+      // Модель добавляет хозяин: каталог OmniRoute — живой, модель подбирается из проверки OmniRoute.
+      const orCatalog = [];
+      const orTier = this.config.omnirouteModelTier;
+      for (const id of this.omniroute.candidates ?? []) {
+        if (modelTiers[orTier]?.includes(id)) orCatalog.push(id);
+      }
+      providers.push({
+        name: SLOT_OMNIROUTE,
+        enabled: true,
+        key: true, // ключ OmniRoute опционален (как у Ollama)
+        ready: Boolean(this.omniroute.model) && !this.omniroute.failed,
+        slot: 2,
+        tier: orTier,
+        catalog: orCatalog,
+      });
+    }
     return providers;
   }
   /** Готовность провайдеров по последним проверкам. */
@@ -873,6 +950,7 @@ export class Worker {
     return {
       nvidia: this.providerAvailable ?? true,
       freellmapi: Boolean(this.config.freellmapiEnabled) && !this.freellm.failed && Boolean(this.freellm.model),
+      omniroute: Boolean(this.config.omnirouteEnabled) && !this.omniroute.failed && Boolean(this.omniroute.model),
     };
   }
   /** Квоты для подбора пар: актуальные данные из store.quotaSnapshot() (этап 2), без второго планировщика.
@@ -1077,6 +1155,7 @@ export class Worker {
           : null,
       activeByProvider,
       freellmapi: this.freellmapiSnapshotState(),
+      omniroute: this.omnirouteSnapshotState(),
       analytics: this.analytics ? this.analytics.status() : { configured: false },
       speedProbe: this.speedProbe.status(),
       evaluation: this.lastEvaluation ?? null,
@@ -1625,6 +1704,10 @@ export class Worker {
       if (!this.config.freellmapiEnabled) return false;
       return this.freellmapiReady();
     }
+    if (name === SLOT_OMNIROUTE) {
+      if (!this.config.omnirouteEnabled) return false;
+      return this.omnirouteReady();
+    }
     if (Date.now() - (this.providerCheckedAt ?? 0) < 30000) return this.providerAvailable;
     this.providerCheckedAt = Date.now();
     try {
@@ -1729,6 +1812,73 @@ export class Worker {
       return false;
     }
   }
+  /** Готовность провайдера OmniRoute: каталог + контрольный запрос. Ключ опционален. Кэшируется 30 с. */
+  async omnirouteReady() {
+    if (!this.config.omnirouteEnabled) return false;
+    if (Date.now() - (this.omniroute.checkedAt ?? 0) < 30000)
+      return !this.omniroute.failed && Boolean(this.omniroute.model);
+    // Пауза после неудачного контрольного запроса.
+    if (this.omniroute.cooldownUntil && Date.now() < this.omniroute.cooldownUntil) return false;
+    this.omniroute.checkedAt = Date.now();
+    try {
+      const env = this.environment();
+      const key = resolveOmnirouteKey(this.config, env);
+      const catalog = await omnirouteFetchCatalog({
+        url: this.config.omnirouteUrl,
+        key,
+        timeoutMs: this.config.modelCatalogTimeoutMs,
+      });
+      const ordered = omnirouteCandidates(catalog).ordered;
+      if (!ordered.length) {
+        this.omniroute = {
+          ...this.omniroute,
+          checkedAt: Date.now(),
+          failed: true,
+          error: 'В каталоге OmniRoute нет подходящих моделей',
+          catalogCount: catalog.length,
+        };
+        return false;
+      }
+      const model = omnirouteProviderModel(ordered[0]);
+      const control = await omnirouteControlRequest({
+        url: this.config.omnirouteUrl,
+        key,
+        model,
+        timeoutMs: this.config.modelControlTimeoutMs,
+      });
+      if (!control.ok) {
+        this.omniroute = {
+          ...this.omniroute,
+          checkedAt: Date.now(),
+          failed: true,
+          error: control.detail,
+          catalogCount: catalog.length,
+          cooldownUntil: Date.now() + (this.config.omnirouteCooldownMs ?? 60000),
+        };
+        return false;
+      }
+      this.omniroute = {
+        ...this.omniroute,
+        checkedAt: Date.now(),
+        checking: false,
+        failed: false,
+        catalogCount: catalog.length,
+        candidates: [...catalog],
+        model,
+        error: null,
+        cooldownUntil: null,
+      };
+      return true;
+    } catch (e) {
+      this.omniroute = {
+        ...this.omniroute,
+        checkedAt: Date.now(),
+        failed: true,
+        error: e.message || 'OmniRoute недоступен',
+      };
+      return false;
+    }
+  }
   /**
    * Модель NVIDIA по актуальному каталогу провайдера: настроенная модель сохраняется, отсутствующая
    * в каталоге заменяется доступной (auto) или требует решения владельца (manual). Каталог недоступен —
@@ -1801,6 +1951,7 @@ export class Worker {
       timeoutMs: budget(20000),
     });
     const freellmKey = this.config.freellmapiEnabled ? resolveFreellmapiKey(this.config, env) : null;
+    const omnirouteKey = this.config.omnirouteEnabled ? resolveOmnirouteKey(this.config, env) : null;
     fresh();
     this.model = {
       ...this.model,
@@ -1813,6 +1964,7 @@ export class Worker {
     };
     let nvidiaCatalog;
     let freellmCatalog;
+    let omnirouteCatalog;
     try {
       nvidiaCatalog = await fetchCatalog({
         url: this.config.modelCatalogUrl,
@@ -1840,6 +1992,8 @@ export class Worker {
             nvidiaCatalog: null,
             freellmKey,
             freellmCatalog,
+            omnirouteKey,
+            omnirouteCatalog,
             now,
             deadlineAt,
           });
@@ -1866,6 +2020,8 @@ export class Worker {
           nvidiaCatalog: null,
           freellmKey,
           freellmCatalog,
+          omnirouteKey,
+          omnirouteCatalog,
           now,
           deadlineAt,
         });
@@ -1888,6 +2044,23 @@ export class Worker {
           checkedAt: now,
           failed: true,
           error: e.message || 'Каталог FreeLLMAPI недоступен',
+        };
+      }
+    }
+    if (this.config.omnirouteEnabled && omnirouteKey) {
+      try {
+        omnirouteCatalog = await omnirouteFetchCatalog({
+          url: this.config.omnirouteUrl,
+          key: omnirouteKey,
+          timeoutMs: budget(this.config.modelCatalogTimeoutMs),
+        });
+      } catch (e) {
+        omnirouteCatalog = null;
+        this.omniroute = {
+          ...this.omniroute,
+          checkedAt: now,
+          failed: true,
+          error: e.message || 'Каталог OmniRoute недоступен',
         };
       }
     }
@@ -1933,6 +2106,17 @@ export class Worker {
           tier: this.config.freellmapiModelTier,
           chatUrl: `${this.config.freellmapiUrl.replace(/\/+$/, '')}/v1/chat/completions`,
           controlTimeoutMs: this.config.freellmapiControlTimeoutMs,
+        });
+      }
+      if (this.config.omnirouteEnabled && omnirouteCatalog) {
+        providers.push({
+          name: PROVIDER_OMNIROUTE,
+          catalog: omnirouteCatalog,
+          key: omnirouteKey,
+          ready: Boolean(omnirouteKey),
+          tier: this.config.omnirouteModelTier,
+          chatUrl: `${this.config.omnirouteUrl.replace(/\/+$/, '')}/v1/chat/completions`,
+          controlTimeoutMs: this.config.modelControlTimeoutMs,
         });
       }
 
@@ -2082,6 +2266,8 @@ export class Worker {
           nvidiaCatalog,
           freellmKey,
           freellmCatalog,
+          omnirouteKey,
+          omnirouteCatalog,
           now,
           deadlineAt,
         });
@@ -2126,6 +2312,8 @@ export class Worker {
           nvidiaCatalog,
           freellmKey,
           freellmCatalog,
+          omnirouteKey,
+          omnirouteCatalog,
           now,
           deadlineAt,
         });
@@ -2195,6 +2383,8 @@ export class Worker {
     nvidiaCatalog,
     freellmKey,
     freellmCatalog,
+    omnirouteKey,
+    omnirouteCatalog,
     now,
     deadlineAt = Infinity,
   }) {
@@ -2202,7 +2392,10 @@ export class Worker {
       if (this.stopping || Date.now() >= deadlineAt) throw new Error('Проверка моделей остановлена или истёк её срок');
       return Math.max(1, Math.min(limit, deadlineAt - Date.now()));
     };
-    const toProvider = fromProvider === PROVIDER_NVIDIA ? PROVIDER_FREELLM : PROVIDER_NVIDIA;
+    let toProvider;
+    if (fromProvider === PROVIDER_NVIDIA) toProvider = PROVIDER_FREELLM;
+    else if (fromProvider === PROVIDER_FREELLM) toProvider = PROVIDER_OMNIROUTE;
+    else toProvider = PROVIDER_NVIDIA; // OmniRoute → обратно к NVIDIA
     if (toProvider === PROVIDER_FREELLM) {
       if (!this.config.freellmapiEnabled || !freellmKey || !freellmCatalog) return null;
       let flCandidates;
@@ -2235,6 +2428,42 @@ export class Worker {
         key: freellmKey,
         model,
         timeoutMs: budget(this.config.freellmapiControlTimeoutMs),
+      });
+      budget(Infinity);
+      if (!control.ok) return null;
+      return this.applyModelChoice(model, toProvider, fromProvider, now, 'контрольный запрос пройден');
+    } else if (toProvider === PROVIDER_OMNIROUTE) {
+      if (!this.config.omnirouteEnabled || !omnirouteKey || !omnirouteCatalog) return null;
+      let orCandidates;
+      if (modelTier) {
+        orCandidates = tierCandidatesMulti({
+          requested: modelTier,
+          providers: [
+            {
+              name: PROVIDER_OMNIROUTE,
+              catalog: omnirouteCatalog,
+              tier: this.config.omnirouteModelTier,
+              enabled: true,
+              ready: true,
+              key: omnirouteKey,
+            },
+          ],
+        });
+      } else {
+        orCandidates = omnirouteCandidates(omnirouteCatalog).ordered.map((id) => ({
+          id,
+          provider: PROVIDER_OMNIROUTE,
+          fullModel: omnirouteProviderModel(id),
+        }));
+      }
+      if (!orCandidates.length) return null;
+      const cand = orCandidates[0];
+      const model = cand.fullModel;
+      const control = await omnirouteControlRequest({
+        url: this.config.omnirouteUrl,
+        key: omnirouteKey,
+        model,
+        timeoutMs: budget(this.config.modelControlTimeoutMs),
       });
       budget(Infinity);
       if (!control.ok) return null;
