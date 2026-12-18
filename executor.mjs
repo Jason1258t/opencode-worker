@@ -82,6 +82,7 @@ export class Executor {
   }
   async start(task, attempt, project) {
     const c = this.config;
+    const isolatedLocal = attempt.pilot || attempt.ordinaryAdmission;
     const properties = {
       Slice: 'ocw.slice',
       CPUWeight: 20,
@@ -94,7 +95,7 @@ export class Executor {
       OOMPolicy: 'kill',
       KillMode: 'control-group',
       TimeoutStopSec: '15s',
-      ...(attempt.pilot && { RuntimeMaxSec: '5min' }),
+      ...(isolatedLocal && { RuntimeMaxSec: '5min' }),
       Nice: 10,
       IOSchedulingClass: 'best-effort',
       IOSchedulingPriority: 7,
@@ -106,8 +107,8 @@ export class Executor {
       ProtectKernelTunables: 'yes',
       PrivateUsers: 'yes',
       ProtectControlGroups: 'yes',
-      ReadWritePaths: (attempt.pilot ? [attempt.dir] : [project.repo, attempt.dir, c.agentHome]).join(' '),
-      ...(attempt.pilot && { ReadOnlyPaths: project.repo }),
+      ReadWritePaths: (isolatedLocal ? [attempt.dir] : [project.repo, attempt.dir, c.agentHome]).join(' '),
+      ...(isolatedLocal && { ReadOnlyPaths: project.repo }),
       InaccessiblePaths: [
         path.dirname(c.file),
         `/run/user/${process.getuid()}/bus`,
@@ -131,7 +132,7 @@ export class Executor {
       `--unit=${attempt.unit}`,
       '--service-type=exec',
       '--quiet',
-      `--working-directory=${attempt.pilot ? attempt.dir : project.repo}`,
+      `--working-directory=${isolatedLocal ? attempt.dir : project.repo}`,
       ...Object.entries(properties).map(([k, v]) => `--property=${k}=${v}`),
       process.execPath,
       runner,

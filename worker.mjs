@@ -1,4 +1,15 @@
 import { TrustedScreenshot } from './trusted-screenshot.mjs';
+import {
+  ordinaryCandidate,
+  BOUNDED_DOCS_PROFILE,
+  isBoundedDocs,
+  ordinaryProfileAssessment,
+  qualifiesBoundedDocs,
+  ordinaryScopeDigest,
+  ordinaryRouteFingerprint,
+  probeOrdinaryToolRoute,
+  validatedOrdinaryProfile,
+} from './ordinary-execution.mjs';
 import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { projectProfile, projectChecks } from './project-profiles.mjs';
 import { modelTiers } from './model-tiers.mjs';
@@ -27,7 +38,13 @@ import { classifyResources, memoryPolicy, readResources } from './resources.mjs'
 import { retryDelay, retryAfter } from './retry.mjs';
 import { commandVersion, git, run, runScoped } from './process.mjs';
 import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
-import { isolateProviderEnvironment, readEnvironment, resolveFreellmapiKey, saveModelChoice } from './config.mjs';
+import {
+  isolateProviderEnvironment,
+  readEnvironment,
+  readOptionalEnvironment,
+  resolveFreellmapiKey,
+  saveModelChoice,
+} from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
 import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
 import { artifactList, diffSummary, exportAttempt, relatedWorktrees, restoreCancelledAttempt } from './artifacts.mjs';
@@ -1031,11 +1048,13 @@ export class Worker {
     try {
       return eligiblePairs({
         task,
-        assessment,
-        providers: this.providerProfiles().filter(
+        assessment: ordinaryProfileAssessment(this.ordinaryFreeCandidate(task), assessment),
+        providers: this.ordinaryProviders(task, this.providerProfiles()).filter(
           (p) =>
             this.queueAssignmentAllowsProvider(task, p.name) &&
-            (!this.freellmPilotActive() || this.freellmPilotTask(task) === (p.name === SLOT_FREELLM)),
+            (!this.freellmPilotActive() ||
+              this.freellmPilotTask(task) === (p.name === SLOT_FREELLM) ||
+              (p.name === SLOT_FREELLM && this.ordinaryFreeCandidate(task))),
         ),
         quotas: this.providerQuotas(),
         readiness: this.providerReadiness(),
@@ -1162,6 +1181,13 @@ export class Worker {
       const useful = lastUsefulStep(readJournal(attempt.dir, { limit: 60 }));
       return {
         ...entry(task),
+        ...(attempt.ordinaryAdmission && {
+          project: task.project,
+          queueGeneration: task.queueGeneration,
+          executorId: attempt.ordinaryAdmission.executorId,
+          executionProfileId: attempt.ordinaryAdmission.profileId,
+          trackerRev: attempt.ordinaryAdmission.trackerRev,
+        }),
         status: task.status,
         startedAt: task.startedAt,
         provider: this.taskProvider(task),
@@ -1323,18 +1349,24 @@ export class Worker {
    * Публикация снимка: цикл serve.mjs зовёт раз в snapshotPollMs; при смене состояния уходит сразу,
    * без изменения — раз в snapshotHeartbeatMs, чтобы сайт видел, что воркер жив.
    */
-  async publishSnapshot() {
-    if (!this.tracker || this.stopping) return;
+  publishSnapshot() {
+    const result = (this.snapshotPublication ?? Promise.resolve()).catch(() => {}).then(() => this._publishSnapshot());
+    this.snapshotPublication = result;
+    return result;
+  }
+  async _publishSnapshot() {
+    if (!this.tracker || this.stopping) return false;
     const snapshot = await this.snapshot();
     // Отпечаток без updatedAt: меняется только состояние, а не момент публикации
     const fingerprint = JSON.stringify(snapshot, (key, value) => (key === 'updatedAt' ? undefined : value));
     const heartbeat = Date.now() - this.snapshotPublishedAt > this.config.snapshotHeartbeatMs;
-    if (!heartbeat && fingerprint === this.snapshotFingerprint) return;
+    if (!heartbeat && fingerprint === this.snapshotFingerprint) return true;
     try {
       await this.tracker.publish(snapshot);
       this.syncError = null;
       this.snapshotFingerprint = fingerprint;
       this.snapshotPublishedAt = Date.now();
+      return true;
     } catch (e) {
       // Ошибка сети видна по адресу, статусу и коду причины — иначе «fetch failed» ничего не говорит
       const failure = e.network ?? {
@@ -1345,6 +1377,7 @@ export class Worker {
       };
       this.syncError = `Публикация снимка воркера: ${failureText(failure)}`;
       console.error(this.syncError);
+      return false;
     }
   }
   /**
@@ -1500,7 +1533,10 @@ export class Worker {
         const state = await this.executor.inspect(attempt.unit);
         if (state.LoadState !== 'not-found') await this.executor.stop(attempt.unit);
         stopped = true;
-        const cleanup = attempt.pilot ? null : await archiveAndRemove(this.config.projects[task.project], attempt);
+        const cleanup =
+          attempt.pilot || attempt.ordinaryAdmission
+            ? null
+            : await archiveAndRemove(this.config.projects[task.project], attempt);
         task.attempts[task.attempts.length - 1] = { ...attempt, cleanup, finishedAt: Date.now(), outcome: 'cancelled' };
         // Итог задачи — отменённая попытка, а не результат прошлой
         this.finalizeAttempt(task, task.attempts[task.attempts.length - 1], {
@@ -1532,7 +1568,11 @@ export class Worker {
   retry(id, { resume = false, force = false } = {}) {
     return this.serial(async () => {
       const task = this.store.get(id);
-      if (this.freellmPilotTask(task) || task.attempts.at(-1)?.pilot === true)
+      if (
+        this.freellmPilotTask(task) ||
+        task.attempts.at(-1)?.pilot === true ||
+        task.attempts.at(-1)?.ordinaryAdmission
+      )
         throw new Error(
           'Пилот: новая постановка через трекер разрешена только после доказанного сбоя до запуска модели',
         );
@@ -1624,7 +1664,7 @@ export class Worker {
    * (отмена владельцем после старта агента).
    */
   trackOutcome(task, started, { dropped = false } = {}) {
-    if (!this.tracker || task.status === 'completed') return;
+    if (!this.tracker || task.status === 'completed' || task.attempts.at(-1)?.ordinaryAdmission) return;
     this.store.update(task.id, { trackerOutcome: !started || dropped ? 'release' : 'note' });
   }
   /** Отдельное уведомление: повтор шага, восстановление, диагностика — уходит в трекер один раз. */
@@ -1786,6 +1826,7 @@ export class Worker {
           t.queuedAt ?? null,
           t.queueGeneration ?? null,
         );
+        this.store.update(created.id, { trackerKind: t.kind ?? null, trackerArea: t.area ?? null });
         if (!t.project || !this.config.projects[t.project])
           this.store.update(created.id, { blockedReason: `Проект ${t.project || '(не задан)'} недоступен воркеру` });
         else if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
@@ -1809,11 +1850,14 @@ export class Worker {
     return this.freellmPilotActive() && this.config.freellmapiPilotDevIds.includes(task.devId);
   }
   freellmPilotAssessment(task) {
-    if (!this.freellmPilotTask(task)) return null;
+    if (!this.freellmPilotTask(task) || !this.boundedReviewHistoryClear(task)) return null;
+    return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
+  }
+  boundedReviewHistoryClear(task) {
     for (const row of this.store.list()) {
       if (row.devId !== task.devId) continue;
       for (const attempt of row.attempts ?? []) {
-        if (attempt.pilot !== true) continue;
+        if (attempt.pilot !== true && !attempt.ordinaryAdmission) continue;
         const saved = this.store.attemptResult(row.id, attempt.number);
         const preRecorded =
           saved?.result?.pre === true ||
@@ -1832,10 +1876,52 @@ export class Worker {
           !preRecorded ||
           this.agentStarted(attempt)
         )
-          return null;
+          return false;
       }
     }
-    return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
+    return true;
+  }
+  ordinaryFreePool() {
+    return Object.values(this.config.projects ?? {}).some((project) => project.ordinaryFree);
+  }
+  boundedReviewRequested(task) {
+    return (
+      isBoundedDocs(this.config.projects?.[task.project]?.ordinaryFree) &&
+      qualifiesBoundedDocs({ kind: task.trackerKind, area: task.trackerArea })
+    );
+  }
+  ordinaryFreeCandidate(task, assignment = queueAssignmentState(task)) {
+    const profile = validatedOrdinaryProfile(task.project, this.config.projects?.[task.project], this.config);
+    if (!ordinaryCandidate(profile, task, assignment, this.queueAssignmentNeedsPilot(task))) return null;
+    return !isBoundedDocs(profile) || this.boundedReviewHistoryClear(task) ? profile : null;
+  }
+  ordinaryRouteState(profile) {
+    const key = readOptionalEnvironment(this.config.environmentFile).FREELLMAPI_API_KEY;
+    if (!key || !profile) return null;
+    const fingerprint = ordinaryRouteFingerprint(profile.route, key);
+    const cacheKey = `ordinary-free:${profile.route}:${fingerprint}`;
+    return { key, cacheKey, fingerprint };
+  }
+  ordinaryRouteReady(profile) {
+    const state = this.ordinaryRouteState(profile);
+    const cached = state && this.dispatchProbes?.get(state.cacheKey);
+    return Boolean(cached?.value === true && Date.now() - cached.at < 30000);
+  }
+  ordinaryProviders(task, providers) {
+    const profile = this.ordinaryFreeCandidate(task);
+    if (!profile || !this.ordinaryRouteReady(profile)) return providers;
+    return providers.map((provider) =>
+      provider.name === SLOT_FREELLM
+        ? {
+            ...provider,
+            ready: true,
+            tier: this.config.freellmapiModelTier,
+            exactModels: [profile.route],
+            catalog: [profile.route],
+            pilotDevIds: null,
+          }
+        : provider,
+    );
   }
   queueAssignmentNeedsPilot(task) {
     return queueAssignmentState(task).requiresPilot || this.config.freellmapiPilotDevIds?.includes(task.devId);
@@ -1843,8 +1929,10 @@ export class Worker {
   queueAssignmentAllowsProvider(task, provider) {
     const { executorId } = queueAssignmentState(task);
     if (executorId !== 'shared' && executorId !== this.executorId(provider)) return false;
-    if (this.queueAssignmentNeedsPilot(task)) {
-      return provider === SLOT_FREELLM && this.freellmPilotTask(task);
+    if (provider === SLOT_NVIDIA && this.boundedReviewRequested(task)) return false;
+    if (this.queueAssignmentNeedsPilot(task)) return provider === SLOT_FREELLM && this.freellmPilotTask(task);
+    if (provider === SLOT_FREELLM && this.ordinaryFreePool()) {
+      return this.ordinaryRouteReady(this.ordinaryFreeCandidate(task));
     }
     return true;
   }
@@ -1867,6 +1955,7 @@ export class Worker {
       !Object.hasOwn(this.config.projects, task.project)
     )
       throw assignmentError(409, 'Постановка в трекере больше недоступна');
+    return row;
   }
   assignExecutor(queueId, request) {
     return this.serial(async () => {
@@ -1876,8 +1965,9 @@ export class Worker {
       assertQueueAssignmentTask(task, request);
       const requiresPilot = Boolean(this.queueAssignmentNeedsPilot(task));
       if (
-        (request.executorId === 'main' && requiresPilot) ||
+        (request.executorId === 'main' && (requiresPilot || this.boundedReviewRequested(task))) ||
         (request.executorId === 'freellmapi' &&
+          !this.ordinaryFreeCandidate(task, { executorId: 'freellmapi', requiresPilot }) &&
           (!requiresPilot ||
             this.config.freellmapiPilotContractVersion !== 2 ||
             !this.config.freellmapiPilotFiles?.[task.devId]?.expectedFile ||
@@ -1889,11 +1979,12 @@ export class Worker {
     });
   }
   async nextReady(options = {}) {
-    const { taskFilter: priorFilter, dispatchOnly, networkReady } = options;
+    const { taskFilter: priorFilter, dispatchOnly, networkReady, legacyFreeReady } = options;
     const provider = options.provider ?? SLOT_NVIDIA;
     options = {
       ...options,
       taskFilter: (task) =>
+        !(provider === SLOT_FREELLM && this.freellmPilotTask(task) && legacyFreeReady === false) &&
         !task.trackerQueueHold &&
         (!dispatchOnly ||
           (!task.blockedReason &&
@@ -1904,15 +1995,25 @@ export class Worker {
         this.queueAssignmentAllowsProvider(task, provider),
     };
     const pilotNvidia = this.freellmPilotActive() && options.provider === SLOT_NVIDIA;
+    if (options.provider === SLOT_FREELLM && this.ordinaryFreePool()) {
+      options.providersForTask = (task, providers) => this.ordinaryProviders(task, providers);
+      options.assessmentForTask = (task, assessment) =>
+        ordinaryProfileAssessment(this.ordinaryFreeCandidate(task), assessment);
+    }
     if (this.freellmPilotActive() && options.provider) {
       const previousFilter = options.taskFilter;
       const isPilotSlot = options.provider === SLOT_FREELLM;
       options = {
         ...options,
-        ...(isPilotSlot && { pilotAssessment: (task) => this.freellmPilotAssessment(task) }),
+        ...(isPilotSlot && {
+          pilotAssessment: (task) =>
+            this.freellmPilotTask(task) ? this.freellmPilotAssessment(task) : this.evaluateTask(task),
+        }),
         taskFilter: (task) =>
           (!previousFilter || previousFilter(task)) &&
-          (isPilotSlot ? this.freellmPilotTask(task) : !this.freellmPilotTask(task)),
+          (isPilotSlot
+            ? this.freellmPilotTask(task) || Boolean(this.ordinaryFreeCandidate(task))
+            : !this.freellmPilotTask(task)),
       };
     }
     const preparedTargets = new Set();
@@ -1957,6 +2058,23 @@ export class Worker {
   /** Порядок трекера (queued_at) — ждущим записям очереди; запоминаем момент, чтобы запуск брал свежий */
   refreshQueueOrder(queued) {
     for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
+    if (this.ordinaryFreePool()) {
+      const current = new Map(queued.map((t) => [t.id, t]));
+      for (const local of this.store.list()) {
+        const row = current.get(local.devId);
+        if (
+          !row ||
+          !['pending', 'blocked'].includes(local.status) ||
+          row.project !== local.project ||
+          row.queueGeneration !== local.queueGeneration
+        )
+          continue;
+        const trackerKind = row.kind ?? null,
+          trackerArea = row.area ?? null;
+        if (local.trackerKind !== trackerKind || local.trackerArea !== trackerArea)
+          this.store.update(local.id, { trackerKind, trackerArea });
+      }
+    }
     // Незавершённый предшественник (связи blocks) приходит в списке очереди: отдельный запрос не нужен.
     this.store.setBlockedReasons(
       queued.map((t) => [
@@ -3129,7 +3247,10 @@ export class Worker {
 
   /** Зарезервировать квоту пула на оценочный бюджет задачи. null — резерв не применим (неизвестный лимит). */
   async reserveTaskQuota(task, provider) {
-    const assessment = this.evaluateTask(task);
+    const assessment = ordinaryProfileAssessment(
+      provider === SLOT_FREELLM ? this.ordinaryFreeCandidate(task) : null,
+      this.evaluateTask(task),
+    );
     const budget = (assessment && assessment.budget) || { tokens: [10000, 40000] };
     const tokens = Math.max(1, Math.round(Number(budget.tokens?.[0] ?? 0) * FREE_LLM_QUOTA_RESERVE));
     const pool = this.quotaPoolForProvider(provider);
@@ -3158,9 +3279,38 @@ export class Worker {
     )
       return;
     task = current;
-    if (task.queueAssignment?.queueGeneration === task.queueGeneration) {
+    const ordinary = provider === SLOT_FREELLM ? this.ordinaryFreeCandidate(task) : null;
+    let ordinaryAdmission = null;
+    if (ordinary || task.queueAssignment?.queueGeneration === task.queueGeneration) {
       try {
-        await this.requireQueueAssignmentTracker(task);
+        const row = await this.requireQueueAssignmentTracker(task);
+        if (ordinary) {
+          if (!Number.isSafeInteger(row?.rev) || row.rev < 1 || !this.ordinaryRouteReady(ordinary)) return;
+          if (isBoundedDocs(ordinary) && !qualifiesBoundedDocs(row)) return;
+          const assessment = ordinaryProfileAssessment(ordinary, this.evaluateTask(task));
+          const quotas = this.providerQuotas();
+          const providers = this.ordinaryProviders(task, this.providerProfiles());
+          if (
+            !eligiblePairs({ task, assessment, providers, quotas }).some(
+              (pair) => pair.provider === SLOT_FREELLM && pair.eligible && pair.quotaOk !== false,
+            )
+          )
+            return;
+          const route = this.ordinaryRouteState(ordinary);
+          if (!route?.fingerprint) return;
+          ordinaryAdmission = {
+            queueId: task.id,
+            devId: task.devId,
+            project: task.project,
+            generation: task.queueGeneration,
+            trackerRev: row.rev,
+            ...(isBoundedDocs(ordinary) && { trackerKind: row.kind, trackerArea: row.area }),
+            executorId: 'freellmapi',
+            profileId: ordinary.profile,
+            digest: ordinaryScopeDigest(task.project, ordinary),
+            routeFingerprint: route.fingerprint,
+          };
+        }
       } catch {
         // The signed tracker queueClaim remains the final barrier in the runner.
         // Do not change status, attempt count or ordering on a stale/unreachable tracker.
@@ -3168,8 +3318,9 @@ export class Worker {
       }
     }
     const pilot = this.freellmPilotActive();
-    if (pilot && (provider === SLOT_FREELLM) !== this.freellmPilotTask(task)) return;
+    if (!ordinaryAdmission && pilot && (provider === SLOT_FREELLM) !== this.freellmPilotTask(task)) return;
     if (
+      !ordinaryAdmission &&
       pilot &&
       provider === SLOT_FREELLM &&
       (!this.freellmPilotAssessment(task) ||
@@ -3204,9 +3355,18 @@ export class Worker {
     const started = await this.instanceFor(provider).start(task, {
       reason,
       ...(pilot && provider === SLOT_FREELLM && { exactModel: this.freellm.model }),
+      ...(ordinaryAdmission && {
+        ordinaryAdmission,
+        exactModel: freellmProviderModel(ordinary.route),
+        beforeStart: async () => {
+          if (paused() || !this.ordinaryRouteReady(ordinary) || !(await this.publishSnapshot()))
+            throw new Error('ordinaryFree: подписанный запуск не подтверждён');
+        },
+      }),
       delegation: this.model.delegation ?? {},
       selection: this.model.selection ?? null,
     });
+    if (ordinaryAdmission && !started.ok && reservation) this.store.releaseQuota(reservation.id);
     if (!started.ok && !started.blocked) {
       const failed = this.store.get(task.id);
       this.finalizeAttempt(failed, failed.attempts.at(-1), {
@@ -3577,7 +3737,13 @@ export class Worker {
       return;
     }
     // Состояние общего clone сломает каждую следующую задачу. Сохраняем очередь до ручного resume.
-    if (!attempt.pilot && !result.ok && result.setupBlocked && !this.agentStarted(attempt, result)) {
+    if (
+      !attempt.pilot &&
+      !attempt.ordinaryAdmission &&
+      !result.ok &&
+      result.setupBlocked &&
+      !this.agentStarted(attempt, result)
+    ) {
       this.store.pause(true);
       const waiting = this.store.update(task.id, {
         status: 'pending',
@@ -3595,8 +3761,14 @@ export class Worker {
       return;
     }
     // Автоповтор — только если повтор безопасен: без инструментов агента и без зацикливания
-    const pilotAttempt = attempt.pilot === true;
-    if (pilotAttempt && !result.ok && result.network?.status === 429) {
+    const pilotAttempt = attempt.pilot === true || Boolean(attempt.ordinaryAdmission);
+    if (attempt.ordinaryAdmission && !result.ok) {
+      const project = this.config.projects[task.project];
+      const profile = validatedOrdinaryProfile(task.project, project, this.config);
+      const route = profile && this.ordinaryRouteState(profile);
+      if (route) this.dispatchProbes?.set(route.cacheKey, { value: false, at: Date.now() });
+    }
+    if (attempt.pilot && !result.ok && result.network?.status === 429) {
       this.freellm.failed = true;
       this.freellm.error = 'FreeLLMAPI 429: превышен лимит, следующий запуск отложен';
       this.freellm.cooldownUntil =
@@ -3706,14 +3878,18 @@ export class Worker {
     // не должно остаться незамеченным
     if (result.ok) {
       if (pilotAttempt) {
-        const review = result.pilotReviewDirectory;
+        const review = attempt.ordinaryAdmission ? null : result.pilotReviewDirectory;
         const snapshot =
           typeof review === 'string' &&
           /^pilot-review-[a-zA-Z0-9]+$/.test(review) &&
           fs.existsSync(path.join(attempt.dir, review));
-        const detail = snapshot
-          ? 'Пилот: локальная копия для ручной проверки. Задача в трекере не закрыта и публикации не было.'
-          : 'Пилот: выполнение завершилось без подтверждённой локальной копии. Задача остаётся открытой.';
+        const detail = attempt.ordinaryAdmission
+          ? attempt.ordinaryAdmission.profileId === BOUNDED_DOCS_PROFILE
+            ? 'Подготовлен локальный Markdown для ручной проверки; публикации нет.'
+            : 'Изолированный код: подготовлены локальные изменения, требуется ручная проверка; публикации нет.'
+          : snapshot
+            ? 'Пилот: локальная копия для ручной проверки. Задача в трекере не закрыта и публикации не было.'
+            : 'Пилот: выполнение завершилось без подтверждённой локальной копии. Задача остаётся открытой.';
         appendJournal(attempt.dir, {
           stage: 'release',
           event: 'pilot-hold',
@@ -3925,7 +4101,8 @@ export class Worker {
       checkedAt: Date.now(),
       ...extra,
     });
-    if (attempt.pilot) return receipt('not-run', 'pilot-hold', 'Пилот оставляет только локальный результат.');
+    if (attempt.pilot || attempt.ordinaryAdmission)
+      return receipt('not-run', 'pilot-hold', 'Пилот оставляет только локальный результат.');
     if (!result?.ok) return receipt('not-run', 'blocked', 'Попытка не завершена успешно.');
     const project = this.config.projects[task.project];
     if (!project) return receipt('not-run', 'blocked', 'Неизвестный project.');
@@ -4476,6 +4653,31 @@ export class Worker {
         pilot ? Math.min(30000, this.config.freellmapiCheckMs) : 30000,
         async () => ((await this.freellmapiReady()) ? { model: this.freellm.model } : null),
       );
+      const knownOrdinaryQuota = !this.providerQuotas().freellmapi.unknown;
+      const ordinaryPending = this.store.list().filter((task) => {
+        if (!['pending', 'blocked'].includes(task.status)) return false;
+        const profile = this.ordinaryFreeCandidate(task);
+        return Boolean(profile && (!isBoundedDocs(profile) || knownOrdinaryQuota));
+      });
+      const ordinaryProfiles = new Map(
+        ordinaryPending.map((task) => {
+          const profile = this.ordinaryFreeCandidate(task);
+          return [profile.route, profile];
+        }),
+      );
+      for (const profile of ordinaryProfiles.values()) {
+        const route = this.ordinaryRouteState(profile);
+        if (route)
+          this.dispatchProbe(route.cacheKey, 30000, () =>
+            probeOrdinaryToolRoute({ url: this.config.freellmapiUrl, route: profile.route, key: route.key }),
+          );
+      }
+      const ordinaryReady = [...ordinaryProfiles.values()].some((profile) => this.ordinaryRouteReady(profile));
+      const legacyFreeReady =
+        Boolean(free?.model) &&
+        free.model === this.freellm.model &&
+        !this.freellm.failed &&
+        Date.now() >= (this.freellm.cooldownUntil ?? 0);
       const providers = [
         {
           name: SLOT_NVIDIA,
@@ -4489,11 +4691,7 @@ export class Worker {
           name: SLOT_FREELLM,
           enabled: true,
           key: Boolean(resolveFreellmapiKey(this.config, this.environment())),
-          ready:
-            Boolean(free?.model) &&
-            free.model === this.freellm.model &&
-            !this.freellm.failed &&
-            Date.now() >= (this.freellm.cooldownUntil ?? 0),
+          ready: ordinaryReady || legacyFreeReady,
           slot: 1,
           catalog: [...(this.freellm.candidates ?? [])],
           ...(pilot && {
@@ -4519,6 +4717,7 @@ export class Worker {
       const dispatchOptions = (provider) => ({
         provider: provider.name,
         providers,
+        legacyFreeReady,
         ...(provider.name === SLOT_FREELLM && (pilot || !quotas.freellmapi.unknown) && { quotas }),
       });
       const plan = await planReadyDispatch(freeProviders, (provider, excluded) =>
