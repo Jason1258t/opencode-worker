@@ -3234,6 +3234,7 @@ export function linkWorkspaces(wt) {
       ['rejected', 'push-failed'],
       ['mismatch', 'blocked'],
       ['site-hold', 'site-hold'],
+      ['push-hold', 'push-hold'],
       ['historical', null],
     ]) {
       const fixture = path.join(temp, 'delivery-' + mode);
@@ -3247,6 +3248,7 @@ export function linkWorkspaces(wt) {
         fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
       const { worker: w, config } = makeWorker(fixture, { repo });
       config.projects['tfc-plans'].profile = mode === 'site-hold' ? 'site' : 'preparation';
+      if (!['site-hold', 'push-hold'].includes(mode)) config.projects['tfc-plans'].autoPushMain = true;
       w.providerReady = async () => true;
       w.backgroundActivity = async () => null;
       let next = 0;
@@ -3292,7 +3294,7 @@ export function linkWorkspaces(wt) {
           assert.equal(git(bare, 'rev-parse', 'main'), base);
           continue;
         }
-        assert.equal(release.checks, ['mismatch', 'site-hold'].includes(mode) ? 'not-run' : 'passed');
+        assert.equal(release.checks, ['mismatch', 'site-hold', 'push-hold'].includes(mode) ? 'not-run' : 'passed');
         assert.equal(release.delivery, expected);
         const deliveredOrNotNeeded = mode === 'push' || mode === 'no-push';
         assert.equal(release.ready, deliveredOrNotNeeded);
@@ -3305,6 +3307,10 @@ export function linkWorkspaces(wt) {
         } else {
           assert.equal(remote, base);
           assert.equal(release.commit, undefined);
+          if (mode === 'push-hold') {
+            assert.equal(git(repo, 'rev-parse', 'main'), base);
+            assert.equal(w.store.pendingAttemptRelease().length, 0);
+          }
         }
         assert.equal(next, deliveredOrNotNeeded ? 1 : 0);
         if (mode === 'rejected') {
