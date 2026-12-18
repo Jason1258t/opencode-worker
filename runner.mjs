@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import { makePilotWorkspace } from './pilot-workspace.mjs';
+import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -16,7 +16,7 @@ import {
   withMainCloneLock,
 } from './workspaces.mjs';
 import { git, run } from './process.mjs';
-import { isolateProviderEnvironment, readOptionalEnvironment } from './config.mjs';
+import { isolateProviderEnvironment, PILOT_MODEL, readOptionalEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
 import { startOpenCodeSession, confirmedExecution } from './opencode-session.mjs';
 import { compactEvents } from './opencode-events.mjs';
@@ -458,14 +458,19 @@ async function main() {
     CI: '1',
   };
   isolateProviderEnvironment(env, config, slot);
+  const pilotScope = attempt.pilot ? config.freellmapiPilotFiles?.[task.devId] : null;
   if (attempt.pilot) {
     const id = freellmCatalogId(config.model);
-    const scope = config.freellmapiPilotFiles?.[task.devId];
     if (
       attempt.recovery ||
       slot !== SLOT_FREELLM ||
       !config.freellmapiPilotDevIds?.includes(task.devId) ||
-      scope?.project !== task.project ||
+      pilotScope?.project !== task.project ||
+      id !== PILOT_MODEL ||
+      ((config.freellmapiPilotContractVersion === 2 ||
+        config.freellmapiPilotDevIds?.length > 2 ||
+        Object.hasOwn(pilotScope ?? {}, 'expectedFile')) &&
+        !pilotArtifactName(pilotScope?.expectedFile)) ||
       !config.freellmapiModelAllowlist?.includes(id) ||
       !env.FREELLMAPI_API_KEY
     )
@@ -887,7 +892,8 @@ async function main() {
     ? `Ограниченный пилот FreeLLMAPI. Исправления и отчёт пиши по-русски.
 Работай только с исходниками и документацией в текущей рабочей копии. Доступны чтение, поиск и редактирование; shell и внешние инструменты не предоставляются.
 Не отправляй, не публикуй, не закрывай карточку и не отмечай проверки, которые не запускал. В конце перечисли изменения и предложи команды для проверки ревьюером.
-Проверенный объём документации: ${config.freellmapiPilotFiles[task.devId].prompt}
+Проверенный объём документации: ${pilotScope.prompt}
+${pilotScope.expectedFile ? `Один итоговый файл в корне: ${pilotScope.expectedFile} (UTF-8, непустой, до 16 КиБ и 200 строк). Не меняй входные документы и не создавай другие файлы. Ответ в чате не заменяет файл.` : ''}
 `
     : `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
 ${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и выпуск.` : ''}
@@ -1214,6 +1220,17 @@ ${JSON.stringify(detail, null, 2)}
     });
     throw Object.assign(new Error(message), { falseBlocker: true, retryable: true, resumeable: true });
   }
+  let pilotArtifact = null;
+  if (attempt.pilot && pilotScope.expectedFile) {
+    try {
+      pilotArtifact = await verifyPilotArtifact(pilotSnapshot, pilotScope.expectedFile);
+    } catch (error) {
+      const detail = error?.code ? 'не удалось безопасно прочитать результат' : error.message;
+      throw Object.assign(new Error(`FreeLLMAPI pilot: Markdown-артефакт не принят: ${detail}`), {
+        pilotArtifactFailed: true,
+      });
+    }
+  }
   let commits = [];
   if (!attempt.pilot) {
     const repo = fs.existsSync(attempt.worktree) ? attempt.worktree : project.repo;
@@ -1233,6 +1250,7 @@ ${JSON.stringify(detail, null, 2)}
       ? {
           pilotReviewDirectory: path.basename(modelWorkspace),
           pilotSourceRevision: pilotSnapshot.commit,
+          ...(pilotArtifact && { pilotArtifact }),
           completionKind: 'warning',
           warning: 'Пилот: только локальный результат для ручной проверки; нет доставки, выпуска или закрытия задачи.',
         }
@@ -1277,8 +1295,8 @@ main().catch(async (e) => {
   // действовали вовне): сетевой сбой помечается продолжаемым, и следующая попытка продолжит ту же сессию.
   const safety = retrySafety({ agentStarted, toolUsed, errorEvent: !!errorEvent, networkLike });
   // Ложная блокировка — не сбой среды: продолжаем ту же сессию с фактами самопроверки стенда.
-  const retryable = e.falseBlocker ? true : safety.retryable;
-  const resumeable = e.falseBlocker ? Boolean(sessionId) : safety.resumeable;
+  const retryable = e.pilotArtifactFailed ? false : e.falseBlocker ? true : safety.retryable;
+  const resumeable = e.pilotArtifactFailed ? false : e.falseBlocker ? Boolean(sessionId) : safety.resumeable;
   appendJournal(attempt.dir, {
     stage: 'worker',
     event: 'error',
@@ -1294,6 +1312,7 @@ main().catch(async (e) => {
     ...(attempt.pilot && !agentStarted && { pre: true }),
     ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
     ...(e.falseBlocker ? { falseBlocker: true } : {}),
+    ...(e.pilotArtifactFailed ? { pilotArtifactFailed: true } : {}),
     ...(e.dependencyBlocked ? { dependencyBlocked: true } : {}),
     retryable,
     resumeable,

@@ -33,10 +33,11 @@ for (const alias of [
   'Cheapest',
 ])
   assert.equal(isPilotRoute(alias ? 'auto:' + alias : 'auto'), false, alias || 'bare auto');
-assert.equal(isPilotRoute('auto:fixture-named-chain'), true);
-assert.equal(isPilotRoute('freellmapi/auto:fixture-named-chain'), false);
+assert.equal(isPilotRoute('auto:ocworker-free'), true);
+assert.equal(isPilotRoute('auto:fixture-named-chain'), false);
+assert.equal(isPilotRoute('freellmapi/auto:ocworker-free'), false);
 assert.equal(isPilotRoute('auto:abcdefghijklmnopqrstu'), false);
-const model = 'auto:fixture-named-chain';
+const model = 'auto:ocworker-free';
 const ids = [71001, 71002];
 const events = [];
 let catalog = [model, 'google/not-allowed'];
@@ -165,12 +166,33 @@ try {
     assert.equal(await choose('freellmapi'), null);
     store.update(second.id, { status: 'completed', attempts: [{ number: 1, pilot: true, provider: 'freellmapi' }] });
     assert.equal(await choose('freellmapi'), null);
+
+    // Expanded documentation cohort: exclusion is by exact ID, not title, category or provider guessing.
+    const extraIds = [71004, 71005, 71006, 71007];
+    w.config.freellmapiPilotDevIds = [...ids, ...extraIds];
+    w.config.freellmapiPilotContractVersion = 2;
+    provider.pilotDevIds = w.config.freellmapiPilotDevIds;
+    for (const id of w.config.freellmapiPilotDevIds)
+      w.config.freellmapiPilotFiles[id] = {
+        project: 'fixture-site',
+        files: ['docs/integration.md'],
+        prompt: 'Review Markdown.',
+        expectedFile: 'review.md',
+      };
+    const newDocs = extraIds.map((id) => queued(id, 'fixture-site', 'Согласованная документация'));
+    const nextGeneral = queued(71008, 'fixture-worker', 'Следующая обычная задача NVIDIA');
+    assert.equal((await choose('nvidia')).task.id, unrelated.id);
+    store.update(unrelated.id, { status: 'completed' });
+    assert.equal((await choose('nvidia')).task.id, nextGeneral.id);
+    assert.equal((await choose('freellmapi')).task.id, newDocs[0].id);
+    store.update(newDocs[0].id, { status: 'running', slot: 1 });
+    assert.equal(await choose('freellmapi'), null, 'the second slot still runs just one task');
   } finally {
     store.close();
     await fs.rm(preDir, { recursive: true, force: true });
   }
   console.log(
-    'PASS exact route/429; actual SQLite picks exactly two approved docs contracts; wrong project/dependency/requeue denied; NVIDIA unchanged',
+    'PASS exact route/429; actual SQLite picks only approved docs IDs, including six-slot cohort with single concurrency; wrong project/dependency/requeue denied; NVIDIA unchanged',
   );
 } finally {
   await new Promise((ok) => server.close(ok));

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { git, run } from '../process.mjs';
 import { Executor } from '../executor.mjs';
+import { loadConfig } from '../config.mjs';
 import { makePilotWorkspace } from '../pilot-workspace.mjs';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-local-prep-'));
@@ -85,13 +86,13 @@ try {
     config: {
       agentHome,
       agentName: 'ocworker',
-      model: 'freellmapi/auto:fixture-named-chain',
+      model: 'freellmapi/auto:ocworker-free',
       freellmapiUrl: 'http://127.0.0.1:5000',
       provider: 'freellmapi',
       environmentFile,
       opencode: fake,
       freellmapiPilotDevIds: [71001, devId],
-      freellmapiModelAllowlist: ['auto:fixture-named-chain'],
+      freellmapiModelAllowlist: ['auto:ocworker-free'],
       freellmapiPilotFiles: {
         [devId]: { project: 'fixture-site', files: [doc], prompt: 'Review the synthetic text only.' },
       },
@@ -156,8 +157,164 @@ try {
   await assert.rejects(makePilotWorkspace({ repository: repo, root: attemptDir, files: [doc] }), /alternates/);
   await fs.unlink(path.join(repo, '.git/objects/info/alternates'));
   assert.deepEqual(await snapshots(), before);
+  const configPath = path.join(root, 'test-config.json');
+  const ids = [71001, 71002, 71003, 71004, 71005, 71006];
+  const baseConfig = {
+    token: 'fixture-only-1234567890123456789012345',
+    stateDir: root,
+    agentHome,
+    environmentFile,
+    projects: { 'fixture-site': { repo } },
+    freellmapiPilotDevIds: ids.slice(0, 2),
+    freellmapiModelAllowlist: ['auto:ocworker-free'],
+    freellmapiPilotFiles: Object.fromEntries(
+      ids.slice(0, 2).map((id) => [id, input.config.freellmapiPilotFiles[devId]]),
+    ),
+  };
+  async function checkConfig(conf) {
+    await fs.writeFile(configPath, JSON.stringify(conf));
+    return loadConfig(configPath);
+  }
+  assert.equal(
+    (await checkConfig(baseConfig)).freellmapiPilotContractVersion,
+    1,
+    'existing two-ID definition still loads',
+  );
+  const v2 = {
+    ...baseConfig,
+    freellmapiPilotDevIds: ids,
+    freellmapiPilotFiles: Object.fromEntries(
+      ids.map((id) => [id, { ...input.config.freellmapiPilotFiles[devId], expectedFile: 'review.md' }]),
+    ),
+  };
+  assert.equal((await checkConfig(v2)).freellmapiPilotContractVersion, 2);
+  assert.equal(
+    (
+      await checkConfig({
+        ...baseConfig,
+        freellmapiPilotContractVersion: 2,
+        freellmapiPilotFiles: Object.fromEntries(ids.slice(0, 2).map((id) => [id, v2.freellmapiPilotFiles[id]])),
+      })
+    ).freellmapiPilotContractVersion,
+    2,
+  );
+  await assert.rejects(checkConfig({ ...v2, freellmapiPilotContractVersion: 1 }), /freellmapiPilotDevIds/);
+  await assert.rejects(checkConfig({ ...v2, freellmapiPilotDevIds: [...ids, 71007] }), /freellmapiPilotDevIds/);
+  await assert.rejects(
+    checkConfig({ ...v2, freellmapiPilotDevIds: [...ids.slice(0, 5), ids[0]] }),
+    /freellmapiPilotDevIds/,
+  );
+  for (const bad of [undefined, '../review.md', 'a/b.md', 'review.mdx', '.hidden.md', 'docs.md']) {
+    await assert.rejects(
+      checkConfig({
+        ...v2,
+        freellmapiPilotFiles: {
+          ...v2.freellmapiPilotFiles,
+          [devId]: {
+            ...v2.freellmapiPilotFiles[devId],
+            files: bad === 'docs.md' ? ['docs.md'] : [doc],
+            expectedFile: bad,
+          },
+        },
+      }),
+      /freellmapiPilotFiles/,
+    );
+  }
+  await assert.rejects(checkConfig({ ...v2, freellmapiModelAllowlist: ['auto:unused'] }), /ocworker-free/);
+
+  for (const mode of [
+    'stdout',
+    'write',
+    'symlink',
+    'extra',
+    'blank',
+    'bad-utf8',
+    'too-many-lines',
+    'oversize',
+    'modified-input',
+  ]) {
+    const dir = path.join(root, `case-${mode}`);
+    await fs.mkdir(dir);
+    const binary = path.join(dir, 'fake-opencode');
+    await fs.writeFile(
+      binary,
+      String.raw`#!${process.execPath}
+const fs = require('node:fs');
+const http = require('node:http');
+const {writeFileSync,symlinkSync} = fs;
+const cmd = process.argv[2];
+if (Object.keys(process.env).some(k => ['TFC_PACK_TOKEN','GH_TOKEN','NVIDIA_API_KEY'].includes(k))) process.exit(98);
+if (cmd === 'serve') {
+  const ok = { data: { id: 'ses_fixture', outcome: 'succeeded', time: { idle: Date.now() } } };
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/event') {
+      res.writeHead(200, {'Content-Type':'text/event-stream'});
+      res.write(': heartbeat\n\n');
+      return;
+    }
+    if (req.url.includes('/log?')) {
+      res.writeHead(200, {'Content-Type':'text/event-stream'}).end();
+      return;
+    }
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify(req.url.startsWith('/api/session?') || req.url === '/api/model' ? {data: []} : ok));
+  });
+  server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ url: 'http://127.0.0.1:'+server.address().port })));
+  process.stdin.on('end', () => { server.closeAllConnections();server.close(); });
+  process.stdin.resume();
+} else if (cmd === 'run') {
+  switch (${JSON.stringify(mode)}) {
+    case 'stdout': break;
+    case 'symlink': symlinkSync('docs/approved.md', 'review.md'); break;
+    case 'blank': writeFileSync('review.md','   '); break;
+    case 'bad-utf8': writeFileSync('review.md', Buffer.from([255,254,0])); break;
+    case 'too-many-lines': writeFileSync('review.md','line\n'.repeat(201)); break;
+    case 'oversize': writeFileSync('review.md','a'.repeat(16385)); break;
+    default:
+      writeFileSync('review.md','# Fixture review\n');
+      if (${JSON.stringify(mode)} === 'extra') writeFileSync('unapproved.md','x');
+      if (${JSON.stringify(mode)} === 'modified-input') writeFileSync('docs/approved.md','x');
+  }
+  console.log(JSON.stringify({type:'text',sessionID:'ses_fixture',part:{text:'I wrote the review'}}));
+} else process.exit(97);
+`,
+      { mode: 0o700 },
+    );
+    const data = structuredClone(input);
+    data.attempt.dir = dir;
+    data.config.opencode = binary;
+    data.config.freellmapiPilotContractVersion = 2;
+    data.config.freellmapiPilotFiles[devId].expectedFile = 'review.md';
+    const file = path.join(dir, 'input.json');
+    await fs.writeFile(file, JSON.stringify(data));
+    const processFixture = spawn(process.execPath, [new URL('../runner.mjs', import.meta.url).pathname, file], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let err = '';
+    processFixture.stderr.on('data', (b) => (err += b));
+    const runTimer = setTimeout(() => processFixture.kill('SIGKILL'), 15000);
+    const code = await new Promise((ok) => processFixture.once('close', ok));
+    clearTimeout(runTimer);
+    const result = JSON.parse(await fs.readFile(path.join(dir, 'result.json'), 'utf8'));
+    assert.equal(result.agentStarted, true, JSON.stringify({ mode, result, err }));
+    if (mode === 'write') {
+      assert.equal(code, 0);
+      assert.equal(result.ok, true);
+      assert.equal(result.pilotArtifact.file, 'review.md');
+      assert.equal(result.pilotArtifact.lines, 1);
+      assert.match(result.pilotArtifact.sha256, /^[a-f0-9]{64}$/);
+    } else {
+      assert.equal(code, 1, mode);
+      assert.equal(result.ok, false, mode);
+      assert.equal(result.pilotArtifactFailed, true, mode);
+      assert.equal(result.retryable, false, mode);
+      assert.equal(result.resumeable, false, mode);
+      assert.equal(result.pilotArtifact, undefined);
+    }
+  }
+  assert.deepEqual(await snapshots(), before);
   console.log(
-    'PASS real runner reached isolated OpenCode with pinned committed docs; dirty clone and unreachable origin untouched',
+    'PASS actual runner accepted one valid Markdown file; rejected stdout-only, invalid files and input mutation without retry; pinned source unchanged',
   );
 } finally {
   await new Promise((ok) => tracker.close(ok));

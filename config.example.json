@@ -54,6 +54,7 @@
   "freellmapiCooldownMs": 60000,
   "freellmapiModelTier": "A",
   "freellmapiModelAllowlist": [],
+  "freellmapiPilotContractVersion": 2,
   "freellmapiPilotDevIds": [],
   "freellmapiPilotFiles": {},
   "openCodeAutoUpdate": {
