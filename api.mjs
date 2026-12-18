@@ -181,6 +181,11 @@ export function createApi(worker, scheduler = null) {
           }
           return reply(201, store.add(data.project, data.text));
         }
+        const scopedControl = /^\/executors\/(main|freellmapi)\/(pause|resume)$/.exec(url.pathname);
+        if (scopedControl) {
+          const [, id, action] = scopedControl;
+          return reply(200, worker.setExecutorPaused(id, action === 'pause'));
+        }
         if (url.pathname === '/pause' || url.pathname === '/resume') {
           store.pause(url.pathname === '/pause');
           return reply(200, worker.status());

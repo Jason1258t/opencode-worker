@@ -1307,6 +1307,91 @@ try {
     },
   );
 
+  await step('Исполнители', 'Два слота, точная история, устойчивая пауза и изоляция HTTP', async () => {
+    const root = path.join(temp, 'scoped-executors');
+    const repo = makeRepo(root);
+    const { worker, config, executor } = makeWorker(root, {
+      repo,
+      extra: { freellmapiEnabled: true, freellmapiKey: 'fixture-profile-key-not-a-secret' },
+    });
+    worker.providerReady = async () => true;
+    worker.backgroundActivity = async () => null;
+    worker.taskPairs = () => [
+      { provider: 'nvidia', model: 'test', eligible: true, quotaOk: true, score: 2 },
+      { provider: 'freellmapi', model: 'test', eligible: true, quotaOk: true, score: 1 },
+    ];
+    const { createApi } = await import('./api.mjs');
+    const server = createApi(worker);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const post = (route, token = config.token) =>
+      fetch(`http://127.0.0.1:${server.address().port}${route}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+      });
+    const main = worker.store.add('tfc-plans', 'Dev-задача #6001');
+    const alt = worker.store.add('tfc-plans', 'Dev-задача #6002');
+    const legacy = worker.store.add('tfc-plans', 'Dev-задача #6003');
+    const both = worker.store.add('tfc-plans', 'Dev-задача #6004');
+    const later = worker.store.add('tfc-plans', 'Dev-задача #6005');
+    try {
+      assert.equal((await post('/executors/freellmapi/pause', 'wrong')).status, 401);
+      assert.equal((await post('/executors/nvidia/pause')).status, 404);
+      assert.deepEqual(await (await post('/executors/freellmapi/pause')).json(), {
+        ok: true,
+        executorId: 'freellmapi',
+        paused: true,
+      });
+      await worker.launch(alt, 'freellmapi');
+      assert.equal(worker.store.get(alt.id).status, 'pending');
+      await worker.launch(main, 'nvidia');
+      assert.equal(worker.store.get(main.id).status, 'running');
+      await post('/executors/freellmapi/resume');
+      await post('/executors/main/pause');
+      await worker.launch(alt, 'freellmapi');
+      const now = Date.now();
+      worker.store.update(legacy.id, {
+        status: 'failed',
+        attempts: [{ number: 1, startedAt: now - 100, finishedAt: now, outcome: 'failed' }],
+      });
+      const snapshot = await worker.snapshot();
+      assert.equal(snapshot.currentByExecutor.main.queueId, main.id);
+      assert.equal(snapshot.currentByExecutor.freellmapi.queueId, alt.id);
+      assert.equal(snapshot.instances.find((row) => row.id === 'main').paused, true);
+      assert.equal(snapshot.instances.find((row) => row.id === 'main').status, 'busy');
+      assert.equal(snapshot.waiting.find((row) => row.queueId === both.id).executorId, null);
+      assert.deepEqual(snapshot.waiting.find((row) => row.queueId === both.id).eligibleExecutorIds, [
+        'freellmapi',
+        'main',
+      ]);
+      assert.equal(snapshot.history.find((row) => row.queueId === legacy.id).executorId, null);
+      assert.equal(executor.stopped.length, 0);
+      assert.equal(worker.store.paused(), false);
+      worker.reserveTaskQuota = async () => {
+        worker.setExecutorPaused('freellmapi', true);
+        return { id: 33 };
+      };
+      let released = 0;
+      worker.store.releaseQuota = (id) => (released = id);
+      await worker.launch(later, 'freellmapi');
+      assert.equal(released, 33);
+      assert.equal(worker.store.get(later.id).status, 'pending');
+      assert.equal(worker.store.get(alt.id).status, 'running');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      await worker.shutdown();
+    }
+    const reopened = new Worker(config, new FakeExecutor());
+    try {
+      assert.equal(reopened.executorPaused('main'), true);
+      assert.equal(reopened.executorPaused('freellmapi'), true);
+      reopened.config.freellmapiEnabled = false;
+      assert.throws(() => reopened.setExecutorPaused('freellmapi', false), { statusCode: 404 });
+      assert.equal(reopened.store.paused(), false);
+    } finally {
+      await reopened.shutdown();
+    }
+  });
+
   await step('Модули', 'API воркера загружается и отдаёт createApi', async () => {
     const api = await import('./api.mjs');
     assert.equal(typeof api.createApi, 'function');
