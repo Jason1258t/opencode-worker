@@ -58,6 +58,8 @@ main().catch((e) => {
       stage: e?.stage ?? 'operator-isolation',
       code: e?.code ?? 'not-proven',
       ...(e?.cdpMethod && { method: e.cdpMethod }),
+      ...(e?.cdpStatus && { status: e.cdpStatus }),
+      ...(e?.cdpReason && { reason: e.cdpReason }),
     }),
   );
   process.exitCode = 1;

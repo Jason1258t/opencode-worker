@@ -109,9 +109,12 @@ function connect(child, timeoutMs) {
   });
   const reader = child.stdio[4];
   const writer = child.stdio[3];
-  const fail = (code, message, phase = stage) => {
+  const fail = (code, message, phase = stage, protocolError) => {
     const error = new BrowserPreflightError(phase, code, message);
     error.cdpMethod = method;
+    if (Number.isSafeInteger(protocolError?.code)) error.cdpStatus = protocolError.code;
+    if (/unable to capture screenshot|surface.*not available|no screencast frames/i.test(protocolError?.message ?? ''))
+      error.cdpReason = 'surface-unavailable';
     active?.reject(error);
   };
   // Ignore a pipe error after confirmed process shutdown; a pending CDP call still reports it.
@@ -146,7 +149,7 @@ function connect(child, timeoutMs) {
       try {
         const response = JSON.parse(raw);
         if (!active || response.id !== active.id) continue;
-        if (response.error) fail('protocol', 'Chrome отклонил команду CDP.');
+        if (response.error) fail('protocol', 'Chrome отклонил команду CDP.', stage, response.error);
         else active.resolve(response.result);
       } catch {
         fail('invalid-json', 'Chrome вернул некорректное сообщение CDP.');
@@ -193,6 +196,7 @@ async function captureFixture(
       runtime.binary,
       [
         '--headless=new',
+        ...(requireLinuxSandbox ? ['--disable-gpu'] : []),
         '--remote-debugging-pipe',
         `--user-data-dir=${dir}`,
         '--disable-background-networking',
@@ -249,7 +253,17 @@ async function captureFixture(
     }
     if (!ready)
       throw new BrowserPreflightError('cdp', 'fixture-not-ready', 'Локальная страница не загрузилась в Chrome.');
-    const { data } = await page('screenshot', 'Page.captureScreenshot', { format: 'png', fromSurface: true });
+    let captured;
+    for (let i = 0; i < 3; i++) {
+      try {
+        captured = await page('screenshot', 'Page.captureScreenshot', { format: 'png', fromSurface: true });
+        break;
+      } catch (error) {
+        if (error?.cdpReason !== 'surface-unavailable' || i === 2) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 120 * (i + 1)));
+      }
+    }
+    const { data } = captured;
     if (typeof data !== 'string' || data.length > Math.ceil(maxPngBytes / 3) * 4)
       throw new BrowserPreflightError('screenshot', 'png-size', 'CDP превысил допустимый размер PNG.');
     const png = Buffer.from(data, 'base64');
