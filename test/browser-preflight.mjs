@@ -20,6 +20,14 @@ const launcher = (name, body) => {
 const hash = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 try {
+  const cli = path.join(tmp, 'browser-cli-alias.mjs');
+  fs.symlinkSync(fileURLToPath(new URL('../browser-preflight.mjs', import.meta.url)), cli);
+  const alias = spawnSync(process.execPath, [cli], {
+    env: { ...env, CHROME_PATH: '/ocw-nonexistent-browser-fixture' },
+    encoding: 'utf8',
+  });
+  assert.equal(alias.status, 1);
+  assert.equal(JSON.parse(alias.stderr).code, 'invalid-chrome-path');
   await assert.rejects(resolveBrowser(env, []), expected('discovery', 'not-found'));
   await assert.rejects(
     resolveBrowser({ ...env, CHROME_PATH: 'chromium' }, []),

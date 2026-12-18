@@ -219,7 +219,7 @@ async function main() {
     return;
   }
   // Это явно запрошенная браузерная приёмка, не аппаратный preflight: сохраняем её исходное окружение и код выхода.
-  const child = spawn(process.execPath, [script, ...args.slice(1)], {
+  const child = spawn(process.execPath, [fs.realpathSync(script), ...args.slice(1)], {
     stdio: 'inherit',
     env: { ...process.env, CHROME_PATH: runtime.binary, LD_LIBRARY_PATH: runtime.libraryPath },
   });
@@ -232,7 +232,15 @@ async function main() {
   });
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url)
+function invokedDirectly() {
+  try {
+    return pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url;
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly())
   main().catch((e) => {
     const failure =
       e instanceof BrowserPreflightError
