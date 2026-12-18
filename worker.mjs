@@ -1,3 +1,4 @@
+import { TrustedScreenshot } from './trusted-screenshot.mjs';
 import {
   ordinaryCandidate,
   BOUNDED_DOCS_PROFILE,
@@ -158,6 +159,7 @@ export class Worker {
     this.sensor = sensor;
     this.tracker = tracker;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
+    this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot);
     this.sample = { mode: 'unknown' };
     this.error = null;
     this.syncError = null;
@@ -3641,6 +3643,16 @@ export class Worker {
       /* Коллектор не меняет исход попытки. */
     }
     const unitResult = state.Result ?? '';
+    // Only the protected controller can attach actual trusted captures; ignore any runner field.
+    delete result.trustedScreenshot;
+    if (!alreadyFinalized && terminal && unitResult === 'success' && !crashed && result.ok && !task.cancelRequested) {
+      try {
+        const screenshot = await this.trustedScreenshot.attach(task, attempt);
+        if (screenshot) result.trustedScreenshot = screenshot;
+      } catch {
+        result.trustedScreenshot = { status: 'unavailable' };
+      }
+    }
     const outcome = result.ok ? 'completed' : 'failed';
     const reason = result.ok
       ? REASONS.completed

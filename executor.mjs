@@ -118,6 +118,7 @@ export class Executor {
         path.join(c.stateDir, 'queue.db-shm'),
         path.join(c.stateDir, 'queue.db.lock'),
         path.join(c.stateDir, 'client.json'),
+        '/run/ocw-screenshot/capture.sock',
       ]
         .map((p) => '-' + p)
         .join(' '),
