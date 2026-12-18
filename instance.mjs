@@ -190,9 +190,11 @@ export class Instance {
       number: n,
       unit,
       dir,
-      worktree: task.recovery?.worktree ?? path.join(project.repo, '.claude/worktrees', `ocw-${short}-${n}`),
-      branch: task.recovery?.branch ?? `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`,
-      ...(task.recovery ? { recovery: task.recovery } : {}),
+      worktree: pilot
+        ? null
+        : (task.recovery?.worktree ?? path.join(project.repo, '.claude/worktrees', `ocw-${short}-${n}`)),
+      branch: pilot ? null : (task.recovery?.branch ?? `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`),
+      ...(!pilot && task.recovery ? { recovery: task.recovery } : {}),
       startedAt: now(),
       activeMs: 0,
       resourceMode: null,
@@ -206,7 +208,9 @@ export class Instance {
       stage: 'worker',
       event: task.recovery ? 'resume' : 'launch',
       status: 'info',
-      detail: `unit ${unit}, ветка ${attempt.branch}, провайдер ${this.provider}`,
+      detail: pilot
+        ? `unit ${unit}, локальный снимок документов, провайдер ${this.provider}`
+        : `unit ${unit}, ветка ${attempt.branch}, провайдер ${this.provider}`,
       attempt: n,
     });
 

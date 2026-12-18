@@ -1339,7 +1339,7 @@ export class Worker {
         const state = await this.executor.inspect(attempt.unit);
         if (state.LoadState !== 'not-found') await this.executor.stop(attempt.unit);
         stopped = true;
-        const cleanup = await archiveAndRemove(this.config.projects[task.project], attempt);
+        const cleanup = attempt.pilot ? null : await archiveAndRemove(this.config.projects[task.project], attempt);
         task.attempts[task.attempts.length - 1] = { ...attempt, cleanup, finishedAt: Date.now(), outcome: 'cancelled' };
         // Итог задачи — отменённая попытка, а не результат прошлой
         this.finalizeAttempt(task, task.attempts[task.attempts.length - 1], {
@@ -1371,6 +1371,10 @@ export class Worker {
   retry(id, { resume = false, force = false } = {}) {
     return this.serial(async () => {
       const task = this.store.get(id);
+      if (this.freellmPilotTask(task) || task.attempts.at(-1)?.pilot === true)
+        throw new Error(
+          'Пилот: новая постановка через трекер разрешена только после доказанного сбоя до запуска модели',
+        );
       if (!['failed', 'cancelled'].includes(task.status) || task.cleanupError)
         throw new Error('Повтор доступен после завершённой ошибки или отмены');
       if (task.loop?.detected && !force)
@@ -1582,13 +1586,32 @@ export class Worker {
     return this.freellmPilotActive() && this.config.freellmapiPilotDevIds.includes(task.devId);
   }
   freellmPilotAssessment(task) {
-    if (
-      !this.freellmPilotTask(task) ||
-      this.store
-        .list()
-        .some((row) => row.devId === task.devId && row.attempts?.some((attempt) => attempt.pilot === true))
-    )
-      return null;
+    if (!this.freellmPilotTask(task)) return null;
+    for (const row of this.store.list()) {
+      if (row.devId !== task.devId) continue;
+      for (const attempt of row.attempts ?? []) {
+        if (attempt.pilot !== true) continue;
+        const saved = this.store.attemptResult(row.id, attempt.number);
+        const preRecorded =
+          saved?.result?.pre === true ||
+          (attempt.dir &&
+            readJournal(attempt.dir, { limit: 0 }).some(
+              (entry) => entry.stage === 'worker' && entry.event === 'error' && entry.pre === true,
+            ));
+        // Only a new explicit tracker generation may recover a proven pre-model failure.
+        if (
+          row.id === task.id ||
+          !Number.isSafeInteger(task.queueGeneration) ||
+          !Number.isSafeInteger(row.queueGeneration) ||
+          !(task.queueGeneration > row.queueGeneration && row.queueGeneration > 0) ||
+          saved?.outcome !== 'failed' ||
+          saved.result?.agentStarted !== false ||
+          !preRecorded ||
+          this.agentStarted(attempt)
+        )
+          return null;
+      }
+    }
     return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
   }
   async nextReady(options = {}) {

@@ -432,15 +432,17 @@ function repairOutcome(report) {
 async function main() {
   // Домашний каталог слота: у FreeLLMAPI — свой (HOME/XDG, .ssh, сессии OpenCode), у NVIDIA — общий.
   const agentHome = slotAgentHome(config, slot);
-  // Каталог слота приватный: в нём ключ, сессии OpenCode и .ssh.
-  fs.mkdirSync(agentHome, { recursive: true, mode: 0o700 });
-  // В private user namespace системный root не отображается: OpenSSH отклоняет его конфиги по владельцу.
-  const sshDir = path.join(agentHome, '.ssh');
-  const sshConfig = path.join(sshDir, 'config');
-  fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
-  if (!fs.existsSync(sshConfig)) fs.writeFileSync(sshConfig, '', { mode: 0o600 });
-  const quotedConfig = "'" + sshConfig.replaceAll("'", "'\\''") + "'";
-  process.env.GIT_SSH_COMMAND = `ssh -F ${quotedConfig} -o BatchMode=yes -o StrictHostKeyChecking=yes`;
+  if (!attempt.pilot) {
+    // Каталог слота приватный: в нём ключ, сессии OpenCode и .ssh.
+    fs.mkdirSync(agentHome, { recursive: true, mode: 0o700 });
+    // В private user namespace системный root не отображается: OpenSSH отклоняет его конфиги по владельцу.
+    const sshDir = path.join(agentHome, '.ssh');
+    const sshConfig = path.join(sshDir, 'config');
+    fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+    if (!fs.existsSync(sshConfig)) fs.writeFileSync(sshConfig, '', { mode: 0o600 });
+    const quotedConfig = "'" + sshConfig.replaceAll("'", "'\\''") + "'";
+    process.env.GIT_SSH_COMMAND = `ssh -F ${quotedConfig} -o BatchMode=yes -o StrictHostKeyChecking=yes`;
+  }
   const fileEnv = readOptionalEnvironment(config.environmentFile);
   const env = {
     ...process.env,
@@ -460,6 +462,7 @@ async function main() {
     const id = freellmCatalogId(config.model);
     const scope = config.freellmapiPilotFiles?.[task.devId];
     if (
+      attempt.recovery ||
       slot !== SLOT_FREELLM ||
       !config.freellmapiPilotDevIds?.includes(task.devId) ||
       scope?.project !== task.project ||
@@ -541,7 +544,21 @@ async function main() {
     else if (value && typeof value === 'object') Object.values(value).forEach(collectCredentials);
   }
   collectCredentials(slot === SLOT_FREELLM ? parseCredentials(exported.stdout) : JSON.parse(exported.stdout));
-  if (attempt.recovery) {
+  let pilotSnapshot = null;
+  if (attempt.pilot) {
+    pilotSnapshot = await makePilotWorkspace({
+      repository: project.repo,
+      root: attempt.dir,
+      files: config.freellmapiPilotFiles[task.devId].files,
+    });
+    fs.writeFileSync(path.join(attempt.dir, 'base.txt'), pilotSnapshot.commit, { mode: 0o600 });
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'pilot-local-head',
+      status: 'ok',
+      detail: `Пилот: снимок утверждённых документов из локального коммита ${pilotSnapshot.commit}, без fetch/рабочего дерева.`,
+    });
+  } else if (attempt.recovery) {
     appendJournal(attempt.dir, { stage: 'resume', event: 'verify', status: 'info', detail: attempt.recovery.from });
     await verifyRecovery(project, attempt.recovery, slot);
     await confirmSession(config, attempt.recovery, env);
@@ -783,7 +800,7 @@ async function main() {
   const generation =
     task.queueGeneration > 0 ? task.queueGeneration : (await dev('GET', `tasks/${task.devId}`)).task?.queueGeneration;
   await dev('POST', `tasks/${task.devId}/start`, {
-    branch: attempt.branch,
+    ...(!attempt.pilot && { branch: attempt.branch }),
     ...(config.agentName.toLowerCase() === 'ocworker' && { queueClaim: { id: task.id, generation } }),
     note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
   }).catch((e) => {
@@ -812,7 +829,9 @@ async function main() {
     }
   });
   let base;
-  if (attempt.recovery) {
+  if (attempt.pilot) {
+    base = pilotSnapshot.commit;
+  } else if (attempt.recovery) {
     base = attempt.recovery.base;
     fs.writeFileSync(path.join(attempt.dir, 'base.txt'), base);
   } else {
@@ -936,13 +955,7 @@ ${JSON.stringify(detail, null, 2)}
 `;
   const promptFile = path.join(attempt.dir, 'prompt.txt');
   fs.writeFileSync(promptFile, instructions, { mode: 0o600 });
-  const modelWorkspace = attempt.pilot
-    ? await makePilotWorkspace({
-        repository: attempt.worktree,
-        root: attempt.dir,
-        files: config.freellmapiPilotFiles?.[task.devId]?.files,
-      })
-    : attempt.worktree;
+  const modelWorkspace = pilotSnapshot?.workspace ?? attempt.worktree;
   const modelEnv = attempt.pilot
     ? pilotOpenCodeEnvironment({
         home: fs.mkdtempSync(path.join(attempt.dir, 'pilot-home-')),
@@ -1202,16 +1215,10 @@ ${JSON.stringify(detail, null, 2)}
     throw Object.assign(new Error(message), { falseBlocker: true, retryable: true, resumeable: true });
   }
   let commits = [];
-  if (fs.existsSync(attempt.worktree))
-    commits = (await git(attempt.worktree, 'log', '--format=%H', `${base}..HEAD`)).stdout
-      .trim()
-      .split('\n')
-      .filter(Boolean);
-  else
-    commits = (await git(project.repo, 'log', '--format=%H', `${base}..HEAD`)).stdout
-      .trim()
-      .split('\n')
-      .filter(Boolean);
+  if (!attempt.pilot) {
+    const repo = fs.existsSync(attempt.worktree) ? attempt.worktree : project.repo;
+    commits = (await git(repo, 'log', '--format=%H', `${base}..HEAD`)).stdout.trim().split('\n').filter(Boolean);
+  }
   appendJournal(attempt.dir, {
     stage: 'git',
     event: 'commits',
@@ -1221,10 +1228,11 @@ ${JSON.stringify(detail, null, 2)}
   save({
     ok: true,
     commits,
-    branch: attempt.branch,
+    ...(!attempt.pilot && { branch: attempt.branch }),
     ...(attempt.pilot
       ? {
           pilotReviewDirectory: path.basename(modelWorkspace),
+          pilotSourceRevision: pilotSnapshot.commit,
           completionKind: 'warning',
           warning: 'Пилот: только локальный результат для ручной проверки; нет доставки, выпуска или закрытия задачи.',
         }
@@ -1283,6 +1291,7 @@ main().catch(async (e) => {
   save({
     ok: false,
     error: message,
+    ...(attempt.pilot && !agentStarted && { pre: true }),
     ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
     ...(e.falseBlocker ? { falseBlocker: true } : {}),
     ...(e.dependencyBlocked ? { dependencyBlocked: true } : {}),
