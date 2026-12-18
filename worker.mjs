@@ -3900,6 +3900,12 @@ export class Worker {
           const profile = projectProfile(task.project, project);
           if (commits.length && profile === 'site' && project.autoDeploySite !== true)
             return receipt('not-run', 'site-hold', 'Автовыпуск сайта не включён; Git push и деплоя не было.');
+          if (commits.length && profile !== 'site' && project.autoPushMain !== true)
+            return receipt(
+              'not-run',
+              'push-hold',
+              'Автоматическая отправка main не включена для проекта; Git push не выполнялся.',
+            );
           try {
             for (const [cmd, args, timeout] of projectChecks(task.project, project, worktree, changed))
               await runScoped(cmd, args, { cwd: worktree, timeout });
