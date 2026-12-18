@@ -175,7 +175,7 @@ try {
     makePilotWorkspace({ repository: repo, root: repo, files: [fileName] }),
     /enclosing Git workspace/,
   );
-  work = await makePilotWorkspace({ repository: repo, root: scratch, files: [fileName] });
+  ({ workspace: work } = await makePilotWorkspace({ repository: repo, root: scratch, files: [fileName] }));
   file = path.join(work, fileName);
   marker = path.join(work, 'MUTATING_TOOL_EXECUTED');
   safeArtifact = path.join(work, 'review.md');

@@ -73,7 +73,8 @@ export class Executor {
       ProtectKernelTunables: 'yes',
       PrivateUsers: 'yes',
       ProtectControlGroups: 'yes',
-      ReadWritePaths: [project.repo, attempt.dir, c.agentHome].join(' '),
+      ReadWritePaths: (attempt.pilot ? [attempt.dir] : [project.repo, attempt.dir, c.agentHome]).join(' '),
+      ...(attempt.pilot && { ReadOnlyPaths: project.repo }),
       InaccessiblePaths: [
         path.dirname(c.file),
         `/run/user/${process.getuid()}/bus`,
@@ -96,7 +97,7 @@ export class Executor {
       `--unit=${attempt.unit}`,
       '--service-type=exec',
       '--quiet',
-      `--working-directory=${project.repo}`,
+      `--working-directory=${attempt.pilot ? attempt.dir : project.repo}`,
       ...Object.entries(properties).map(([k, v]) => `--property=${k}=${v}`),
       process.execPath,
       runner,

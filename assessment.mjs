@@ -58,6 +58,7 @@ export function assessPilotDocumentation(task, approved) {
     task.blockedReason ||
     task.cancelRequested ||
     task.waitNetwork ||
+    task.recovery ||
     task.attempts?.length
   )
     return null;

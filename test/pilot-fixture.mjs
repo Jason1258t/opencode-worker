@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { Worker } from '../worker.mjs';
 import { Store } from '../store.mjs';
+import { appendJournal } from '../journal.mjs';
 import { TrackerClient } from '../tracker-client.mjs';
 import { modelTiers } from '../model-tiers.mjs';
 import { eligiblePairs } from '../assessment.mjs';
@@ -128,6 +132,7 @@ try {
   const providers = [nvidia, provider];
   const choose = (slot, quotas = { freellmapi: { unknown: true } }) =>
     w.nextReady({ provider: slot, providers, quotas });
+  const preDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-pre-model-'));
   try {
     assert.equal((await choose('nvidia')).task.id, unrelated.id);
     assert.deepEqual([w.evaluateTask(first).tier, w.evaluateTask(second).tier], ['C', 'C']);
@@ -140,10 +145,29 @@ try {
     assert.equal(await choose('freellmapi'), null);
     store.update(second.id, { blockedReason: null });
     assert.equal((await choose('freellmapi')).task.id, second.id);
+    store.update(second.id, {
+      status: 'failed',
+      attempts: [{ number: 1, pilot: true, provider: 'freellmapi', dir: preDir }],
+    });
+    appendJournal(preDir, { stage: 'worker', event: 'error', status: 'error', pre: true });
+    store.finalizeAttempt(second.id, 1, {
+      outcome: 'failed',
+      reason: 'failed',
+      result: { agentStarted: false },
+    });
+    const sameGeneration = queued(ids[1], 'fixture-worker', 'Same generation is not a new approval');
+    assert.equal(await choose('freellmapi'), null);
+    store.update(sameGeneration.id, { status: 'cancelled' });
+    const newer = queued(ids[1], 'fixture-worker', 'Explicit new generation after proven pre-model failure', 2);
+    assert.equal((await choose('freellmapi')).task.id, newer.id);
+    store.update(newer.id, { status: 'completed', attempts: [{ number: 1, pilot: true, provider: 'freellmapi' }] });
+    queued(ids[1], 'fixture-worker', 'Unknown execution evidence must fail closed', 3);
+    assert.equal(await choose('freellmapi'), null);
     store.update(second.id, { status: 'completed', attempts: [{ number: 1, pilot: true, provider: 'freellmapi' }] });
     assert.equal(await choose('freellmapi'), null);
   } finally {
     store.close();
+    await fs.rm(preDir, { recursive: true, force: true });
   }
   console.log(
     'PASS exact route/429; actual SQLite picks exactly two approved docs contracts; wrong project/dependency/requeue denied; NVIDIA unchanged',
