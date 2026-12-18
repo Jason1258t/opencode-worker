@@ -147,12 +147,15 @@ export async function reviewFixture(root, expectedManifestSha256) {
 }
 
 /** In-process only. Never expose this coordinator as a model-facing endpoint. */
-export async function captureReviewedFixture(fixture, runtime, browserOptions) {
+export async function captureReviewedFixture(fixture, runtime, browserOptions, requestedId, returnPng = false) {
   const { renderReviewedScreenshot } = await import('./browser-preflight.mjs');
+  const routes =
+    requestedId === undefined ? fixture.routes : fixture.routes.filter((route) => route.id === requestedId);
+  if (!routes.length || (returnPng && routes.length !== 1)) throw invalid();
   const server = await fixture.serve();
   try {
     const receipts = [];
-    for (const route of fixture.routes) {
+    for (const route of routes) {
       const { png, metadata } = await renderReviewedScreenshot(runtime, browserOptions, route.id, server.port);
       receipts.push(
         Object.freeze({
@@ -164,6 +167,7 @@ export async function captureReviewedFixture(fixture, runtime, browserOptions) {
           width: metadata.width,
           height: metadata.height,
           ...(metadata.chromiumSandbox && { chromiumSandbox: 'PID namespaces + Seccomp-BPF' }),
+          ...(returnPng && { png }),
         }),
       );
     }

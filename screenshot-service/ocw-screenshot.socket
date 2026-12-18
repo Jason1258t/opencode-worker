@@ -1,0 +1,17 @@
+[Unit]
+Description=OCW trusted fixture capture socket
+
+[Socket]
+ListenStream=/run/ocw-screenshot/capture.sock
+SocketUser=root
+SocketGroup=ocworker
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=1
+TriggerLimitIntervalSec=10
+TriggerLimitBurst=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
