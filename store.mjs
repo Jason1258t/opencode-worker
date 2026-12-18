@@ -1,3 +1,4 @@
+import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -32,6 +33,9 @@ export class Store {
       CREATE UNIQUE INDEX IF NOT EXISTS active_dev ON tasks(project,dev_id)
         WHERE status IN ('pending','blocked','running');
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS queue_assignment_receipts (
+        queue_id TEXT NOT NULL, request_id TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL,
+        PRIMARY KEY (queue_id, request_id));
       CREATE TABLE IF NOT EXISTS attempt_results (task_id TEXT NOT NULL, number INTEGER NOT NULL,
         outcome TEXT NOT NULL, reason TEXT, result TEXT NOT NULL, finalized_at INTEGER NOT NULL,
         PRIMARY KEY (task_id, number));`);
@@ -573,6 +577,64 @@ export class Store {
       .prepare('UPDATE tasks SET project=?,status=?,data=? WHERE id=?')
       .run(task.project, task.status, JSON.stringify(task), id);
     return task;
+  }
+  queueAssignmentReceipt(queueId, request) {
+    const row = this.db
+      .prepare('SELECT request, receipt FROM queue_assignment_receipts WHERE queue_id=? AND request_id=?')
+      .get(queueId, request.requestId);
+    if (!row) return null;
+    if (row.request !== JSON.stringify(request)) throw assignmentError(409, 'Ключ запроса уже использован');
+    return JSON.parse(row.receipt);
+  }
+  assignQueueExecutor(queueId, request, requiresPilot) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const previous = this.queueAssignmentReceipt(queueId, request);
+      if (previous) {
+        this.db.exec('COMMIT');
+        return previous;
+      }
+      const task = this.get(queueId);
+      assertQueueAssignmentTask(task, request);
+      const old = queueAssignmentState(task);
+      const executorId = request.executorId;
+      const revision = old.revision + (old.executorId === executorId ? 0 : 1);
+      if (!Number.isSafeInteger(revision)) throw assignmentError(409, 'Исчерпана версия назначения');
+      this.update(queueId, {
+        queueAssignment: {
+          queueGeneration: request.queueGeneration,
+          executorId,
+          revision,
+          requiresPilot: old.requiresPilot || requiresPilot,
+        },
+      });
+      const { devId, queueGeneration, requestId } = request;
+      const receipt = {
+        ok: true,
+        queueId,
+        devId,
+        queueGeneration,
+        executorId,
+        queueAssignmentRev: revision,
+        requestId,
+      };
+      this.db
+        .prepare('INSERT INTO queue_assignment_receipts VALUES (?, ?, ?, ?)')
+        .run(queueId, requestId, JSON.stringify(request), JSON.stringify(receipt));
+      this.db.exec('COMMIT');
+      return receipt;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+  /** Local scheduler guard, not a new task revision or tracker outcome. */
+  setTrackerQueueHold(id, hold) {
+    const task = this.get(id);
+    if (Boolean(task.trackerQueueHold) === hold) return;
+    if (hold) task.trackerQueueHold = true;
+    else delete task.trackerQueueHold;
+    this.db.prepare('UPDATE tasks SET data=? WHERE id=?').run(JSON.stringify(task), id);
   }
   executorPaused(id) {
     return this.db.prepare('SELECT value FROM settings WHERE key=?').get(`executor-paused:${id}`)?.value === 'true';

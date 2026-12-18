@@ -9,6 +9,7 @@ import { updaterRequest, validateUpdateRequest } from './updater-client.mjs';
 import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
 import { checkCommand } from './protected-paths.mjs';
 import { runScoped } from './process.mjs';
+import { parseQueueAssignment, parseQueueAssignmentPath } from './queue-assignment.mjs';
 
 function authorised(header, token) {
   const actual = Buffer.from(header ?? '');
@@ -46,6 +47,11 @@ export function createApi(worker, scheduler = null) {
     try {
       const url = new URL(req.url, 'http://localhost');
       const parts = url.pathname.split('/').filter(Boolean);
+      if (req.method === 'PUT' && (req.url.startsWith('/queue/') || parts[0] === 'queue')) {
+        const queueId = parseQueueAssignmentPath(req.url);
+        if (!queueId) return reply(400, { error: 'Некорректная запись очереди' });
+        return reply(200, await worker.assignExecutor(queueId, parseQueueAssignment(await body(req))));
+      }
       if (req.method === 'GET') {
         if (url.pathname === '/status') return reply(200, worker.status());
         if (url.pathname === '/resources') return reply(200, worker.resources());

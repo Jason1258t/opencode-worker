@@ -1,3 +1,4 @@
+import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { projectProfile, projectChecks } from './project-profiles.mjs';
 import { modelTiers } from './model-tiers.mjs';
 import {
@@ -17,7 +18,7 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { Store, SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
@@ -985,11 +986,11 @@ export class Worker {
       return eligiblePairs({
         task,
         assessment,
-        providers: this.freellmPilotActive()
-          ? this.providerProfiles().filter((p) =>
-              this.freellmPilotTask(task) ? p.name === SLOT_FREELLM : p.name !== SLOT_FREELLM,
-            )
-          : this.providerProfiles(),
+        providers: this.providerProfiles().filter(
+          (p) =>
+            this.queueAssignmentAllowsProvider(task, p.name) &&
+            (!this.freellmPilotActive() || this.freellmPilotTask(task) === (p.name === SLOT_FREELLM)),
+        ),
         quotas: this.providerQuotas(),
         readiness: this.providerReadiness(),
       });
@@ -1147,7 +1148,11 @@ export class Worker {
       .filter((task) => ['pending', 'blocked'].includes(task.status))
       .map((task) => {
         const fit = this.waitingFit(task);
+        const assignment = queueAssignmentState(task);
         return {
+          requestedExecutorId: assignment.executorId,
+          queueAssignmentRev: assignment.revision,
+          queueGeneration: task.queueGeneration ?? null,
           ...entry(task),
           project: task.project,
           status: task.status,
@@ -1389,7 +1394,8 @@ export class Worker {
    * итог задачи ссылается на актуальную попытку. Причина — timeout, OOM, отмена, сбой запуска.
    */
   finalizeAttempt(task, attempt, { outcome, reason, result = null, error = null }) {
-    const stored = this.store.finalizeAttempt(task.id, attempt.number, { outcome, reason, result });
+    const previous = this.store.attemptResult(task.id, attempt.number);
+    const stored = previous ?? this.store.finalizeAttempt(task.id, attempt.number, { outcome, reason, result });
     const finalized = stored ?? {
       outcome,
       reason,
@@ -1399,7 +1405,7 @@ export class Worker {
     attempt.outcome = finalized.outcome;
     attempt.reason = finalized.reason ?? reason;
     attempt.finishedAt = finalized.finalizedAt;
-    attempt.error = error ?? finalized.result?.error ?? null;
+    attempt.error = previous ? (finalized.result?.error ?? null) : (error ?? finalized.result?.error ?? null);
     attempt.warning = finalized.result?.warning ?? null;
     attempt.completionKind = finalized.result?.completionKind ?? null;
     const summary = {
@@ -1415,14 +1421,15 @@ export class Worker {
     };
     task.result = summary;
     task.error = summary.ok ? null : (attempt.error ?? summary.reason ?? null);
-    appendJournal(attempt.dir, {
-      stage: 'worker',
-      event: 'finalize',
-      status: outcome === 'completed' ? 'ok' : 'error',
-      detail: `${reason}`,
-      attempt: attempt.number,
-      ...(attempt.error ? { error: { message: attempt.error } } : {}),
-    });
+    if (!previous)
+      appendJournal(attempt.dir, {
+        stage: 'worker',
+        event: 'finalize',
+        status: outcome === 'completed' ? 'ok' : 'error',
+        detail: `${reason}`,
+        attempt: attempt.number,
+        ...(attempt.error ? { error: { message: attempt.error } } : {}),
+      });
     return summary;
   }
   async cancelTask(id) {
@@ -1579,6 +1586,15 @@ export class Worker {
           ? `Очередь воркера: ${attempts ? `попытка ${attempts} остановлена, задача возвращена в «Надо»` : 'запуск не состоялся, задача возвращена в «Надо»'} — ${reason}`
           : `Очередь воркера: попытка ${attempts} остановлена — ${reason}`;
       try {
+        const state = await this.devState(t.devId);
+        if (!state?.status) {
+          this.error = `Статус трекера (#${t.devId}) не подтверждён; отчёт отложен`;
+          continue;
+        }
+        if (state.status === 'done' || state.status === 'review') {
+          this.store.update(t.id, { trackerOutcome: 'done' });
+          continue;
+        }
         await (t.trackerOutcome === 'release'
           ? this.tracker.release(t.devId, text, { unlessQueuedAfter: t.updatedAt ?? 0 })
           : this.tracker.note(t.devId, text));
@@ -1624,12 +1640,65 @@ export class Worker {
   async adoptTrackerQueue(queued) {
     queued = queued.filter((t) => t.workerMayTake !== false);
     this.syncError = null;
+    const trackerRows = new Map(queued.map((t) => [t.id, t]));
+    for (const task of this.store.list()) {
+      const row = trackerRows.get(task.devId);
+      const generation = row?.queueGeneration;
+      if (
+        ['pending', 'blocked'].includes(task.status) &&
+        task.attempts.length &&
+        task.trackerQueueHold &&
+        row?.project === task.project
+      ) {
+        if ((generation ?? null) === (task.queueGeneration ?? null)) {
+          this.store.setTrackerQueueHold(task.id, false);
+        } else if (Number.isSafeInteger(generation) && generation > (task.queueGeneration ?? 0)) {
+          // A fresh incarnation is not permission to re-run the old one. Preserve all old attempts and files.
+          this.store.update(task.id, {
+            status: 'cancelled',
+            error: null,
+            trackerOutcome: 'done',
+            trackerDisposition: 'superseded',
+          });
+          continue;
+        }
+      }
+      // The tracker can release and requeue between two polls. Retire only the superseded,
+      // never-started assigned record; do not deliver a release for the new incarnation.
+      if (
+        ['pending', 'blocked'].includes(task.status) &&
+        !task.attempts.length &&
+        task.queueAssignment?.queueGeneration === task.queueGeneration &&
+        Number.isSafeInteger(generation) &&
+        generation > task.queueGeneration
+      ) {
+        this.store.update(task.id, { status: 'cancelled', error: 'В трекере появилась новая постановка' });
+      }
+    }
     this.refreshQueueOrder(queued);
     const ids = new Set(queued.map((t) => t.id));
     for (const task of this.store
       .list()
       .filter((t) => ['pending', 'blocked'].includes(t.status) && !ids.has(t.devId))) {
       try {
+        if (task.attempts.length) {
+          // A direct status may explain a missing row, but only a fresh matching full queue corroborates a retry.
+          this.store.setTrackerQueueHold(task.id, true);
+          const state = await this.devState(task.devId);
+          // Неполный список queued сам по себе не доказывает отмену уже запущенной ранее работы.
+          if (!state?.status) continue;
+          if (state.status === 'done' || state.status === 'review') {
+            this.store.update(task.id, {
+              status: 'cancelled',
+              finishedAt: Date.now(),
+              error: null,
+              trackerOutcome: 'done',
+              trackerDisposition: state.status,
+            });
+            continue;
+          }
+          if (state.status === 'queued' || state.status === 'doing') continue;
+        }
         const cancelled = await this.cancelTask(task.id);
         this.store.update(task.id, { error: 'Снята из очереди: задачи нет в статусе queued' });
         this.trackOutcome(cancelled, this.agentStarted(task.attempts.at(-1)));
@@ -1712,7 +1781,67 @@ export class Worker {
     }
     return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
   }
+  queueAssignmentNeedsPilot(task) {
+    return queueAssignmentState(task).requiresPilot || this.config.freellmapiPilotDevIds?.includes(task.devId);
+  }
+  queueAssignmentAllowsProvider(task, provider) {
+    const { executorId } = queueAssignmentState(task);
+    if (executorId !== 'shared' && executorId !== this.executorId(provider)) return false;
+    if (this.queueAssignmentNeedsPilot(task)) {
+      return provider === SLOT_FREELLM && this.freellmPilotTask(task);
+    }
+    return true;
+  }
+  async requireQueueAssignmentTracker(task) {
+    if (!this.tracker) throw assignmentError(503, 'Трекер очереди недоступен');
+    let row;
+    try {
+      ({ task: row } = await this.tracker.request('GET', `tasks/${task.devId}`));
+    } catch (e) {
+      if (e.network?.status === 404) throw assignmentError(409, 'Постановка в трекере больше недоступна');
+      throw assignmentError(503, 'Трекер очереди недоступен');
+    }
+    if (!row || typeof row !== 'object') throw assignmentError(503, 'Трекер очереди недоступен');
+    if (
+      row.id !== task.devId ||
+      row.status !== 'queued' ||
+      row.workerMayTake !== true ||
+      row.queueGeneration !== task.queueGeneration ||
+      row.project !== task.project ||
+      !Object.hasOwn(this.config.projects, task.project)
+    )
+      throw assignmentError(409, 'Постановка в трекере больше недоступна');
+  }
+  assignExecutor(queueId, request) {
+    return this.serial(async () => {
+      const receipt = this.store.queueAssignmentReceipt(queueId, request);
+      if (receipt) return receipt;
+      const task = this.store.get(queueId);
+      assertQueueAssignmentTask(task, request);
+      const requiresPilot = Boolean(this.queueAssignmentNeedsPilot(task));
+      if (
+        (request.executorId === 'main' && requiresPilot) ||
+        (request.executorId === 'freellmapi' &&
+          (!requiresPilot ||
+            this.config.freellmapiPilotContractVersion !== 2 ||
+            !this.config.freellmapiPilotFiles?.[task.devId]?.expectedFile ||
+            !this.freellmPilotAssessment({ ...task, blockedReason: null })))
+      )
+        throw assignmentError(409, 'Задача несовместима с исполнителем');
+      await this.requireQueueAssignmentTracker(task);
+      return this.store.assignQueueExecutor(queueId, request, requiresPilot);
+    });
+  }
   async nextReady(options = {}) {
+    const priorFilter = options.taskFilter;
+    const provider = options.provider ?? SLOT_NVIDIA;
+    options = {
+      ...options,
+      taskFilter: (task) =>
+        !task.trackerQueueHold &&
+        (!priorFilter || priorFilter(task)) &&
+        this.queueAssignmentAllowsProvider(task, provider),
+    };
     const pilotNvidia = this.freellmPilotActive() && options.provider === SLOT_NVIDIA;
     if (this.freellmPilotActive() && options.provider) {
       const previousFilter = options.taskFilter;
@@ -2960,6 +3089,23 @@ export class Worker {
     const id = this.executorId(provider);
     const paused = () => this.store.paused() || this.executorPaused(id);
     if (paused()) return;
+    const current = this.store.get(task.id);
+    if (
+      current.trackerQueueHold ||
+      !['pending', 'blocked'].includes(current.status) ||
+      !this.queueAssignmentAllowsProvider(current, provider)
+    )
+      return;
+    task = current;
+    if (task.queueAssignment?.queueGeneration === task.queueGeneration) {
+      try {
+        await this.requireQueueAssignmentTracker(task);
+      } catch {
+        // The signed tracker queueClaim remains the final barrier in the runner.
+        // Do not change status, attempt count or ordering on a stale/unreachable tracker.
+        return;
+      }
+    }
     const pilot = this.freellmPilotActive();
     if (pilot && (provider === SLOT_FREELLM) !== this.freellmPilotTask(task)) return;
     if (
@@ -3771,6 +3917,46 @@ export class Worker {
       return { id: devId, error: e.message };
     }
   }
+  /** След позднего результата после старой ложной финализации: только метаданные, без принятия или выпуска. */
+  lateResultEvidence(task, attempt, record) {
+    if (
+      record?.outcome !== 'failed' ||
+      record.result?.error !== 'Попытка прервана без результата (systemd: неизвестно)' ||
+      !Number.isFinite(record.finalizedAt)
+    )
+      return null;
+    let fd;
+    try {
+      fd = fs.openSync(path.join(attempt.dir, 'result.json'), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 256 * 1024 || stat.mtimeMs <= record.finalizedAt) return null;
+      const buffer = Buffer.alloc(stat.size + 1);
+      const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      if (n !== stat.size) return null;
+      const bytes = buffer.subarray(0, n);
+      const result = JSON.parse(bytes.toString('utf8'));
+      if (
+        typeof result?.ok !== 'boolean' ||
+        !Number.isFinite(result.finishedAt) ||
+        result.finishedAt <= record.finalizedAt
+      )
+        return null;
+      const provenance = result.provenance;
+      if (provenance && (provenance.queueId !== task.id || provenance.attemptNumber !== attempt.number)) return null;
+      return {
+        provenance: provenance ? 'attempt-identity' : 'legacy-path-only',
+        outcome: result.ok ? 'completed' : 'failed',
+        finishedAt: result.finishedAt,
+        digest: createHash('sha256').update(bytes).digest('hex'),
+        adopted: false,
+      };
+    } catch {
+      return null;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+
   /**
    * Диагностика задачи: все попытки с причинами, последний полезный шаг, активная команда, длительность,
    * проверяемые артефакты, состояние dev-задачи, повтор шага без прогресса и связанные worktree.
@@ -3798,6 +3984,7 @@ export class Worker {
         reason: attempt.reason ?? record?.reason ?? null,
         error: attempt.error ?? record?.result?.error ?? null,
         result: record?.result ?? null,
+        lateResultEvidence: this.lateResultEvidence(task, attempt, record),
         steps: progress?.steps ?? null,
         toolCalls: progress?.toolCalls ?? null,
         sessionId: progress?.sessionId ?? record?.result?.sessionId ?? null,
@@ -3830,6 +4017,7 @@ export class Worker {
         startedAt: task.startedAt ?? null,
         finishedAt: task.finishedAt ?? null,
         cleanupError: task.cleanupError ?? null,
+        trackerDisposition: task.trackerDisposition ?? null,
       },
       dev: await this.devState(task.devId),
       attempts,
