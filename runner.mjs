@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { makePilotWorkspace } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -24,6 +25,7 @@ let preparingGit = false;
 /** Незакоммиченные файлы, перенесённые перед запуском из основной копии в каталог попытки (setAsideUntracked). */
 let strayFiles = [],
   strayDir = '';
+import { catalogId as freellmCatalogId, pilotOpenCodeEnvironment } from './freellmapi.mjs';
 import { verifyRecovery, confirmSession, slotAgentHome, SLOT_FREELLM } from './recovery.mjs';
 import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
 import { appendJournal, appendTool } from './journal.mjs';
@@ -454,6 +456,18 @@ async function main() {
     CI: '1',
   };
   isolateProviderEnvironment(env, config, slot);
+  if (attempt.pilot) {
+    const id = freellmCatalogId(config.model);
+    const scope = config.freellmapiPilotFiles?.[task.devId];
+    if (
+      slot !== SLOT_FREELLM ||
+      !config.freellmapiPilotDevIds?.includes(task.devId) ||
+      scope?.project !== task.project ||
+      !config.freellmapiModelAllowlist?.includes(id) ||
+      !env.FREELLMAPI_API_KEY
+    )
+      throw new Error('FreeLLMAPI pilot: exact model, slot and isolated credentials are required');
+  }
   secrets = Object.entries(env)
     .filter(([k]) => /TOKEN|KEY|SECRET|PASSWORD|PROXY/.test(k))
     .map(([, v]) => v);
@@ -508,8 +522,9 @@ async function main() {
   };
   // OpenCode 2 хранит ключи в собственной БД; получаем их через штатный CLI только для редактирования логов.
   // В слоте FreeLLMAPI своего auth-хранилища может не быть: ключ приходит из env, пустой вывод — не сбой.
-  const exported =
-    slot === SLOT_FREELLM
+  const exported = attempt.pilot
+    ? { stdout: '{}' }
+    : slot === SLOT_FREELLM
       ? await run(config.opencode, ['auth', 'export', '--standalone'], {
           cwd: agentHome,
           env,
@@ -601,7 +616,7 @@ async function main() {
           status: 'info',
           detail: 'подмодули (основной clone)',
         });
-        await prepareTools(project.repo, project.repo, { env });
+        if (!attempt.pilot) await prepareTools(project.repo, project.repo, { env });
         appendJournal(attempt.dir, {
           stage: 'git',
           event: 'submodule',
@@ -699,7 +714,7 @@ async function main() {
         const dirty = (await git(project.repo, 'status', '--porcelain')).stdout.trim();
         if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
         preparingGit = false;
-        if (!preparationProfile) await prepareMain(project.repo, env);
+        if (!attempt.pilot && !preparationProfile) await prepareMain(project.repo, env);
         appendJournal(attempt.dir, {
           stage: 'git',
           event: 'dependencies',
@@ -723,36 +738,45 @@ async function main() {
       },
     );
   }
-  // Запись в origin — до запуска агента, теми же опциями ssh, что и сдача: чтение публичного репозитория
-  // проходит с любым ключом, а отказ всплывает только на сдаче — после часов работы агента.
-  appendJournal(attempt.dir, {
-    stage: 'git',
-    event: 'write-access',
-    status: 'info',
-    detail: 'dry-run push из основной копии и всех подмодулей',
-  });
-  const access = await checkWriteAccess(project.repo, { env });
-  if (!access.ok) {
+  if (!attempt.pilot) {
+    // Запись в origin — до запуска агента, теми же опциями ssh, что и сдача: чтение публичного репозитория
+    // проходит с любым ключом, а отказ всплывает только на сдаче — после часов работы агента.
     appendJournal(attempt.dir, {
       stage: 'git',
       event: 'write-access',
-      status: 'error',
-      detail: redact(access.message).slice(0, 300),
-      error: { message: redact(access.message), ...access.failure },
-      pre: true,
+      status: 'info',
+      detail: 'dry-run push из основной копии и всех подмодулей',
     });
-    // Отказ записи ломает каждую следующую задачу, как и сломанная основная копия: очередь — на паузу.
-    throw Object.assign(
-      new Error(access.message),
-      access.kind === 'denied' ? { setupBlocked: true } : { network: access.failure, networkLike: true },
-    );
+    const access = await checkWriteAccess(project.repo, { env });
+    if (!access.ok) {
+      appendJournal(attempt.dir, {
+        stage: 'git',
+        event: 'write-access',
+        status: 'error',
+        detail: redact(access.message).slice(0, 300),
+        error: { message: redact(access.message), ...access.failure },
+        pre: true,
+      });
+      // Отказ записи ломает каждую следующую задачу, как и сломанная основная копия: очередь — на паузу.
+      throw Object.assign(
+        new Error(access.message),
+        access.kind === 'denied' ? { setupBlocked: true } : { network: access.failure, networkLike: true },
+      );
+    }
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'write-access',
+      status: 'ok',
+      detail: access.targets.map((target) => `${target.name}: ${target.url || 'запись есть'}`).join(', '),
+    });
+  } else {
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'write-access',
+      status: 'info',
+      detail: 'Пилот только для review: проверка прав публикации не нужна.',
+    });
   }
-  appendJournal(attempt.dir, {
-    stage: 'git',
-    event: 'write-access',
-    status: 'ok',
-    detail: access.targets.map((target) => `${target.name}: ${target.url || 'запись есть'}`).join(', '),
-  });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   // Старые локальные записи без поколения дополняем один раз; известное поколение не освежаем:
   // оно должно отклонить попытку из предыдущей постановки задачи в очередь.
@@ -802,10 +826,10 @@ async function main() {
       status: 'ok',
       detail: `${attempt.branch} @ ${base.slice(0, 12)}`,
     });
-    if (fs.existsSync(path.join(project.repo, '.env.local')))
+    if (!attempt.pilot && fs.existsSync(path.join(project.repo, '.env.local')))
       fs.copyFileSync(path.join(project.repo, '.env.local'), path.join(attempt.worktree, '.env.local'));
   }
-  if (fs.existsSync(path.join(attempt.worktree, '.gitmodules'))) {
+  if (!attempt.pilot && fs.existsSync(path.join(attempt.worktree, '.gitmodules'))) {
     appendJournal(attempt.dir, {
       stage: 'git',
       event: 'submodule',
@@ -818,14 +842,15 @@ async function main() {
     appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'подмодули worktree' });
   }
 
-  const links = await prepareWorkspaces(project.repo, attempt.worktree);
+  const links = attempt.pilot ? null : await prepareWorkspaces(project.repo, attempt.worktree);
   if (links) appendJournal(attempt.dir, { stage: 'git', event: 'workspaces', status: 'ok', detail: links });
-  if (executionProfile === 'npm-library') await prepareMain(attempt.worktree, env);
+  if (!attempt.pilot && executionProfile === 'npm-library') await prepareMain(attempt.worktree, env);
   const workflowRepo = config.workflowRepo ?? project.repo;
   const trackerArgs =
     config.trackerCommand ??
     (config.workflowRepo ? ['node', path.join(config.workflowRepo, 'scripts/mcp-call.mjs'), 'tfc-plans-dev'] : null);
   if (
+    !attempt.pilot &&
     standaloneProfile &&
     (!Array.isArray(trackerArgs) || !trackerArgs.length || trackerArgs.some((x) => typeof x !== 'string'))
   )
@@ -834,10 +859,18 @@ async function main() {
     ? trackerArgs.map((x) => "'" + x.replaceAll("'", "'\\''") + "'").join(' ')
     : `node ${workflowRepo}/scripts/mcp-call.mjs tfc-plans-dev`;
   // Факты стенда собирает воркер, а не модель: иначе «стенд недоступен» пишется без единого вызова.
-  const stand = standaloneProfile
-    ? { skipped: true, reason: 'Подготовка самостоятельного репозитория не требует игрового стенда' }
-    : await standSelfCheck(attempt, workflowRepo, env);
-  const instructions = `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
+  const stand = attempt.pilot
+    ? { skipped: true, reason: 'Локальный пилот без внешних инструментов' }
+    : standaloneProfile
+      ? { skipped: true, reason: 'Подготовка самостоятельного репозитория не требует игрового стенда' }
+      : await standSelfCheck(attempt, workflowRepo, env);
+  const instructions = attempt.pilot
+    ? `Ограниченный пилот FreeLLMAPI. Исправления и отчёт пиши по-русски.
+Работай только с исходниками и документацией в текущей рабочей копии. Доступны чтение, поиск и редактирование; shell и внешние инструменты не предоставляются.
+Не отправляй, не публикуй, не закрывай карточку и не отмечай проверки, которые не запускал. В конце перечисли изменения и предложи команды для проверки ревьюером.
+Проверенный объём документации: ${config.freellmapiPilotFiles[task.devId].prompt}
+`
+    : `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
 ${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и выпуск.` : ''}
 ${attempt.recovery?.note === 'false-blocker' ? 'Прошлая попытка заявила недоступность стенда, не вызвав ни одного стендового инструмента, хотя самопроверка воркера прошла. Это не факт, а незавершённая работа: выполни инструмент и приложи его вывод, повторять заявление без вызова нельзя.' : ''}
 Текущее устройство: ${os.hostname()} (${process.platform}), а не компьютер владельца.
@@ -903,11 +936,27 @@ ${JSON.stringify(detail, null, 2)}
 `;
   const promptFile = path.join(attempt.dir, 'prompt.txt');
   fs.writeFileSync(promptFile, instructions, { mode: 0o600 });
+  const modelWorkspace = attempt.pilot
+    ? await makePilotWorkspace({
+        repository: attempt.worktree,
+        root: attempt.dir,
+        files: config.freellmapiPilotFiles?.[task.devId]?.files,
+      })
+    : attempt.worktree;
+  const modelEnv = attempt.pilot
+    ? pilotOpenCodeEnvironment({
+        home: fs.mkdtempSync(path.join(attempt.dir, 'pilot-home-')),
+        config,
+        key: env.FREELLMAPI_API_KEY,
+      })
+    : env;
+  const pilotSteps = new Set();
+  let pilotBudgetExceeded = false;
   nativeSession = await startOpenCodeSession({
     command: config.opencode,
-    cwd: attempt.worktree,
-    env,
-    title: `Dev #${task.devId} / ${task.id}`,
+    cwd: modelWorkspace,
+    env: modelEnv,
+    title: attempt.pilot ? 'Documentation pilot' : `Dev #${task.devId} / ${task.id}`,
     sessionId: attempt.recovery?.sessionId,
     identity: {
       agent: config.modelTier ? 'ocw-advisor' : undefined,
@@ -921,6 +970,13 @@ ${JSON.stringify(detail, null, 2)}
       saveProgress();
     },
     emit: (event) => {
+      if (attempt.pilot && event.k === 'step' && event.status === 'running') {
+        pilotSteps.add(event.id);
+        if (pilotSteps.size > 12 && !pilotBudgetExceeded) {
+          pilotBudgetExceeded = true;
+          void nativeSession.stop().catch(() => {});
+        }
+      }
       if (event.k === 'tool' && ['running', 'completed', 'error'].includes(event.status)) toolUsed = true;
       if (event.k === 'tool') {
         if (
@@ -979,12 +1035,12 @@ ${JSON.stringify(detail, null, 2)}
       model ?? config.model,
       ...(config.modelTier ? ['--agent', 'ocw-advisor'] : []),
       '--title',
-      `Dev #${task.devId} / ${task.id}`,
+      attempt.pilot ? 'Documentation pilot' : `Dev #${task.devId} / ${task.id}`,
       '--file',
       promptFile,
       'Выполни задачу и инструкции из приложенного файла.',
     ],
-    { cwd: attempt.worktree, env: nativeSession.env, stdio: ['ignore', 'pipe', 'pipe'] },
+    { cwd: modelWorkspace, env: nativeSession.env, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   const consume = (stream, structured) => {
     const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
@@ -1088,6 +1144,7 @@ ${JSON.stringify(detail, null, 2)}
     });
   }
   await nativeSession.stop();
+  if (pilotBudgetExceeded) throw new Error('FreeLLMAPI pilot: лимит в 12 шагов достигнут, результат не принят');
   if (nativeSession.failure) throw nativeSession.failure;
   const confirmed = confirmedExecution({
     exit,
@@ -1165,13 +1222,19 @@ ${JSON.stringify(detail, null, 2)}
     ok: true,
     commits,
     branch: attempt.branch,
-    ...(completionWarning
+    ...(attempt.pilot
       ? {
-          warning: completionWarning,
+          pilotReviewDirectory: path.basename(modelWorkspace),
           completionKind: 'warning',
-          terminal: nativeSession.terminalEvidence,
+          warning: 'Пилот: только локальный результат для ручной проверки; нет доставки, выпуска или закрытия задачи.',
         }
-      : {}),
+      : completionWarning
+        ? {
+            warning: completionWarning,
+            completionKind: 'warning',
+            terminal: nativeSession.terminalEvidence,
+          }
+        : {}),
   });
   // Последний пункт чек-листа мог быть отмечен только что — забираем план перед финальной записью.
   await planRefresh?.();

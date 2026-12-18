@@ -140,7 +140,7 @@ export class Instance {
   }
 
   /** Запустить попытку (перенесена логика worker.launch). */
-  async start(task, { reason = null, delegation = {}, selection: primarySelection = null } = {}) {
+  async start(task, { reason = null, delegation = {}, selection: primarySelection = null, exactModel = null } = {}) {
     if (!this.store || !this.executor) {
       throw new Error('Инстанс не сконфигурирован: store и executor обязательны');
     }
@@ -155,8 +155,9 @@ export class Instance {
     delegation = delegation && typeof delegation === 'object' ? delegation : {};
 
     // Выбор модели конкретного провайдера.
-    let model = this.config.model;
-    if (this.config.modelTier) {
+    const pilot = this.provider === SLOT_FREELLM && Boolean(exactModel);
+    let model = pilot ? exactModel : this.config.model;
+    if (!pilot && this.config.modelTier) {
       const tier = this.provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
       const selection = delegation?.[tier];
       const tierSelections = Array.isArray(selection) ? selection : selection ? [selection] : [];
@@ -180,8 +181,8 @@ export class Instance {
     }
 
     // Регистрация модели в OpenCode и профили исполнителей Advisor.
-    ensureOpencodeModel(this.config, model);
-    if (this.config.modelTier) {
+    if (!pilot) ensureOpencodeModel(this.config, model);
+    if (!pilot && this.config.modelTier) {
       ensureAdvisorAgents(this.config, delegation, primarySelection);
     }
 
@@ -198,6 +199,7 @@ export class Instance {
       provider: this.provider,
       model,
       assignmentReason: reason ?? null,
+      ...(pilot && { pilot: true }),
     };
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     appendJournal(dir, {
@@ -232,12 +234,13 @@ export class Instance {
     }
     const config = {
       ...this.config,
-      modelDelegation: delegation,
+      modelDelegation: pilot ? {} : delegation,
       token: undefined,
       projects: undefined,
-      freellmapiKey: this.provider === SLOT_FREELLM ? this.config.freellmapiKey : undefined,
+      freellmapiKey: this.provider === SLOT_FREELLM && !pilot ? this.config.freellmapiKey : undefined,
       provider: this.provider,
       model,
+      ...(pilot && { modelTier: null }),
     };
     fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify({ task, attempt, project, config }), { mode: 0o600 });
     try {

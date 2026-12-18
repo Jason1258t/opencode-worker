@@ -53,6 +53,9 @@
   "freellmapiCheckMs": 900000,
   "freellmapiCooldownMs": 60000,
   "freellmapiModelTier": "A",
+  "freellmapiModelAllowlist": [],
+  "freellmapiPilotDevIds": [],
+  "freellmapiPilotFiles": {},
   "openCodeAutoUpdate": {
     "enabled": false,
     "intervalMs": 86400000,

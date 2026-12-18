@@ -61,6 +61,7 @@ export class Executor {
       OOMPolicy: 'kill',
       KillMode: 'control-group',
       TimeoutStopSec: '15s',
+      ...(attempt.pilot && { RuntimeMaxSec: '5min' }),
       Nice: 10,
       IOSchedulingClass: 'best-effort',
       IOSchedulingPriority: 7,
