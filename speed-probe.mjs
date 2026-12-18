@@ -1,3 +1,4 @@
+import { randomUUID as telemetryUUID } from 'node:crypto';
 /**
  * Зонд скорости моделей (#673): стрим-бенч по каждой разрешённой модели.
  *
@@ -346,7 +347,7 @@ export class SpeedProbe {
       taskRevision: null,
       attemptId: null,
       logicalRequestId: probeId(model, runAt),
-      physicalCallId: probeId(model, runAt),
+      physicalCallId: telemetryUUID(),
       retryIndex: 0,
       model,
       subprovider: '',
