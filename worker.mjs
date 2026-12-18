@@ -14,6 +14,7 @@ import {
   eligiblePairs,
   selectAssignment,
   FREE_LLM_QUOTA_RESERVE,
+  planReadyDispatch,
 } from './assessment.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1833,12 +1834,17 @@ export class Worker {
     });
   }
   async nextReady(options = {}) {
-    const priorFilter = options.taskFilter;
+    const { taskFilter: priorFilter, dispatchOnly, networkReady } = options;
     const provider = options.provider ?? SLOT_NVIDIA;
     options = {
       ...options,
       taskFilter: (task) =>
         !task.trackerQueueHold &&
+        (!dispatchOnly ||
+          (!task.blockedReason &&
+            !task.cancelRequested &&
+            (!task.waitNetwork || networkReady) &&
+            Object.hasOwn(this.config.projects, task.project))) &&
         (!priorFilter || priorFilter(task)) &&
         this.queueAssignmentAllowsProvider(task, provider),
     };
@@ -4084,6 +4090,31 @@ export class Worker {
     });
     return { attempt: attempt.number, ...restored };
   }
+  dispatchProbe(key, ttlMs, runProbe) {
+    this.dispatchProbes ??= new Map();
+    const old = this.dispatchProbes.get(key) ?? { at: 0, value: null, pending: null };
+    if (Date.now() - old.at < ttlMs) return old.value;
+    if (!old.pending) {
+      this.dispatchProbes.set(key, old);
+      old.pending = Promise.resolve()
+        .then(runProbe)
+        .then(
+          (value) => {
+            old.value = value;
+            old.at = Date.now();
+          },
+          () => {
+            old.value = null;
+            old.at = Date.now();
+          },
+        )
+        .finally(() => {
+          old.pending = null;
+        });
+    }
+    return null;
+  }
+
   tick() {
     // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
     this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
@@ -4149,28 +4180,7 @@ export class Worker {
         this.availability.error = e?.message || this.availability.error;
       }
       if (this.store.paused()) return;
-      // Готовность провайдеров: NVIDIA — всегда; FreeLLMAPI — только если включён второй слот.
-      const nvidiaReady = await this.providerReady();
-      let nvidiaModel = this.config.model;
-      if (nvidiaReady) {
-        const modelRes = await this.ensureModel({ background: true });
-        if (modelRes.ok) nvidiaModel = modelRes.model;
-      }
       const freellmapiEnabled = Boolean(this.config.freellmapiEnabled);
-      const pilot = this.freellmPilotActive();
-      const freellmReady = pilot
-        ? !this.freellm.failed &&
-          Boolean(this.freellm.model) &&
-          Date.now() - this.freellm.checkedAt < this.config.freellmapiCheckMs &&
-          Date.now() >= (this.freellm.cooldownUntil ?? 0)
-        : freellmapiEnabled && (await this.freellmapiReady());
-      if (pilot && !this._freellmReadiness) {
-        this._freellmReadiness = this.freellmapiReady().finally(() => {
-          this._freellmReadiness = null;
-        });
-      }
-      const env = this.environment();
-      const freellmKey = Boolean(resolveFreellmapiKey(this.config, env));
       if (!freellmapiEnabled) {
         if (this.executorPaused('main')) return;
         // Старая логика: один NVIDIA-слот, обратная совместимость.
@@ -4252,23 +4262,37 @@ export class Worker {
         await this.launch(next);
         return;
       }
-      // Новая логика: до двух running-задач (по одной на провайдера).
+      const pilot = this.freellmPilotActive();
+      // В двухслотовом режиме медленная недоступная модель не останавливает другой слот.
+      // Пока собственной свежей проверки нет, слот не выбираем.
+      const main = this.dispatchProbe(SLOT_NVIDIA, 30000, async () => {
+        if (!(await this.providerReady())) return null;
+        const model = await this.ensureModel({ background: true });
+        return model.ok && model.model ? { model: model.model } : null;
+      });
+      const free = this.dispatchProbe(
+        SLOT_FREELLM,
+        pilot ? Math.min(30000, this.config.freellmapiCheckMs) : 30000,
+        async () => ((await this.freellmapiReady()) ? { model: this.freellm.model } : null),
+      );
       const providers = [
         {
           name: SLOT_NVIDIA,
           enabled: true,
           key: true,
-          ready: nvidiaReady,
+          ready: Boolean(main),
           slot: 0,
-          catalog: nvidiaModel ? [pilot ? nvidiaCatalogId(nvidiaModel) : nvidiaModel] : [],
+          catalog: main ? [nvidiaCatalogId(main.model)] : [],
         },
-      ];
-      if (freellmapiEnabled) {
-        providers.push({
+        {
           name: SLOT_FREELLM,
           enabled: true,
-          key: freellmKey,
-          ready: freellmReady,
+          key: Boolean(resolveFreellmapiKey(this.config, this.environment())),
+          ready:
+            Boolean(free?.model) &&
+            free.model === this.freellm.model &&
+            !this.freellm.failed &&
+            Date.now() >= (this.freellm.cooldownUntil ?? 0),
           slot: 1,
           catalog: [...(this.freellm.candidates ?? [])],
           ...(pilot && {
@@ -4276,33 +4300,38 @@ export class Worker {
             exactModels: this.config.freellmapiModelAllowlist,
             pilotDevIds: this.config.freellmapiPilotDevIds,
           }),
-        });
-      }
+        },
+      ];
+      const queued = this.store.list();
+      const networkReady =
+        queued.some((task) => ['pending', 'blocked'].includes(task.status) && task.waitNetwork) &&
+        this.dispatchProbe('network', 20000, async () => (await this.networkUp()) || null) === true;
       const busy = this.store._busyProviders();
-      // По одной задаче на свободный слот/провайдера.
-      for (const provider of providers) {
-        const executorId = this.executorId(provider.name);
-        if (busy.has(provider.slot) || this.executorPaused(executorId)) continue;
-        const next = await this.nextReady({
-          provider: provider.name,
-          providers,
-          ...(pilot && provider.name === SLOT_FREELLM && { quotas: this.providerQuotas() }),
-        });
-        if (!next) continue;
+      const freeProviders = providers.filter(
+        (provider) =>
+          provider.ready &&
+          provider.key &&
+          !busy.has(provider.slot) &&
+          !this.executorPaused(this.executorId(provider.name)),
+      );
+      const quotas = this.providerQuotas();
+      const dispatchOptions = (provider) => ({
+        provider: provider.name,
+        providers,
+        ...(provider.name === SLOT_FREELLM && (pilot || !quotas.freellmapi.unknown) && { quotas }),
+      });
+      const plan = await planReadyDispatch(freeProviders, (provider, excluded) =>
+        this.nextReady({
+          ...dispatchOptions(provider),
+          dispatchOnly: true,
+          networkReady,
+          taskFilter: (task) => task.id !== excluded,
+        }),
+      );
+      for (const { provider, selected: next } of plan) {
         let reason = null;
         if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)
           reason = 'Ожидание свободных ресурсов';
-        else if (next.task.waitNetwork && !(await this.networkUp()))
-          reason = next.task.error ?? 'Ожидание возврата сети';
-        else if (provider.name === SLOT_NVIDIA) {
-          if (!nvidiaReady) reason = 'Нужно настроить модель и ключ провайдера OpenCode';
-          else {
-            const model = await this.ensureModel({ background: true });
-            if (!model.ok) reason = model.error;
-          }
-        } else if (!freellmReady) {
-          reason = this.freellm.error ?? 'FreeLLMAPI не готов';
-        }
         if (reason) {
           if (next.task.status !== 'blocked' || next.task.error !== reason)
             this.store.update(next.task.id, { status: 'blocked', error: reason });
@@ -4328,6 +4357,25 @@ export class Worker {
           }
         }
         await this.launch(next.task, provider.name, { reason: next.pair?.reason ?? null });
+      }
+      // Сетевую подготовку зависимостей делаем после выдачи готовых задач.
+      // Если готовых не было, прежний nextReady всё ещё может подготовить корень цепочки.
+      if (
+        !plan.length &&
+        this.tracker &&
+        this.sample.mode === 'normal' &&
+        Date.now() - this.normalSince >= this.config.settleMs
+      ) {
+        for (const provider of freeProviders) {
+          const root = await this.nextReady({
+            ...dispatchOptions(provider),
+            taskFilter: (task) =>
+              !task.cancelRequested &&
+              (!task.waitNetwork || networkReady) &&
+              Object.hasOwn(this.config.projects, task.project),
+          });
+          if (root) break; // следующий быстрый тик перечитает и запустит корень
+        }
       }
       // Фоновая доставка из локальной durable outbox в Supabase (analysis repo adapter #761).
       // Не блокирует тик/задачу: сбои доставки остаются в outbox на повтор.
