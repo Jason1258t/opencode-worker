@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import { browserEnvironment, BrowserPreflightError, resolveBrowser } from './browser-runtime.mjs';
 
 const fixture =
@@ -11,6 +12,73 @@ const fixture =
 const maxPngBytes = 1024 * 1024;
 const loaderError =
   /error while loading shared libraries|library not loaded|cannot open shared object file|symbol lookup error/i;
+
+// Supports only exact CDP-produced opaque/RGBA, non-interlaced, 8-bit screenshot encodings.
+// Caller has already capped PNG bytes and validated the exact approved dimensions.
+function verifyScreenshotPixels(png, width, height, reviewed) {
+  const bpp = png[25] === 2 ? 3 : png[25] === 6 ? 4 : 0;
+  if (!bpp || png[24] !== 8 || png[26] || png[27] || png[28]) return false;
+  const chunks = [];
+  let end = false;
+  for (let at = 8; at + 12 <= png.length;) {
+    const n = png.readUInt32BE(at);
+    if (at + n + 12 > png.length) return false;
+    const type = png.toString('ascii', at + 4, at + 8);
+    if (type === 'IDAT') chunks.push(png.subarray(at + 8, at + 8 + n));
+    at += n + 12;
+    if (type === 'IEND') {
+      end = n === 0 && at === png.length;
+      break;
+    }
+  }
+  if (!end || !chunks.length) return false;
+  const stride = width * bpp;
+  const size = (stride + 1) * height;
+  const colors = new Set();
+  let raw;
+  try {
+    raw = inflateSync(Buffer.concat(chunks), { maxOutputLength: size });
+  } catch {
+    return false;
+  }
+  if (raw.length !== size) return false;
+  let previous = Buffer.alloc(stride);
+  let current = Buffer.alloc(stride);
+  let coloredFixture = false;
+  for (let y = 0; y < height; y++) {
+    const at = y * (stride + 1);
+    const filter = raw[at];
+    if (filter > 4) return false;
+    for (let x = 0; x < stride; x++) {
+      const a = x < bpp ? 0 : current[x - bpp];
+      const b = previous[x];
+      const c = x < bpp ? 0 : previous[x - bpp];
+      let predict = 0;
+      if (filter === 1) predict = a;
+      else if (filter === 2) predict = b;
+      else if (filter === 3) predict = (a + b) >>> 1;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a),
+          pb = Math.abs(p - b),
+          pc = Math.abs(p - c);
+        predict = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      current[x] = (raw[at + 1 + x] + predict) & 255;
+    }
+    if (reviewed && colors.size < 8) {
+      for (let x = 0; x < stride && colors.size < 8; x += bpp * 16)
+        colors.add(current[x] + (current[x + 1] << 8) + (current[x + 2] << 16));
+    } else if (!reviewed && y === 32) {
+      const left = 32 * bpp;
+      const right = Math.floor(width * 0.75) * bpp;
+      coloredFixture =
+        current[left] > 170 && current[left + 2] < 100 && current[right] < 100 && current[right + 2] > 150;
+    }
+    [current, previous] = [previous, current];
+  }
+  return reviewed ? colors.size >= 8 : coloredFixture;
+}
 
 async function close(child) {
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -195,29 +263,7 @@ async function captureFixture(
       png.readUInt32BE(20) !== height
     )
       throw new BrowserPreflightError('screenshot', 'invalid-png', 'CDP не вернул полноценный PNG.');
-    const pixels = await page('screenshot', 'Runtime.evaluate', {
-      expression: `(async () => {
-        const i = new Image(); i.src = ${JSON.stringify('data:image/png;base64,' + data)}; await i.decode();
-        const c = document.createElement('canvas'); c.width = ${width}; c.height = ${height};
-        const x = c.getContext('2d'); x.drawImage(i, 0, 0);
-        const a = x.getImageData(32,32,1,1).data, b = x.getImageData(${Math.floor(width * 0.75)},32,1,1).data;
-        if (i.width !== ${width} || i.height !== ${height}) return false;
-        ${
-          reviewed
-            ? `const d = x.getImageData(0, 0, c.width, c.height).data;
-        const colors = new Set();
-        for (let k = 0; k < d.length; k += 64) {
-          colors.add(d[k] + (d[k+1] << 8) + (d[k+2] << 16));
-          if (colors.size >= 8) return true;
-        }
-        return false;`
-            : 'return a[0] > 170 && a[2] < 100 && b[0] < 100 && b[2] > 150;'
-        }
-      })()`,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (pixels.result?.value !== true)
+    if (!verifyScreenshotPixels(png, width, height, reviewed))
       throw new BrowserPreflightError(
         'screenshot',
         'blank-or-wrong-png',
