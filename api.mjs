@@ -193,6 +193,7 @@ export function createApi(worker, scheduler = null) {
           return reply(200, worker.setExecutorPaused(id, action === 'pause'));
         }
         if (url.pathname === '/pause' || url.pathname === '/resume') {
+          if (url.pathname === '/resume') worker.cancelSpeedProbe?.();
           store.pause(url.pathname === '/pause');
           return reply(200, worker.status());
         }
@@ -200,9 +201,10 @@ export function createApi(worker, scheduler = null) {
           // Проверка продолжается после ответа; повтор присоединяется к активному job внутри worker.
           return reply(202, worker.startModelCheck());
         }
-        if (url.pathname === '/model/probe') {
-          // Ручной запуск зонда скорости моделей (#673).
-          return reply(200, await worker.runSpeedProbe());
+        const speedProbe = /^\/model\/probe(?:\/(main|freellmapi))?$/.exec(url.pathname);
+        if (speedProbe && !url.search) {
+          // Existing Bearer-authenticated control; no caller-supplied model, endpoint, or credentials.
+          return reply(200, await worker.runSpeedProbe(speedProbe[1] ?? 'main'));
         }
         if (['/admin/update', '/admin/self-update'].includes(url.pathname)) {
           const data = validateUpdateRequest(await body(req));

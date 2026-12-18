@@ -92,6 +92,9 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiCooldownMs: 60000,
     /** Зонд скорости моделей (#673): включён по умолчанию. */
     speedProbeEnabled: true,
+    /** Новый явный opt-in расхода; старый enabled не включает реальные запросы. */
+    speedProbeManualOptIn: false,
+    speedProbeFreeLLMOptIn: false,
     /** Интервал между прогонами зонда (мс): 1 час. */
     speedProbeIntervalMs: 3600000,
     /** Бюджет токенов на один прогон по всем моделям. */
@@ -207,6 +210,8 @@ export function loadConfig(file = defaultConfigPath()) {
   }
   // Зонд скорости моделей (#673): стрим-бенч по каждой разрешённой модели.
   if (typeof config.speedProbeEnabled !== 'boolean') throw new Error('speedProbeEnabled: boolean');
+  if (typeof config.speedProbeManualOptIn !== 'boolean') throw new Error('speedProbeManualOptIn: boolean');
+  if (typeof config.speedProbeFreeLLMOptIn !== 'boolean') throw new Error('speedProbeFreeLLMOptIn: boolean');
   if (!Number.isFinite(config.speedProbeIntervalMs) || config.speedProbeIntervalMs <= 0)
     throw new Error('speedProbeIntervalMs: число > 0');
   if (!Number.isFinite(config.speedProbeMaxTokens) || config.speedProbeMaxTokens <= 0)
