@@ -124,31 +124,74 @@ try {
     'browser preflight: wrong PATH, override, false positive, loader/library, timeout, cleanup, manifest and env isolation OK',
   );
 
+  // The wrapper/auth contract is independent of real-browser cold-start variability.
+  const fakeCdp = path.join(tmp, 'fake-cdp.mjs');
+  fs.writeFileSync(
+    fakeCdp,
+    `
+    import fs from 'node:fs';
+    if (process.argv.includes('--version')) { console.log('Google Chrome 133.0.0.0'); process.exit(0); }
+    let pending = '';
+    fs.createReadStream(null, { fd: 3, encoding: 'utf8' }).on('data', (text) => {
+      pending += text;
+      for (let i; (i = pending.indexOf('\\0')) >= 0;) {
+        const { id, method } = JSON.parse(pending.slice(0, i));
+        pending = pending.slice(i + 1);
+        const png = Buffer.alloc(80);
+        Buffer.from('89504e470d0a1a0a', 'hex').copy(png);
+        const result = {
+          'Browser.getVersion': { product: 'HeadlessChrome/133.0.0.0' },
+          'Target.createTarget': { targetId: 'target-fixture' },
+          'Target.attachToTarget': { sessionId: 'session-fixture' },
+          'Page.captureScreenshot': { data: png.toString('base64') },
+          'Runtime.evaluate': { result: { value: true } },
+        }[method] ?? {};
+        fs.writeSync(4, JSON.stringify({ id, result }) + '\\0');
+        if (method === 'Browser.close') process.exit(0);
+      }
+    });
+  `,
+  );
+  const wrapperBrowser = launcher(
+    'fake-browser-with-cdp',
+    `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeCdp)} "$@"`,
+  );
+  const script = path.join(tmp, 'scripts', 'ui', 'shots.mjs');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(
+    script,
+    "if (!process.env.CHROME_PATH) process.exit(44); console.error('Firebase/App Check fixture'); process.exit(23);",
+  );
+  const invoked = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL('../browser-preflight.mjs', import.meta.url)), '--shots', 'fixture'],
+    {
+      env: { ...env, CHROME_PATH: wrapperBrowser },
+      cwd: tmp,
+      encoding: 'utf8',
+      timeout: 20_000,
+    },
+  );
+  assert.equal(invoked.status, 23, invoked.stderr);
+  assert.equal(JSON.parse(invoked.stdout).ok, true);
+  assert.match(invoked.stderr, /Firebase\/App Check fixture/);
+  console.log('shots wrapper: deterministic CDP preflight does not reclassify downstream auth failure');
+
   if (process.env.OCW_TEST_BROWSER_REAL === '1') {
     const runtime = await resolveBrowser();
-    const result = await browserPreflight(runtime);
+    // CI runners can occasionally be slow to launch the extra real Chrome process.
+    // Retry once only for a launch timeout, with fresh cleanup/profile; never skip or relax the real pixel assertion.
+    const real = () => browserPreflight(runtime, { timeoutMs: 30_000 });
+    let result;
+    try {
+      result = await real();
+    } catch (error) {
+      if (!expected('launch', 'startup-timeout')(error)) throw error;
+      console.warn('real Chromium: initial startup timed out; retrying once with a fresh profile');
+      result = await real();
+    }
     assert.ok(result.ok && result.width === 256 && result.height === 128 && result.bytes > 60);
     console.log(`real Chromium/CDP/PNG: ${result.version}, ${result.bytes} B, pixel fixture passed`);
-    const script = path.join(tmp, 'scripts', 'ui', 'shots.mjs');
-    fs.mkdirSync(path.dirname(script), { recursive: true });
-    fs.writeFileSync(
-      script,
-      "if (!process.env.CHROME_PATH) process.exit(44); console.error('Firebase/App Check fixture'); process.exit(23);",
-    );
-    const invoked = spawnSync(
-      process.execPath,
-      [fileURLToPath(new URL('../browser-preflight.mjs', import.meta.url)), '--shots', 'fixture'],
-      {
-        env: process.env,
-        cwd: tmp,
-        encoding: 'utf8',
-        timeout: 20_000,
-      },
-    );
-    assert.equal(invoked.status, 23, invoked.stderr);
-    assert.equal(JSON.parse(invoked.stdout).ok, true);
-    assert.match(invoked.stderr, /Firebase\/App Check fixture/);
-    console.log('shots wrapper: preflight success does not reclassify downstream auth failure');
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
