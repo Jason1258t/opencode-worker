@@ -1,4 +1,4 @@
-import { pilotDocPath } from './pilot-workspace.mjs';
+import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,33 +6,8 @@ import os from 'node:os';
 import { catalogUrl, chatUrl } from './model.mjs';
 import { VERSION_PATTERN } from './version.mjs';
 
-// These are gateway routing policies, never isolated named chains.
-const FREE_LLM_RESERVED_ROUTES = new Set([
-  'active',
-  'auto',
-  'balanced',
-  'budget',
-  'cheap',
-  'cheapest',
-  'default',
-  'fast',
-  'fastest',
-  'intelligence',
-  'price',
-  'reliability',
-  'reliable',
-  'smart',
-  'smartest',
-  'speed',
-]);
-
-export function isPilotRoute(value) {
-  return (
-    typeof value === 'string' &&
-    /^auto:[a-z0-9][a-z0-9-]{0,19}$/.test(value) &&
-    !FREE_LLM_RESERVED_ROUTES.has(value.slice('auto:'.length))
-  );
-}
+export const PILOT_MODEL = 'auto:ocworker-free';
+export const isPilotRoute = (value) => value === PILOT_MODEL;
 
 export const defaultConfigPath = () => process.env.OCW_CONFIG ?? path.join(os.homedir(), '.config/ocw/config.json');
 export function loadConfig(file = defaultConfigPath()) {
@@ -249,19 +224,26 @@ export function loadConfig(file = defaultConfigPath()) {
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
   const exactModels = config.freellmapiModelAllowlist;
   if (!Array.isArray(exactModels) || exactModels.length > 1 || !exactModels.every(isPilotRoute)) {
-    throw new Error(
-      'freellmapiModelAllowlist: один точный именованный маршрут из каталога; общий auto и зарезервированные алиасы запрещены',
-    );
+    throw new Error('freellmapiModelAllowlist: только точный маршрут auto:ocworker-free');
   }
   const exactTasks = config.freellmapiPilotDevIds;
+  const pilotFiles = config.freellmapiPilotFiles;
+  const pilotVersion =
+    raw.freellmapiPilotContractVersion ??
+    (exactTasks?.length > 2 ||
+    Object.values(pilotFiles ?? {}).some((scope) => scope && Object.hasOwn(scope, 'expectedFile'))
+      ? 2
+      : 1);
+  if (![1, 2].includes(pilotVersion)) throw new Error('freellmapiPilotContractVersion: 1 или 2');
+  config.freellmapiPilotContractVersion = pilotVersion;
   if (
     !Array.isArray(exactTasks) ||
-    ![0, 2].includes(exactTasks.length) ||
+    !(exactTasks.length === 0 || (exactTasks.length >= 2 && exactTasks.length <= (pilotVersion === 1 ? 2 : 6))) ||
     exactTasks.some((id) => !Number.isSafeInteger(id) || id <= 0) ||
     new Set(exactTasks).size !== exactTasks.length ||
     Boolean(exactModels.length) !== Boolean(exactTasks.length)
   )
-    throw new Error('freellmapiPilotDevIds: нужны два разных ID для единственной точной модели');
+    throw new Error('freellmapiPilotDevIds: нужны 2–6 разных ID для auto:ocworker-free (legacy: ровно 2)');
   if (
     exactTasks.length &&
     config.freellmapiEnabled &&
@@ -275,7 +257,6 @@ export function loadConfig(file = defaultConfigPath()) {
     !resolveFreellmapiKey({}, readOptionalEnvironment(config.environmentFile))
   )
     throw new Error('Пилот FreeLLMAPI: отдельный ключ только через worker.env');
-  const pilotFiles = config.freellmapiPilotFiles;
   if (
     !pilotFiles ||
     Array.isArray(pilotFiles) ||
@@ -293,12 +274,16 @@ export function loadConfig(file = defaultConfigPath()) {
         !scope.files.length ||
         scope.files.length > 12 ||
         new Set(scope.files).size !== scope.files.length ||
-        !scope.files.every(pilotDocPath)
+        !scope.files.every(pilotDocPath) ||
+        (pilotVersion === 2
+          ? !pilotArtifactName(scope.expectedFile) ||
+            scope.files.some((file) => file.split('/')[0].toLowerCase() === scope.expectedFile.toLowerCase())
+          : Object.hasOwn(scope, 'expectedFile'))
       );
     })
   )
     throw new Error(
-      'freellmapiPilotFiles: для каждого ID нужны точный project, files (.md/.mdx) и утверждённый prompt до 2 КиБ',
+      'freellmapiPilotFiles: нужны project, files (.md/.mdx), prompt до 2 КиБ и для v2 один новый expectedFile (.md)',
     );
   // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {

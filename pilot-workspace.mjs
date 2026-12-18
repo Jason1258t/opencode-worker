@@ -1,10 +1,18 @@
 import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 
 const exec = promisify(execFile);
 const maxBytes = 128 * 1024;
+const artifactBytes = 16 * 1024;
+const artifactLines = 200;
+const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+export const pilotArtifactName = (value) =>
+  typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}\.md$/.test(value);
+
 const gitReadEnv = {
   PATH: '/opt/ocw-tools/bin:/usr/local/bin:/usr/bin:/bin',
   LC_ALL: 'C',
@@ -131,5 +139,77 @@ export async function makePilotWorkspace({ repository, root, files }) {
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     await fs.writeFile(file, body, { flag: 'wx', mode: 0o600 });
   }
-  return { workspace, commit };
+  return { workspace, commit, inputs: new Map(contents.map(([name, body]) => [name, hash(body)])) };
+}
+
+/** Inspect the final sandbox output (no symlinks, special files, modified inputs or extra paths). */
+export async function verifyPilotArtifact({ workspace, inputs }, name) {
+  if (!pilotArtifactName(name) || inputs.has(name)) throw new Error('ожидался один новый Markdown-файл');
+  const directories = new Set(['']);
+  for (const file of inputs.keys()) {
+    let dir = path.posix.dirname(file);
+    while (dir !== '.') {
+      directories.add(dir);
+      dir = path.posix.dirname(dir);
+    }
+  }
+  const found = new Set();
+  let artifact = null;
+  async function visit(dir) {
+    for await (const entry of await fs.opendir(path.join(workspace, dir))) {
+      const file = dir ? `${dir}/${entry.name}` : entry.name;
+      if (directories.has(file) && entry.isDirectory()) {
+        await visit(file);
+        continue;
+      }
+      if (!entry.isFile() || (!inputs.has(file) && file !== name))
+        throw new Error('появился неподтверждённый файл, каталог или ссылка');
+      const limit = file === name ? artifactBytes : maxBytes;
+      const fd = await fs.open(
+        path.join(workspace, file),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const stat = await fd.stat();
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit)
+          throw new Error('файл не является обычным одиночным файлом или превышает размер');
+        const buf = Buffer.alloc(limit + 1);
+        let size = 0;
+        while (size < buf.length) {
+          const { bytesRead } = await fd.read(buf, size, buf.length - size, size);
+          if (!bytesRead) break;
+          size += bytesRead;
+        }
+        if (size > limit) throw new Error('файл превышает размер');
+        const bytes = buf.subarray(0, size);
+        const sha256 = hash(bytes);
+        found.add(file);
+        if (file !== name) {
+          if (sha256 !== inputs.get(file)) throw new Error('изменён утверждённый входной документ');
+          continue;
+        }
+        let text;
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        } catch {
+          throw new Error('итоговый Markdown не является UTF-8');
+        }
+        const lines = text
+          .replace(/\r\n|\r/g, '\n')
+          .replace(/\n$/, '')
+          .split('\n').length;
+        if (!text.trim() || text.includes('\0') || lines > artifactLines)
+          throw new Error('итоговый Markdown пуст, не текст или превышает 200 строк');
+        artifact = { file: name, bytes: size, lines, sha256 };
+      } finally {
+        await fd.close();
+      }
+    }
+  }
+  const workspaceStat = await fs.lstat(workspace);
+  if (!workspaceStat.isDirectory()) throw new Error('папка пилота недоступна');
+  await visit('');
+  if (!artifact) throw new Error('ожидаемый Markdown-файл не создан');
+  if (found.size !== inputs.size + 1) throw new Error('утрачен утверждённый входной документ');
+  return artifact;
 }

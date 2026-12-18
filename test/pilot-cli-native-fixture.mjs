@@ -11,7 +11,7 @@ import { startOpenCodeSession } from '../opencode-session.mjs';
 // Opt-in local integration test: OPENCODE_TEST_BIN=/absolute/path/opencode node test/pilot-cli-native-fixture.mjs
 const commandPath = process.env.OPENCODE_TEST_BIN;
 if (!commandPath || !path.isAbsolute(commandPath)) throw new Error('OPENCODE_TEST_BIN must be an absolute path');
-const selected = 'auto:fixture-named-chain';
+const selected = 'auto:ocworker-free';
 const seen = [],
   projected = [];
 const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-test-home-'));
