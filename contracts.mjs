@@ -2864,7 +2864,7 @@ export function linkWorkspaces(wt) {
   await step('Инстанс', 'Legacy-ключ FreeLLMAPI исключён из файла запуска NVIDIA', async () => {
     const key = 'sk-cp-contract-legacy-key';
     const { worker: w } = makeWorker(path.join(temp, 'instance-provider-key'), {
-      repo,
+      repo: makeRepo(path.join(temp, 'instance-provider-clean-repo')),
       extra: { freellmapiKey: key },
     });
     try {
@@ -2877,6 +2877,25 @@ export function linkWorkspaces(wt) {
         assert.equal(result.ok, true, provider);
         const input = JSON.parse(fs.readFileSync(path.join(result.dir, 'input.json'), 'utf8'));
         assert.equal(input.config.freellmapiKey, provider === 'freellmapi' ? key : undefined, provider);
+        assert.ok(
+          fs.readFileSync(path.join(result.dir, 'journal.jsonl'), 'utf8').includes('workspace-hygiene-preflight'),
+          provider,
+        );
+        w.executor.state[result.unit] = {
+          LoadState: 'loaded',
+          ActiveState: 'inactive',
+          SubState: 'dead',
+          Result: 'success',
+        };
+        fs.writeFileSync(
+          path.join(result.dir, 'result.json'),
+          JSON.stringify({ ok: true, workspaceHygiene: 'forged' }),
+        );
+        await w.reconcile(w.store.get(task.id));
+        const audited = w.store.attemptResult(task.id, result.attempt.number).result;
+        assert.equal(audited.ok, true, provider);
+        assert.equal(audited.workspaceHygiene.phase, 'post', provider);
+        assert.equal(audited.workspaceHygiene.finding, 'clear', provider);
       }
       return 'input.json содержит legacy-ключ только в попытке FreeLLMAPI';
     } finally {

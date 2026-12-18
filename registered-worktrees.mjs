@@ -20,8 +20,8 @@ export function recordedProjectWorktrees(rows, project, repo) {
 }
 
 /** Never clean or hide anything. Discount status only when EVERY entry is independently verified. */
-export async function hasUnknownBaseChanges(repo, approved = []) {
-  const { stdout } = await git(
+export async function hasUnknownBaseChanges(repo, approved = [], gitCommand = git) {
+  const { stdout } = await gitCommand(
     repo,
     'status',
     '--porcelain=v1',
@@ -41,7 +41,7 @@ export async function hasUnknownBaseChanges(repo, approved = []) {
     return true;
   try {
     if (fs.realpathSync(repo) !== repo) return true;
-    const { stdout: worktrees } = await git(repo, 'worktree', 'list', '--porcelain', '-z');
+    const { stdout: worktrees } = await gitCommand(repo, 'worktree', 'list', '--porcelain', '-z');
     const registrations = worktrees.split('\0\0').map((block) => block.split('\0'));
     return records.some((record) => {
       const child = record.slice(3, -1);
