@@ -17,9 +17,10 @@ const tokens = (v) =>
 const knownOutcome = (value) => (['completed', 'failed', 'cancelled'].includes(value) ? value : 'unknown');
 
 export class Collector {
-  constructor({ store, producerId = 'worker', log = () => {} } = {}) {
+  constructor({ store, producerId = 'worker', outbound = () => null, log = () => {} } = {}) {
     this.store = store;
     this.producerId = producerId;
+    this.outbound = outbound;
     this.log = log;
   }
 
@@ -39,7 +40,7 @@ export class Collector {
       return 'invalid';
     }
     try {
-      return this.store.recordGenerationAndEnqueue(record) ? 'stored' : 'duplicate';
+      return this.store.recordGenerationAndEnqueue(record, this.outbound(record)) ? 'stored' : 'duplicate';
     } catch (e) {
       const kind = e instanceof TypeError ? 'invalid' : 'unavailable';
       this.log(

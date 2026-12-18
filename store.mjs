@@ -935,16 +935,25 @@ export class Store {
     return inserted.changes > 0;
   }
 
-  /** Новое событие и запись на доставку коммитятся вместе. Дубль не создаёт повторный outbox. */
-  recordGenerationAndEnqueue(event) {
+  /** Local samples persist even when outbound is disabled or at capacity. */
+  recordGenerationAndEnqueue(event, outbound = null) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const inserted = this.recordGenerationEvent(event);
-      if (
-        inserted &&
-        !this.outboxWrite({ producerId: event.producerId, eventId: event.eventId, payload: JSON.stringify(event) })
-      )
-        throw new Error('Событие не поставлено на доставку');
+      if (inserted && outbound) {
+        this.retainApprovedOutbox(outbound);
+        if (this.outboxScopedCount(outbound.prefix) >= outbound.maxRows) {
+          this.db
+            .prepare(
+              `DELETE FROM outbox WHERE id = (SELECT id FROM outbox
+            WHERE substr(event_id, 1, length(?)) = ? AND status IN ('sent','dead_letter')
+            ORDER BY created_at ASC, id ASC LIMIT 1)`,
+            )
+            .run(outbound.prefix, outbound.prefix);
+        }
+        if (this.outboxScopedCount(outbound.prefix) < outbound.maxRows)
+          this.outboxWrite({ producerId: event.producerId, eventId: outbound.eventId, payload: JSON.stringify(event) });
+      }
       this.db.exec('COMMIT');
       return inserted;
     } catch (e) {
@@ -1051,6 +1060,37 @@ export class Store {
         )
         .run(producerId, eventId, payload, nextAt, Date.now())?.changes > 0
     );
+  }
+
+  outboxScopedCount(prefix, status = null) {
+    return this.db
+      .prepare(
+        `SELECT count(*) AS n FROM outbox
+      WHERE substr(event_id, 1, length(?)) = ? AND (? IS NULL OR status = ?)`,
+      )
+      .get(prefix, prefix, status, status).n;
+  }
+
+  retainApprovedOutbox({ prefix, retainAfter, maxRows }) {
+    if (
+      prefix !== 'g1-approved:' ||
+      !Number.isSafeInteger(maxRows) ||
+      maxRows < 1 ||
+      maxRows > 10000 ||
+      !Number.isSafeInteger(retainAfter)
+    )
+      return;
+    this.db
+      .prepare(`DELETE FROM outbox WHERE substr(event_id, 1, length(?)) = ? AND created_at < ?`)
+      .run(prefix, prefix, retainAfter);
+    // Capacity reduction: trim terminal rows first, then oldest still pending. Local samples remain unchanged.
+    this.db
+      .prepare(
+        `DELETE FROM outbox WHERE id IN (SELECT id FROM outbox
+      WHERE substr(event_id, 1, length(?)) = ? ORDER BY status = 'pending' DESC, created_at DESC, id DESC
+      LIMIT -1 OFFSET ?)`,
+      )
+      .run(prefix, prefix, maxRows);
   }
 
   /** Outbox: pending записи, наступившие к моменту next_at, лимитом. */

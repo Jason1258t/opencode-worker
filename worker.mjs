@@ -70,7 +70,7 @@ import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs'
 import { updaterRequest, updaterSocket } from './updater-client.mjs';
 import { withMainCloneLock } from './workspaces.mjs';
 import { AnalysisClient } from './analytics.mjs';
-import { Collector, attemptContext, GENERATION_EVENT_PREFIX } from './collector.mjs';
+import { Collector, attemptContext } from './collector.mjs';
 import { SpeedProbe } from './speed-probe.mjs';
 
 /** Кэш версии воркера: undefined — ещё не читали, null — прочитать не удалось. */
@@ -280,16 +280,19 @@ export class Worker {
     const env = this.environment();
     this.analytics = new AnalysisClient({
       baseUrl: this.config.ocwAnalyticsUrl,
-      serviceRoleKey: this.config.ocwAnalyticsServiceRoleKey ?? env.OCW_ANALYTICS_SERVICE_ROLE_KEY ?? '',
+      serviceRoleKey: this.config.ocwAnalyticsServiceRoleKey || env.OCW_ANALYTICS_SERVICE_ROLE_KEY || '',
+      sendEnabled: this.config.ocwAnalyticsSendEnabled,
+      approvedReceiver: this.config.ocwAnalyticsApprovedReceiver,
+      outboxMax: this.config.ocwAnalyticsOutboxMax,
       store: this.store,
       producerId: `${this.config.agentName ?? 'ocw'}:${this.config.host ?? '127.0.0.1'}:${this.config.port}`,
       retryBaseMs: this.config.ocwAnalyticsRetryBaseMs,
       retryMaxMs: this.config.ocwAnalyticsRetryMaxMs,
-      log: (message) => console.error(`analytika: ${message}`),
     });
     this.collector = new Collector({
       store: this.store,
       producerId: this.analytics.producerId,
+      outbound: (event) => this.analytics.queueOptions(event),
       log: (message) => console.error(`collector: ${message}`),
     });
     this.collector.subscribe();
@@ -4282,7 +4285,21 @@ export class Worker {
     return null;
   }
 
+  pollApprovedAnalytics(now = Date.now()) {
+    if (this.stopping || this._analyticsPulse || now < (this._analyticsNextAt ?? 0)) return;
+    this._analyticsNextAt = now + 60_000;
+    this._analyticsPulse = this.analytics
+      .drainOutbox({ limit: 50, now })
+      .catch(() => {
+        this.log('analytika: локальная очистка или доставка недоступна');
+      })
+      .finally(() => {
+        this._analyticsPulse = null;
+      });
+  }
+
   tick() {
+    this.pollApprovedAnalytics(); // Independent of queue pause/dispatch; never waits on the receiver.
     // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
     this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
     return this.serial(async () => {
@@ -4549,28 +4566,14 @@ export class Worker {
           if (root) break; // следующий быстрый тик перечитает и запустит корень
         }
       }
-      // Фоновая доставка из локальной durable outbox в Supabase (analysis repo adapter #761).
-      // Не блокирует тик/задачу: сбои доставки остаются в outbox на повтор.
-      try {
-        const drained = await this.analytics.drainOutbox({
-          eventIdPrefix: GENERATION_EVENT_PREFIX,
-          limit: 50,
-          now: Date.now(),
-        });
-        if (drained.drained && (drained.sent || drained.deadLetter)) {
-          this.log?.(
-            `analytika outbox: drained=${drained.drained} sent=${drained.sent} dead_letter=${drained.deadLetter}`,
-          );
-        }
-      } catch {
-        /* outbox дренаж не прерывает тик воркера. */
-      }
     });
   }
   async shutdown() {
     this.stopping = true;
     this.cancelSpeedProbe();
+    this.analytics.stop();
     this.sessions?.stop();
+    await this._analyticsPulse;
     await this.mutating;
     await this.releaseChain;
     // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.

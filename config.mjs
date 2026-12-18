@@ -63,6 +63,9 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiEnabled: false,
     /** Аналитика генерации (задача #672): базовый URL analysis repo adapter #761 в Supabase. */
     ocwAnalyticsUrl: '',
+    ocwAnalyticsSendEnabled: false,
+    /** Exact trusted receiver pathname, independently approved by the operator. */
+    ocwAnalyticsApprovedReceiver: '',
     /** Service-role ключ только на сервере ворка — не в браузер, не в логи. */
     ocwAnalyticsServiceRoleKey: '',
     /** Директория локальной durable outbox (по умолчанию stateDir/outbox). */
@@ -314,6 +317,8 @@ export function loadConfig(file = defaultConfigPath()) {
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
     if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');
   }
+  if (typeof config.ocwAnalyticsSendEnabled !== 'boolean') throw new Error('ocwAnalyticsSendEnabled: boolean');
+  if (typeof config.ocwAnalyticsApprovedReceiver !== 'string') throw new Error('ocwAnalyticsApprovedReceiver: строка');
   if (typeof config.ocwAnalyticsServiceRoleKey !== 'string') throw new Error('ocwAnalyticsServiceRoleKey: строка');
   if (typeof config.ocwAnalyticsOutboxDir !== 'string') throw new Error('ocwAnalyticsOutboxDir: строка');
   if (!Number.isFinite(config.ocwAnalyticsOutboxMax) || config.ocwAnalyticsOutboxMax <= 0)

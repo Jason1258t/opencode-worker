@@ -3,11 +3,10 @@ import { test } from 'node:test';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
 import { once } from 'node:events';
 import { Worker } from '../worker.mjs';
 import { createApi } from '../api.mjs';
-import { attemptContext, GENERATION_EVENT_PREFIX } from '../collector.mjs';
+import { attemptContext } from '../collector.mjs';
 import { collectExecutorMetrics, assessExecutor } from '../executor-assessment.mjs';
 import { emitTelemetry } from '../providers.mjs';
 
@@ -43,7 +42,6 @@ test('два слота: реальный reconcile → SQLite/outbox и HTTP /s
     assert.equal(response.status, 200);
     return response.json();
   };
-  let sink;
   try {
     assert.deepEqual(await get(), []);
     const now = 1797601000000;
@@ -130,12 +128,11 @@ test('два слота: реальный reconcile → SQLite/outbox и HTTP /s
     assert.ok(!rows.some((r) => r.model === 'must/not/store'));
     assert.equal(worker.collector.handleTelemetry({ ...probe }), 'invalid');
     assert.throws(() => worker.store.recordGenerationAndEnqueue({}), TypeError);
-    const outbox = worker.store.outboxPending();
-    assert.equal(outbox.length, 5);
-    const saved = outbox.map((x) => JSON.parse(x.payload));
-    assert.equal(saved.find((x) => x.model === 'actual/child').parentSessionId, 'session-shared-text');
-    assert.equal(saved.find((x) => x.model === 'actual/11').attemptId, b.row.id + '#1');
-    assert.equal(saved.find((x) => x.model === 'actual/probe').taskId, null);
+    assert.equal(worker.store.outboxPending().length, 0);
+    const saved = worker.store.db.prepare('select * from generation_events').all();
+    assert.equal(saved.find((x) => x.model === 'actual/child').parent_session_id, 'session-shared-text');
+    assert.equal(saved.find((x) => x.model === 'actual/11').attempt_id, b.row.id + '#1');
+    assert.equal(saved.find((x) => x.model === 'actual/probe').task_id, null);
     assert.equal(worker.store.attemptResult(a.row.id, 1).result.runnerOutcome, 'completed');
     assert.equal(worker.store.attemptResult(b.row.id, 1).result.runnerOutcome, 'failed');
     const unknown = collectExecutorMetrics({ store: worker.store, executor: 'main', project: 'fixture' });
@@ -160,28 +157,6 @@ test('два слота: реальный reconcile → SQLite/outbox и HTTP /s
     assert.equal(scored.stageOutcome.acceptance.unknown, 2);
     assert.equal(scored.stageOutcome.acceptance.accepted, 1);
     assert.equal(assessExecutor(scored).acceptanceRate, 100);
-    // Историческая запись никогда не уходит через новую автоматическую доставку.
-    worker.store.outboxWrite({ producerId: 'old', eventId: 'legacy-sample', payload: '{}' });
-    let seen = 0;
-    sink = http.createServer((req, res) => {
-      seen++;
-      req.resume();
-      res.writeHead(503).end('fixture forbidden error detail');
-    });
-    sink.listen(0, '127.0.0.1');
-    await once(sink, 'listening');
-    worker.analytics.baseUrl = 'http://127.0.0.1:' + sink.address().port;
-    worker.analytics.serviceRoleKey = secret;
-    worker.analytics.retryBaseMs = 20;
-    worker.analytics.retryMaxMs = 20;
-    const time = Date.now();
-    const res = await worker.analytics.drainOutbox({ limit: 2, now: time, eventIdPrefix: GENERATION_EVENT_PREFIX });
-    assert.equal(res.drained, 2);
-    assert.equal(seen, 2);
-    const pending = worker.store.outboxPending({ now: time + 30 });
-    assert.equal(pending.filter((x) => x.attempts === 1).length, 2);
-    assert.ok(pending.filter((x) => x.attempts === 1).every((x) => x.last_error === 'HTTP 503'));
-    assert.equal(pending.find((x) => x.event_id === 'legacy-sample').attempts, 0);
     const physical = {
       at: now,
       origin: 'live',
@@ -218,7 +193,6 @@ test('два слота: реальный reconcile → SQLite/outbox и HTTP /s
     assert.equal(scored.timings.active.p90Ms, 100);
     assert.equal(scored.timings.wall.p90Ms, null);
   } finally {
-    if (sink) await new Promise((resolve) => sink.close(resolve));
     await new Promise((resolve) => api.close(resolve));
     await worker.shutdown();
     await fs.rm(root, { recursive: true, force: true });
