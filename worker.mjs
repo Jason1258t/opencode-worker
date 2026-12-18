@@ -3937,7 +3937,7 @@ export class Worker {
               'Не подтверждена новая запись намерения доставки; повторной отправки не было.',
             );
           try {
-            await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
+            await run('git', ['push', 'origin', `${candidate}:${ref}`], { cwd: repo, timeout: 120000 });
           } catch {
             return receipt(
               'passed',
