@@ -33,6 +33,7 @@ function connect(child, timeoutMs) {
   let buffer = '';
   let stderr = '';
   let stage = 'launch';
+  let method;
   let active;
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (text) => {
@@ -40,7 +41,11 @@ function connect(child, timeoutMs) {
   });
   const reader = child.stdio[4];
   const writer = child.stdio[3];
-  const fail = (code, message, phase = stage) => active?.reject(new BrowserPreflightError(phase, code, message));
+  const fail = (code, message, phase = stage) => {
+    const error = new BrowserPreflightError(phase, code, message);
+    error.cdpMethod = method;
+    active?.reject(error);
+  };
   // Ignore a pipe error after confirmed process shutdown; a pending CDP call still reports it.
   writer.on('error', () => {
     if (stage !== 'launch') fail('pipe', 'Канал CDP закрылся.');
@@ -81,8 +86,9 @@ function connect(child, timeoutMs) {
     }
   });
   const deadline = Date.now() + timeoutMs;
-  return async (nextStage, method, params, sessionId) => {
+  return async (nextStage, nextMethod, params, sessionId) => {
     stage = nextStage;
+    method = nextMethod;
     if (child.exitCode !== null || child.signalCode !== null)
       throw new BrowserPreflightError(stage, 'process-exit', 'Chrome завершился до проверки.');
     const id = ++seq;
@@ -148,28 +154,6 @@ async function captureFixture(
     const { targetId } = await call('cdp', 'Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await call('cdp', 'Target.attachToTarget', { targetId, flatten: true });
     const page = (stage, method, params) => call(stage, method, params, sessionId);
-    if (requireLinuxSandbox) {
-      if (process.platform !== 'linux')
-        throw new BrowserPreflightError('sandbox', 'linux-required', 'Проверка изоляции требует Linux.');
-      await page('sandbox', 'Page.navigate', { url: 'chrome://sandbox' });
-      let confirmed = false;
-      for (let i = 0; i < 30 && !confirmed; i++) {
-        const proof = await page('sandbox', 'Runtime.evaluate', {
-          expression: `document.readyState === 'complete' &&
-            /PID namespaces\\s+Yes/i.test(document.body?.innerText ?? '') &&
-            /Seccomp-BPF sandbox\\s+Yes/i.test(document.body?.innerText ?? '')`,
-          returnByValue: true,
-        });
-        confirmed = proof.result?.value === true;
-        if (!confirmed) await new Promise((resolve) => setTimeout(resolve, 30));
-      }
-      if (!confirmed)
-        throw new BrowserPreflightError(
-          'sandbox',
-          'sandbox-not-proven',
-          'PID namespaces и Seccomp-BPF не подтверждены.',
-        );
-    }
     await page('cdp', 'Network.enable');
     await page('cdp', 'Network.setBlockedURLs', {
       urls: [...(reviewed ? [] : ['http://*']), 'https://*', 'ws://*', 'wss://*', 'file://*'],
@@ -239,6 +223,49 @@ async function captureFixture(
         'blank-or-wrong-png',
         'PNG не содержит ожидаемое изображение локальной страницы.',
       );
+    if (requireLinuxSandbox) {
+      // Render a real page first; chrome://sandbox reads the zygote status and is not itself a renderer test.
+      if (process.platform !== 'linux')
+        throw new BrowserPreflightError('sandbox', 'linux-required', 'Проверка изоляции требует Linux.');
+      const { targetId: sandboxId } = await call('sandbox-target', 'Target.createTarget', { url: 'about:blank' });
+      const { sessionId: sandboxSession } = await call('sandbox-target', 'Target.attachToTarget', {
+        targetId: sandboxId,
+        flatten: true,
+      });
+      const nav = await call('sandbox-navigation', 'Page.navigate', { url: 'chrome://sandbox/' }, sandboxSession);
+      if (nav.errorText)
+        throw new BrowserPreflightError(
+          'sandbox-navigation',
+          'webui-unavailable',
+          'Chromium не открыл chrome://sandbox.',
+        );
+      let confirmed = false;
+      for (let i = 0; i < 30 && !confirmed; i++) {
+        const proof = await call(
+          'sandbox-evaluation',
+          'Runtime.evaluate',
+          {
+            expression: `document.readyState === 'complete' &&
+            location.protocol === 'chrome:' && location.hostname === 'sandbox' &&
+            [...document.querySelectorAll('tr')].some(row => /^PID namespaces$/i.test(row.cells[0]?.textContent?.trim()) &&
+              /^Yes$/i.test(row.cells[1]?.textContent?.trim())) &&
+            [...document.querySelectorAll('tr')].some(row => /^Seccomp-BPF sandbox$/i.test(row.cells[0]?.textContent?.trim()) &&
+              /^Yes$/i.test(row.cells[1]?.textContent?.trim()))`,
+            returnByValue: true,
+          },
+          sandboxSession,
+        );
+        confirmed = proof.result?.value === true;
+        if (!confirmed) await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+      if (!confirmed)
+        throw new BrowserPreflightError(
+          'sandbox-evaluation',
+          'sandbox-not-proven',
+          'PID namespaces и Seccomp-BPF не подтверждены.',
+        );
+      await call('sandbox-target', 'Target.closeTarget', { targetId: sandboxId });
+    }
     await call('cdp', 'Target.closeTarget', { targetId });
     // Browser.close normally acknowledges and then shuts down; a close racing its response is also success.
     await call('cdp', 'Browser.close').catch((e) => {

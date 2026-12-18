@@ -52,6 +52,13 @@ async function main() {
   for (const receipt of reviewedReceipts) console.log(JSON.stringify({ ok: true, ...receipt }));
 }
 main().catch((e) => {
-  console.error(JSON.stringify({ ok: false, stage: e?.stage ?? 'operator-isolation', code: e?.code ?? 'not-proven' }));
+  console.error(
+    JSON.stringify({
+      ok: false,
+      stage: e?.stage ?? 'operator-isolation',
+      code: e?.code ?? 'not-proven',
+      ...(e?.cdpMethod && { method: e.cdpMethod }),
+    }),
+  );
   process.exitCode = 1;
 });

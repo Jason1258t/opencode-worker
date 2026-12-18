@@ -20,7 +20,10 @@ await assert.rejects(deny(wire({ ...job, url: 'https://example.invalid' })), /In
 await assert.rejects(deny(wire({ ...job, expiresAtMs: now })), /Invalid screenshot job/);
 
 if (process.env.OCW_TEST_BROWSER_REAL === '1') {
-  const request = createFixtureScreenshotCoordinator(await resolveBrowser());
+  const requireLinuxSandbox = process.env.OCW_TEST_BROWSER_LINUX_SANDBOX === '1';
+  const request = createFixtureScreenshotCoordinator(await resolveBrowser(), {
+    browserOptions: { requireLinuxSandbox },
+  });
   for (const [j, width, height] of [
     [job, 1440, 900],
     [
@@ -47,6 +50,8 @@ if (process.env.OCW_TEST_BROWSER_REAL === '1') {
     assert.ok(png.length >= 60 && png.length <= 1_048_576);
     assert.equal(png.readUInt32BE(16), width);
     assert.equal(png.readUInt32BE(20), height);
-    console.log(`sandboxed synthetic ${j.viewport}: ${width}×${height}, ${png.length} bytes, ${receipt.pngSha256}`);
+    console.log(
+      `${requireLinuxSandbox ? 'attested' : 'sandboxed'} synthetic ${j.viewport}: ${width}×${height}, ${png.length} bytes, ${receipt.pngSha256}`,
+    );
   }
 }
