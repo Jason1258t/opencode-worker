@@ -29,6 +29,7 @@ import { run, runScoped } from './process.mjs';
 import { TokenUsage, totalTokens } from './token-usage.mjs';
 import { OpenCodeTree } from './opencode-tree.mjs';
 import { confirmedExecution } from './opencode-session.mjs';
+import { recoverAttempt, rootSessionForAttempt } from './recovery.mjs';
 import { SessionChannel } from './session.mjs';
 import { claimsStandUnavailable, standFactsText, standPreflight, standToolTouched } from './stand.mjs';
 import { ensureAdvisorAgents } from './advisor.mjs';
@@ -1443,6 +1444,180 @@ try {
       assert.equal(reopened.store.paused(), false);
     } finally {
       await reopened.shutdown();
+    }
+  });
+
+  await step('Восстановление', 'Поздний child не заменяет root и worktree исходной попытки', async () => {
+    const dir = path.join(temp, 'session-provenance');
+    const repo = makeRepo(dir);
+    const worktree = path.join(dir, 'worktree');
+    const attempts = path.join(dir, 'attempt');
+    fs.mkdirSync(attempts);
+    git(repo, 'worktree', 'add', '-b', 'session-provenance', worktree, 'main');
+    const base = git(repo, 'rev-parse', 'main');
+    fs.writeFileSync(path.join(attempts, 'base.txt'), base);
+    fs.writeFileSync(path.join(worktree, 'uncommitted.txt'), 'preserve');
+    const sessionId = 'ses_root123';
+    const child = 'ses_child123';
+    const attempt = { dir: attempts, worktree, branch: 'session-provenance', number: 1 };
+    const { config, worker } = makeWorker(dir, {
+      repo,
+      opencode: makeOpencode(dir, [
+        { id: sessionId, directory: worktree },
+        { id: child, directory: worktree, parentID: sessionId },
+      ]),
+    });
+    try {
+      fs.writeFileSync(path.join(attempts, 'progress.json'), JSON.stringify({ sessionId: child }));
+      fs.writeFileSync(
+        path.join(attempts, 'output.log'),
+        [sessionId, child].map((id) => JSON.stringify({ sessionID: id })).join('\n'),
+      );
+      await assert.rejects(() => rootSessionForAttempt(attempt), /не доказан/);
+      fs.writeFileSync(
+        path.join(attempts, 'session.jsonl'),
+        [
+          { k: 'session', v: 2, sessionID: sessionId },
+          { k: 'session', v: 2, sessionID: child, parentID: sessionId },
+          { k: 'text', v: 2, sessionID: child, parentID: sessionId },
+        ]
+          .map((event) => JSON.stringify(event))
+          .join('\n'),
+      );
+      assert.equal(await rootSessionForAttempt(attempt), sessionId);
+      fs.writeFileSync(
+        path.join(attempts, 'progress.json'),
+        JSON.stringify({ sessionId: child, rootSessionId: sessionId }),
+      );
+      const recovered = await recoverAttempt({ repo }, attempt, config);
+      assert.equal(recovered.sessionId, sessionId);
+      assert.equal(recovered.worktree, worktree);
+      assert.equal(recovered.base, base);
+      assert.equal(fs.readFileSync(path.join(worktree, 'uncommitted.txt'), 'utf8'), 'preserve');
+    } finally {
+      await worker.shutdown();
+    }
+  });
+
+  await step(
+    'Восстановление',
+    'Отложенный tracker done и поздний result не меняют исход попытки и не запускают модель',
+    async () => {
+      const dir = path.join(temp, 'late-completion-evidence');
+      const tracker = makeFakeTracker();
+      const repo = makeRepo(dir);
+      const { config, executor, worker } = makeWorker(dir, { repo, tracker });
+      const devId = 6855;
+      tracker.seed(devId, 'doing', 'OpenCode');
+      const task = worker.store.add('tfc-plans', `Dev-задача #${devId}`);
+      const attemptDir = path.join(dir, 'attempt');
+      fs.mkdirSync(attemptDir);
+      const attempt = { dir: attemptDir, number: 1, startedAt: Date.now() - 10_000 };
+      worker.store.update(task.id, { status: 'pending', attempts: [attempt], trackerOutcome: 'release' });
+      const message = 'Попытка прервана без результата (systemd: неизвестно)';
+      worker.finalizeAttempt(task, attempt, {
+        outcome: 'failed',
+        reason: 'failed',
+        result: { ok: false, error: message },
+      });
+      worker.store.update(task.id, { attempts: [attempt] });
+      const stored = worker.store.attemptResult(task.id, 1);
+      const later = {
+        ok: true,
+        finishedAt: stored.finalizedAt + 100,
+        result: 'private fixture',
+        provenance: { queueId: task.id, attemptNumber: 1 },
+      };
+      const resultPath = path.join(attemptDir, 'result.json');
+      fs.writeFileSync(resultPath, JSON.stringify(later));
+      fs.utimesSync(resultPath, new Date(), new Date(later.finishedAt));
+      try {
+        const evidence = worker.lateResultEvidence(task, attempt, stored);
+        assert.equal(evidence.adopted, false);
+        assert.equal(evidence.provenance, 'attempt-identity');
+        assert.equal(evidence.outcome, 'completed');
+        assert.ok(!JSON.stringify(evidence).includes('private fixture'));
+        worker.finalizeAttempt(task, attempt, { outcome: 'completed', reason: 'completed', result: later });
+        assert.deepEqual(worker.store.attemptResult(task.id, 1), stored);
+        assert.equal(attempt.error, message);
+        assert.equal(fs.readFileSync(path.join(attemptDir, 'journal.jsonl'), 'utf8').trim().split('\n').length, 1);
+        tracker.failGet = true;
+        await worker.flushTracker();
+        assert.equal(worker.store.get(task.id).trackerOutcome, 'release');
+        tracker.failGet = false;
+        tracker.seed(devId, 'done', 'OpenCode');
+        await worker.shutdown();
+        const reopened = new Worker(config, executor, undefined, tracker);
+        try {
+          await reopened.flushTracker();
+          await reopened.adoptTrackerQueue([]);
+          await reopened.flushTracker();
+          const final = reopened.store.get(task.id);
+          assert.equal(final.trackerDisposition, 'done');
+          assert.equal(final.trackerOutcome, 'done');
+          assert.equal(final.attempts[0].outcome, 'failed');
+          assert.equal(executor.stopped.length + executor.started.length, 0);
+          assert.equal(tracker.calls.filter(([kind]) => ['note', 'patch-todo'].includes(kind)).length, 0);
+          assert.equal(tracker.tasks.get(devId).status, 'done');
+        } finally {
+          await reopened.shutdown();
+        }
+      } finally {
+        if (!worker.stopping) await worker.shutdown();
+      }
+    },
+  );
+
+  await step('Восстановление', 'Отсутствующую в полном снимке shared-попытку не запускаем до сверки', async () => {
+    const dir = path.join(temp, 'stale-shared-queue');
+    const tracker = makeFakeTracker();
+    const repo = makeRepo(dir);
+    const { config, executor, worker } = makeWorker(dir, { repo, tracker });
+    const devId = 6856;
+    tracker.seed(devId, 'doing', 'OpenCode');
+    const task = worker.store.add('tfc-plans', `Dev-задача #${devId}`, null, 2);
+    const attempt = { number: 1, outcome: 'failed', worktree: path.join(dir, 'saved-worktree') };
+    const prior = worker.store.update(task.id, { status: 'pending', attempts: [attempt] });
+    const row = { id: devId, project: 'tfc-plans', queueGeneration: 2, workerMayTake: true };
+    try {
+      tracker.failGet = true;
+      await worker.adoptTrackerQueue([]);
+      assert.equal(worker.store.get(task.id).trackerQueueHold, true);
+      assert.equal(worker.store.get(task.id).updatedAt, prior.updatedAt);
+      assert.equal(await worker.nextReady(), null);
+      await worker.launch(prior, 'nvidia');
+      assert.equal(executor.started.length, 0);
+      assert.deepEqual(worker.store.get(task.id).attempts, [attempt]);
+      await worker.shutdown();
+      const reopened = new Worker(config, executor, undefined, tracker);
+      try {
+        tracker.failGet = false;
+        tracker.seed(devId, 'queued', 'OpenCode');
+        await reopened.adoptTrackerQueue([]);
+        assert.equal(await reopened.nextReady(), null, 'точечный GET не заменяет полный снимок');
+        await reopened.adoptTrackerQueue([{ ...row, queueGeneration: 1 }]);
+        assert.equal(await reopened.nextReady(), null, 'устаревшее поколение не подтверждает попытку');
+        await reopened.adoptTrackerQueue([row]);
+        const resumedCandidate = await reopened.nextReady();
+        assert.equal(resumedCandidate.id, task.id);
+        assert.equal(resumedCandidate.trackerQueueHold, undefined);
+        assert.equal(resumedCandidate.updatedAt, prior.updatedAt);
+        assert.deepEqual(resumedCandidate.attempts, [attempt]);
+        await reopened.adoptTrackerQueue([]);
+        await reopened.adoptTrackerQueue([{ ...row, queueGeneration: 3, title: 'Явная новая постановка' }]);
+        const newCandidate = await reopened.nextReady();
+        const previous = reopened.store.get(task.id);
+        assert.notEqual(newCandidate.id, task.id);
+        assert.equal(newCandidate.queueGeneration, 3);
+        assert.deepEqual(newCandidate.attempts, []);
+        assert.equal(previous.trackerDisposition, 'superseded');
+        assert.deepEqual(previous.attempts, [attempt]);
+        assert.equal(executor.started.length + executor.stopped.length, 0);
+      } finally {
+        await reopened.shutdown();
+      }
+    } finally {
+      if (!worker.stopping) await worker.shutdown();
     }
   });
 
