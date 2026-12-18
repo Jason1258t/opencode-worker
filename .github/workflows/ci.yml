@@ -21,7 +21,7 @@ jobs:
           OCW_TEST_BROWSER_LINUX_SANDBOX: '1'
         run: node test/browser-preflight.mjs && node test/screenshot-fixture-runtime.mjs
       - name: Изолированный временный systemd-контур для #971
-        if: github.ref == 'refs/heads/review/chromium-sandbox-attestation-971'
+        if: always() && !cancelled() && github.ref == 'refs/heads/review/chromium-sandbox-attestation-971'
         shell: bash
         run: |
           set -euo pipefail
@@ -56,5 +56,13 @@ jobs:
                 assert.ok(Object.values(os.networkInterfaces()).flat().every(a => a.internal));
                 assert.throws(() => fs.accessSync("/run/docker.sock", fs.constants.R_OK | fs.constants.W_OK));
                 console.log("separate netns with loopback only, no host control sockets");
-                await import(pathToFileURL(process.argv[1]));
+                try {
+                  await import(pathToFileURL(process.argv[1]));
+                } finally {
+                  const cg = fs.readFileSync("/proc/self/cgroup", "utf8").match(/^0::(.*)$/m)?.[1];
+                  if (cg) for (const f of ["pids.events", "memory.events"]) {
+                    const values = fs.readFileSync("/sys/fs/cgroup" + cg + "/" + f, "utf8");
+                    console.log(f, JSON.stringify(Object.fromEntries(values.trim().split("\n").map(line => line.split(" ")))));
+                  }
+                }
               ' "$d/test/screenshot-fixture-runtime.mjs"
