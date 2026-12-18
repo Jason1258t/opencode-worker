@@ -342,7 +342,8 @@ export class Store {
    * Возвращает { task, pair } или null.
    */
   next(options = {}) {
-    const { provider, providers, quotas, readiness, taskFilter, pilotAssessment } = options;
+    const { provider, providers, quotas, readiness, taskFilter, pilotAssessment, providersForTask, assessmentForTask } =
+      options;
     const now = Date.now();
     const candidates = this.list().filter(
       (t) => ['pending', 'blocked'].includes(t.status) && (t.notBefore ?? 0) <= now && (!taskFilter || taskFilter(t)),
@@ -381,8 +382,8 @@ export class Store {
       }
       const pairs = eligiblePairs({
         task,
-        assessment,
-        providers: effProviders,
+        assessment: assessmentForTask ? assessmentForTask(task, assessment) : assessment,
+        providers: providersForTask ? providersForTask(task, effProviders) : effProviders,
         quotas: effQuotas,
         readiness: effReadiness,
       });

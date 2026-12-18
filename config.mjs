@@ -1,3 +1,4 @@
+import { validatedOrdinaryProfile } from './ordinary-execution.mjs';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import fs from 'node:fs';
@@ -305,6 +306,7 @@ export function loadConfig(file = defaultConfigPath()) {
     throw new Error(
       'freellmapiPilotFiles: нужны project, files (.md/.mdx), prompt до 2 КиБ и для v2 один новый expectedFile (.md)',
     );
+  for (const [name, project] of Object.entries(config.projects)) validatedOrdinaryProfile(name, project, config);
   // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
     if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');

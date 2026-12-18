@@ -1,3 +1,4 @@
+import { ordinaryContract } from './ordinary-execution.mjs';
 /**
  * Инстанс исполнения на стороне OCW: ведёт одну задачу от приёмки до запуска попытки
  * и выпускает события потока (accepted, started, session, step, finished).
@@ -15,7 +16,7 @@ import {
   providerModel as nvidiaProviderModel,
   catalogId as nvidiaCatalogId,
 } from './model.mjs';
-import { saveModelChoice } from './config.mjs';
+import { readOptionalEnvironment, saveModelChoice } from './config.mjs';
 import { ensureAdvisorAgents } from './advisor.mjs';
 import { appendJournal } from './journal.mjs';
 import { PROVIDER_NVIDIA } from './model-picker.mjs';
@@ -140,7 +141,17 @@ export class Instance {
   }
 
   /** Запустить попытку (перенесена логика worker.launch). */
-  async start(task, { reason = null, delegation = {}, selection: primarySelection = null, exactModel = null } = {}) {
+  async start(
+    task,
+    {
+      reason = null,
+      delegation = {},
+      selection: primarySelection = null,
+      exactModel = null,
+      ordinaryAdmission = null,
+      beforeStart = null,
+    } = {},
+  ) {
     if (!this.store || !this.executor) {
       throw new Error('Инстанс не сконфигурирован: store и executor обязательны');
     }
@@ -155,9 +166,25 @@ export class Instance {
     delegation = delegation && typeof delegation === 'object' ? delegation : {};
 
     // Выбор модели конкретного провайдера.
-    const pilot = this.provider === SLOT_FREELLM && Boolean(exactModel);
-    let model = pilot ? exactModel : this.config.model;
-    if (!pilot && this.config.modelTier) {
+    const pilot = !ordinaryAdmission && this.provider === SLOT_FREELLM && Boolean(exactModel);
+    const restricted = Boolean(pilot || ordinaryAdmission);
+    let model = restricted ? exactModel : this.config.model;
+    if (ordinaryAdmission) {
+      try {
+        ordinaryContract({
+          config: { ...this.config, model },
+          project,
+          task,
+          attempt: { ordinaryAdmission },
+          slot: this.provider,
+          key: readOptionalEnvironment(this.config.environmentFile).FREELLMAPI_API_KEY,
+        });
+        if (typeof beforeStart !== 'function') throw new Error('ordinaryFree: отсутствует подпись допуска');
+      } catch {
+        return { ok: false, blocked: true };
+      }
+    }
+    if (!restricted && this.config.modelTier) {
       const tier = this.provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
       const selection = delegation?.[tier];
       const tierSelections = Array.isArray(selection) ? selection : selection ? [selection] : [];
@@ -181,8 +208,8 @@ export class Instance {
     }
 
     // Регистрация модели в OpenCode и профили исполнителей Advisor.
-    if (!pilot) ensureOpencodeModel(this.config, model);
-    if (!pilot && this.config.modelTier) {
+    if (!restricted) ensureOpencodeModel(this.config, model);
+    if (!restricted && this.config.modelTier) {
       ensureAdvisorAgents(this.config, delegation, primarySelection);
     }
 
@@ -190,11 +217,11 @@ export class Instance {
       number: n,
       unit,
       dir,
-      worktree: pilot
+      worktree: restricted
         ? null
         : (task.recovery?.worktree ?? path.join(project.repo, '.claude/worktrees', `ocw-${short}-${n}`)),
-      branch: pilot ? null : (task.recovery?.branch ?? `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`),
-      ...(!pilot && task.recovery ? { recovery: task.recovery } : {}),
+      branch: restricted ? null : (task.recovery?.branch ?? `feat/ocw-${task.devId}-${short.slice(0, 8)}-${n}`),
+      ...(!restricted && task.recovery ? { recovery: task.recovery } : {}),
       startedAt: now(),
       activeMs: 0,
       resourceMode: null,
@@ -203,13 +230,14 @@ export class Instance {
       executorId: this.id,
       assignmentReason: reason ?? null,
       ...(pilot && { pilot: true }),
+      ...(ordinaryAdmission && { ordinaryAdmission }),
     };
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     appendJournal(dir, {
       stage: 'worker',
       event: task.recovery ? 'resume' : 'launch',
       status: 'info',
-      detail: pilot
+      detail: restricted
         ? `unit ${unit}, локальный снимок документов, провайдер ${this.provider}`
         : `unit ${unit}, ветка ${attempt.branch}, провайдер ${this.provider}`,
       attempt: n,
@@ -239,16 +267,35 @@ export class Instance {
     }
     const config = {
       ...this.config,
-      modelDelegation: pilot ? {} : delegation,
+      modelDelegation: restricted ? {} : delegation,
       token: undefined,
       projects: undefined,
-      freellmapiKey: this.provider === SLOT_FREELLM && !pilot ? this.config.freellmapiKey : undefined,
+      freellmapiKey: this.provider === SLOT_FREELLM && !restricted ? this.config.freellmapiKey : undefined,
       provider: this.provider,
       model,
-      ...(pilot && { modelTier: null }),
+      ...(restricted && { modelTier: null }),
     };
-    fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify({ task, attempt, project, config }), { mode: 0o600 });
+    const input = ordinaryAdmission
+      ? {
+          task: { id: task.id, devId: task.devId, project: task.project, queueGeneration: task.queueGeneration },
+          attempt,
+          project: { repo: project.repo, profile: project.profile, ordinaryFree: project.ordinaryFree },
+          config: {
+            provider: config.provider,
+            model: config.model,
+            environmentFile: config.environmentFile,
+            freellmapiUrl: config.freellmapiUrl,
+            opencode: config.opencode,
+            agentName: config.agentName,
+            freellmapiEnabled: config.freellmapiEnabled,
+            childIdleTimeoutMs: config.childIdleTimeoutMs,
+            logMaxBytes: config.logMaxBytes,
+          },
+        }
+      : { task, attempt, project, config };
+    fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify(input), { mode: 0o600 });
     try {
+      if (ordinaryAdmission) await beforeStart(task, attempt);
       await this.executor.start(task, attempt, project);
       appendJournal(dir, { stage: 'systemd', event: 'start', status: 'ok', detail: unit, attempt: n });
       this.current = { devId: task.devId, attempt: attempt.number, startedAt: now() };

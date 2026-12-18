@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { runOrdinaryCode } from './ordinary-runtime.mjs';
 import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import { createHash } from 'node:crypto';
@@ -360,6 +361,40 @@ async function standSelfCheck(attempt, workflowRepo, env) {
 }
 
 async function main() {
+  if (Object.hasOwn(attempt, 'ordinaryAdmission')) {
+    const fileEnv = readOptionalEnvironment(config.environmentFile);
+    secrets = [fileEnv.FREELLMAPI_API_KEY, fileEnv.TFC_PACK_TOKEN].filter(Boolean);
+    const review = await runOrdinaryCode({
+      config,
+      project,
+      task,
+      attempt,
+      slot,
+      fileEnv,
+      redact,
+      onUsage: (usage) => {
+        Object.assign(progress, usage);
+        saveProgress();
+      },
+      onEvent: (event) => {
+        if (event.k === 'tool') toolUsed = true;
+        sessionLine(event);
+      },
+      onStart: (session) => {
+        sessionId = session;
+        progress.sessionId = session;
+        progress.rootSessionId = session;
+        fs.writeFileSync(path.join(attempt.dir, 'agent-started'), String(Date.now()), { mode: 0o600 });
+        agentStarted = true;
+        progress.state = 'running';
+        saveProgress(true);
+      },
+    });
+    save({ ok: true, ...review });
+    finishProgress('done');
+    return;
+  }
+
   // Домашний каталог слота: у FreeLLMAPI — свой (HOME/XDG, .ssh, сессии OpenCode), у NVIDIA — общий.
   const agentHome = slotAgentHome(config, slot);
   if (!attempt.pilot) {
@@ -1154,8 +1189,14 @@ main().catch(async (e) => {
   // действовали вовне): сетевой сбой помечается продолжаемым, и следующая попытка продолжит ту же сессию.
   const safety = retrySafety({ agentStarted, toolUsed, errorEvent: !!errorEvent, networkLike });
   // Ложная блокировка — не сбой среды: продолжаем ту же сессию с фактами самопроверки стенда.
-  const retryable = e.pilotArtifactFailed ? false : e.falseBlocker ? true : safety.retryable;
-  const resumeable = e.pilotArtifactFailed ? false : e.falseBlocker ? Boolean(sessionId) : safety.resumeable;
+  const retryable =
+    attempt.ordinaryAdmission || e.pilotArtifactFailed ? false : e.falseBlocker ? true : safety.retryable;
+  const resumeable =
+    attempt.ordinaryAdmission || e.pilotArtifactFailed
+      ? false
+      : e.falseBlocker
+        ? Boolean(sessionId)
+        : safety.resumeable;
   appendJournal(attempt.dir, {
     stage: 'worker',
     event: 'error',

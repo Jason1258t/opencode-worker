@@ -20,6 +20,7 @@ export function artifactList(dir) {
     'input.json',
     'prompt.txt',
     'base.txt',
+    'ordinary-review.json',
     'cancelled-worktree.tar.gz',
     'commits.bundle',
   ];
@@ -41,7 +42,13 @@ export async function exportAttempt(dir, out, { includeArchive = false } = {}) {
   if (!fs.existsSync(dir)) throw new Error('Каталог попытки не найден');
   const target = path.resolve(out);
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const args = ['-czf', target];
+  const args = [
+    '-czf',
+    target,
+    '--exclude=./ordinary-home-*',
+    '--exclude=./ordinary-review-*',
+    '--exclude=./ordinary-prompt.txt',
+  ];
   if (!includeArchive) args.push('--exclude=./cancelled-worktree.tar.gz', '--exclude=./commits.bundle');
   args.push('-C', dir, '.');
   await run('tar', args, { timeout: 300000 });

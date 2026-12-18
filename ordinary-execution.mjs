@@ -1,0 +1,172 @@
+import { createHash } from 'node:crypto';
+import { projectProfile } from './project-profiles.mjs';
+
+export const LOCAL_CODE_PROFILE = 'ordinary-local-code-v1';
+export const LOCAL_CODE_TOOLS = Object.freeze(['read', 'edit', 'glob', 'grep']);
+const MAX_FILES = 32;
+const routeName = /^auto:[a-z0-9][a-z0-9-]{0,19}$/;
+const reserved = new Set([
+  'auto',
+  'smart',
+  'fast',
+  'cheap',
+  'budget',
+  'intelligence',
+  'speed',
+  'active',
+  'default',
+  'smartest',
+  'fastest',
+  'cheapest',
+  'price',
+  'reliable',
+  'reliability',
+  'balanced',
+]);
+
+// Only normal tracked source/text files explicitly approved by the operator. Dotfiles,
+// deployment workflows, package lifecycle hooks and model config never enter the workspace.
+export function ordinarySourcePath(value) {
+  return (
+    typeof value === 'string' &&
+    value.length <= 200 &&
+    /^(?:[a-zA-Z0-9][a-zA-Z0-9_-]*\/)*[a-zA-Z0-9][a-zA-Z0-9_.-]*\.(?:[cm]?[jt]sx?|css|scss|html|py|go|rs|java|kt|cs|md|mdx)$/.test(
+      value,
+    ) &&
+    !/(?:^|[/.\-_])(?:secret|credential|private|token|key|password|opencode)(?:[/.\-_]|$)/i.test(value)
+  );
+}
+
+export function validatedOrdinaryProfile(name, project, config) {
+  const p = project?.ordinaryFree;
+  if (p === undefined) return null;
+  if (
+    !p ||
+    typeof p !== 'object' ||
+    Object.keys(p).sort().join(',') !== 'dataPolicy,files,profile,requiredTools,route,sourceCommit' ||
+    p.profile !== LOCAL_CODE_PROFILE ||
+    p.dataPolicy !== 'public-source-and-card' ||
+    !['preparation', 'site', 'worker', 'npm-library'].includes(projectProfile(name, project)) ||
+    !config.freellmapiEnabled ||
+    config.agentName?.toLowerCase() !== 'ocworker' ||
+    typeof p.route !== 'string' ||
+    !routeName.test(p.route) ||
+    reserved.has(p.route.slice(5)) ||
+    !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(p.sourceCommit ?? '') ||
+    !Array.isArray(p.requiredTools) ||
+    !p.requiredTools.includes('read') ||
+    !p.requiredTools.includes('edit') ||
+    p.requiredTools.some((tool) => !LOCAL_CODE_TOOLS.includes(tool)) ||
+    new Set(p.requiredTools).size !== p.requiredTools.length ||
+    !Array.isArray(p.files) ||
+    p.files.length < 1 ||
+    p.files.length > MAX_FILES ||
+    new Set(p.files).size !== p.files.length ||
+    !p.files.every(ordinarySourcePath)
+  )
+    throw new Error(`Проект ${name}: несовместимый защищённый профиль ordinaryFree`);
+  return p;
+}
+
+export function ordinaryScopeDigest(project, profile) {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        project,
+        profile.profile,
+        profile.route,
+        profile.sourceCommit,
+        profile.requiredTools,
+        profile.files,
+      ]),
+    )
+    .digest('hex');
+}
+
+export function ordinaryContract({ config, project, task, attempt, slot, key }) {
+  const profile = validatedOrdinaryProfile(task.project, project, config);
+  const proof = attempt.ordinaryAdmission;
+  if (
+    !profile ||
+    !proof ||
+    slot !== 'freellmapi' ||
+    attempt.pilot ||
+    attempt.recovery ||
+    task.recovery ||
+    proof.executorId !== slot ||
+    proof.profileId !== profile.profile ||
+    proof.generation !== task.queueGeneration ||
+    !Number.isSafeInteger(proof.generation) ||
+    proof.generation < 1 ||
+    proof.queueId !== task.id ||
+    proof.devId !== task.devId ||
+    proof.project !== task.project ||
+    !Number.isSafeInteger(proof.trackerRev) ||
+    proof.trackerRev < 1 ||
+    proof.digest !== ordinaryScopeDigest(task.project, profile) ||
+    config.model !== 'freellmapi/' + profile.route ||
+    typeof key !== 'string' ||
+    key.trim() !== key ||
+    key.length < 16
+  )
+    throw new Error('ordinaryFree: отсутствует точный защищённый допуск');
+  return profile;
+}
+
+export function ordinaryCandidate(profile, task, assignment, legacyPilot) {
+  return Boolean(
+    profile &&
+    !legacyPilot &&
+    !assignment.requiresPilot &&
+    ['shared', 'freellmapi'].includes(assignment.executorId) &&
+    task.queueGeneration > 0 &&
+    !task.blockedReason &&
+    !task.trackerQueueHold &&
+    !task.cancelRequested &&
+    !task.waitNetwork &&
+    !task.recovery &&
+    !task.attempts?.length,
+  );
+}
+
+/** Inference-only forced tool-call smoke; never forwards project/task material. */
+export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetch }) {
+  if (!key || !routeName.test(route) || reserved.has(route.slice(5))) return false;
+  try {
+    const target = new URL(url);
+    if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) return false;
+    const r = await fetchImpl(`${url.replace(/\/+$/, '')}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify({
+        model: route,
+        messages: [{ role: 'user', content: 'Call local_probe with {"ready":true}.' }],
+        max_tokens: 96,
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'local_probe',
+              description: 'Synthetic capability check',
+              parameters: { type: 'object', properties: { ready: { type: 'boolean' } }, required: ['ready'] },
+            },
+          },
+        ],
+        tool_choice: { type: 'function', function: { name: 'local_probe' } },
+      }),
+    });
+    if (!r.ok) return false;
+    const body = await r.json();
+    const tools = body.choices?.[0]?.message?.tool_calls;
+    return (
+      Array.isArray(tools) &&
+      tools.length === 1 &&
+      tools[0].function?.name === 'local_probe' &&
+      JSON.parse(tools[0].function.arguments).ready === true
+    );
+  } catch {
+    return false;
+  }
+}
