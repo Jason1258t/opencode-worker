@@ -586,6 +586,49 @@ HTTP: `POST /tasks {project,text}`, `GET /tasks?status=pending,blocked,running`,
 иначе 403); ответ содержит `scoped` — шла ли команда во временном scope systemd (вне Linux или без
 пользовательского systemd — `false`); `POST /schedule {command, args?, cwd?, at?, everyMs?, timeoutMs?}` — создать задание (201),
 `GET /schedule`, `GET /schedule/:id`, `POST /schedule/:id/cancel`.
+
+## Диагностический API v1
+
+Отдельный read-only HTTP-сервер диагностики: включается явно (`v1Diagnostic.enabled: true` в `config.json`),
+слушает только `127.0.0.1` (по умолчанию порт `8791`), не имеет CORS, не принимает браузерные Origin-запросы,
+не открывает legacy-маршруты (`/run`, `/schedule`, `/tasks`, `/admin`). Авторизация — отдельный Bearer-токен
+(`v1Diagnostic.token`, минимум 32 символа, не совпадает с токеном основного API); отсутствие или неверный токен —
+fail-closed (401), а при отсутствии токена в конфиге сервер не стартует. Только `GET`; прочие методы — `405`.
+
+Конфигурация (`config.json`):
+
+- `v1Diagnostic.enabled` — включить сервер (по умолчанию `false`);
+- `v1Diagnostic.port` — порт (по умолчанию `8791`);
+- `v1Diagnostic.token` — Bearer-токен для оператора (обязателен при `enabled: true`);
+- `v1Diagnostic.redactSecrets` — дополнительные строки-секреты (≥ 8 символов) для очистки логов.
+
+Эндпоинты:
+
+- `GET /v1/health` — живость API: `schemaVersion`, `sampledAt`, `workerRevision` (файл `REVISION`),
+  `version`, `api.uptimeSec` и `api.startedAt` (время старта v1 API, не хоста), `readiness`
+  (`ok/degraded/stale/unavailable/unknown` с кодом причины и `observedAt`), `paused`,
+  `queue.waiting/running`, `slots` (сокращённые ID задач, номер и ветка попытки), `tracker`,
+  `updater`, `opencode`, `resources`. Отдаёт `200` даже в `degraded`.
+- `GET /v1/status` — ограниченный снимок: `version`, `paused`, `waiting`, `running`, краткий `model`,
+  краткие `resources`.
+- `GET /v1/workspace` — по каждому зарегистрированному проекту: `name`, `revision` (короткий SHA git),
+  `dirty` (`true`/`false`/`unknown`), `worktrees` (количество), `pathAvailable`, `disk` (свободно/всего/использовано в MiB).
+  Не выдаёт абсолютные пути, remotes, списки файлов, env, stdout, конфиги или сырые исключения.
+- `GET /v1/attempts/:id/:attempt/report` — типизированный отчёт по попытке: исход задачи, `outcome`,
+  `reason`, `completion` (`late`/`caveat`/`failed`/`unknown`), очищенный `result` (без сырого отчёта,
+  абсолютных путей, ключей и персональных полей), `artifacts` (список с размерами), `release`, `loop`,
+  `worktrees`. Не открывает чужие сырые отчёты, конфиги или абсолютные пути.
+- `GET /v1/attempts/:id/:attempt/logs` — очищенные постраничные диагностические логи потоков
+  `output`, `journal`, `tools`, `system` после redaction секретов. Параметры запроса: `offset` (байт),
+  `limit` (максимум 64 KiB), `stream`. Ответ содержит `cursor`/`next`, `truncated`, `complete`, `size`,
+  `lines`. Произвольные regex и file paths не поддерживаются; недопустимый поток — `400`.
+- `GET /v1/attempts/:id/:attempt/archive` — безопасный архив (`application/gzip`) с безопасным `manifest`
+  в заголовке `X-Diagnostic-Manifest` (схема, время генерации, формат, размер, дайджест SHA-256, список файлов с
+  размерами). Лимит архива — 5 MiB; при превышении — `413`. В архив попадают только файлы из allowlist
+  (журналы, прогресс, результат, ввод, промпт, отчёты обычной работы); не публикуются старый raw export,
+  restore bundle, исходники, env, кэш, транскрипты целиком или вложения по произвольному пути. Симлинки и файлы
+  вне зарегистрированного каталога попытки не включаются. Временный архив удаляется после отдачи.
+
 Прогресс выполняющейся попытки runner пишет в `progress.json` каталога попытки: sessionId, шаги, токены
 из нативных `session.step.ended`/`session.step.failed`, счётчик и последние вызовы инструментов, последний текст и `plan` — пункты
 чек-листа dev-задачи (крупные подзадачи, которые ведущий раздаёт исполнителям). План обновляется при старте и

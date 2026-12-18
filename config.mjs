@@ -138,9 +138,26 @@ export function loadConfig(file = defaultConfigPath()) {
     pullProject: '',
     ...raw,
   };
+  // Диагностический API v1: отдельная opt-in поверхность со своим токеном и портом.
+  if (!config.v1Diagnostic || typeof config.v1Diagnostic !== 'object' || Array.isArray(config.v1Diagnostic)) {
+    config.v1Diagnostic = { enabled: false, port: 8791, token: '' };
+  } else {
+    config.v1Diagnostic = {
+      enabled: config.v1Diagnostic.enabled === true,
+      port: Number.isInteger(config.v1Diagnostic.port) ? config.v1Diagnostic.port : 8791,
+      token: typeof config.v1Diagnostic.token === 'string' ? config.v1Diagnostic.token : '',
+    };
+  }
   if (!['127.0.0.1', '::1'].includes(config.host) && !/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(config.host))
     throw new Error('HTTP разрешён только на loopback или IPv4 Tailscale');
   if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('Неверный порт');
+  if (!Number.isInteger(config.v1Diagnostic.port) || config.v1Diagnostic.port < 1 || config.v1Diagnostic.port > 65535)
+    throw new Error('Неверный порт v1Diagnostic');
+  if (
+    config.v1Diagnostic.enabled &&
+    (typeof config.v1Diagnostic.token !== 'string' || config.v1Diagnostic.token.length < 32)
+  )
+    throw new Error('v1Diagnostic.token: строка не менее 32 символов');
   if (typeof config.token !== 'string' || config.token.length < 32) throw new Error('Нужен token длиной не менее 32');
   for (const key of ['stateDir', 'environmentFile'])
     if (typeof config[key] !== 'string' || !path.isAbsolute(config[key])) throw new Error(`Нужен абсолютный ${key}`);

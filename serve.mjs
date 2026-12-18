@@ -2,6 +2,7 @@
 import { loadConfig, readEnvironment } from './config.mjs';
 import { Worker } from './worker.mjs';
 import { createApi } from './api.mjs';
+import { createV1DiagnosticApi } from './v1-diagnostic.mjs';
 import { applyProxyEnv } from './model.mjs';
 import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
 import { Scheduler } from './scheduler.mjs';
@@ -40,6 +41,22 @@ await new Promise((resolve, reject) => {
   server.once('error', reject);
   server.listen(config.port, config.host, resolve);
 });
+// Отдельный read-only диагностический API v1: только по явному включению, только loopback,
+// 자신의 токен, ошибка запуска не роняет основной API.
+let v1Server;
+if (config.v1Diagnostic.enabled) {
+  const v1StartedAt = Date.now();
+  try {
+    v1Server = createV1DiagnosticApi(worker, { startedAt: v1StartedAt });
+    await new Promise((resolve, reject) => {
+      v1Server.once('error', reject);
+      v1Server.listen(config.v1Diagnostic.port, '127.0.0.1', resolve);
+    });
+    console.log(`OpenCode Worker v1 diagnostic: http://127.0.0.1:${config.v1Diagnostic.port}`);
+  } catch (e) {
+    console.error(`Ошибка запуска v1 диагностического API: ${e.message}`);
+  }
+}
 let timer;
 let lastCycleError = null;
 async function cycle() {
@@ -141,6 +158,10 @@ async function shutdown() {
   clearTimeout(speedProbeTimer);
   server.close();
   server.closeIdleConnections();
+  if (v1Server) {
+    v1Server.close();
+    v1Server.closeIdleConnections();
+  }
   await worker.shutdown();
 }
 process.on('SIGTERM', () =>
