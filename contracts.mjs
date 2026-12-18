@@ -1568,6 +1568,59 @@ try {
     },
   );
 
+  await step('Восстановление', 'Отсутствующую в полном снимке shared-попытку не запускаем до сверки', async () => {
+    const dir = path.join(temp, 'stale-shared-queue');
+    const tracker = makeFakeTracker();
+    const repo = makeRepo(dir);
+    const { config, executor, worker } = makeWorker(dir, { repo, tracker });
+    const devId = 6856;
+    tracker.seed(devId, 'doing', 'OpenCode');
+    const task = worker.store.add('tfc-plans', `Dev-задача #${devId}`, null, 2);
+    const attempt = { number: 1, outcome: 'failed', worktree: path.join(dir, 'saved-worktree') };
+    const prior = worker.store.update(task.id, { status: 'pending', attempts: [attempt] });
+    const row = { id: devId, project: 'tfc-plans', queueGeneration: 2, workerMayTake: true };
+    try {
+      tracker.failGet = true;
+      await worker.adoptTrackerQueue([]);
+      assert.equal(worker.store.get(task.id).trackerQueueHold, true);
+      assert.equal(worker.store.get(task.id).updatedAt, prior.updatedAt);
+      assert.equal(await worker.nextReady(), null);
+      await worker.launch(prior, 'nvidia');
+      assert.equal(executor.started.length, 0);
+      assert.deepEqual(worker.store.get(task.id).attempts, [attempt]);
+      await worker.shutdown();
+      const reopened = new Worker(config, executor, undefined, tracker);
+      try {
+        tracker.failGet = false;
+        tracker.seed(devId, 'queued', 'OpenCode');
+        await reopened.adoptTrackerQueue([]);
+        assert.equal(await reopened.nextReady(), null, 'точечный GET не заменяет полный снимок');
+        await reopened.adoptTrackerQueue([{ ...row, queueGeneration: 1 }]);
+        assert.equal(await reopened.nextReady(), null, 'устаревшее поколение не подтверждает попытку');
+        await reopened.adoptTrackerQueue([row]);
+        const resumedCandidate = await reopened.nextReady();
+        assert.equal(resumedCandidate.id, task.id);
+        assert.equal(resumedCandidate.trackerQueueHold, undefined);
+        assert.equal(resumedCandidate.updatedAt, prior.updatedAt);
+        assert.deepEqual(resumedCandidate.attempts, [attempt]);
+        await reopened.adoptTrackerQueue([]);
+        await reopened.adoptTrackerQueue([{ ...row, queueGeneration: 3, title: 'Явная новая постановка' }]);
+        const newCandidate = await reopened.nextReady();
+        const previous = reopened.store.get(task.id);
+        assert.notEqual(newCandidate.id, task.id);
+        assert.equal(newCandidate.queueGeneration, 3);
+        assert.deepEqual(newCandidate.attempts, []);
+        assert.equal(previous.trackerDisposition, 'superseded');
+        assert.deepEqual(previous.attempts, [attempt]);
+        assert.equal(executor.started.length + executor.stopped.length, 0);
+      } finally {
+        await reopened.shutdown();
+      }
+    } finally {
+      if (!worker.stopping) await worker.shutdown();
+    }
+  });
+
   await step('Модули', 'API воркера загружается и отдаёт createApi', async () => {
     const api = await import('./api.mjs');
     assert.equal(typeof api.createApi, 'function');

@@ -628,6 +628,14 @@ export class Store {
       throw e;
     }
   }
+  /** Local scheduler guard, not a new task revision or tracker outcome. */
+  setTrackerQueueHold(id, hold) {
+    const task = this.get(id);
+    if (Boolean(task.trackerQueueHold) === hold) return;
+    if (hold) task.trackerQueueHold = true;
+    else delete task.trackerQueueHold;
+    this.db.prepare('UPDATE tasks SET data=? WHERE id=?').run(JSON.stringify(task), id);
+  }
   executorPaused(id) {
     return this.db.prepare('SELECT value FROM settings WHERE key=?').get(`executor-paused:${id}`)?.value === 'true';
   }

@@ -1640,9 +1640,29 @@ export class Worker {
   async adoptTrackerQueue(queued) {
     queued = queued.filter((t) => t.workerMayTake !== false);
     this.syncError = null;
-    const generations = new Map(queued.map((t) => [t.id, t.queueGeneration]));
+    const trackerRows = new Map(queued.map((t) => [t.id, t]));
     for (const task of this.store.list()) {
-      const generation = generations.get(task.devId);
+      const row = trackerRows.get(task.devId);
+      const generation = row?.queueGeneration;
+      if (
+        ['pending', 'blocked'].includes(task.status) &&
+        task.attempts.length &&
+        task.trackerQueueHold &&
+        row?.project === task.project
+      ) {
+        if ((generation ?? null) === (task.queueGeneration ?? null)) {
+          this.store.setTrackerQueueHold(task.id, false);
+        } else if (Number.isSafeInteger(generation) && generation > (task.queueGeneration ?? 0)) {
+          // A fresh incarnation is not permission to re-run the old one. Preserve all old attempts and files.
+          this.store.update(task.id, {
+            status: 'cancelled',
+            error: null,
+            trackerOutcome: 'done',
+            trackerDisposition: 'superseded',
+          });
+          continue;
+        }
+      }
       // The tracker can release and requeue between two polls. Retire only the superseded,
       // never-started assigned record; do not deliver a release for the new incarnation.
       if (
@@ -1662,6 +1682,8 @@ export class Worker {
       .filter((t) => ['pending', 'blocked'].includes(t.status) && !ids.has(t.devId))) {
       try {
         if (task.attempts.length) {
+          // A direct status may explain a missing row, but only a fresh matching full queue corroborates a retry.
+          this.store.setTrackerQueueHold(task.id, true);
           const state = await this.devState(task.devId);
           // Неполный список queued сам по себе не доказывает отмену уже запущенной ранее работы.
           if (!state?.status) continue;
@@ -1815,7 +1837,10 @@ export class Worker {
     const provider = options.provider ?? SLOT_NVIDIA;
     options = {
       ...options,
-      taskFilter: (task) => (!priorFilter || priorFilter(task)) && this.queueAssignmentAllowsProvider(task, provider),
+      taskFilter: (task) =>
+        !task.trackerQueueHold &&
+        (!priorFilter || priorFilter(task)) &&
+        this.queueAssignmentAllowsProvider(task, provider),
     };
     const pilotNvidia = this.freellmPilotActive() && options.provider === SLOT_NVIDIA;
     if (this.freellmPilotActive() && options.provider) {
@@ -3065,7 +3090,11 @@ export class Worker {
     const paused = () => this.store.paused() || this.executorPaused(id);
     if (paused()) return;
     const current = this.store.get(task.id);
-    if (!['pending', 'blocked'].includes(current.status) || !this.queueAssignmentAllowsProvider(current, provider))
+    if (
+      current.trackerQueueHold ||
+      !['pending', 'blocked'].includes(current.status) ||
+      !this.queueAssignmentAllowsProvider(current, provider)
+    )
       return;
     task = current;
     if (task.queueAssignment?.queueGeneration === task.queueGeneration) {
