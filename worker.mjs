@@ -1206,6 +1206,16 @@ export class Worker {
       const result =
         attempt.outcome === 'completed' ? this.store.attemptResult(attempt.queueId, attempt.number)?.result : null;
       const row = { ...attempt, ...(result ? completionCaveat(result) : {}) };
+      if (attempt.outcome === 'completed') {
+        const release = this.store.attemptRelease(attempt.queueId, attempt.number);
+        if (release) {
+          row.release = { checks: release.checks, delivery: release.delivery };
+          if (!release.ready && release.delivery !== 'pilot-hold') {
+            row.warning = [row.warning, 'Выполнение завершено, доставка не подтверждена.'].filter(Boolean).join(' ');
+            row.completionKind = row.completionKind ?? 'warning';
+          }
+        }
+      }
       if (!globalNewest) {
         // Additional rows are compact; full supplemental details stay in the per-attempt report.
         for (const field of ['reason', 'warning', 'completionKind', 'error'])
@@ -3492,47 +3502,58 @@ export class Worker {
           status: snapshot ? 'info' : 'error',
           detail,
         });
+        this.store.recordAttemptRelease(task.id, attempt.number, {
+          ready: false,
+          checks: 'not-run',
+          delivery: 'pilot-hold',
+          checkedAt: Date.now(),
+        });
         this.notice(final, detail);
         this.sessions?.finished(task.id, attempt.number);
         return;
       }
       await this.verifyTrackerClosure(final, attempt);
-      try {
-        const next = await this.queueNext(task.devId);
-        if (next) {
-          appendJournal(attempt.dir, {
-            stage: 'tracker',
-            event: 'queue-next',
-            status: 'info',
-            detail: `следующая задача #${next.devId} поставлена в очередь после успешного #${task.devId}`,
-            attempt: attempt.number,
-          });
+      // attempt.result is not the runner payload. Keep execution and delivery in separate durable records.
+      let receipt = this.store.attemptRelease(task.id, attempt.number);
+      if (!receipt) {
+        try {
+          receipt = await this.releaseStage({ task, attempt, result, provider: attempt.provider });
+        } catch {
+          receipt = {
+            ready: false,
+            checks: 'not-run',
+            delivery: 'blocked',
+            reason: 'Не удалось подготовить выпуск.',
+            checkedAt: Date.now(),
+          };
         }
-      } catch (e) {
-        // Не блокируем успешное завершение из-за ошибки постановки следующей задачи
-        this.error = `Постановка следующей задачи: ${e.message}`;
-      }
-      // Общая последовательная стадия выпуска (doc:90): подготовить release-пакет для ведущего.
-      try {
-        const release = await this.releaseStage({ task, attempt, provider: attempt.provider });
+        receipt = this.store.recordAttemptRelease(task.id, attempt.number, receipt) ?? receipt;
         appendJournal(attempt.dir, {
           stage: 'release',
-          event: release.ready ? 'ready' : 'blocked',
-          status: release.ready ? 'ok' : 'error',
-          detail: release.ready
-            ? `release-пакет готов: ветка ${release.branch}, коммитов ${release.commits.length}`
-            : (release.reason ?? 'выпуск заблокирован'),
-          attempt: attempt.number,
-          ...(release.ready ? { commits: release.commits, branch: release.branch, base: release.base } : {}),
-        });
-      } catch (e) {
-        appendJournal(attempt.dir, {
-          stage: 'release',
-          event: 'error',
-          status: 'error',
-          detail: `releaseStage: ${e.message}`,
+          event: receipt.delivery,
+          status: receipt.ready ? 'ok' : 'error',
+          detail: receipt.reason ?? 'Проверки выпуска завершены.',
           attempt: attempt.number,
         });
+        if (!receipt.ready) {
+          const prior = this.store.get(final.id).notice;
+          const note = `Очередь воркера: выполнение попытки ${attempt.number} завершено, доставка не подтверждена. ${receipt.reason ?? ''}`;
+          this.notice(final, prior ? `${prior}\n\n${note}` : note);
+        } else {
+          try {
+            const next = await this.queueNext(task.devId);
+            if (next)
+              appendJournal(attempt.dir, {
+                stage: 'tracker',
+                event: 'queue-next',
+                status: 'info',
+                detail: `следующая задача #${next.devId} поставлена в очередь после успешного #${task.devId}`,
+                attempt: attempt.number,
+              });
+          } catch (e) {
+            this.error = `Постановка следующей задачи: ${e.message}`;
+          }
+        }
       }
     }
     // Итоговый транскрипт — на сервер сборки (любой исход, включая отмену и kill: runner в них не успевает)
@@ -3626,106 +3647,120 @@ export class Worker {
   /**
    * Общая последовательная стадия выпуска (doc:90, «Изоляция, захват и выпуск»).
    * Принимает результат попытки, сверяет свежий main, проверяет, что работа ведётся
-   * поверх свежего main, повторяет затронутые проверки в основном клоне и формирует
-   * release-пакет. Фактические merge/deploy/push выполняет ведущий через skill ship.
+   * поверх свежего main, сверяет коммиты и повторяет проверки в worktree.
+   * При наличии коммитов доставляет по политике профиля и отдельно подтверждает origin/main.
    * Основная копия общая у обоих слотов, поэтому стадия идёт под тем же замком, что и
    * подготовка запуска в раннере (workspaces.mjs): иначе npm ci одного слота выбивает
    * node_modules под lint/prettier/tsc другого, а два git fetch делят один ref.
    */
-  async releaseStage({ task, attempt, provider }) {
-    const result = attempt.result ?? {};
-    if (!result.ok) {
-      return { ready: false, reason: 'Попытка не завершена успешно' };
-    }
+  async releaseStage({ task, attempt, result = attempt.result, provider }) {
+    const receipt = (checks, delivery, reason, extra = {}) => ({
+      ready: ['not-requested', 'pushed', 'deployed'].includes(delivery),
+      checks,
+      delivery,
+      reason,
+      checkedAt: Date.now(),
+      ...extra,
+    });
+    if (!result?.ok) return receipt('not-run', 'blocked', 'Попытка не завершена успешно.');
     const project = this.config.projects[task.project];
-    if (!project) return { ready: false, reason: 'Неизвестный project' };
-    const repo = project.repo;
-    const worktree = attempt.worktree;
+    if (!project) return receipt('not-run', 'blocked', 'Неизвестный project.');
+    const { repo } = project;
+    const { worktree } = attempt;
     const branch = attempt.branch ?? result.branch ?? null;
-    const commits = Array.isArray(result.commits) ? result.commits : [];
+    if (!Array.isArray(result.commits) || result.commits.some((hash) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hash)))
+      return receipt('not-run', 'blocked', 'Результат попытки не содержит проверяемого списка коммитов.');
+    const { commits } = result;
     return this.serialRelease(() =>
       withMainCloneLock(
         repo,
         async () => {
-          // Свежий main: обновить origin/main и взять его базовый SHA.
           await git(repo, 'fetch', 'origin', 'main');
           const base = (await git(repo, 'rev-parse', 'origin/main')).stdout.trim();
-          // Проверка, что основной клон находится на main.
-          const current = (await git(repo, 'branch', '--show-current')).stdout.trim();
-          if (current !== 'main') {
-            return { ready: false, reason: 'Основной клон не на main; ведущий должен привести к main' };
-          }
-          // Работа поверх свежего main: base должен быть предком HEAD worktree.
-          const isAncestor = await run('git', ['merge-base', '--is-ancestor', base, 'HEAD'], {
+          if ((await git(repo, 'branch', '--show-current')).stdout.trim() !== 'main')
+            return receipt('not-run', 'blocked', 'Основной клон не на main; выпуск не начинался.');
+          const ancestor = await run('git', ['merge-base', '--is-ancestor', base, 'HEAD'], {
             cwd: worktree,
             allowFailure: true,
           });
-          if (isAncestor.code !== 0) {
-            return {
-              ready: false,
-              reason: 'Работа не поверх свежего main: задача требует перебазирования',
-            };
-          }
-          // Изменённые файлы работы, выраженные относительно основного клона.
+          if (ancestor.code !== 0)
+            return receipt('not-run', 'blocked', 'Работа не поверх свежего main: требуется перебазирование.');
           const changed = (await git(worktree, 'diff', '--name-only', base, 'HEAD')).stdout
             .trim()
             .split('\n')
             .filter(Boolean);
-          // Набор проверок релиза зависит от проекта задачи: у репозитория воркера — свои
-          // проверки (контракты, smoke, дистрибутив) без tsc и без деплоя сайта; у tfc-plans —
-          // профиль site; самостоятельные подготовки и npm-библиотеки никогда не деплоят сайт.
+          const observedCommits = (await git(worktree, 'log', '--format=%H', `${base}..HEAD`)).stdout
+            .trim()
+            .split('\n')
+            .filter(Boolean);
+          if (commits.length !== observedCommits.length || commits.some((hash, i) => hash !== observedCommits[i]))
+            return receipt('not-run', 'blocked', 'Фактические коммиты worktree не совпали с результатом попытки.');
           const profile = projectProfile(task.project, project);
           try {
-            const releaseChecks = projectChecks(task.project, project, worktree, changed);
-            for (const [cmd, args, timeout] of releaseChecks) {
+            for (const [cmd, args, timeout] of projectChecks(task.project, project, worktree, changed))
               await runScoped(cmd, args, { cwd: worktree, timeout });
-            }
-          } catch (e) {
-            return { ready: false, reason: `Проверки не пройдены: ${e.message}` };
+          } catch {
+            return receipt('failed', 'blocked', 'Проверки выпуска не пройдены; доставки не было.');
           }
-          // Если в работе есть коммиты — влить ветку задачи в main и запушить.
-          // Всё под тем же замком основной копии: другой слот не начнёт свой выпуск, пока этот не закончится.
-          // Деплой сайта только для tfc-plans; у релизного профиля воркера его нет.
-          if (commits.length) {
-            try {
-              await run('git', ['merge', '--no-ff', branch], { cwd: repo, timeout: 120000 });
-              await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
-              if (profile === 'site') {
-                await runScoped('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
-                appendJournal(attempt.dir, {
-                  stage: 'release',
-                  event: 'deploy',
-                  status: 'ok',
-                  detail: `ветка ${branch} влита в main и сайт обновлён`,
-                });
-              } else {
-                appendJournal(attempt.dir, {
-                  stage: 'release',
-                  event: 'push',
-                  status: 'ok',
-                  detail: `ветка ${branch} влита в main и запушена в origin`,
-                });
-              }
-            } catch (e) {
-              appendJournal(attempt.dir, {
-                stage: 'release',
-                event: 'deploy',
-                status: 'error',
-                detail: `авто-обновление не удалось: ${e.message}`,
-              });
-            }
+          if (!commits.length)
+            return receipt('passed', 'not-requested', 'Выпуск не требовался: в попытке нет коммитов.', {
+              base,
+              provider,
+            });
+          if (typeof branch !== 'string' || (await git(worktree, 'branch', '--show-current')).stdout.trim() !== branch)
+            return receipt('passed', 'blocked', 'Ветка выпуска не совпадает с зарегистрированным worktree.');
+          try {
+            await run('git', ['merge', '--no-ff', branch], { cwd: repo, timeout: 120000 });
+          } catch {
+            return receipt('passed', 'blocked', 'Не удалось слить ветку; отправка не начиналась.');
           }
-          return {
-            ready: true,
-            commits,
-            branch,
-            base,
-            provider,
-            checkedAt: Date.now(),
-          };
+          const candidate = (await git(repo, 'rev-parse', 'HEAD')).stdout.trim();
+          try {
+            await run('git', ['push', 'origin', 'main'], { cwd: repo, timeout: 120000 });
+          } catch {
+            return receipt(
+              'passed',
+              'push-failed',
+              'Отправка origin/main завершилась ошибкой; доставка не подтверждена.',
+            );
+          }
+          let observed;
+          try {
+            observed = (await git(repo, 'ls-remote', '--exit-code', 'origin', 'refs/heads/main')).stdout.trim();
+          } catch {
+            return receipt(
+              'passed',
+              'verification-failed',
+              'Отправка завершилась, но прочитать origin/main не удалось.',
+            );
+          }
+          if (observed !== `${candidate}\trefs/heads/main`)
+            return receipt(
+              'passed',
+              'verification-failed',
+              'Прочитанный origin/main не совпал с отправленным коммитом.',
+            );
+          const verified = { ref: 'refs/heads/main', commit: candidate, base, provider };
+          if (profile !== 'site')
+            return receipt('passed', 'pushed', 'Коммит подтверждён чтением origin/main.', verified);
+          try {
+            await runScoped('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });
+          } catch {
+            return receipt(
+              'passed',
+              'deploy-failed',
+              'Коммит подтверждён в origin/main, но деплой сайта завершился ошибкой.',
+              verified,
+            );
+          }
+          return receipt(
+            'passed',
+            'deployed',
+            'Коммит подтверждён в origin/main; команда деплоя завершилась успешно.',
+            verified,
+          );
         },
         {
-          // Ждать можно долго: под замком идёт npm ci или проверки выпуска.
           timeoutMs: 3600000,
           onWait: () =>
             appendJournal(attempt.dir, {
@@ -3798,6 +3833,7 @@ export class Worker {
         reason: attempt.reason ?? record?.reason ?? null,
         error: attempt.error ?? record?.result?.error ?? null,
         result: record?.result ?? null,
+        release: this.store.attemptRelease(task.id, attempt.number),
         steps: progress?.steps ?? null,
         toolCalls: progress?.toolCalls ?? null,
         sessionId: progress?.sessionId ?? record?.result?.sessionId ?? null,
