@@ -289,6 +289,13 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
       }
     }
 
+    // Ollama — локальный бесплатный бэкенд: без квоты провайдера, не для обязательного S.
+    if (name === 'ollama') {
+      if (reqS) continue;
+      // Модель Ollama добавляет хозяин — консервативная политика: не брать задачи с высоким бюджетом.
+      if (budget.tokens[1] > 60000) continue;
+    }
+
     // Кандидаты моделей из требуемого тира и ниже (повышение разрешено, понижение — нет:
     // свободный слот не даёт права понизить модель ниже требований задачи).
     const candidates = tierCandidates(tierReq).filter((c) => catalog.includes(c.id));
@@ -309,6 +316,9 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
           quotaOk = false;
           reason += ' (квота неизвестна — консервативный лимит)';
         }
+      } else if (name === 'ollama') {
+        reason = `Ollama слот ${slot}, тир ${cand.tier}, модель ${cand.id}`;
+        // Ollama без квоты: ограничений по остатку нет.
       } else {
         reason = `NVIDIA слот ${slot}, тир ${cand.tier}, модель ${cand.id}`;
       }
@@ -380,9 +390,10 @@ export function selectAssignment({ pairs, ownerPriority = false, waitTime = {}, 
       notes.push('cooldown переключения');
     }
 
-    // Если оба слота свободны: S-задача → NVIDIA, простая → FreeLLMAPI.
+    // Если оба слота свободны: S-задача → NVIDIA, простая → FreeLLMAPI/Ollama.
     if (p.provider === 'nvidia' && p.tier === 'S') score *= 0.8;
     if (p.provider === 'freellmapi' && p.tier !== 'S') score *= 0.9;
+    if (p.provider === 'ollama' && p.tier !== 'S') score *= 0.9;
 
     return { ...p, score, notes, completion };
   });

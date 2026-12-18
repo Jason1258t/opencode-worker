@@ -22,6 +22,14 @@ export function freellmapiTierAllowed(tier) {
   return FREELLM_TIERS.includes(tier);
 }
 
+/** Тиры, доступные третьему слоту Ollama (обязательный S остаётся у NVIDIA). */
+export const OLLAMA_TIERS = ['A', 'B', 'C'];
+
+/** Тир разрешён для Ollama: только A, B, C. */
+export function ollamaTierAllowed(tier) {
+  return OLLAMA_TIERS.includes(tier);
+}
+
 /** Сначала вниз; B/C после исчерпания нижних пробуют один тир выше исходного. */
 export function tierCandidates(requested) {
   const tiers = Object.keys(modelTiers);

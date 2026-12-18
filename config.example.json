@@ -52,6 +52,10 @@
   "freellmapiControlTimeoutMs": 120000,
   "freellmapiCheckMs": 900000,
   "freellmapiCooldownMs": 60000,
+  "ollamaEnabled": false,
+  "ollamaUrl": "http://localhost:11434",
+  "ollamaKey": "",
+  "ollamaModelTier": "C",
   "freellmapiModelTier": "A",
   "openCodeAutoUpdate": {
     "enabled": false,

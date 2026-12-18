@@ -81,6 +81,14 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiModelTier: 'A',
     /** Пауза между попытками FreeLLMAPI: защита от повторного расхода своего бюджета. */
     freellmapiCooldownMs: 60000,
+    /** Третий слот Ollama: по умолчанию выключен — локальный бэкенд подключается только по флагу. */
+    ollamaEnabled: false,
+    /** Базовый URL Ollama (OpenAI-совместимый эндпоинт, по умолчанию localhost:11434). */
+    ollamaUrl: 'http://localhost:11434',
+    /** Ключ Ollama: обычно не требуется на loopback, читается из OLLAMA_API_KEY или ollamaKey. */
+    ollamaKey: '',
+    /** Тир слота Ollama: только A/B/C — обязательный S остаётся у NVIDIA. */
+    ollamaModelTier: 'C',
     /** Зонд скорости моделей (#673): включён по умолчанию. */
     speedProbeEnabled: true,
     /** Интервал между прогонами зонда (мс): 1 час. */
@@ -215,6 +223,14 @@ export function loadConfig(file = defaultConfigPath()) {
       );
   }
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
+  // Третий слот Ollama: все поля опциональны; без флага слот не используется.
+  if (typeof config.ollamaEnabled !== 'boolean') throw new Error('ollamaEnabled: boolean');
+  if (!/^https:\/\//.test(config.ollamaUrl)) {
+    if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(config.ollamaUrl))
+      throw new Error('ollamaUrl: нужен https или http на loopback');
+  }
+  if (typeof config.ollamaKey !== 'string') throw new Error('ollamaKey: строка');
+  if (!['A', 'B', 'C'].includes(config.ollamaModelTier)) throw new Error('ollamaModelTier: A, B или C');
   // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
     if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');
@@ -313,6 +329,11 @@ export function resolveFreellmapiKey(config, env) {
   return value.length >= 16 ? value : null;
 }
 
+/** Ключ Ollama: Ollama на loopback обычно работает без ключа — отсутствие ключа не ошибка. */
+export function resolveOllamaKey(config, env) {
+  return env.OLLAMA_API_KEY ? String(env.OLLAMA_API_KEY).trim() : config.ollamaKey ? String(config.ollamaKey).trim() : null;
+}
+
 export function readOptionalEnvironment(file) {
   try {
     return readEnvironment(file);
@@ -324,11 +345,16 @@ export function readOptionalEnvironment(file) {
 
 /** Передаём исполнителю только ключ его слота, не полагаясь на отсутствие лишних переменных. */
 export function isolateProviderEnvironment(env, config, provider) {
-  const key = provider === 'freellmapi' ? resolveFreellmapiKey(config, env) : null;
+  const freellmKey = provider === 'freellmapi' ? resolveFreellmapiKey(config, env) : null;
+  const ollamaKey = provider === 'ollama' ? resolveOllamaKey(config, env) : null;
   delete env.FREELLMAPI_API_KEY;
+  delete env.OLLAMA_API_KEY;
+  delete env.NVIDIA_API_KEY;
   if (provider === 'freellmapi') {
     delete env.NVIDIA_API_KEY;
-    if (key) env.FREELLMAPI_API_KEY = key;
+    if (freellmKey) env.FREELLMAPI_API_KEY = freellmKey;
+  } else if (provider === 'ollama') {
+    if (ollamaKey) env.OLLAMA_API_KEY = ollamaKey;
   }
   return env;
 }

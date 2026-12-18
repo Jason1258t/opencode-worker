@@ -9,6 +9,7 @@ export const TERMINAL = ['completed', 'failed', 'cancelled'];
 
 export const SLOT_NVIDIA = 'nvidia';
 export const SLOT_FREELLM = 'freellmapi';
+export const SLOT_OLLAMA = 'ollama';
 
 /** Порог «высокого бюджета» для консервативной политики при неизвестном остатке квоты FreeLLMAPI. */
 const HIGH_BUDGET_TOKENS = 60000;
@@ -247,6 +248,8 @@ export class Store {
     this.freellmapiEnabled = Boolean(opts.freellmapiEnabled);
     this._nvidiaKey = opts.nvidiaKey ?? null;
     this._freellmapiKey = opts.freellmapiKey ?? null;
+    this._ollamaEnabled = Boolean(opts.ollamaEnabled);
+    this._ollamaKey = opts.ollamaKey ?? null;
     // Локальный учёт зарезервированного бюджета FreeLLMAPI (токены). Не складывается с NVIDIA.
     this._freellmapiReservedTokens = 0;
     this._quotas = opts.quotas ?? {};
@@ -270,6 +273,10 @@ export class Store {
     if (nvidiaKey) this._nvidiaKey = nvidiaKey;
     const freellmapiKey = get('freellmapiKey', null);
     if (freellmapiKey) this._freellmapiKey = freellmapiKey;
+    const ollamaEnabled = get('ollamaEnabled', null);
+    if (ollamaEnabled !== null) this._ollamaEnabled = ollamaEnabled === 'true';
+    const ollamaKey = get('ollamaKey', null);
+    if (ollamaKey) this._ollamaKey = ollamaKey;
   }
 
   /** Записать флаг/ключ в настройки. */
@@ -280,6 +287,8 @@ export class Store {
     if (key === 'freellmapiEnabled') this.freellmapiEnabled = String(value) === 'true';
     else if (key === 'nvidiaKey') this._nvidiaKey = String(value);
     else if (key === 'freellmapiKey') this._freellmapiKey = String(value);
+    else if (key === 'ollamaEnabled') this._ollamaEnabled = String(value) === 'true';
+    else if (key === 'ollamaKey') this._ollamaKey = String(value);
   }
 
   /** Текущий набор провайдеров для eligiblePairs (по умолчанию — один NVIDIA-слот). */
@@ -300,6 +309,17 @@ export class Store {
         enabled: true,
         key: Boolean(this._freellmapiKey),
         ready: Boolean(this._readiness.freellmapi ?? true),
+        slot: 0,
+        catalog: [],
+      });
+    }
+    if (this._ollamaEnabled) {
+      // Ollama на loopback работает без ключа: ключ не обязателен.
+      providers.push({
+        name: SLOT_OLLAMA,
+        enabled: true,
+        key: true,
+        ready: Boolean(this._readiness.ollama ?? true),
         slot: 0,
         catalog: [],
       });
@@ -491,6 +511,11 @@ export class Store {
   /** Включён ли второй слот FreeLLMAPI. */
   isFreellmapiEnabled() {
     return this.freellmapiEnabled;
+  }
+
+  /** Включён ли третий слот Ollama. */
+  isOllamaEnabled() {
+    return this._ollamaEnabled;
   }
 
   lock() {
