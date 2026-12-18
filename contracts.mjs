@@ -74,7 +74,10 @@ class FakeExecutor {
     this.stopped = [];
   }
   async inspect(unit) {
-    return this.state[unit] ?? { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' };
+    return {
+      MainPID: '0',
+      ...(this.state[unit] ?? { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' }),
+    };
   }
   async start(task, attempt) {
     this.started.push(attempt.unit);
@@ -2492,6 +2495,120 @@ export function linkWorkspaces(wt) {
         assert.doesNotThrow(() => ensureAdvisorAgents(c, null), 'пустой подбор не роняет настройку профилей');
         return 'неподходящий провайдер ожидает без попытки; доступная модель запускает инстанс с профилями и делегированием';
       } finally {
+        w.store.close();
+      }
+    },
+  );
+
+  await step('Systemd restart', 'Неизвестный и ложный not-found не освобождают слот после перезапуска', async () => {
+    const fixture = makeWorker(path.join(temp, 'restart-hold-slot'), {
+      repo,
+      timeoutMs: 1200000,
+      extra: { freellmapiEnabled: true, settleMs: 1000 },
+    });
+    let w = fixture.worker;
+    const ex = fixture.executor;
+    const realNow = Date.now;
+    let now = realNow() + 2000;
+    try {
+      const first = w.store.add('tfc-plans', 'Dev-задача #961 «Исполнитель жив» — dev_get id=961');
+      await w.launch(w.store.get(first.id));
+      const attempt = w.store.get(first.id).attempts.at(-1);
+      const next = w.store.add('tfc-plans', 'Dev-задача #962 «Следующая задача» — dev_get id=962');
+      w.store.close();
+      w = new Worker(fixture.config, ex);
+      Date.now = () => now;
+      w.sensor = () => ({ availableMiB: 8000, swapFreeMiB: 2000, memoryPsi: 0, checkedAt: now });
+      w.normalSince = now - 60_000;
+      w.providerReady = async () => true;
+      w.freellmapiReady = async () => false;
+      w.checkOpencodeVersion = async () => {};
+      w.ensureAvailability = async () => {};
+      w.ensureModel = async () => ({ ok: true, model: fixture.config.model });
+      w.nextReady = async ({ provider } = {}) => (!provider || provider === 'nvidia' ? w.store.get(next.id) : null);
+      let s = null;
+      let inspected = 0;
+      ex.inspect = async () => {
+        inspected++;
+        if (s === null) throw Error('manager temporarily unavailable');
+        return s;
+      };
+      ex.runnerPresence = () => true;
+      for (let i = 0; i < 10; i++) {
+        if (i === 1) s = { ActiveState: 'inactive', SubState: 'dead' }; // неполный ответ
+        await w.tick();
+        const current = w.store.get(first.id);
+        const observation = current.attempts.at(-1).systemdObservation;
+        assert.equal(current.status, 'running');
+        assert.equal(observation.kind, 'unknown');
+        assert.ok(observation.observations <= 5 && observation.nextAt - now <= 15000);
+        assert.equal(w.activeByProvider().nvidia.systemdObservation.kind, 'unknown');
+        const count = inspected;
+        await w.tick();
+        assert.equal(inspected, count, 'не опрашивать до следующего срока');
+        now = observation.nextAt;
+      }
+      s = { LoadState: 'not-found', ActiveState: 'inactive', SubState: 'dead', MainPID: '0' };
+      await w.tick();
+      let observation = w.store.get(first.id).attempts.at(-1).systemdObservation;
+      assert.equal(observation.kind, 'unloaded-unverified', 'скан видит прежний процесс');
+      now = observation.nextAt;
+      s = { LoadState: 'loaded', ActiveState: 'active', SubState: 'running', MainPID: '12345' };
+      await w.tick();
+      assert.equal(w.store.get(first.id).status, 'running');
+      assert.equal(w.store.get(first.id).attempts.at(-1).systemdObservation, undefined);
+      assert.equal(w.store.get(next.id).attempts.length, 0);
+      assert.deepEqual(ex.started, [attempt.unit], 'другой NVIDIA unit не запущен');
+      assert.equal(w.store._busyProviders().has(0), true);
+      s = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', MainPID: '0', Result: 'success' };
+      fs.writeFileSync(path.join(attempt.dir, 'result.json'), JSON.stringify({ ok: true }));
+      await w.reconcile(w.store.get(first.id));
+      assert.equal(w.store.get(first.id).status, 'completed', 'подтверждённый терминал завершает результат');
+      assert.equal(w.store._busyProviders().has(0), false);
+      return 'неопределённость, потеря unit и тот же активный процесс переживают restart без второго NVIDIA-запуска';
+    } finally {
+      Date.now = realNow;
+      w.store.close();
+    }
+  });
+
+  await step(
+    'Systemd restart',
+    'Подтверждённый терминал ждёт результат, реальное отсутствие ограничено выдержкой',
+    async () => {
+      const { worker: w, executor: ex } = makeWorker(path.join(temp, 'restart-terminal-grace'), { repo });
+      const realNow = Date.now;
+      let now = realNow();
+      Date.now = () => now;
+      try {
+        for (const load of ['loaded', 'not-found']) {
+          const task = w.store.add('tfc-plans', `Dev-задача #${load === 'loaded' ? 963 : 964} «Systemd ${load}»`);
+          await w.launch(w.store.get(task.id));
+          const get = () => w.store.get(task.id);
+          const a = get().attempts.at(-1);
+          ex.state[a.unit] = { LoadState: load, ActiveState: 'inactive', SubState: 'dead', MainPID: '0' };
+          ex.runnerPresence = () => false;
+          if (load === 'not-found') now += 16000;
+          await w.reconcile(get());
+          const seen = get().attempts.at(-1).systemdObservation;
+          assert.equal(seen.kind, load === 'loaded' ? 'terminal' : 'unloaded');
+          assert.equal(get().status, 'running');
+          if (load === 'loaded') {
+            now += 5001;
+          } else {
+            now += 15001;
+            await w.reconcile(get());
+            assert.equal(get().status, 'running', 'одного отрицательного наблюдения недостаточно');
+            now = get().attempts.at(-1).systemdObservation.nextAt;
+          }
+          await w.reconcile(get());
+          assert.equal(get().status, 'failed');
+          assert.match(get().result.error, /Попытка прервана без результата/);
+          assert.equal(w.store._busyProviders().has(0), false);
+        }
+        return 'достоверная остановка без результата выдерживает grace; действительно исчезнувший unit проверен повторно';
+      } finally {
+        Date.now = realNow;
         w.store.close();
       }
     },

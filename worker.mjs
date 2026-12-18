@@ -1024,6 +1024,7 @@ export class Worker {
         provider,
         slot: provider === SLOT_FREELLM ? 1 : 0,
         status: task.status,
+        ...(attempt?.systemdObservation && { systemdObservation: attempt.systemdObservation }),
         startedAt: task.startedAt ?? null,
         attempt: attempt
           ? { number: attempt.number, startedAt: attempt.startedAt ?? null, branch: attempt.branch ?? null }
@@ -1112,6 +1113,7 @@ export class Worker {
           ? { at: useful.at, stage: useful.stage, event: useful.event, detail: useful.detail }
           : null,
         progress: readProgress(attempt.dir),
+        ...(attempt.systemdObservation && { systemdObservation: attempt.systemdObservation }),
       };
     };
     const current = describeCurrent(running);
@@ -3052,8 +3054,41 @@ export class Worker {
   async reconcile(task) {
     const attempt = task.attempts.at(-1);
     if (!attempt) throw new Error('Running без попытки');
-    const state = await this.executor.inspect(attempt.unit);
-    if (['active', 'activating', 'deactivating'].includes(state.ActiveState)) {
+    const observedAt = Date.now();
+    const previous = attempt.systemdObservation;
+    if (previous?.nextAt > observedAt) return;
+    const observe = (kind, message) => {
+      const same = previous?.kind === kind;
+      const observations = same ? Math.min((previous.observations ?? 0) + 1, 5) : 1;
+      const delay = Math.min(15_000, Math.max(1000, this.config.pollMs ?? 1000) * 2 ** (observations - 1));
+      const firstAt = same ? previous.firstAt : observedAt;
+      attempt.systemdObservation = { kind, message, observations, firstAt, nextAt: observedAt + delay };
+      attempt.lastTick = observedAt;
+      if (!same) {
+        appendJournal(attempt.dir, {
+          stage: 'systemd',
+          event: 'reconcile-wait',
+          status: 'info',
+          detail: message,
+          attempt: attempt.number,
+        });
+      }
+      this.store.update(task.id, { attempts: task.attempts });
+    };
+    let state;
+    try {
+      state = await this.executor.inspect(attempt.unit);
+    } catch {
+      observe('unknown', 'Состояние systemd недоступно; слот остаётся занят до подтверждения');
+      return;
+    }
+    const active = ['active', 'activating', 'deactivating', 'reloading', 'refreshing'].includes(state?.ActiveState);
+    if (active) {
+      if (state.ControlGroup?.startsWith('/')) attempt.unitControlGroup = state.ControlGroup;
+      if (previous) {
+        delete attempt.systemdObservation;
+        attempt.lastTick = observedAt;
+      }
       const mode = this.sample.mode;
       const now = Date.now();
       attempt.activeMs +=
@@ -3117,19 +3152,64 @@ export class Worker {
       } else this.store.update(task.id, { attempts: task.attempts });
       return;
     }
-    const file = path.join(attempt.dir, 'result.json');
+    const noMainPid = state?.MainPID === '0' || state?.MainPID === 0;
+    const terminal =
+      state?.LoadState === 'loaded' &&
+      ['inactive', 'failed'].includes(state.ActiveState) &&
+      ['dead', 'failed'].includes(state.SubState) &&
+      noMainPid;
+    const unloaded =
+      state?.LoadState === 'not-found' && state.ActiveState === 'inactive' && state.SubState === 'dead' && noMainPid;
+    if (!terminal && !unloaded) {
+      observe('unknown', 'systemd не подтвердил остановку; слот остаётся занят');
+      return;
+    }
+    if (unloaded) {
+      let presence;
+      try {
+        presence = await this.executor.runnerPresence?.(attempt, state);
+      } catch {
+        presence = null;
+      }
+      let lastProgressAt = attempt.startedAt ?? observedAt;
+      for (const name of ['heartbeat', 'progress.json', 'output.log']) {
+        try {
+          lastProgressAt = Math.max(lastProgressAt, fs.statSync(path.join(attempt.dir, name)).mtimeMs);
+        } catch (e) {
+          if (e.code !== 'ENOENT') presence = null;
+        }
+      }
+      const grace = 15_000;
+      if (presence !== false || observedAt - lastProgressAt < grace) {
+        observe('unloaded-unverified', 'Unit не найден, но остановка процесса не подтверждена; слот занят');
+        return;
+      }
+      if (previous?.kind !== 'unloaded' || previous.observations < 2 || observedAt - previous.firstAt < grace) {
+        observe('unloaded', 'Проверяем отсутствие unit и процесса перед освобождением слота');
+        return;
+      }
+    }
     let result;
-    let crashed = false;
     try {
-      result = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const value = JSON.parse(fs.readFileSync(path.join(attempt.dir, 'result.json'), 'utf8'));
+      if (typeof value?.ok === 'boolean') result = value;
     } catch {
-      crashed = true;
+      /* Runner мог завершить запись после первой проверки: см. выдержку ниже. */
+    }
+    const crashed = !result;
+    if (crashed) {
+      const grace = 5000;
+      if (terminal && (previous?.kind !== 'terminal' || observedAt - previous.firstAt < grace)) {
+        observe('terminal', 'Unit остановлен; ждём запись результата перед освобождением слота');
+        return;
+      }
       result = {
         ok: false,
-        error: `Попытка прервана без результата (systemd: ${state.Result ?? 'неизвестно'})`,
+        error: `Попытка прервана без результата (systemd: ${unloaded ? 'unit не найден, процесс отсутствует' : state.Result || state.ActiveState})`,
         retryable: false,
       };
     }
+    delete attempt.systemdObservation;
     // Crash recovery: попытка прервана без результата — истечь резерв и высвободить зависшие резервы не running-задач.
     if (crashed) {
       const now = Date.now();
