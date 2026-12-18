@@ -1,3 +1,4 @@
+import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { projectProfile, projectChecks } from './project-profiles.mjs';
 import { modelTiers } from './model-tiers.mjs';
 import {
@@ -985,11 +986,11 @@ export class Worker {
       return eligiblePairs({
         task,
         assessment,
-        providers: this.freellmPilotActive()
-          ? this.providerProfiles().filter((p) =>
-              this.freellmPilotTask(task) ? p.name === SLOT_FREELLM : p.name !== SLOT_FREELLM,
-            )
-          : this.providerProfiles(),
+        providers: this.providerProfiles().filter(
+          (p) =>
+            this.queueAssignmentAllowsProvider(task, p.name) &&
+            (!this.freellmPilotActive() || this.freellmPilotTask(task) === (p.name === SLOT_FREELLM)),
+        ),
         quotas: this.providerQuotas(),
         readiness: this.providerReadiness(),
       });
@@ -1147,7 +1148,11 @@ export class Worker {
       .filter((task) => ['pending', 'blocked'].includes(task.status))
       .map((task) => {
         const fit = this.waitingFit(task);
+        const assignment = queueAssignmentState(task);
         return {
+          requestedExecutorId: assignment.executorId,
+          queueAssignmentRev: assignment.revision,
+          queueGeneration: task.queueGeneration ?? null,
           ...entry(task),
           project: task.project,
           status: task.status,
@@ -1635,6 +1640,21 @@ export class Worker {
   async adoptTrackerQueue(queued) {
     queued = queued.filter((t) => t.workerMayTake !== false);
     this.syncError = null;
+    const generations = new Map(queued.map((t) => [t.id, t.queueGeneration]));
+    for (const task of this.store.list()) {
+      const generation = generations.get(task.devId);
+      // The tracker can release and requeue between two polls. Retire only the superseded,
+      // never-started assigned record; do not deliver a release for the new incarnation.
+      if (
+        ['pending', 'blocked'].includes(task.status) &&
+        !task.attempts.length &&
+        task.queueAssignment?.queueGeneration === task.queueGeneration &&
+        Number.isSafeInteger(generation) &&
+        generation > task.queueGeneration
+      ) {
+        this.store.update(task.id, { status: 'cancelled', error: 'В трекере появилась новая постановка' });
+      }
+    }
     this.refreshQueueOrder(queued);
     const ids = new Set(queued.map((t) => t.id));
     for (const task of this.store
@@ -1739,7 +1759,64 @@ export class Worker {
     }
     return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
   }
+  queueAssignmentNeedsPilot(task) {
+    return queueAssignmentState(task).requiresPilot || this.config.freellmapiPilotDevIds?.includes(task.devId);
+  }
+  queueAssignmentAllowsProvider(task, provider) {
+    const { executorId } = queueAssignmentState(task);
+    if (executorId !== 'shared' && executorId !== this.executorId(provider)) return false;
+    if (this.queueAssignmentNeedsPilot(task)) {
+      return provider === SLOT_FREELLM && this.freellmPilotTask(task);
+    }
+    return true;
+  }
+  async requireQueueAssignmentTracker(task) {
+    if (!this.tracker) throw assignmentError(503, 'Трекер очереди недоступен');
+    let row;
+    try {
+      ({ task: row } = await this.tracker.request('GET', `tasks/${task.devId}`));
+    } catch (e) {
+      if (e.network?.status === 404) throw assignmentError(409, 'Постановка в трекере больше недоступна');
+      throw assignmentError(503, 'Трекер очереди недоступен');
+    }
+    if (!row || typeof row !== 'object') throw assignmentError(503, 'Трекер очереди недоступен');
+    if (
+      row.id !== task.devId ||
+      row.status !== 'queued' ||
+      row.workerMayTake !== true ||
+      row.queueGeneration !== task.queueGeneration ||
+      row.project !== task.project ||
+      !Object.hasOwn(this.config.projects, task.project)
+    )
+      throw assignmentError(409, 'Постановка в трекере больше недоступна');
+  }
+  assignExecutor(queueId, request) {
+    return this.serial(async () => {
+      const receipt = this.store.queueAssignmentReceipt(queueId, request);
+      if (receipt) return receipt;
+      const task = this.store.get(queueId);
+      assertQueueAssignmentTask(task, request);
+      const requiresPilot = Boolean(this.queueAssignmentNeedsPilot(task));
+      if (
+        (request.executorId === 'main' && requiresPilot) ||
+        (request.executorId === 'freellmapi' &&
+          (!requiresPilot ||
+            this.config.freellmapiPilotContractVersion !== 2 ||
+            !this.config.freellmapiPilotFiles?.[task.devId]?.expectedFile ||
+            !this.freellmPilotAssessment({ ...task, blockedReason: null })))
+      )
+        throw assignmentError(409, 'Задача несовместима с исполнителем');
+      await this.requireQueueAssignmentTracker(task);
+      return this.store.assignQueueExecutor(queueId, request, requiresPilot);
+    });
+  }
   async nextReady(options = {}) {
+    const priorFilter = options.taskFilter;
+    const provider = options.provider ?? SLOT_NVIDIA;
+    options = {
+      ...options,
+      taskFilter: (task) => (!priorFilter || priorFilter(task)) && this.queueAssignmentAllowsProvider(task, provider),
+    };
     const pilotNvidia = this.freellmPilotActive() && options.provider === SLOT_NVIDIA;
     if (this.freellmPilotActive() && options.provider) {
       const previousFilter = options.taskFilter;
@@ -2987,6 +3064,19 @@ export class Worker {
     const id = this.executorId(provider);
     const paused = () => this.store.paused() || this.executorPaused(id);
     if (paused()) return;
+    const current = this.store.get(task.id);
+    if (!['pending', 'blocked'].includes(current.status) || !this.queueAssignmentAllowsProvider(current, provider))
+      return;
+    task = current;
+    if (task.queueAssignment?.queueGeneration === task.queueGeneration) {
+      try {
+        await this.requireQueueAssignmentTracker(task);
+      } catch {
+        // The signed tracker queueClaim remains the final barrier in the runner.
+        // Do not change status, attempt count or ordering on a stale/unreachable tracker.
+        return;
+      }
+    }
     const pilot = this.freellmPilotActive();
     if (pilot && (provider === SLOT_FREELLM) !== this.freellmPilotTask(task)) return;
     if (
