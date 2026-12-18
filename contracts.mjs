@@ -367,6 +367,8 @@ function makeRunnerFixture(root, { packages = false } = {}) {
   const repo = path.join(root, 'projects', 'tfc-plans');
   fs.mkdirSync(path.dirname(repo), { recursive: true });
   execFileSync('git', ['clone', '-q', path.join(remotes, 'plans.git'), repo]);
+  git(repo, 'config', 'user.email', 'contracts@example.com');
+  git(repo, 'config', 'user.name', 'Contracts');
   git(repo, 'remote', 'set-url', 'origin', 'git@github.com:owner/plans.git');
   const bin = path.join(root, 'bin');
   const sshLog = path.join(root, 'ssh.jsonl');
