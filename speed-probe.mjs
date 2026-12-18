@@ -1,3 +1,4 @@
+import { randomUUID as telemetryUUID } from 'node:crypto';
 /**
  * Зонд скорости моделей (#673): стрим-бенч по каждой разрешённой модели.
  *
@@ -6,7 +7,7 @@
  * событие телеметрии с origin='probe', kind='probe'. Внешних npm-зависимостей нет.
  *
  * Формулы:
- *   TTFT       = firstToken - requestSent  (первый chunk любого вида)
+ *   TTFT       = firstGenerated - requestSent (непустой reasoning или content)
  *   first answer = firstContentChunk - requestSent (первый content chunk; для reasoning моделей отдельно)
  *   decode TPS = generatedTokens / (lastChunk - firstToken)  (если известны токены, границы, положительный интервал)
  *   end-to-end TPS = generatedTokens / (end - requestSent)
@@ -41,6 +42,7 @@ function estimateTokens(text) {
 function parseSseChunk(text) {
   const content = [];
   const reasoning = [];
+  const models = new Set();
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) continue;
@@ -52,21 +54,46 @@ function parseSseChunk(text) {
     } catch {
       continue;
     }
+    if (typeof data?.model === 'string' && /^[a-zA-Z0-9._:/-]{1,256}$/.test(data.model)) models.add(data.model);
     const choice = data?.choices?.[0];
     if (!choice) continue;
     const delta = choice.delta ?? {};
     if (typeof delta.content === 'string' && delta.content) content.push(delta.content);
     if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) reasoning.push(delta.reasoning_content);
   }
-  return { content: content.join(''), reasoning: reasoning.join('') };
+  return { content: content.join(''), reasoning: reasoning.join(''), models };
 }
 
 export class SpeedProbe {
-  constructor({ config, providerAdapter = getProvider, emitter = emitTelemetry, store = null, log = () => {} } = {}) {
+  constructor({
+    config,
+    providerAdapter = getProvider,
+    emitter = emitTelemetry,
+    keyReader = readProviderKey,
+    fetcher = globalThis.fetch,
+    monotonicNow = () => performance.now(),
+    canMeasure = () => false,
+    executorId = 'main',
+    providerId = PROVIDER_ID,
+    manualOptIn = () => config.speedProbeManualOptIn === true,
+    selectModel = null,
+    endpoint = CHAT_ENDPOINT,
+    persistSample = null,
+    log = () => {},
+  } = {}) {
     this.config = config;
     this.providerAdapter = typeof providerAdapter === 'function' ? providerAdapter : () => null;
     this.emitter = typeof emitter === 'function' ? emitter : () => {};
-    this.store = store ?? null;
+    this.keyReader = keyReader;
+    this.fetcher = fetcher;
+    this.monotonicNow = monotonicNow;
+    this.canMeasure = canMeasure;
+    this.executorId = executorId;
+    this.providerId = providerId;
+    this.manualOptIn = manualOptIn;
+    this.selectModel = selectModel;
+    this.endpoint = endpoint;
+    this.persistSample = persistSample;
     this.log = typeof log === 'function' ? log : () => {};
 
     // Учёт дневного бюджета в памяти (сброс каждые 24 ч от запуска).
@@ -80,12 +107,30 @@ export class SpeedProbe {
 
   /** Прогон по всем разрешённым моделям. force — ignorе кэш/принудительный запуск. */
   async run({ force = false } = {}) {
+    const skipped = (reason) => ({ ran: 0, skipped: 0, tokensUsed: 0, results: [], reason });
+    if (!force || !this.manualOptIn()) return skipped('manual-opt-in-required');
+    if (this._running || !this.canMeasure()) return skipped('worker-busy');
+    this._running = true;
+    this._cancellation = new AbortController();
+    try {
+      return await this._run();
+    } finally {
+      this._running = false;
+      this._cancellation = null;
+    }
+  }
+
+  cancel() {
+    this._cancellation?.abort();
+  }
+
+  async _run() {
     const config = this.config;
     if (!config.speedProbeEnabled) {
       this.log('speed-probe: отключён в конфиге');
       return { ran: 0, skipped: 0, tokensUsed: 0, results: [], reason: 'disabled' };
     }
-    if (force) this.log('speed-probe: форсированный запуск');
+    this.log('speed-probe: ручной запуск');
 
     // Квота резервируется до старта.
     const budgetCheck = this._checkBudget();
@@ -95,7 +140,7 @@ export class SpeedProbe {
     }
 
     // Список моделей: config.model (одна) или каталог провайдера. Только chat-модели.
-    const models = this._listModels();
+    const models = await this._listModels();
     if (!models.length) {
       this.log('speed-probe: нет разрешённых chat-моделей');
       return { ran: 0, skipped: 0, tokensUsed: 0, results: [], reason: 'no-models' };
@@ -110,7 +155,7 @@ export class SpeedProbe {
     // Читаем ключ провайдера один раз на весь прогон.
     let key;
     try {
-      key = await readProviderKey({
+      key = await this.keyReader({
         opencode: config.opencode,
         home: config.agentHome,
         env: {},
@@ -122,14 +167,25 @@ export class SpeedProbe {
       this.log('speed-probe: нет ключа провайдера, все прогоны будут помечены как failed');
     }
 
-    for (const model of models) {
+    let budgetReserved = 0;
+    for (const model of new Set(models)) {
+      if (!this.canMeasure() || this._cancellation?.signal.aborted) break;
+      // Резервируем максимум выхода до каждого HTTP, в том числе при неизвестном usage или ошибке.
+      if (key) {
+        const reserve = config.speedProbeMaxOutputTokens;
+        if (
+          budgetReserved + reserve > config.speedProbeMaxTokens ||
+          this._dailyUsed + reserve > config.speedProbeMaxDailyTokens
+        )
+          break;
+        this._dailyUsed += reserve;
+        budgetReserved += reserve;
+      }
       const result = await this._runModel({ model, key, runAt, runNumber });
       results.push(result);
       if (result.tokens && typeof result.tokens.output === 'number') tokensUsed += result.tokens.output;
       // Не ломаем цикл из-за одной модели.
     }
-
-    this._dailyUsed += tokensUsed;
 
     const summary = {
       ran: results.filter((r) => r.outcome === 'completed').length,
@@ -149,6 +205,10 @@ export class SpeedProbe {
       const age = now - (result.runAt ?? 0);
       models.push({
         model,
+        provider: this.providerId,
+        executorId: this.executorId,
+        actualModel: result.actualModel ?? null,
+        upstreamGateway: null,
         runAt: result.runAt ?? null,
         n: result.runNumber ?? null,
         ttl: configTtlMs(this.config),
@@ -166,10 +226,15 @@ export class SpeedProbe {
     models.sort((a, b) => (b.runAt ?? 0) - (a.runAt ?? 0));
     return {
       enabled: Boolean(this.config.speedProbeEnabled),
+      manualOptIn: this.manualOptIn(),
+      executorId: this.executorId,
+      provider: this.providerId,
+      schedule: 'unconfigured',
       intervalMs: this.config.speedProbeIntervalMs,
       maxTokens: this.config.speedProbeMaxTokens,
       maxDailyTokens: this.config.speedProbeMaxDailyTokens,
       dailyUsed: this._dailyUsed,
+      budgetAccounting: 'reserved-output-tokens',
       dailyRemaining: Math.max(0, this.config.speedProbeMaxDailyTokens - this._dailyUsed),
       minRuns: this.config.speedProbeMinRuns,
       maxOutputTokens: this.config.speedProbeMaxOutputTokens,
@@ -181,11 +246,15 @@ export class SpeedProbe {
   /** Список разрешённых chat-моделей. */
   async _listModels() {
     const config = this.config;
+    if (this.selectModel) {
+      const selected = this.selectModel();
+      return typeof selected === 'string' && selected.trim() ? [selected] : [];
+    }
     if (config.model && String(config.model).trim()) {
       const id = String(config.model).trim();
       return isChatModel(id) ? [id] : [];
     }
-    const provider = this.providerAdapter(PROVIDER_ID);
+    const provider = this.providerAdapter(this.providerId);
     if (!provider || typeof provider.catalog !== 'function') return [];
     let catalog;
     try {
@@ -204,7 +273,7 @@ export class SpeedProbe {
     const config = this.config;
     const now = Date.now();
     // Сброс дневного счётчика по TTL.
-    if (now - this._dailyResetAt >= config.speedProbeTtlMs) {
+    if (now >= this._dailyResetAt) {
       this._dailyUsed = 0;
       this._dailyResetAt = now + config.speedProbeTtlMs;
     }
@@ -212,7 +281,7 @@ export class SpeedProbe {
       return { ok: false, reason: 'суточный бюджет израсходован' };
     }
     const remaining = config.speedProbeMaxDailyTokens - this._dailyUsed;
-    if (config.speedProbeMaxTokens > remaining) {
+    if (config.speedProbeMaxOutputTokens > Math.min(config.speedProbeMaxTokens, remaining)) {
       return { ok: false, reason: 'бюджет прогона превышает остаток суточного' };
     }
     return { ok: true, remaining };
@@ -225,17 +294,19 @@ export class SpeedProbe {
     const prompt = `Напиши обзор на тему «ТерраФирмаКрафт: обзор мода», примерно ${maxOutput} токенов.`;
     const inputTokensEst = estimateTokens(prompt);
 
-    const requestSent = performance.now();
+    const requestSent = this.monotonicNow();
     let firstToken = null;
     let firstReasoning = null;
     let firstContent = null;
-    let lastChunk = null;
+    let lastGenerated = null;
     let end = null;
     let content = '';
     let reasoning = '';
+    const observedModels = new Set();
     let errorClass = null;
     let errorMessage = null;
-    let aborted = false;
+    let httpStatus = null;
+    let physicalCallId = null;
 
     if (!key) {
       errorClass = 'auth';
@@ -245,8 +316,12 @@ export class SpeedProbe {
     let response;
     if (!errorClass) {
       try {
-        response = await fetch(CHAT_ENDPOINT, {
+        const timeout = AbortSignal.timeout(Math.max(100, Math.min(20_000, config.modelControlTimeoutMs ?? 20_000)));
+        const signal = this._cancellation ? AbortSignal.any([timeout, this._cancellation.signal]) : timeout;
+        physicalCallId = telemetryUUID();
+        response = await this.fetcher(this.endpoint, {
           method: 'POST',
+          redirect: 'error',
           headers: {
             Authorization: `Bearer ${key}`,
             'Content-Type': 'application/json',
@@ -258,15 +333,23 @@ export class SpeedProbe {
             temperature: 0,
             stream: true,
           }),
-          signal: AbortSignal.timeout(config.modelControlTimeoutMs ?? 120000),
+          signal,
         });
+        httpStatus = response.status ?? null;
         if (!response.ok || !response.body) {
-          errorClass = 'http';
-          errorMessage = `HTTP ${response.status ?? 0}`;
+          errorClass =
+            httpStatus === 401 || httpStatus === 403
+              ? 'auth'
+              : httpStatus === 429
+                ? 'rate-limited'
+                : httpStatus >= 500
+                  ? 'upstream'
+                  : 'http';
+          errorMessage = errorClass;
         }
       } catch (e) {
-        errorClass = 'network';
-        errorMessage = String(e?.message ?? e);
+        errorClass = e?.name === 'TimeoutError' ? 'timeout' : e?.name === 'AbortError' ? 'aborted' : 'network';
+        errorMessage = errorClass;
       }
     }
 
@@ -278,15 +361,18 @@ export class SpeedProbe {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          const now = performance.now();
-          if (firstToken === null) firstToken = now;
-          lastChunk = now;
+          const now = this.monotonicNow();
           buffer += decoder.decode(value, { stream: true });
           // Обрабатываем完整ные SSE-строки.
           const parts = buffer.split('\n');
           buffer = parts.pop() ?? '';
           for (const part of parts) {
             const parsed = parseSseChunk(part);
+            for (const id of parsed.models) observedModels.add(id);
+            if (parsed.content || parsed.reasoning) {
+              firstToken ??= now;
+              lastGenerated = now;
+            }
             if (parsed.content) {
               if (firstContent === null) firstContent = now;
               content += parsed.content;
@@ -300,42 +386,54 @@ export class SpeedProbe {
         // Остаток буфера.
         if (buffer.trim()) {
           const parsed = parseSseChunk(buffer);
-          if (parsed.content && firstContent === null) firstContent = performance.now();
-          if (parsed.reasoning && firstReasoning === null) firstReasoning = performance.now();
+          for (const id of parsed.models) observedModels.add(id);
+          if (parsed.content || parsed.reasoning) {
+            const now = this.monotonicNow();
+            firstToken ??= now;
+            lastGenerated = now;
+            if (parsed.content) firstContent ??= now;
+            if (parsed.reasoning) firstReasoning ??= now;
+          }
           content += parsed.content;
           reasoning += parsed.reasoning;
         }
       } catch (e) {
-        if (aborted) {
-          errorClass = 'aborted';
-        } else {
-          errorClass = 'network';
-          errorMessage = String(e?.message ?? e);
-        }
+        errorClass = e?.name === 'TimeoutError' ? 'timeout' : e?.name === 'AbortError' ? 'aborted' : 'stream';
+        errorMessage = errorClass;
       } finally {
-        end = performance.now();
+        end = this.monotonicNow();
       }
     }
 
-    if (!end) end = performance.now();
+    if (end === null) end = this.monotonicNow();
+    if (!errorClass && firstToken === null) {
+      errorClass = 'empty-stream';
+      errorMessage = errorClass;
+    }
     const durationMs = Math.round(end - requestSent);
     const ttftMs = firstToken !== null ? Math.round(firstToken - requestSent) : null;
     const firstAnswerMs = firstContent !== null ? Math.round(firstContent - requestSent) : null;
-    const generatedTokensEst = estimateTokens(content || reasoning);
-    const decodeIntervalMs = firstToken !== null && lastChunk !== null ? lastChunk - firstToken : 0;
+    const generatedTokensEst = estimateTokens(content) + estimateTokens(reasoning);
+    const decodeIntervalMs = firstToken !== null && lastGenerated !== null ? lastGenerated - firstToken : 0;
     const endToEndIntervalMs = end - requestSent;
     const decodeTps =
-      generatedTokensEst > 0 && decodeIntervalMs > 0 ? generatedTokensEst / (decodeIntervalMs / 1000) : null;
+      !errorClass && generatedTokensEst > 0 && decodeIntervalMs > 0
+        ? generatedTokensEst / (decodeIntervalMs / 1000)
+        : null;
     const endToEndTps =
-      generatedTokensEst > 0 && endToEndIntervalMs > 0 ? generatedTokensEst / (endToEndIntervalMs / 1000) : null;
+      !errorClass && generatedTokensEst > 0 && endToEndIntervalMs > 0
+        ? generatedTokensEst / (endToEndIntervalMs / 1000)
+        : null;
 
     const outcome = errorClass ? 'failed' : 'completed';
+    const sampleId = telemetryUUID();
     const event = {
-      id: probeId(model, runAt),
+      id: probeId(this.providerId + ':' + model, runAt) + ':' + telemetryUUID(),
       at: runAt,
       kind: 'probe',
-      key: `${PROVIDER_ID}::${model}`,
-      executor: 'worker',
+      key: `${this.providerId}::${model}`,
+      executor: this.executorId,
+      provider: this.providerId,
       devId: null,
       attempt: null,
       session: `probe:${model}:${runAt}`,
@@ -346,14 +444,14 @@ export class SpeedProbe {
       taskRevision: null,
       attemptId: null,
       logicalRequestId: probeId(model, runAt),
-      physicalCallId: probeId(model, runAt),
+      physicalCallId,
       retryIndex: 0,
       model,
       subprovider: '',
-      endpoint: CHAT_ENDPOINT,
+      endpoint: this.endpoint,
       outcome,
       errorClass: errorClass ?? null,
-      error: errorClass ? { class: errorClass, status: null, message: errorMessage ?? null } : null,
+      error: errorClass ? { class: errorClass, status: httpStatus } : null,
       tokens: {
         input: inputTokensEst,
         output: generatedTokensEst,
@@ -390,12 +488,19 @@ export class SpeedProbe {
     }
 
     const result = {
+      sampleId,
+      physicalCallId,
       model,
+      provider: this.providerId,
+      executorId: this.executorId,
+      actualModel: observedModels.size === 1 ? [...observedModels][0] : null,
+      upstreamGateway: null, // профиль и endpoint известны, upstream не подтверждён транспортом
       runAt,
       runNumber,
       outcome,
       errorClass: errorClass ?? null,
       errorMessage,
+      httpStatus,
       durationMs,
       ttftMs,
       firstAnswerMs,
@@ -404,6 +509,15 @@ export class SpeedProbe {
       tokens: event.tokens,
       usageSemantics: 'estimated',
     };
+    if (this.persistSample) {
+      try {
+        this.persistSample(result);
+        result.persisted = true;
+      } catch {
+        result.persisted = false;
+        this.log('speed-probe sample persistence failed');
+      }
+    }
     this._results.set(model, result);
     return result;
   }
