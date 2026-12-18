@@ -368,6 +368,40 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
 }
 
 /**
+ * Текущий worker поддерживает один или два слота. План — только подсказка на этот тик:
+ * готовый ряд не закрепляется и всё перепроверяется на launch. Когда обе головы одинаковы,
+ * не отдаём общую голову первому слоту, если второй способен взять только её.
+ */
+export async function planReadyDispatch(providers, firstReady) {
+  const [first, second] = providers;
+  if (!first) return [];
+  const a = await firstReady(first);
+  if (!second) return a ? [{ provider: first, selected: a }] : [];
+  const b = await firstReady(second);
+  if (!a) return b ? [{ provider: second, selected: b }] : [];
+  if (!b) return [{ provider: first, selected: a }];
+  if (a.task.id !== b.task.id)
+    return [
+      { provider: first, selected: a },
+      { provider: second, selected: b },
+    ];
+
+  const otherA = await firstReady(first, a.task.id);
+  if (otherA)
+    return [
+      { provider: second, selected: b },
+      { provider: first, selected: otherA },
+    ];
+  const otherB = await firstReady(second, b.task.id);
+  if (otherB)
+    return [
+      { provider: first, selected: a },
+      { provider: second, selected: otherB },
+    ];
+  return [{ provider: first, selected: a }];
+}
+
+/**
  * Выбор назначения из допустимых пар.
  *
  * Приоритет владельца и ожидание → минимизация ожидаемого времени завершения
