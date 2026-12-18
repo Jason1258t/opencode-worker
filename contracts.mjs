@@ -2504,7 +2504,7 @@ export function linkWorkspaces(wt) {
     const fixture = makeWorker(path.join(temp, 'restart-hold-slot'), {
       repo,
       timeoutMs: 1200000,
-      extra: { freellmapiEnabled: true, settleMs: 1000 },
+      extra: { freellmapiEnabled: true, freellmapiKey: 'fixture-disconnected-free-key', settleMs: 1000 },
     });
     let w = fixture.worker;
     const ex = fixture.executor;
