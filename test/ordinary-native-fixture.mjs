@@ -5,7 +5,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { git } from '../process.mjs';
-import { LOCAL_CODE_PROFILE, ordinaryScopeDigest } from '../ordinary-execution.mjs';
+import { LOCAL_CODE_PROFILE, ordinaryScopeDigest, ordinaryRouteFingerprint } from '../ordinary-execution.mjs';
 const binary = process.env.OPENCODE_TEST_BIN;
 if (!binary || !path.isAbsolute(binary)) throw new Error('OPENCODE_TEST_BIN must be absolute');
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ocw-ordinary-native-'));
@@ -155,6 +155,7 @@ try {
         executorId: 'freellmapi',
         profileId: LOCAL_CODE_PROFILE,
         digest: ordinaryScopeDigest(task.project, profile),
+        routeFingerprint: ordinaryRouteFingerprint(profile.route, key),
       },
     },
     config: {

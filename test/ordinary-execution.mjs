@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { git } from '../process.mjs';
 import { Worker } from '../worker.mjs';
 import { Store, SLOT_FREELLM, SLOT_NVIDIA } from '../store.mjs';
@@ -11,6 +10,7 @@ import {
   LOCAL_CODE_PROFILE,
   ordinaryContract,
   ordinaryScopeDigest,
+  ordinaryRouteFingerprint,
   ordinarySourcePath,
   probeOrdinaryToolRoute,
   validatedOrdinaryProfile,
@@ -130,6 +130,7 @@ try {
     executorId: SLOT_FREELLM,
     profileId: profile.profile,
     digest: ordinaryScopeDigest(ordinary.project, profile),
+    routeFingerprint: ordinaryRouteFingerprint(profile.route, key),
   };
   assert.equal(
     ordinaryContract({
@@ -152,7 +153,19 @@ try {
       key,
     }),
   );
-  const fp = createHash('sha256').update(key).digest('hex');
+  assert.throws(
+    () =>
+      ordinaryContract({
+        config,
+        project,
+        task: ordinary,
+        attempt: { ordinaryAdmission: proof },
+        slot: SLOT_FREELLM,
+        key: 'synthetic-rotated-another-profile',
+      }),
+    /точный защищённый допуск/,
+  );
+  const fp = ordinaryRouteFingerprint(route, key);
   const worker = Object.assign(Object.create(Worker.prototype), {
     config,
     store,

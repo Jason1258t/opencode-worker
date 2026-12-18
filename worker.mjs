@@ -1,6 +1,7 @@
 import {
   ordinaryCandidate,
   ordinaryScopeDigest,
+  ordinaryRouteFingerprint,
   probeOrdinaryToolRoute,
   validatedOrdinaryProfile,
 } from './ordinary-execution.mjs';
@@ -1837,8 +1838,9 @@ export class Worker {
   ordinaryRouteState(profile) {
     const key = readOptionalEnvironment(this.config.environmentFile).FREELLMAPI_API_KEY;
     if (!key || !profile) return null;
-    const cacheKey = `ordinary-free:${profile.route}:${createHash('sha256').update(key).digest('hex')}`;
-    return { key, cacheKey };
+    const fingerprint = ordinaryRouteFingerprint(profile.route, key);
+    const cacheKey = `ordinary-free:${profile.route}:${fingerprint}`;
+    return { key, cacheKey, fingerprint };
   }
   ordinaryRouteReady(profile) {
     const state = this.ordinaryRouteState(profile);
@@ -3212,6 +3214,8 @@ export class Worker {
             )
           )
             return;
+          const route = this.ordinaryRouteState(ordinary);
+          if (!route?.fingerprint) return;
           ordinaryAdmission = {
             queueId: task.id,
             devId: task.devId,
@@ -3221,6 +3225,7 @@ export class Worker {
             executorId: 'freellmapi',
             profileId: ordinary.profile,
             digest: ordinaryScopeDigest(task.project, ordinary),
+            routeFingerprint: route.fingerprint,
           };
         }
       } catch {

@@ -68,6 +68,12 @@ export function validatedOrdinaryProfile(name, project, config) {
   return p;
 }
 
+export function ordinaryRouteFingerprint(route, key) {
+  return createHash('sha256')
+    .update(route + '\0' + key)
+    .digest('hex');
+}
+
 export function ordinaryScopeDigest(project, profile) {
   return createHash('sha256')
     .update(
@@ -107,7 +113,8 @@ export function ordinaryContract({ config, project, task, attempt, slot, key }) 
     config.model !== 'freellmapi/' + profile.route ||
     typeof key !== 'string' ||
     key.trim() !== key ||
-    key.length < 16
+    key.length < 16 ||
+    proof.routeFingerprint !== ordinaryRouteFingerprint(profile.route, key)
   )
     throw new Error('ordinaryFree: отсутствует точный защищённый допуск');
   return profile;
