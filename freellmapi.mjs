@@ -364,12 +364,45 @@ export async function fetchGateways({ url, key, timeoutMs = 20000 } = {}) {
 }
 
 /**
+ * Безопасная проекция метаданных провайдеров (шлюзов), которую публикует диспетчер
+ * отдельным credential. GET без ключа авторизации. При любой ошибке — пустой массив.
+ * Каждый провайдер: { id, label, status, available, models[], quotaPoolId, limits: { rpm, tpm, contextLimit } }.
+ */
+export async function fetchProviders({ url, timeoutMs = 20000 } = {}) {
+  if (!url) return [];
+  let response;
+  try {
+    response = await providerFetch(url, { timeoutMs });
+  } catch {
+    return [];
+  }
+  if (response.status !== 200) return [];
+  let data;
+  try {
+    data = JSON.parse(response.body || '{}');
+  } catch {
+    return [];
+  }
+  const items = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+  return items.map((item) => ({
+    id: String(item?.id ?? '').trim(),
+    label: String(item?.label ?? item?.name ?? item?.id ?? '').trim() || String(item?.id ?? '').trim(),
+    status: String(item?.status ?? '').trim() || 'unknown',
+    available: item?.available !== false,
+    models: Array.isArray(item?.models) ? item.models.filter((m) => typeof m === 'string') : [],
+    quotaPoolId: item?.quotaPoolId ?? null,
+    limits: item?.limits && typeof item.limits === 'object' ? item.limits : null,
+  }));
+}
+
+/**
  * Каталог с информацией о шлюзах: каждая модель получает subprovider (id шлюза,
  * через который она идёт). Если шлюз модели неизвестен — subprovider пуст (не выдумываем маршрут).
+ * `providers` — массив из безопасной проекции; если передан, используется вместо вызова /v1/gateways.
  * Возвращает { models: [{ key, model, label, contextLimit, subprovider, gatewayId }],
  *   gateways: [{ id, label, available, reason, models, quotaPoolId, limits }] }.
  */
-export async function gatewayCatalog({ url, key, timeoutMs = 20000 } = {}) {
+export async function gatewayCatalog({ url, key, timeoutMs = 20000, providers } = {}) {
   if (!url) {
     const failure = networkFailure({ operation: 'catalog', url: '', endpoint: '' });
     throw Object.assign(new Error('FreeLLMAPI: не задан URL каталога'), { code: 'unavailable', network: failure });
@@ -415,12 +448,15 @@ export async function gatewayCatalog({ url, key, timeoutMs = 20000 } = {}) {
   const data = JSON.parse(safeResponseText(response.body, key) || '{}');
   const items = Array.isArray(data?.data) ? data.data : [];
 
-  // Шлюзы: пробуем отдельный эндпоинт; при ошибке — пусто (модели без шлюза).
-  let gateways = [];
-  try {
-    gateways = await fetchGateways({ url, key, timeoutMs });
-  } catch {
-    gateways = [];
+  // Шлюзы: из безопасной проекции, если передана; иначе отдельный эндпоинт /v1/gateways.
+  // 404 на /v1/gateways — эндпоинт не существует, не ошибка, шлюзов нет.
+  let gateways = providers ?? [];
+  if (!providers) {
+    try {
+      gateways = await fetchGateways({ url, key, timeoutMs });
+    } catch {
+      gateways = [];
+    }
   }
   const gatewayById = new Map(gateways.map((g) => [g.id, g]));
   const gatewayByModel = new Map();
@@ -757,11 +793,15 @@ function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
  * Шлюз — подпровайдер. Все вызовы к FreeLLMAPI сосредоточены здесь.
  * `readKey` — функция, возвращающая ключ исполнителя (читается лениво из окружения).
  */
-export function createFreellmapiAdapter({ url, readKey } = {}) {
+export function createFreellmapiAdapter({ url, readKey, providersUrl } = {}) {
   const base = url ? (url.endsWith('/') ? url.slice(0, -1) : url) : '';
   return {
     id: provider,
     async subproviders() {
+      if (providersUrl) {
+        const providers = await fetchProviders({ url: providersUrl });
+        return subproviders(providers);
+      }
       const key = await (readKey ? readKey() : null);
       try {
         const gateways = await fetchGateways({ url: base, key });
@@ -772,7 +812,8 @@ export function createFreellmapiAdapter({ url, readKey } = {}) {
     },
     async catalog() {
       const key = await (readKey ? readKey() : null);
-      const { models } = await gatewayCatalog({ url: base, key });
+      const providers = providersUrl ? await fetchProviders({ url: providersUrl }) : undefined;
+      const { models } = await gatewayCatalog({ url: base, key, providers });
       return models;
     },
     async readiness() {

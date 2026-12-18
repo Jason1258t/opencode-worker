@@ -18,7 +18,7 @@ import { isolateProviderEnvironment, loadConfig, readOptionalEnvironment } from 
 import { Worker } from './worker.mjs';
 import { providerFetch } from './model.mjs';
 import { AVAILABILITY_STATUS, catalogSummary, planAvailability, probeAvailability } from './model-availability.mjs';
-import { gatewayCatalog, createFreellmapiAdapter } from './freellmapi.mjs';
+import { fetchProviders, gatewayCatalog, createFreellmapiAdapter } from './freellmapi.mjs';
 import { ensureAdvisorAgents } from './advisor.mjs';
 
 const argv = process.argv.slice(2);
@@ -559,9 +559,9 @@ try {
     return 'обрыв туннеля без зависания';
   });
 
-  /** Мок FreeLLMAPI: /v1/models и /v1/gateways на свободном порту loopback. */
-  function startFreeLLMAMock({ models = [], gateways = [] } = {}) {
-    const state = { requests: [] };
+  /** Мок FreeLLMAPI: /v1/models, /v1/gateways (по умолчанию 404, как у реального upstream) и /v1/providers на свободном порту loopback. */
+  function startFreeLLMAMock({ models = [], gateways = [], gateways404 = true, providers = [] } = {}) {
+    const state = { requests: [], gatewaysCalls: 0 };
     const server = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (chunk) => chunks.push(chunk));
@@ -573,8 +573,18 @@ try {
           return;
         }
         if (req.url === '/v1/gateways') {
+          state.gatewaysCalls++;
+          if (gateways404) {
+            res.writeHead(404).end();
+            return;
+          }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ object: 'list', data: gateways }));
+          return;
+        }
+        if (req.url === '/v1/providers') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ object: 'list', data: providers }));
           return;
         }
         res.writeHead(404).end();
@@ -586,6 +596,7 @@ try {
         resolve({
           state,
           base: `http://127.0.0.1:${port}`,
+          gatewaysCalls: () => state.gatewaysCalls,
           stop: () => new Promise((done) => server.close(done)),
         });
       });
@@ -594,6 +605,7 @@ try {
 
   await step('FreeLLMAPI шлюзы', 'Каталог с подпровайдерами: шлюзы и модели каждого', async () => {
     const srv = await startFreeLLMAMock({
+      gateways404: false,
       models: ['nvidia/nemotron-3.5-super-vl-120b-a12b', 'moonshotai/kimi-k3.1-pro'],
       gateways: [
         {
@@ -638,6 +650,7 @@ try {
 
   await step('FreeLLMAPI шлюзы', 'Адаптер: catalogue, readiness, limits, quota, subproviders', async () => {
     const srv = await startFreeLLMAMock({
+      gateways404: false,
       models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
       gateways: [
         {
@@ -663,6 +676,96 @@ try {
     }
     return 'адаптер под контракт: шлюз — подпровайдер';
   });
+
+  await step(
+    'FreeLLMAPI безопасная проекция',
+    'fetchProviders читает шлюзы из безопасной проекции без вызова /v1/gateways',
+    async () => {
+      const srv = await startFreeLLMAMock({
+        models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
+        providers: [
+          {
+            id: 'gw-a',
+            label: 'Шлюз A',
+            status: 'online',
+            available: true,
+            models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
+            quotaPoolId: 'pool-1',
+            limits: { rpm: 10, tpm: 100000, contextLimit: 128000 },
+          },
+        ],
+      });
+      try {
+        const providers = await fetchProviders({ url: `${srv.base}/v1/providers` });
+        assert.equal(providers.length, 1);
+        assert.equal(providers[0].id, 'gw-a');
+        assert.equal(providers[0].label, 'Шлюз A');
+        assert.equal(providers[0].available, true);
+        assert.equal(providers[0].quotaPoolId, 'pool-1');
+        assert.equal(providers[0].limits.rpm, 10);
+        // Безопасная проекция — без ключа, и /v1/gateways не вызывается.
+        assert.equal(srv.state.requests.filter((r) => r.url === '/v1/gateways').length, 0);
+        assert.ok(!srv.state.requests.some((r) => r.auth));
+        return 'шлюзы из безопасной проекции, без вызова /v1/gateways';
+      } finally {
+        await srv.stop();
+      }
+    },
+  );
+
+  await step(
+    'FreeLLMAPI безопасная проекция',
+    'Адаптер с providersUrl: подпровайдеры из безопасной проекции, без /v1/gateways',
+    async () => {
+      const srv = await startFreeLLMAMock({
+        models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
+        providers: [
+          {
+            id: 'gw-a',
+            label: 'A',
+            status: 'online',
+            available: true,
+            models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
+          },
+        ],
+      });
+      try {
+        const adapter = createFreellmapiAdapter({
+          url: srv.base,
+          readKey: () => 'sk-cp-test',
+          providersUrl: `${srv.base}/v1/providers`,
+        });
+        const subs = await adapter.subproviders();
+        assert.equal(subs.length, 1);
+        assert.equal(subs[0].id, 'gw-a');
+        assert.equal(subs[0].label, 'A');
+        assert.equal(srv.state.requests.filter((r) => r.url === '/v1/gateways').length, 0);
+        return 'подпровайдеры из безопасной проекции';
+      } finally {
+        await srv.stop();
+      }
+    },
+  );
+
+  await step(
+    'FreeLLMAPI безопасная проекция',
+    'Адаптер без providersUrl: subproviders() пуст, эндпоинт шлюзов отсутствует',
+    async () => {
+      const srv = await startFreeLLMAMock({
+        models: ['nvidia/nemotron-3.5-super-vl-120b-a12b'],
+        // /v1/gateways возвращает 404 по умолчанию (как у реального upstream)
+      });
+      try {
+        const adapter = createFreellmapiAdapter({ url: srv.base, readKey: () => 'sk-cp-test' });
+        assert.deepEqual(await adapter.subproviders(), []);
+        // /v1/gateways вызывался, но 404 — не ошибка, шлюзов нет.
+        assert.equal(srv.state.requests.filter((r) => r.url === '/v1/gateways').length, 1);
+        return 'без безопасной проекции шлюзов нет';
+      } finally {
+        await srv.stop();
+      }
+    },
+  );
 
   await stop();
 } catch (e) {
