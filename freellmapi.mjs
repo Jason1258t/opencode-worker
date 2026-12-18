@@ -1,3 +1,4 @@
+import { randomUUID as telemetryUUID } from 'node:crypto';
 /**
  * Модель FreeLLMAPI для worker: каталог провайдера, шлюзы как подпровайдеры,
  * контрольный запрос и ключ исполнителя.
@@ -850,6 +851,7 @@ export function createFreellmapiAdapter({ url, readKey, providersUrl } = {}) {
         id: modelKey('freellmapi', '', model),
         at: started,
         kind: 'probe',
+        physicalCallId: telemetryUUID(),
         key: modelKey('freellmapi', '', model),
         executor: 'worker',
         devId: null,
