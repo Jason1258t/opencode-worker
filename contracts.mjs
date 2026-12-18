@@ -1385,6 +1385,44 @@ try {
       assert.equal(secondaryOnly.currentByExecutor.main, null);
       assert.equal(secondaryOnly.currentByExecutor.freellmapi.queueId, alt.id);
       assert.equal(secondaryOnly.history.find((row) => row.queueId === main.id).executorId, 'main');
+      // Both inactive and unknown histories survive the legacy global window with a hard envelope bound.
+      const sample = (number, provider, finishedAt) => ({
+        number,
+        provider,
+        finishedAt,
+        startedAt: finishedAt - 1,
+        outcome: 'failed',
+        error: 'я'.repeat(300),
+      });
+      const nowHistory = Date.now();
+      worker.store.update(main.id, {
+        attempts: Array.from({ length: 36 }, (_, i) => sample(i + 1, 'nvidia', nowHistory + i + 1)),
+      });
+      worker.store.update(legacy.id, {
+        attempts: [
+          ...Array.from({ length: 20 }, (_, i) => sample(i + 1, 'freellmapi', nowHistory - 100 - i)),
+          sample(21, undefined, nowHistory + 200),
+        ],
+      });
+      const retained = (await worker.snapshot()).history;
+      assert.equal(retained.length, 45);
+      assert.equal(retained[0].executorId, null);
+      assert.equal(retained.filter((row) => row.executorId === 'main').length, 29);
+      assert.equal(retained.filter((row) => row.executorId === 'freellmapi').length, 15);
+      assert.equal(retained.filter((row) => row.executorId === 'freellmapi')[0].number, 1);
+      assert.equal(new Set(retained.map((row) => `${row.queueId}:${row.number}`)).size, retained.length);
+      assert.ok(retained.every((row, i) => i === 0 || row.finishedAt <= retained[i - 1].finishedAt));
+      assert.ok(Buffer.byteLength(JSON.stringify(retained)) < 48 * 1024);
+      const older = worker.store.get(legacy.id).attempts.filter((attempt) => attempt.provider);
+      worker.store.update(legacy.id, {
+        attempts: [...older, ...Array.from({ length: 31 }, (_, i) => sample(100 + i, undefined, nowHistory + 200 + i))],
+      });
+      const cap = await worker.snapshot();
+      assert.equal(cap.history.length, 60);
+      assert.equal(cap.history.filter((row) => row.executorId === null).length, 30);
+      assert.equal(cap.history.filter((row) => row.executorId === 'main').length, 15);
+      assert.equal(cap.history.filter((row) => row.executorId === 'freellmapi').length, 15);
+      assert.ok(Buffer.byteLength(JSON.stringify(cap)) < 256 * 1024);
       await post('/executors/main/resume');
       assert.equal(worker.executorPaused('freellmapi'), true);
       assert.equal(worker.store.get(alt.id).status, 'running');

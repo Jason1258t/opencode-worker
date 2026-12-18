@@ -1151,6 +1151,51 @@ export class Worker {
         queueLen: waiting.filter((task) => task.eligibleExecutorIds.includes(descriptor.id)).length,
       };
     });
+    const recentAttempts = tasks
+      .flatMap((t) =>
+        t.attempts
+          .filter((a) => a.outcome)
+          .map((a) => ({
+            devId: t.devId,
+            queueId: t.id,
+            number: a.number,
+            executorId: this.attemptExecutorId(a),
+            startedAt: a.startedAt,
+            finishedAt: a.finishedAt ?? null,
+            durationMs: a.finishedAt ? a.finishedAt - a.startedAt : null,
+            outcome: a.outcome,
+            reason: a.reason ?? null,
+            warning: a.warning ?? null,
+            completionKind: a.completionKind ?? null,
+            error: a.outcome === 'completed' ? null : (a.error ?? t.error ?? '').slice(0, 300) || null,
+          })),
+      )
+      .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+
+    const executorHistory = new Map(descriptors.map(({ id }) => [id, 0]));
+    const seenAttempts = new Map();
+    const history = [];
+    let globalCount = 0;
+    for (const attempt of recentAttempts) {
+      const known = seenAttempts.get(attempt.queueId) ?? new Set();
+      if (known.has(attempt.number)) continue;
+      seenAttempts.set(attempt.queueId, known);
+      known.add(attempt.number);
+      const count = executorHistory.get(attempt.executorId);
+      if (count !== undefined) executorHistory.set(attempt.executorId, count + 1);
+      const globalNewest = globalCount++ < 30;
+      if (!globalNewest && !(count !== undefined && count < 15)) continue;
+      const result =
+        attempt.outcome === 'completed' ? this.store.attemptResult(attempt.queueId, attempt.number)?.result : null;
+      const row = { ...attempt, ...(result ? completionCaveat(result) : {}) };
+      if (!globalNewest) {
+        // Additional rows are compact; full supplemental details stay in the per-attempt report.
+        for (const field of ['reason', 'warning', 'completionKind', 'error'])
+          if (typeof row[field] === 'string') row[field] = row[field].slice(0, 100);
+      }
+      history.push(row);
+      if (globalCount >= 30 && [...executorHistory.values()].every((count) => count >= 15)) break;
+    }
     // Оценка целиком — для текущей задачи, иначе для первой ждущей: её тир и бюджет видны сразу.
     const evaluated = running ?? tasks.find((t) => ['pending', 'blocked'].includes(t.status)) ?? null;
     if (evaluated) this.rememberEvaluation(evaluated);
@@ -1191,34 +1236,7 @@ export class Worker {
       waiting,
       opencode: this.opencodeUpdateState(),
       stats: this.store.modelStats(),
-      history: tasks
-        .flatMap((t) =>
-          t.attempts
-            .filter((a) => a.outcome)
-            .map((a) => ({
-              devId: t.devId,
-              queueId: t.id,
-              number: a.number,
-              executorId: this.attemptExecutorId(a),
-              startedAt: a.startedAt,
-              finishedAt: a.finishedAt ?? null,
-              durationMs: a.finishedAt ? a.finishedAt - a.startedAt : null,
-              outcome: a.outcome,
-              reason: a.reason ?? null,
-              warning: a.warning ?? null,
-              completionKind: a.completionKind ?? null,
-              error: a.outcome === 'completed' ? null : (a.error ?? t.error ?? '').slice(0, 300) || null,
-            })),
-        )
-        .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
-        .slice(0, 30)
-        .map((a) => {
-          const result = this.store.attemptResult(a.queueId, a.number)?.result;
-          return {
-            ...a,
-            ...(a.outcome === 'completed' ? completionCaveat(result) : {}),
-          };
-        }),
+      history,
       updatedAt: Date.now(),
     };
   }
