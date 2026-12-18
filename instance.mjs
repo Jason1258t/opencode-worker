@@ -1,3 +1,4 @@
+import { ARTIFACT_ONLY_MODE, requireArtifactContract } from './artifact-only-runner.mjs';
 /**
  * Инстанс исполнения на стороне OCW: ведёт одну задачу от приёмки до запуска попытки
  * и выпускает события потока (accepted, started, session, step, finished).
@@ -15,7 +16,7 @@ import {
   providerModel as nvidiaProviderModel,
   catalogId as nvidiaCatalogId,
 } from './model.mjs';
-import { saveModelChoice } from './config.mjs';
+import { readOptionalEnvironment, saveModelChoice } from './config.mjs';
 import { ensureAdvisorAgents } from './advisor.mjs';
 import { appendJournal } from './journal.mjs';
 import { PROVIDER_NVIDIA } from './model-picker.mjs';
@@ -140,7 +141,16 @@ export class Instance {
   }
 
   /** Запустить попытку (перенесена логика worker.launch). */
-  async start(task, { reason = null, delegation = {}, selection: primarySelection = null, exactModel = null } = {}) {
+  async start(
+    task,
+    {
+      reason = null,
+      delegation = {},
+      selection: primarySelection = null,
+      exactModel = null,
+      artifactGrant = null,
+    } = {},
+  ) {
     if (!this.store || !this.executor) {
       throw new Error('Инстанс не сконфигурирован: store и executor обязательны');
     }
@@ -155,7 +165,21 @@ export class Instance {
     delegation = delegation && typeof delegation === 'object' ? delegation : {};
 
     // Выбор модели конкретного провайдера.
-    const pilot = this.provider === SLOT_FREELLM && Boolean(exactModel);
+    const pilot = Boolean(artifactGrant) || (this.provider === SLOT_FREELLM && Boolean(exactModel));
+    const artifact = artifactGrant ? { executionMode: ARTIFACT_ONLY_MODE, artifactGrant } : null;
+    if (artifact) {
+      try {
+        requireArtifactContract({
+          config: { ...this.config, provider: this.provider, model: exactModel },
+          task,
+          attempt: { ...artifact, pilot: true, recovery: task.recovery },
+          slot: this.provider,
+          fileEnv: readOptionalEnvironment(this.config.environmentFile),
+        });
+      } catch {
+        return { ok: false, blocked: true };
+      }
+    }
     let model = pilot ? exactModel : this.config.model;
     if (!pilot && this.config.modelTier) {
       const tier = this.provider === SLOT_FREELLM ? this.config.freellmapiModelTier : this.config.modelTier;
@@ -203,6 +227,7 @@ export class Instance {
       executorId: this.id,
       assignmentReason: reason ?? null,
       ...(pilot && { pilot: true }),
+      ...artifact,
     };
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     appendJournal(dir, {

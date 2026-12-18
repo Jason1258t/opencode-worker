@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -5,6 +6,7 @@ import path from 'node:path';
 import { planReadyDispatch } from '../assessment.mjs';
 import { Store, SLOT_NVIDIA, SLOT_FREELLM } from '../store.mjs';
 import { Worker } from '../worker.mjs';
+import { NVIDIA_ARTIFACT_KEY } from '../artifact-only-runner.mjs';
 
 const main = { name: SLOT_NVIDIA, slot: 0 };
 const free = { name: SLOT_FREELLM, slot: 1 };
@@ -194,6 +196,105 @@ try {
     [main.name, eligible.devId],
     [free.name, upcoming.devId],
   ]);
+
+  // Same actual tick + SQLite; authenticated responses and runner startup are fakes.
+  for (const id of [eligible.id, upcoming.id]) store.update(id, { status: 'completed' });
+  const shared = row(10);
+  worker.config.freellmapiPilotDevIds.push(shared.devId);
+  worker.config.freellmapiPilotFiles[shared.devId] = worker.config.freellmapiPilotFiles[scope.devId];
+  const grant = {
+    devId: shared.devId,
+    queueId: shared.id,
+    project: shared.project,
+    queueGeneration: 1,
+    trackerRev: 6,
+    model: 'nvidia/fixture/synthetic',
+    sourceCommit: 'e'.repeat(40),
+  };
+  worker.config.nvidiaArtifactOnly = { ...grant, queueGeneration: 2 };
+  worker.config.agentName = 'OCWorker';
+  worker.config.modelChatUrl = 'http://127.0.0.1/never/nvidia';
+  worker.config.freellmapiUrl = 'http://127.0.0.1/never/freellm';
+  worker.environment = () => ({
+    FREELLMAPI_API_KEY: 'synthetic-only-key-000',
+    [NVIDIA_ARTIFACT_KEY]: 'different-inference-key',
+  });
+  worker.artifactEnvironment = worker.environment;
+  const fingerprint = createHash('sha256').update(worker.environment()[NVIDIA_ARTIFACT_KEY]).digest('hex');
+  const dedicatedProbeId = `artifact-nvidia:${grant.model}:${fingerprint}`;
+  worker.dispatchProbes.set(dedicatedProbeId, { value: grant.model, at: Date.now() });
+  worker.dispatchProbes.set(main.name, { value: { model: grant.model }, at: Date.now() });
+  worker.dispatchProbes.set(free.name, { value: { model: worker.freellm.model }, at: Date.now() });
+  const attempts = [];
+  let rev = 7;
+  let trackerRow = shared;
+  worker.tracker = {
+    request: async () => ({
+      task: {
+        id: trackerRow.devId,
+        project: trackerRow.project,
+        status: 'queued',
+        workerMayTake: true,
+        queueGeneration: 1,
+        rev,
+      },
+    }),
+  };
+  worker.model = {};
+  worker.instanceFor = (provider) => ({
+    start: async (task, options) => {
+      attempts.push({ provider, id: task.id, ...options });
+      store.update(task.id, {
+        status: 'running',
+        slot: provider === SLOT_FREELLM ? 1 : 0,
+        attempts: [{ number: 1, pilot: true, unit: 'fixture-artifact' }],
+      });
+      return { ok: true };
+    },
+  });
+  worker.launch = Worker.prototype.launch.bind(worker);
+  await worker.tick();
+  assert.equal(attempts.length, 0, 'stale generation held');
+  assert.equal(store.get(shared.id).artifactEnrollmentRequired, true);
+  worker.config.nvidiaArtifactOnly = grant;
+  await worker.tick();
+  assert.equal(attempts.length, 0, 'stale authoritative revision held');
+  worker.trackOutcome(store.get(shared.id), false, { dropped: true });
+  assert.equal(store.get(shared.id).trackerOutcome, undefined, 'cannot release a card after a stale admission');
+  delete worker.config.nvidiaArtifactOnly;
+  assert.equal(worker.queueAssignmentAllowsProvider(store.get(shared.id), free.name), false);
+  assert.equal(worker.queueAssignmentAllowsProvider(store.get(shared.id), main.name), false);
+  worker.config.nvidiaArtifactOnly = grant;
+  rev = grant.trackerRev;
+  worker.freellm.failed = true;
+  worker.dispatchProbes.set(main.name, { value: null, at: Date.now() });
+  await worker.tick();
+  assert.equal(attempts.length, 1, 'NVIDIA artifact probe can launch while general NVIDIA and FreeLLMAPI are down');
+  assert.equal(attempts[0].provider, main.name);
+  assert.equal(attempts[0].id, shared.id);
+  assert.equal(attempts[0].exactModel, grant.model);
+  assert.equal(attempts[0].artifactGrant.trackerRev, grant.trackerRev);
+  assert.match(attempts[0].artifactGrant.digest, /^[0-9a-f]{64}$/);
+  store.pauseExecutor('freellmapi', false);
+  await worker.tick();
+  assert.equal(attempts.length, 1, 'no second provider launch after reservation');
+  worker.freellm.failed = false;
+  worker.dispatchProbes.set(dedicatedProbeId, { value: null, at: Date.now() });
+  const pilotOtherSlot = row(11);
+  trackerRow = pilotOtherSlot;
+  worker.config.freellmapiPilotDevIds.push(pilotOtherSlot.devId);
+  worker.config.freellmapiPilotFiles[pilotOtherSlot.devId] = worker.config.freellmapiPilotFiles[scope.devId];
+  worker.config.nvidiaArtifactOnly = { ...grant, devId: pilotOtherSlot.devId, queueId: pilotOtherSlot.id };
+  store.update(pilotOtherSlot.id, {
+    queueAssignment: { executorId: 'freellmapi', queueGeneration: 1, revision: 1, requiresPilot: true },
+  });
+  assert.equal(worker.queueAssignmentAllowsProvider(store.get(pilotOtherSlot.id), main.name), false);
+  await worker.tick();
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].provider, free.name);
+  assert.equal(attempts[1].id, pilotOtherSlot.id);
+  assert.equal(attempts[1].exactModel, worker.freellm.model);
+  assert.equal(attempts[1].artifactGrant.trackerRev, grant.trackerRev);
 } finally {
   store.close();
   await fs.rm(db, { recursive: true, force: true });

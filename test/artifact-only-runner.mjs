@@ -4,12 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { Instance } from '../instance.mjs';
 import {
   ARTIFACT_ONLY_MODE,
   artifactGrantDigest,
+  FREE_ARTIFACT_MODEL,
   NVIDIA_ARTIFACT_KEY,
   nvidiaArtifactEnvironment,
-  requireNvidiaArtifactContract,
+  requireArtifactContract,
 } from '../artifact-only-runner.mjs';
 
 const task = { id: 'synthetic-queue-id', devId: 7, project: 'fixture', queueGeneration: 3 };
@@ -44,7 +46,7 @@ const payload = {
   slot: 'nvidia',
   fileEnv: { [NVIDIA_ARTIFACT_KEY]: 'synthetic-inference-credential', NVIDIA_API_KEY: 'synthetic-standard-credential' },
 };
-const accepted = requireNvidiaArtifactContract(payload);
+const accepted = requireArtifactContract(payload);
 for (const mutate of [
   (x) => delete x.config.nvidiaArtifactOnly,
   (x) => (x.slot = 'freellmapi'),
@@ -64,7 +66,7 @@ for (const mutate of [
 ]) {
   const x = structuredClone(payload);
   mutate(x);
-  assert.throws(() => requireNvidiaArtifactContract(x), /точный защищённый допуск/);
+  assert.throws(() => requireArtifactContract(x), /точный защищённый допуск/);
 }
 const env = nvidiaArtifactEnvironment({ home: '/fixture/empty', ...accepted });
 const isolated = JSON.parse(env.OPENCODE_CONFIG_CONTENT);
@@ -111,4 +113,57 @@ try {
   await assert.rejects(fs.access(marker), { code: 'ENOENT' });
 } finally {
   await fs.rm(root, { force: true, recursive: true });
+}
+
+// Both real Instance paths hand the executor the sandbox marker and no normal checkout/recovery.
+for (const provider of ['nvidia', 'freellmapi']) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ocw-artifact-instance-'));
+  try {
+    let current = { ...task, attempts: [] };
+    const file = path.join(root, 'worker.env');
+    await fs.writeFile(
+      file,
+      Object.entries({
+        ...payload.fileEnv,
+        FREELLMAPI_API_KEY: 'synthetic-freellm-only-key',
+      })
+        .map(([name, value]) => `${name}=${value}`)
+        .join('\n') + '\n',
+      { mode: 0o600 },
+    );
+    const instance = new Instance({
+      id: provider,
+      provider,
+      config: {
+        ...config,
+        modelTier: 'S',
+        environmentFile: file,
+        stateDir: root,
+        projects: { fixture: { repo: path.join(root, 'never-touched') } },
+      },
+      store: { update: (_id, next) => (current = { ...current, ...next }) },
+      executor: {
+        start: async (_task, attempt) => {
+          assert.equal(attempt.pilot, true);
+          assert.equal(attempt.worktree, null);
+          assert.equal(attempt.branch, null);
+          assert.equal(attempt.recovery, undefined);
+          assert.equal(attempt.executionMode, ARTIFACT_ONLY_MODE);
+        },
+      },
+    });
+    const result = await instance.start(current, {
+      artifactGrant: payload.attempt.artifactGrant,
+      exactModel: provider === 'nvidia' ? config.model : FREE_ARTIFACT_MODEL,
+      delegation: { S: { fullModel: 'do-not-delegate' } },
+    });
+    assert.equal(result.ok, true);
+    const input = JSON.parse(await fs.readFile(path.join(result.dir, 'input.json'), 'utf8'));
+    assert.equal(input.config.modelTier, null);
+    assert.deepEqual(input.config.modelDelegation, {});
+    assert.ok(!JSON.stringify(input).includes('synthetic-freellm-only-key'));
+    assert.ok(!JSON.stringify(input).includes(payload.fileEnv[NVIDIA_ARTIFACT_KEY]));
+  } finally {
+    await fs.rm(root, { force: true, recursive: true });
+  }
 }

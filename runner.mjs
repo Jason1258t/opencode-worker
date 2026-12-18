@@ -1,9 +1,5 @@
 #!/usr/bin/env node
-import {
-  NVIDIA_ARTIFACT_KEY,
-  requireNvidiaArtifactContract,
-  nvidiaArtifactEnvironment,
-} from './artifact-only-runner.mjs';
+import { NVIDIA_ARTIFACT_KEY, requireArtifactContract, nvidiaArtifactEnvironment } from './artifact-only-runner.mjs';
 import fs from 'node:fs';
 import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
@@ -438,10 +434,10 @@ function repairOutcome(report) {
 async function main() {
   const fileEnv = readOptionalEnvironment(config.environmentFile);
   // A malformed/incomplete envelope must not fall through to the unrestricted runner.
-  const isolatedNvidia = Object.hasOwn(attempt, 'executionMode')
-    ? requireNvidiaArtifactContract({ config, task, attempt, slot, fileEnv })
+  const artifactAdmission = Object.hasOwn(attempt, 'executionMode')
+    ? requireArtifactContract({ config, task, attempt, slot, fileEnv })
     : null;
-  const executionModel = isolatedNvidia?.model ?? model ?? config.model;
+  const executionModel = artifactAdmission?.model ?? model ?? config.model;
   const useAdvisor = !attempt.pilot && Boolean(config.modelTier);
   // Домашний каталог слота: у FreeLLMAPI — свой (HOME/XDG, .ssh, сессии OpenCode), у NVIDIA — общий.
   const agentHome = slotAgentHome(config, slot);
@@ -472,7 +468,7 @@ async function main() {
   delete env[NVIDIA_ARTIFACT_KEY];
   isolateProviderEnvironment(env, config, slot);
   const pilotScope = attempt.pilot ? config.freellmapiPilotFiles?.[task.devId] : null;
-  if (attempt.pilot && !isolatedNvidia) {
+  if (attempt.pilot && !artifactAdmission) {
     const id = freellmCatalogId(config.model);
     if (
       attempt.recovery ||
@@ -492,7 +488,7 @@ async function main() {
   secrets = Object.entries(env)
     .filter(([k]) => /TOKEN|KEY|SECRET|PASSWORD|PROXY/.test(k))
     .map(([, v]) => v);
-  if (isolatedNvidia) secrets.push(isolatedNvidia.key);
+  if (artifactAdmission) secrets.push(artifactAdmission.key);
   for (const [name, value] of Object.entries(env)) {
     if (!/PROXY$/i.test(name)) continue;
     try {
@@ -569,7 +565,7 @@ async function main() {
       repository: project.repo,
       root: attempt.dir,
       files: config.freellmapiPilotFiles[task.devId].files,
-      ...(isolatedNvidia && { expectedCommit: isolatedNvidia.sourceCommit }),
+      ...(artifactAdmission && { expectedCommit: artifactAdmission.sourceCommit }),
     });
     fs.writeFileSync(path.join(attempt.dir, 'base.txt'), pilotSnapshot.commit, { mode: 0o600 });
     appendJournal(attempt.dir, {
@@ -822,9 +818,17 @@ async function main() {
   await dev('POST', `tasks/${task.devId}/start`, {
     ...(!attempt.pilot && { branch: attempt.branch }),
     // The tracker must compare this revision atomically with the queue claim. Legacy tracker
-    // versions reject baseRev before changing task state, so this mode cannot silently start.
-    ...(isolatedNvidia && { baseRev: isolatedNvidia.trackerRev }),
-    ...(config.agentName.toLowerCase() === 'ocworker' && { queueClaim: { id: task.id, generation } }),
+    // versions reject artifactOnlyAdmission before changing task state, so this mode cannot silently start.
+    ...(artifactAdmission && { artifactOnlyAdmission: true }),
+    ...(config.agentName.toLowerCase() === 'ocworker' && {
+      queueClaim: {
+        id: task.id,
+        generation,
+        ...(artifactAdmission && {
+          admission: { devId: task.devId, project: task.project, rev: artifactAdmission.trackerRev },
+        }),
+      },
+    }),
     note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
   }).catch((e) => {
     // Незавершённый предшественник (связи blocks) — не провал попытки, а ожидание зависимости:
@@ -980,18 +984,19 @@ ${JSON.stringify(detail, null, 2)}
   const promptFile = path.join(attempt.dir, 'prompt.txt');
   fs.writeFileSync(promptFile, instructions, { mode: 0o600 });
   const modelWorkspace = pilotSnapshot?.workspace ?? attempt.worktree;
-  const modelEnv = isolatedNvidia
-    ? nvidiaArtifactEnvironment({
-        home: fs.mkdtempSync(path.join(attempt.dir, 'pilot-home-')),
-        ...isolatedNvidia,
-      })
-    : attempt.pilot
-      ? pilotOpenCodeEnvironment({
+  const modelEnv =
+    artifactAdmission && slot !== SLOT_FREELLM
+      ? nvidiaArtifactEnvironment({
           home: fs.mkdtempSync(path.join(attempt.dir, 'pilot-home-')),
-          config,
-          key: env.FREELLMAPI_API_KEY,
+          ...artifactAdmission,
         })
-      : env;
+      : attempt.pilot
+        ? pilotOpenCodeEnvironment({
+            home: fs.mkdtempSync(path.join(attempt.dir, 'pilot-home-')),
+            config,
+            key: env.FREELLMAPI_API_KEY,
+          })
+        : env;
   const pilotSteps = new Set();
   let pilotBudgetExceeded = false;
   nativeSession = await startOpenCodeSession({

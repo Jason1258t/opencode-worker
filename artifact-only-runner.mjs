@@ -6,6 +6,7 @@ import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
 export const ARTIFACT_ONLY_MODE = 'docs-artifact-only-v1';
 export const NVIDIA_ARTIFACT_KEY = 'OCW_NVIDIA_ARTIFACT_INFERENCE_KEY';
 const PROVIDER = 'nvidia-artifact';
+export const FREE_ARTIFACT_MODEL = 'freellmapi/auto:ocworker-free';
 
 export function artifactGrantDigest(grant, scope) {
   return createHash('sha256')
@@ -28,28 +29,47 @@ export function artifactGrantDigest(grant, scope) {
     .digest('hex');
 }
 
-const rejects = () =>
-  new Error('Artifact-only NVIDIA: отсутствует точный защищённый допуск или отдельный inference key');
+const rejects = () => new Error('Artifact-only: отсутствует точный защищённый допуск или отдельный inference key');
 
-// No scheduler path supplies this envelope yet. The future dispatcher must construct it from
-// operator configuration and independently bind the current signed tracker claim.
-export function requireNvidiaArtifactContract({ config, task, attempt, slot, fileEnv }) {
+export function readArtifactInferenceKey(fileEnv) {
+  const key = fileEnv?.[NVIDIA_ARTIFACT_KEY];
+  return typeof key === 'string' &&
+    key.length >= 16 &&
+    key.trim() === key &&
+    key !== fileEnv.NVIDIA_API_KEY &&
+    key !== fileEnv.FREELLMAPI_API_KEY
+    ? key
+    : null;
+}
+
+export function artifactGrantMatchesTask(grant, task) {
+  return (
+    grant &&
+    grant.queueId === task.id &&
+    grant.devId === task.devId &&
+    grant.project === task.project &&
+    Number.isSafeInteger(task.queueGeneration) &&
+    task.queueGeneration > 0 &&
+    grant.queueGeneration === task.queueGeneration
+  );
+}
+
+export function artifactNvidiaModel(model) {
+  return typeof model === 'string' && /^nvidia\/[a-z\d][a-z\d._-]*(?:\/[a-z\d][a-z\d._-]*){0,3}$/i.test(model);
+}
+
+// Validate again at the runner boundary; caller input alone cannot opt into another mode.
+export function requireArtifactContract({ config, task, attempt, slot, fileEnv }) {
   const grant = config.nvidiaArtifactOnly;
   const scope = config.freellmapiPilotFiles?.[task.devId];
-  const key = fileEnv?.[NVIDIA_ARTIFACT_KEY];
+  const key = slot === 'freellmapi' ? fileEnv?.FREELLMAPI_API_KEY : readArtifactInferenceKey(fileEnv);
   if (
     attempt.executionMode !== ARTIFACT_ONLY_MODE ||
     attempt.pilot !== true ||
     attempt.recovery ||
-    slot !== 'nvidia' ||
+    !['nvidia', 'freellmapi'].includes(slot) ||
     config.provider !== slot ||
-    !grant ||
-    grant.queueId !== task.id ||
-    grant.devId !== task.devId ||
-    grant.project !== task.project ||
-    !Number.isSafeInteger(task.queueGeneration) ||
-    task.queueGeneration <= 0 ||
-    grant.queueGeneration !== task.queueGeneration ||
+    !artifactGrantMatchesTask(grant, task) ||
     !Number.isSafeInteger(grant.trackerRev) ||
     grant.trackerRev < 1 ||
     config.agentName?.toLowerCase() !== 'ocworker' ||
@@ -67,20 +87,17 @@ export function requireNvidiaArtifactContract({ config, task, attempt, slot, fil
     !scope.files.every(pilotDocPath) ||
     attempt.artifactGrant.digest !== artifactGrantDigest(grant, scope) ||
     !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(grant.sourceCommit ?? '') ||
-    typeof grant.model !== 'string' ||
-    !/^nvidia\/[a-z\d][a-z\d._-]*(?:\/[a-z\d][a-z\d._-]*){0,3}$/i.test(grant.model) ||
-    grant.model !== config.model ||
+    !artifactNvidiaModel(grant.model) ||
+    config.model !== (slot === 'nvidia' ? grant.model : FREE_ARTIFACT_MODEL) ||
     typeof key !== 'string' ||
     key.trim() !== key ||
-    key.length < 16 ||
-    key === fileEnv.NVIDIA_API_KEY ||
-    key === fileEnv.FREELLMAPI_API_KEY
+    key.length < 16
   )
     throw rejects();
   return {
     key,
     sourceCommit: grant.sourceCommit,
-    model: nvidiaArtifactModel(grant.model),
+    model: slot === 'nvidia' ? nvidiaArtifactModel(grant.model) : FREE_ARTIFACT_MODEL,
     trackerRev: grant.trackerRev,
   };
 }
