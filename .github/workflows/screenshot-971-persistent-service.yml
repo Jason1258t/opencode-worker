@@ -30,7 +30,7 @@ jobs:
           node fixture-site/test/ui-fixtures/build.mjs "$RUNNER_TEMP/fixture-971"
           python3 test/pack-reviewed-screenshot-proof.py "$RUNNER_TEMP/fixture-971" "$RUNNER_TEMP/operator-971.tar"
           python3 test/pack-persistent-screenshot-service.py "$RUNNER_TEMP/operator-971.tar" "$RUNNER_TEMP/service-971.tar"
-          printf '%s  %s\n' f6c3363f20522763a82ebeaf65da00af5db184bacf4c3eea3e90c973395466d2 "$RUNNER_TEMP/service-971.tar" | sha256sum -c
+          printf '%s  %s\n' 6e3f1088035c16eae88dd619401238fc023dbcea71e0b34487bedc1d6fd0187f "$RUNNER_TEMP/service-971.tar" | sha256sum -c
       - name: Verify and install exact published Chrome package (ephemeral CI only)
         shell: bash
         run: |
@@ -81,7 +81,7 @@ jobs:
             rm -- "$d/source.tar"
             /bin/bash "$d/screenshot-service/install.sh"
             /bin/bash "$d/screenshot-service/install.sh"
-          ' ocw971 "$RUNNER_TEMP/service-971.tar" f6c3363f20522763a82ebeaf65da00af5db184bacf4c3eea3e90c973395466d2
+          ' ocw971 "$RUNNER_TEMP/service-971.tar" 6e3f1088035c16eae88dd619401238fc023dbcea71e0b34487bedc1d6fd0187f
           echo "test denied peer and release controller"
           user_run /usr/bin/node "$live/controller.mjs" --outsider
           sudo touch "$live/controller/ready"

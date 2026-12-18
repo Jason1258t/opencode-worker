@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Only run as root from a digest-verified, root-owned, freshly extracted archive.
 # No worker configuration changes or service restarts. Rollback disables this independent service.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'printf "Screenshot installer rejected step %s\n" "$LINENO" >&2' ERR
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ "$(id -u)" -eq 0 && "$(uname -m)" = x86_64 ]]
@@ -64,7 +65,7 @@ else
   temp=$(mktemp -d "$base/releases/.new.XXXXXX")
   trap 'rm -rf -- "$temp"' EXIT
   while read -r hash file; do
-    [[ "$hash" =~ ^[a-f0-9]{64}$ && "$file" =~ ^[A-Za-z0-9._/-]+$ && "$file" != /* && "$file" != *..* ]]
+    [[ "$hash" =~ ^[a-f0-9]{64}$ && "$file" =~ ^[A-Za-z0-9._/@-]+$ && "$file" != /* && "$file" != *..* ]]
     install -D -m 644 -- "$src/$file" "$temp/$file"
   done < "$src/files.sha256"
   install -m 644 "$src/files.sha256" "$temp/files.sha256"
