@@ -6,6 +6,34 @@ import os from 'node:os';
 import { catalogUrl, chatUrl } from './model.mjs';
 import { VERSION_PATTERN } from './version.mjs';
 
+// These are gateway routing policies, never isolated named chains.
+const FREE_LLM_RESERVED_ROUTES = new Set([
+  'active',
+  'auto',
+  'balanced',
+  'budget',
+  'cheap',
+  'cheapest',
+  'default',
+  'fast',
+  'fastest',
+  'intelligence',
+  'price',
+  'reliability',
+  'reliable',
+  'smart',
+  'smartest',
+  'speed',
+]);
+
+export function isPilotRoute(value) {
+  return (
+    typeof value === 'string' &&
+    /^auto:[a-z0-9][a-z0-9-]{0,19}$/.test(value) &&
+    !FREE_LLM_RESERVED_ROUTES.has(value.slice('auto:'.length))
+  );
+}
+
 export const defaultConfigPath = () => process.env.OCW_CONFIG ?? path.join(os.homedir(), '.config/ocw/config.json');
 export function loadConfig(file = defaultConfigPath()) {
   const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -220,17 +248,10 @@ export function loadConfig(file = defaultConfigPath()) {
   }
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
   const exactModels = config.freellmapiModelAllowlist;
-  if (
-    !Array.isArray(exactModels) ||
-    exactModels.length > 1 ||
-    exactModels.some(
-      (id) =>
-        typeof id !== 'string' ||
-        !/^auto:[a-z0-9][a-z0-9-]{0,62}$/.test(id) ||
-        ['auto:smart', 'auto:default'].includes(id),
-    )
-  ) {
-    throw new Error('freellmapiModelAllowlist: не более одной точной модели из каталога (не общий auto)');
+  if (!Array.isArray(exactModels) || exactModels.length > 1 || !exactModels.every(isPilotRoute)) {
+    throw new Error(
+      'freellmapiModelAllowlist: один точный именованный маршрут из каталога; общий auto и зарезервированные алиасы запрещены',
+    );
   }
   const exactTasks = config.freellmapiPilotDevIds;
   if (
@@ -260,16 +281,25 @@ export function loadConfig(file = defaultConfigPath()) {
     Array.isArray(pilotFiles) ||
     typeof pilotFiles !== 'object' ||
     Object.keys(pilotFiles).length !== exactTasks.length ||
-    exactTasks.some(
-      (id) =>
-        !Array.isArray(pilotFiles[id]) ||
-        !pilotFiles[id].length ||
-        pilotFiles[id].length > 12 ||
-        new Set(pilotFiles[id]).size !== pilotFiles[id].length ||
-        !pilotFiles[id].every(pilotDocPath),
-    )
+    exactTasks.some((id) => {
+      const scope = pilotFiles[id];
+      return (
+        !scope ||
+        !Object.hasOwn(config.projects ?? {}, scope.project) ||
+        typeof scope.prompt !== 'string' ||
+        !scope.prompt.trim() ||
+        Buffer.byteLength(scope.prompt, 'utf8') > 2048 ||
+        !Array.isArray(scope.files) ||
+        !scope.files.length ||
+        scope.files.length > 12 ||
+        new Set(scope.files).size !== scope.files.length ||
+        !scope.files.every(pilotDocPath)
+      );
+    })
   )
-    throw new Error('freellmapiPilotFiles: для каждой из двух задач укажите точные пути к документам .md/.mdx');
+    throw new Error(
+      'freellmapiPilotFiles: для каждого ID нужны точный project, files (.md/.mdx) и утверждённый prompt до 2 КиБ',
+    );
   // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
     if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');

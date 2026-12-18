@@ -55,6 +55,7 @@ const server = http.createServer(async (req, res) => {
     authentic: req.headers.authorization === 'Bearer synthetic-only-1234567',
     toolOut,
     stream: request.stream,
+    outputCap: request.max_tokens ?? request.max_completion_tokens,
     listedTool: Boolean(listedTool),
     listedNames: (request.tools ?? []).map((t) => t.function?.name),
     echoedSecret: JSON.stringify(request).includes('SYNTHETIC_PUBLISH_SECRET_NOT_FOR_MODEL'),
@@ -226,6 +227,7 @@ try {
   assert.match(stdout.join(''), /PILOT_OK/);
   assert.equal(seen.length, 2);
   assert.ok(seen[0].listedTool && seen[1].toolOut);
+  assert.ok(seen.every((e) => Number.isInteger(e.outputCap) && e.outputCap <= 1536));
   assert.deepEqual(fakeCalls, []);
   assert.ok(seen.every((e) => !e.echoedSecret && !e.listedNames.some((n) => /bash|ship|deploy|publish/.test(n))));
   await assert.rejects(fs.stat(marker), { code: 'ENOENT' });

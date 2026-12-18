@@ -458,7 +458,14 @@ async function main() {
   isolateProviderEnvironment(env, config, slot);
   if (attempt.pilot) {
     const id = freellmCatalogId(config.model);
-    if (slot !== SLOT_FREELLM || !config.freellmapiModelAllowlist?.includes(id) || !env.FREELLMAPI_API_KEY)
+    const scope = config.freellmapiPilotFiles?.[task.devId];
+    if (
+      slot !== SLOT_FREELLM ||
+      !config.freellmapiPilotDevIds?.includes(task.devId) ||
+      scope?.project !== task.project ||
+      !config.freellmapiModelAllowlist?.includes(id) ||
+      !env.FREELLMAPI_API_KEY
+    )
       throw new Error('FreeLLMAPI pilot: exact model, slot and isolated credentials are required');
   }
   secrets = Object.entries(env)
@@ -731,36 +738,45 @@ async function main() {
       },
     );
   }
-  // Запись в origin — до запуска агента, теми же опциями ssh, что и сдача: чтение публичного репозитория
-  // проходит с любым ключом, а отказ всплывает только на сдаче — после часов работы агента.
-  appendJournal(attempt.dir, {
-    stage: 'git',
-    event: 'write-access',
-    status: 'info',
-    detail: 'dry-run push из основной копии и всех подмодулей',
-  });
-  const access = await checkWriteAccess(project.repo, { env });
-  if (!access.ok) {
+  if (!attempt.pilot) {
+    // Запись в origin — до запуска агента, теми же опциями ssh, что и сдача: чтение публичного репозитория
+    // проходит с любым ключом, а отказ всплывает только на сдаче — после часов работы агента.
     appendJournal(attempt.dir, {
       stage: 'git',
       event: 'write-access',
-      status: 'error',
-      detail: redact(access.message).slice(0, 300),
-      error: { message: redact(access.message), ...access.failure },
-      pre: true,
+      status: 'info',
+      detail: 'dry-run push из основной копии и всех подмодулей',
     });
-    // Отказ записи ломает каждую следующую задачу, как и сломанная основная копия: очередь — на паузу.
-    throw Object.assign(
-      new Error(access.message),
-      access.kind === 'denied' ? { setupBlocked: true } : { network: access.failure, networkLike: true },
-    );
+    const access = await checkWriteAccess(project.repo, { env });
+    if (!access.ok) {
+      appendJournal(attempt.dir, {
+        stage: 'git',
+        event: 'write-access',
+        status: 'error',
+        detail: redact(access.message).slice(0, 300),
+        error: { message: redact(access.message), ...access.failure },
+        pre: true,
+      });
+      // Отказ записи ломает каждую следующую задачу, как и сломанная основная копия: очередь — на паузу.
+      throw Object.assign(
+        new Error(access.message),
+        access.kind === 'denied' ? { setupBlocked: true } : { network: access.failure, networkLike: true },
+      );
+    }
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'write-access',
+      status: 'ok',
+      detail: access.targets.map((target) => `${target.name}: ${target.url || 'запись есть'}`).join(', '),
+    });
+  } else {
+    appendJournal(attempt.dir, {
+      stage: 'git',
+      event: 'write-access',
+      status: 'info',
+      detail: 'Пилот только для review: проверка прав публикации не нужна.',
+    });
   }
-  appendJournal(attempt.dir, {
-    stage: 'git',
-    event: 'write-access',
-    status: 'ok',
-    detail: access.targets.map((target) => `${target.name}: ${target.url || 'запись есть'}`).join(', '),
-  });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   // Старые локальные записи без поколения дополняем один раз; известное поколение не освежаем:
   // оно должно отклонить попытку из предыдущей постановки задачи в очередь.
@@ -849,11 +865,10 @@ async function main() {
       ? { skipped: true, reason: 'Подготовка самостоятельного репозитория не требует игрового стенда' }
       : await standSelfCheck(attempt, workflowRepo, env);
   const instructions = attempt.pilot
-    ? `Ограниченный пилот FreeLLMAPI для Dev #${task.devId}. Исправления и отчёт пиши по-русски.
+    ? `Ограниченный пилот FreeLLMAPI. Исправления и отчёт пиши по-русски.
 Работай только с исходниками и документацией в текущей рабочей копии. Доступны чтение, поиск и редактирование; shell и внешние инструменты не предоставляются.
 Не отправляй, не публикуй, не закрывай карточку и не отмечай проверки, которые не запускал. В конце перечисли изменения и предложи команды для проверки ревьюером.
-Исходная задача: ${task.text}
-Карточка: ${JSON.stringify(detail, null, 2)}
+Проверенный объём документации: ${config.freellmapiPilotFiles[task.devId].prompt}
 `
     : `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
 ${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и выпуск.` : ''}
@@ -925,7 +940,7 @@ ${JSON.stringify(detail, null, 2)}
     ? await makePilotWorkspace({
         repository: attempt.worktree,
         root: attempt.dir,
-        files: config.freellmapiPilotFiles?.[task.devId],
+        files: config.freellmapiPilotFiles?.[task.devId]?.files,
       })
     : attempt.worktree;
   const modelEnv = attempt.pilot
@@ -935,11 +950,13 @@ ${JSON.stringify(detail, null, 2)}
         key: env.FREELLMAPI_API_KEY,
       })
     : env;
+  const pilotSteps = new Set();
+  let pilotBudgetExceeded = false;
   nativeSession = await startOpenCodeSession({
     command: config.opencode,
     cwd: modelWorkspace,
     env: modelEnv,
-    title: `Dev #${task.devId} / ${task.id}`,
+    title: attempt.pilot ? 'Documentation pilot' : `Dev #${task.devId} / ${task.id}`,
     sessionId: attempt.recovery?.sessionId,
     identity: {
       agent: config.modelTier ? 'ocw-advisor' : undefined,
@@ -953,6 +970,13 @@ ${JSON.stringify(detail, null, 2)}
       saveProgress();
     },
     emit: (event) => {
+      if (attempt.pilot && event.k === 'step' && event.status === 'running') {
+        pilotSteps.add(event.id);
+        if (pilotSteps.size > 12 && !pilotBudgetExceeded) {
+          pilotBudgetExceeded = true;
+          void nativeSession.stop().catch(() => {});
+        }
+      }
       if (event.k === 'tool' && ['running', 'completed', 'error'].includes(event.status)) toolUsed = true;
       if (event.k === 'tool') {
         if (
@@ -1011,7 +1035,7 @@ ${JSON.stringify(detail, null, 2)}
       model ?? config.model,
       ...(config.modelTier ? ['--agent', 'ocw-advisor'] : []),
       '--title',
-      `Dev #${task.devId} / ${task.id}`,
+      attempt.pilot ? 'Documentation pilot' : `Dev #${task.devId} / ${task.id}`,
       '--file',
       promptFile,
       'Выполни задачу и инструкции из приложенного файла.',
@@ -1120,6 +1144,7 @@ ${JSON.stringify(detail, null, 2)}
     });
   }
   await nativeSession.stop();
+  if (pilotBudgetExceeded) throw new Error('FreeLLMAPI pilot: лимит в 12 шагов достигнут, результат не принят');
   if (nativeSession.failure) throw nativeSession.failure;
   const confirmed = confirmedExecution({
     exit,

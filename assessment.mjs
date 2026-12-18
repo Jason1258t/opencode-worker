@@ -45,6 +45,36 @@ const INERTIA_COEFFICIENT = 0.3;
 /** Запас квоты FreeLLMAPI поверх оценённого бюджета задачи. */
 export const FREE_LLM_QUOTA_RESERVE = 1.5;
 
+/** Exact, coordinator-scoped Markdown review; does not grade the full tracker card as executable. */
+export function assessPilotDocumentation(task, approved) {
+  if (
+    !approved ||
+    task.project !== approved.project ||
+    !Array.isArray(approved.files) ||
+    !approved.files.length ||
+    typeof approved.prompt !== 'string' ||
+    !approved.prompt.trim() ||
+    Buffer.byteLength(approved.prompt, 'utf8') > 2048 ||
+    task.blockedReason ||
+    task.cancelRequested ||
+    task.waitNetwork ||
+    task.attempts?.length
+  )
+    return null;
+  return {
+    ok: true,
+    tier: 'C',
+    requiresS: false,
+    noCloseWatch: true,
+    complexity: 1,
+    components: ['documentation'],
+    confidence: 1,
+    assessedAt: Date.now(),
+    budget: { tokens: [2000, 15000], timeMs: [60000, 300000] },
+    reason: 'Пилот: только утверждённые Markdown-файлы для ручной проверки, без исполнения полной карточки.',
+  };
+}
+
 /** Хэш зависимостей для ключа кэша. */
 function depsHash(deps) {
   const stable = JSON.stringify(deps ?? [], (key, value) => (value === undefined ? null : value));
@@ -308,7 +338,7 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
         reason = `FreeLLMAPI слот ${slot}, тир ${cand.tier}, модель ${cand.id}`;
         // Консервативная оценка квоты: неизвестный остаток — ограниченные задачи.
         const q = quotas.freellmapi || {};
-        if (q.unknown) {
+        if (q.unknown && !prov.pilotDevIds) {
           quotaOk = false;
           reason += ' (квота неизвестна — консервативный лимит)';
         }

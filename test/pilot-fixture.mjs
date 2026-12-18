@@ -1,8 +1,37 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { Worker } from '../worker.mjs';
+import { Store } from '../store.mjs';
+import { TrackerClient } from '../tracker-client.mjs';
+import { modelTiers } from '../model-tiers.mjs';
 import { eligiblePairs } from '../assessment.mjs';
 import { tierCandidatesMulti } from '../model-picker.mjs';
+import { isPilotRoute } from '../config.mjs';
+for (const alias of [
+  '',
+  'active',
+  'auto',
+  'balanced',
+  'budget',
+  'cheap',
+  'cheapest',
+  'default',
+  'fast',
+  'fastest',
+  'intelligence',
+  'price',
+  'reliability',
+  'reliable',
+  'smart',
+  'smartest',
+  'speed',
+  'SMART',
+  'Cheapest',
+])
+  assert.equal(isPilotRoute(alias ? 'auto:' + alias : 'auto'), false, alias || 'bare auto');
+assert.equal(isPilotRoute('auto:fixture-named-chain'), true);
+assert.equal(isPilotRoute('freellmapi/auto:fixture-named-chain'), false);
+assert.equal(isPilotRoute('auto:abcdefghijklmnopqrstu'), false);
 const model = 'auto:fixture-named-chain';
 const ids = [71001, 71002];
 const events = [];
@@ -31,6 +60,14 @@ try {
       freellmapiModelTier: 'B',
       freellmapiModelAllowlist: [model],
       freellmapiPilotDevIds: ids,
+      freellmapiPilotFiles: {
+        [ids[0]]: {
+          project: 'fixture-site',
+          files: ['docs/integration.md', 'docs/detail.md'],
+          prompt: 'Review Markdown.',
+        },
+        [ids[1]]: { project: 'fixture-worker', files: ['MODEL-TIERS.md'], prompt: 'Review Markdown.' },
+      },
     },
     freellm: {},
     environment: () => ({ FREELLMAPI_API_KEY: 'synthetic-only-1234567' }),
@@ -79,14 +116,37 @@ try {
     eligiblePairs({ task: { devId: ids[0] }, assessment: { ...assessment, requiresS: true }, providers: [provider] }),
     [],
   );
-  const rows = [71003, ...ids].map((devId) => ({ devId, attempts: [] }));
-  w.store = { next: ({ taskFilter, provider }) => ({ task: rows.find(taskFilter), provider }) };
-  assert.equal((await w.nextReady({ provider: 'nvidia' })).task.devId, 71003);
-  assert.equal((await w.nextReady({ provider: 'freellmapi' })).task.devId, ids[0]);
-  rows[1].attempts.push({});
-  assert.equal((await w.nextReady({ provider: 'freellmapi' })).task.devId, ids[1]);
+  const store = new Store(':memory:');
+  w.store = store;
+  const queued = (id, project, title, gen = 1) =>
+    store.add(project, TrackerClient.taskText({ id, title }, 'https://example.invalid/dev'), null, gen);
+  const unrelated = queued(71003, 'fixture-worker', 'Обычная задача NVIDIA');
+  const wrong = queued(ids[1], 'wrong-project', 'Текст документации в неверном проекте');
+  const first = queued(ids[0], 'fixture-site', 'Проверить и уточнить текст интеграции');
+  const second = queued(ids[1], 'fixture-worker', 'Обновить формат Markdown-шпаргалки');
+  const nvidia = { name: 'nvidia', slot: 0, enabled: true, ready: true, key: true, catalog: [modelTiers.S[0]] };
+  const providers = [nvidia, provider];
+  const choose = (slot, quotas = { freellmapi: { unknown: true } }) =>
+    w.nextReady({ provider: slot, providers, quotas });
+  try {
+    assert.equal((await choose('nvidia')).task.id, unrelated.id);
+    assert.deepEqual([w.evaluateTask(first).tier, w.evaluateTask(second).tier], ['C', 'C']);
+    assert.equal(w.evaluateTask(wrong), null);
+    assert.equal(await choose('freellmapi', { freellmapi: { estimatedRemainingTokens: 1 } }), null);
+    assert.equal((await choose('freellmapi')).task.id, first.id);
+    store.update(first.id, { status: 'completed', attempts: [{ number: 1, pilot: true, provider: 'freellmapi' }] });
+    queued(ids[0], 'fixture-site', 'Повтор прошлой пилотной задачи', 2);
+    store.update(second.id, { blockedReason: 'Незавершённый предшественник' });
+    assert.equal(await choose('freellmapi'), null);
+    store.update(second.id, { blockedReason: null });
+    assert.equal((await choose('freellmapi')).task.id, second.id);
+    store.update(second.id, { status: 'completed', attempts: [{ number: 1, pilot: true, provider: 'freellmapi' }] });
+    assert.equal(await choose('freellmapi'), null);
+  } finally {
+    store.close();
+  }
   console.log(
-    'PASS fake 429 + Retry-After; no fallback/no alternate ID or S; exact route; both pilot IDs; NVIDIA isolation',
+    'PASS exact route/429; actual SQLite picks exactly two approved docs contracts; wrong project/dependency/requeue denied; NVIDIA unchanged',
   );
 } finally {
   await new Promise((ok) => server.close(ok));

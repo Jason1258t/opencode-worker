@@ -7,7 +7,13 @@ import {
   policyModels,
   probeAvailability,
 } from './model-availability.mjs';
-import { assessTask, eligiblePairs, selectAssignment, FREE_LLM_QUOTA_RESERVE } from './assessment.mjs';
+import {
+  assessTask,
+  assessPilotDocumentation,
+  eligiblePairs,
+  selectAssignment,
+  FREE_LLM_QUOTA_RESERVE,
+} from './assessment.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -815,11 +821,14 @@ export class Worker {
    */
   evaluateTask(task) {
     if (!task) return null;
-    const evaluation = assessTask({
-      task,
-      // Ревизия — текст задачи: смена требований инвалидирует оценку.
-      revision: `${task.devId ?? task.id ?? ''}:${task.text ?? ''}`,
-    });
+    const evaluation = this.freellmPilotTask(task)
+      ? this.freellmPilotAssessment(task)
+      : assessTask({
+          task,
+          // Ревизия — текст задачи: смена требований инвалидирует оценку.
+          revision: `${task.devId ?? task.id ?? ''}:${task.text ?? ''}`,
+        });
+    if (!evaluation) return null;
     return {
       ok: evaluation.ok,
       devId: task.devId ?? null,
@@ -941,7 +950,11 @@ export class Worker {
       return eligiblePairs({
         task,
         assessment,
-        providers: this.providerProfiles(),
+        providers: this.freellmPilotActive()
+          ? this.providerProfiles().filter((p) =>
+              this.freellmPilotTask(task) ? p.name === SLOT_FREELLM : p.name !== SLOT_FREELLM,
+            )
+          : this.providerProfiles(),
         quotas: this.providerQuotas(),
         readiness: this.providerReadiness(),
       });
@@ -1568,26 +1581,37 @@ export class Worker {
   freellmPilotTask(task) {
     return this.freellmPilotActive() && this.config.freellmapiPilotDevIds.includes(task.devId);
   }
+  freellmPilotAssessment(task) {
+    if (
+      !this.freellmPilotTask(task) ||
+      this.store
+        .list()
+        .some((row) => row.devId === task.devId && row.attempts?.some((attempt) => attempt.pilot === true))
+    )
+      return null;
+    return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
+  }
   async nextReady(options = {}) {
+    const pilotNvidia = this.freellmPilotActive() && options.provider === SLOT_NVIDIA;
     if (this.freellmPilotActive() && options.provider) {
       const previousFilter = options.taskFilter;
+      const isPilotSlot = options.provider === SLOT_FREELLM;
       options = {
         ...options,
+        ...(isPilotSlot && { pilotAssessment: (task) => this.freellmPilotAssessment(task) }),
         taskFilter: (task) =>
           (!previousFilter || previousFilter(task)) &&
-          (options.provider === SLOT_FREELLM
-            ? this.freellmPilotTask(task) && !task.blockedReason && !task.attempts.length
-            : !this.freellmPilotTask(task)),
+          (isPilotSlot ? this.freellmPilotTask(task) : !this.freellmPilotTask(task)),
       };
     }
     const preparedTargets = new Set();
     // Защита от длинного хвоста зависимых задач: за один тик больше двухсот не откладываем.
     for (let guard = 0; guard < 200; guard++) {
-      const picked = this.store.next(options);
+      const picked = this.store.next(pilotNvidia ? { ...options, provider: undefined } : options);
       if (!picked) return null;
-      const task = options.provider ? picked.task : picked;
+      const task = options.provider && !pilotNvidia ? picked.task : picked;
       let blockedReason = task?.blockedReason;
-      if (!task?.blockedReason) return picked;
+      if (!task?.blockedReason) return pilotNvidia ? { task, pair: null } : picked;
       if (this.tracker && !preparedTargets.has(task.devId)) {
         preparedTargets.add(task.devId);
         try {
@@ -2817,7 +2841,7 @@ export class Worker {
     if (
       pilot &&
       provider === SLOT_FREELLM &&
-      (task.attempts.length ||
+      (!this.freellmPilotAssessment(task) ||
         this.freellm.failed ||
         this.freellm.model !== freellmProviderModel(this.config.freellmapiModelAllowlist[0]))
     )
@@ -3863,7 +3887,11 @@ export class Worker {
       // По одной задаче на свободный слот/провайдера.
       for (const provider of providers) {
         if (busy.has(provider.slot)) continue;
-        const next = await this.nextReady({ provider: provider.name, providers });
+        const next = await this.nextReady({
+          provider: provider.name,
+          providers,
+          ...(pilot && provider.name === SLOT_FREELLM && { quotas: this.providerQuotas() }),
+        });
         if (!next) continue;
         let reason = null;
         if (this.sample.mode !== 'normal' || Date.now() - this.normalSince < this.config.settleMs)

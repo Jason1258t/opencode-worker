@@ -42,6 +42,7 @@ export async function makePilotWorkspace({ repository, root, files }) {
   )
     throw new Error('FreeLLMAPI pilot: exact documentation paths are required');
   const contents = [];
+  let total = 0;
   for (const name of files) {
     const { stdout: listing } = await git(repository, 'ls-tree', '-z', 'HEAD', '--', name);
     const entry = listing.match(/^100644 blob ([0-9a-f]{40,64})\t([^\0]+)\0$/);
@@ -59,6 +60,8 @@ export async function makePilotWorkspace({ repository, root, files }) {
     } catch {
       throw new Error(`FreeLLMAPI pilot: document must be UTF-8: ${name}`);
     }
+    total += body.length;
+    if (total > 64 * 1024) throw new Error('FreeLLMAPI pilot: total approved documentation exceeds 64 KiB');
     if (body.includes(0)) throw new Error(`FreeLLMAPI pilot: non-text document: ${name}`);
     contents.push([name, body]);
   }

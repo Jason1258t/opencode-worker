@@ -545,7 +545,7 @@ export function pilotOpenCodeConfig({ model, url }) {
         name: 'FreeLLMAPI',
         env: ['FREELLMAPI_API_KEY'],
         options: { baseURL: `${url.replace(/\/+$/, '')}/v1` },
-        models: { [id]: { name: id } },
+        models: { [id]: { name: id, limit: { context: 65536, output: 1536 } } },
       },
     },
   };
