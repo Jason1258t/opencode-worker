@@ -4,6 +4,7 @@ import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pi
 import { projectProfile } from './project-profiles.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
@@ -459,6 +460,9 @@ async function main() {
     CI: '1',
   };
   isolateProviderEnvironment(env, config, slot);
+  // Runs from the current attempt with exactly its PATH/HOME/user, not from the controller.
+  if (attempt.pilot) delete env.OCW_BROWSER_PREFLIGHT;
+  else env.OCW_BROWSER_PREFLIGHT = fileURLToPath(new URL('./browser-preflight.mjs', import.meta.url));
   const pilotScope = attempt.pilot ? config.freellmapiPilotFiles?.[task.devId] : null;
   if (attempt.pilot) {
     const id = freellmCatalogId(config.model);
@@ -926,6 +930,7 @@ Git-инструменты этого MCP относятся только к TFC
 По возможности установи её без root в собственный HOME (например, ~/.local/bin, отдельный Python venv)
 из официального источника с закреплённой версией; не запускай скачанные shell-скрипты через curl | sh.
 Не меняй системные пакеты, права, sandbox, службы и общие конфиги ради обхода ограничения.
+Для заданий со скриншотами: сначала \`node "$OCW_BROWSER_PREFLIGHT"\` в своей попытке. Если preflight прошёл, ошибки входа Firebase или ролей не означают, что Chromium отсутствует. Эта команда только диагностирует браузер и не запускает скрипты проекта.
 Безопасный временный аналог допустим, если сохраняет смысл проверки и правила проекта.
 Если нужна установка администратором или обход оставляет ограничение, создай связанную dev-задачу:
 утилита и версия, зачем нужна, источник/пакет, команды установки и проверки; продолжай независимую работу.
