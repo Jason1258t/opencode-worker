@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { NVIDIA_ARTIFACT_KEY, requireArtifactContract, nvidiaArtifactEnvironment } from './artifact-only-runner.mjs';
 import fs from 'node:fs';
 import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
@@ -431,6 +432,13 @@ function repairOutcome(report) {
 }
 
 async function main() {
+  const fileEnv = readOptionalEnvironment(config.environmentFile);
+  // A malformed/incomplete envelope must not fall through to the unrestricted runner.
+  const artifactAdmission = Object.hasOwn(attempt, 'executionMode')
+    ? requireArtifactContract({ config, task, attempt, slot, fileEnv })
+    : null;
+  const executionModel = artifactAdmission?.model ?? model ?? config.model;
+  const useAdvisor = !attempt.pilot && Boolean(config.modelTier);
   // Домашний каталог слота: у FreeLLMAPI — свой (HOME/XDG, .ssh, сессии OpenCode), у NVIDIA — общий.
   const agentHome = slotAgentHome(config, slot);
   if (!attempt.pilot) {
@@ -444,7 +452,6 @@ async function main() {
     const quotedConfig = "'" + sshConfig.replaceAll("'", "'\\''") + "'";
     process.env.GIT_SSH_COMMAND = `ssh -F ${quotedConfig} -o BatchMode=yes -o StrictHostKeyChecking=yes`;
   }
-  const fileEnv = readOptionalEnvironment(config.environmentFile);
   const env = {
     ...process.env,
     ...fileEnv,
@@ -458,9 +465,10 @@ async function main() {
     GIT_TERMINAL_PROMPT: '0',
     CI: '1',
   };
+  delete env[NVIDIA_ARTIFACT_KEY];
   isolateProviderEnvironment(env, config, slot);
   const pilotScope = attempt.pilot ? config.freellmapiPilotFiles?.[task.devId] : null;
-  if (attempt.pilot) {
+  if (attempt.pilot && !artifactAdmission) {
     const id = freellmCatalogId(config.model);
     if (
       attempt.recovery ||
@@ -480,6 +488,7 @@ async function main() {
   secrets = Object.entries(env)
     .filter(([k]) => /TOKEN|KEY|SECRET|PASSWORD|PROXY/.test(k))
     .map(([, v]) => v);
+  if (artifactAdmission) secrets.push(artifactAdmission.key);
   for (const [name, value] of Object.entries(env)) {
     if (!/PROXY$/i.test(name)) continue;
     try {
@@ -556,6 +565,7 @@ async function main() {
       repository: project.repo,
       root: attempt.dir,
       files: config.freellmapiPilotFiles[task.devId].files,
+      ...(artifactAdmission && { expectedCommit: artifactAdmission.sourceCommit }),
     });
     fs.writeFileSync(path.join(attempt.dir, 'base.txt'), pilotSnapshot.commit, { mode: 0o600 });
     appendJournal(attempt.dir, {
@@ -807,7 +817,18 @@ async function main() {
     task.queueGeneration > 0 ? task.queueGeneration : (await dev('GET', `tasks/${task.devId}`)).task?.queueGeneration;
   await dev('POST', `tasks/${task.devId}/start`, {
     ...(!attempt.pilot && { branch: attempt.branch }),
-    ...(config.agentName.toLowerCase() === 'ocworker' && { queueClaim: { id: task.id, generation } }),
+    // The tracker must compare this revision atomically with the queue claim. Legacy tracker
+    // versions reject artifactOnlyAdmission before changing task state, so this mode cannot silently start.
+    ...(artifactAdmission && { artifactOnlyAdmission: true }),
+    ...(config.agentName.toLowerCase() === 'ocworker' && {
+      queueClaim: {
+        id: task.id,
+        generation,
+        ...(artifactAdmission && {
+          admission: { devId: task.devId, project: task.project, rev: artifactAdmission.trackerRev },
+        }),
+      },
+    }),
     note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
   }).catch((e) => {
     // Незавершённый предшественник (связи blocks) — не провал попытки, а ожидание зависимости:
@@ -963,13 +984,19 @@ ${JSON.stringify(detail, null, 2)}
   const promptFile = path.join(attempt.dir, 'prompt.txt');
   fs.writeFileSync(promptFile, instructions, { mode: 0o600 });
   const modelWorkspace = pilotSnapshot?.workspace ?? attempt.worktree;
-  const modelEnv = attempt.pilot
-    ? pilotOpenCodeEnvironment({
-        home: fs.mkdtempSync(path.join(attempt.dir, 'pilot-home-')),
-        config,
-        key: env.FREELLMAPI_API_KEY,
-      })
-    : env;
+  const modelEnv =
+    artifactAdmission && slot !== SLOT_FREELLM
+      ? nvidiaArtifactEnvironment({
+          home: fs.mkdtempSync(path.join(attempt.dir, 'pilot-home-')),
+          ...artifactAdmission,
+        })
+      : attempt.pilot
+        ? pilotOpenCodeEnvironment({
+            home: fs.mkdtempSync(path.join(attempt.dir, 'pilot-home-')),
+            config,
+            key: env.FREELLMAPI_API_KEY,
+          })
+        : env;
   const pilotSteps = new Set();
   let pilotBudgetExceeded = false;
   nativeSession = await startOpenCodeSession({
@@ -979,11 +1006,11 @@ ${JSON.stringify(detail, null, 2)}
     title: attempt.pilot ? 'Documentation pilot' : `Dev #${task.devId} / ${task.id}`,
     sessionId: attempt.recovery?.sessionId,
     identity: {
-      agent: config.modelTier ? 'ocw-advisor' : undefined,
-      model: model ?? config.model,
-      tierNotice: config.modelDelegation?.[config.modelTier]?.detail,
+      agent: useAdvisor ? 'ocw-advisor' : undefined,
+      model: executionModel,
+      tierNotice: useAdvisor ? config.modelDelegation?.[config.modelTier]?.detail : undefined,
     },
-    delegation: config.modelDelegation ?? {},
+    delegation: attempt.pilot ? {} : (config.modelDelegation ?? {}),
     childIdleTimeoutMs: config.childIdleTimeoutMs,
     onUsage: (usage) => {
       Object.assign(progress, usage);
@@ -1038,7 +1065,7 @@ ${JSON.stringify(detail, null, 2)}
     stage: 'model',
     event: 'spawn',
     status: 'info',
-    detail: `${slot}:${model ?? config.model}${attempt.recovery ? `, продолжение ${attempt.recovery.sessionId}` : ''}`,
+    detail: `${slot}:${executionModel}${attempt.recovery ? `, продолжение ${attempt.recovery.sessionId}` : ''}`,
   });
   const executionStartedAt = Date.now();
   const child = spawn(
@@ -1053,8 +1080,8 @@ ${JSON.stringify(detail, null, 2)}
       '--session',
       sessionId,
       '--model',
-      model ?? config.model,
-      ...(config.modelTier ? ['--agent', 'ocw-advisor'] : []),
+      executionModel,
+      ...(useAdvisor ? ['--agent', 'ocw-advisor'] : []),
       '--title',
       attempt.pilot ? 'Documentation pilot' : `Dev #${task.devId} / ${task.id}`,
       '--file',
@@ -1093,7 +1120,7 @@ ${JSON.stringify(detail, null, 2)}
         const p = event.part ?? event;
         const tool = p.type === 'tool' || event.type === 'tool-use' ? toolEvent(event) : null;
         if (tool) {
-          if (config.modelTier && tool.name === 'subagent') {
+          if (useAdvisor && tool.name === 'subagent') {
             const agent = p.state?.input?.agent;
             const tier = /^ocw-tier-([sabc])$/.exec(agent ?? '')?.[1]?.toUpperCase();
             const selection = config.modelDelegation?.[tier];

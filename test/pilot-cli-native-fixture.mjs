@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
+import { nvidiaArtifactEnvironment, nvidiaArtifactModel, NVIDIA_ARTIFACT_KEY } from '../artifact-only-runner.mjs';
 import { pilotOpenCodeEnvironment } from '../freellmapi.mjs';
 import { makePilotWorkspace } from '../pilot-workspace.mjs';
 import { git } from '../process.mjs';
@@ -11,7 +12,8 @@ import { startOpenCodeSession } from '../opencode-session.mjs';
 // Opt-in local integration test: OPENCODE_TEST_BIN=/absolute/path/opencode node test/pilot-cli-native-fixture.mjs
 const commandPath = process.env.OPENCODE_TEST_BIN;
 if (!commandPath || !path.isAbsolute(commandPath)) throw new Error('OPENCODE_TEST_BIN must be an absolute path');
-const selected = 'auto:ocworker-free';
+const nvidia = process.env.OCW_TEST_ARTIFACT_PROVIDER === 'nvidia';
+const selected = nvidia ? 'fixture/synthetic' : 'auto:ocworker-free';
 const seen = [],
   projected = [];
 const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-test-home-'));
@@ -175,6 +177,10 @@ try {
     makePilotWorkspace({ repository: repo, root: repo, files: [fileName] }),
     /enclosing Git workspace/,
   );
+  await assert.rejects(
+    makePilotWorkspace({ repository: repo, root: scratch, files: [fileName], expectedCommit: '0'.repeat(40) }),
+    /коммит документов/,
+  );
   ({ workspace: work } = await makePilotWorkspace({ repository: repo, root: scratch, files: [fileName] }));
   file = path.join(work, fileName);
   marker = path.join(work, 'MUTATING_TOOL_EXECUTED');
@@ -182,7 +188,12 @@ try {
   link = path.join(work, 'external-link.md');
   for (const name of ['opencode.json', '.git', 'external-link.md'])
     await assert.rejects(fs.stat(path.join(work, name)), { code: 'ENOENT' });
-  const env = pilotOpenCodeEnvironment({ home, config, key: 'synthetic-only-1234567' });
+  const model = nvidia ? nvidiaArtifactModel(`nvidia/${selected}`) : config.model;
+  const key = 'synthetic-only-1234567';
+  const env = nvidia
+    ? nvidiaArtifactEnvironment({ home, key, model, baseURL: `${config.freellmapiUrl}/v1` })
+    : pilotOpenCodeEnvironment({ home, config, key });
+  assert.equal(env[nvidia ? 'FREELLMAPI_API_KEY' : NVIDIA_ARTIFACT_KEY], undefined);
   for (const name of Object.keys(badMarkers)) assert.equal(env[name], undefined, name);
   session = await startOpenCodeSession({
     command: commandPath,
@@ -210,7 +221,7 @@ try {
       '--format',
       'json',
       '--model',
-      config.model,
+      model,
       'Read synthetic.md and write review.md, then reply only PILOT_OK',
     ],
     { env: session.env, cwd: work, stdio: ['ignore', 'pipe', 'pipe'] },

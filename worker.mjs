@@ -1,3 +1,9 @@
+import {
+  artifactGrantDigest,
+  artifactGrantMatchesTask,
+  FREE_ARTIFACT_MODEL,
+  readArtifactInferenceKey,
+} from './artifact-only-runner.mjs';
 import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { projectProfile, projectChecks } from './project-profiles.mjs';
 import { modelTiers } from './model-tiers.mjs';
@@ -26,7 +32,13 @@ import { classifyResources, memoryPolicy, readResources } from './resources.mjs'
 import { retryDelay, retryAfter } from './retry.mjs';
 import { commandVersion, git, run, runScoped } from './process.mjs';
 import { OPENCODE_UPDATE_KIND, OPENCODE_UPDATE_STATUSES } from './scheduler.mjs';
-import { isolateProviderEnvironment, readEnvironment, resolveFreellmapiKey, saveModelChoice } from './config.mjs';
+import {
+  isolateProviderEnvironment,
+  readEnvironment,
+  readOptionalEnvironment,
+  resolveFreellmapiKey,
+  saveModelChoice,
+} from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
 import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
 import { artifactList, diffSummary, exportAttempt, relatedWorktrees, restoreCancelledAttempt } from './artifacts.mjs';
@@ -984,6 +996,26 @@ export class Worker {
   /** Допустимые пары задача–провайдер–модель: пусто, если подбор упал. */
   taskPairs(task, assessment) {
     try {
+      if (this.artifactEnrollmentRequired(task)) {
+        const enrollment = this.artifactEnrollment(task);
+        if (!enrollment) return [];
+        const { estimatedRemainingTokens } = this.providerQuotas().freellmapi;
+        return [SLOT_NVIDIA, SLOT_FREELLM]
+          .filter((provider) => this.queueAssignmentAllowsProvider(task, provider))
+          .map((provider) => ({
+            provider,
+            slot: provider === SLOT_NVIDIA ? 0 : 1,
+            model: provider === SLOT_NVIDIA ? enrollment.grant.model : FREE_ARTIFACT_MODEL,
+            tier: assessment?.tier,
+            eligible: true,
+            quotaOk:
+              provider !== SLOT_FREELLM ||
+              estimatedRemainingTokens === undefined ||
+              estimatedRemainingTokens >= assessment.budget.tokens[0] * FREE_LLM_QUOTA_RESERVE,
+            estimatedCompletionMs: assessment?.budget?.timeMs?.[1] ?? 300000,
+            reason: 'Изолированный допуск: только Markdown-артефакт',
+          }));
+      }
       return eligiblePairs({
         task,
         assessment,
@@ -1039,6 +1071,8 @@ export class Worker {
       byProvider[provider] = {
         devId: task.devId,
         queueId: task.id,
+        project: task.project,
+        queueGeneration: task.queueGeneration ?? null,
         provider,
         slot: provider === SLOT_FREELLM ? 1 : 0,
         status: task.status,
@@ -1117,6 +1151,8 @@ export class Worker {
       const useful = lastUsefulStep(readJournal(attempt.dir, { limit: 60 }));
       return {
         ...entry(task),
+        project: task.project,
+        queueGeneration: task.queueGeneration ?? null,
         status: task.status,
         startedAt: task.startedAt,
         provider: this.taskProvider(task),
@@ -1569,7 +1605,9 @@ export class Worker {
    * (отмена владельцем после старта агента).
    */
   trackOutcome(task, started, { dropped = false } = {}) {
-    if (!this.tracker || task.status === 'completed') return;
+    // A strict admission rejection may mean another queue claimant owns the card. Do not
+    // release or change tracker status (also on cancel/start failure) without a CAS receipt.
+    if (!this.tracker || task.status === 'completed' || this.artifactEnrollmentRequired(task)) return;
     this.store.update(task.id, { trackerOutcome: !started || dropped ? 'release' : 'note' });
   }
   /** Отдельное уведомление: повтор шага, восстановление, диагностика — уходит в трекер один раз. */
@@ -1782,18 +1820,62 @@ export class Worker {
     }
     return assessPilotDocumentation(task, this.config.freellmapiPilotFiles?.[task.devId]);
   }
+  artifactEnrollmentRequired(task) {
+    return task.artifactEnrollmentRequired === true || this.config.nvidiaArtifactOnly?.devId === task.devId;
+  }
+  artifactEnrollment(task) {
+    const grant = this.config.nvidiaArtifactOnly;
+    if (!artifactGrantMatchesTask(grant, task) || task.recovery || task.waitNetwork || task.attempts?.length)
+      return null;
+    const assessment = this.freellmPilotAssessment(task);
+    const scope = this.config.freellmapiPilotFiles?.[task.devId];
+    if (!assessment || !scope?.expectedFile) return null;
+    return { grant, assessment, digest: artifactGrantDigest(grant, scope) };
+  }
+  artifactEnvironment() {
+    return readOptionalEnvironment(this.config.environmentFile);
+  }
+  artifactProviderReady(enrolled, provider) {
+    if (!enrolled) return false;
+    if (provider === SLOT_NVIDIA) {
+      const key = readArtifactInferenceKey(this.artifactEnvironment());
+      if (!key) return false;
+      const fingerprint = createHash('sha256').update(key).digest('hex');
+      const probe = this.dispatchProbes?.get(`artifact-nvidia:${enrolled.grant.model}:${fingerprint}`);
+      return Boolean(Date.now() - (probe?.at ?? 0) < 30000 && probe?.value === enrolled.grant.model);
+    }
+    if (provider !== SLOT_FREELLM) return false;
+    const freeProbe = this.dispatchProbes?.get(SLOT_FREELLM);
+    const key = resolveFreellmapiKey({}, this.artifactEnvironment());
+    return Boolean(
+      Date.now() - (freeProbe?.at ?? 0) < Math.min(30000, this.config.freellmapiCheckMs) &&
+      freeProbe?.value?.model === FREE_ARTIFACT_MODEL &&
+      this.freellm?.model === FREE_ARTIFACT_MODEL &&
+      !this.freellm.failed &&
+      Date.now() >= (this.freellm.cooldownUntil ?? 0) &&
+      key &&
+      key === resolveFreellmapiKey({}, this.environment()),
+    );
+  }
   queueAssignmentNeedsPilot(task) {
-    return queueAssignmentState(task).requiresPilot || this.config.freellmapiPilotDevIds?.includes(task.devId);
+    return (
+      this.artifactEnrollmentRequired(task) ||
+      queueAssignmentState(task).requiresPilot ||
+      this.config.freellmapiPilotDevIds?.includes(task.devId)
+    );
   }
   queueAssignmentAllowsProvider(task, provider) {
     const { executorId } = queueAssignmentState(task);
     if (executorId !== 'shared' && executorId !== this.executorId(provider)) return false;
+    if (this.artifactEnrollmentRequired(task)) {
+      return this.artifactProviderReady(this.artifactEnrollment(task), provider);
+    }
     if (this.queueAssignmentNeedsPilot(task)) {
       return provider === SLOT_FREELLM && this.freellmPilotTask(task);
     }
     return true;
   }
-  async requireQueueAssignmentTracker(task) {
+  async requireQueueAssignmentTracker(task, trackerRev) {
     if (!this.tracker) throw assignmentError(503, 'Трекер очереди недоступен');
     let row;
     try {
@@ -1808,6 +1890,7 @@ export class Worker {
       row.status !== 'queued' ||
       row.workerMayTake !== true ||
       row.queueGeneration !== task.queueGeneration ||
+      (trackerRev !== undefined && row.rev !== trackerRev) ||
       row.project !== task.project ||
       !Object.hasOwn(this.config.projects, task.project)
     )
@@ -1820,8 +1903,12 @@ export class Worker {
       const task = this.store.get(queueId);
       assertQueueAssignmentTask(task, request);
       const requiresPilot = Boolean(this.queueAssignmentNeedsPilot(task));
+      const enrolled = this.artifactEnrollment(task);
+      if (this.artifactEnrollmentRequired(task) && !enrolled)
+        throw assignmentError(409, 'Постановка для изоляции изменилась');
+
       if (
-        (request.executorId === 'main' && requiresPilot) ||
+        (request.executorId === 'main' && requiresPilot && !enrolled) ||
         (request.executorId === 'freellmapi' &&
           (!requiresPilot ||
             this.config.freellmapiPilotContractVersion !== 2 ||
@@ -1829,7 +1916,7 @@ export class Worker {
             !this.freellmPilotAssessment({ ...task, blockedReason: null })))
       )
         throw assignmentError(409, 'Задача несовместима с исполнителем');
-      await this.requireQueueAssignmentTracker(task);
+      await this.requireQueueAssignmentTracker(task, enrolled?.grant.trackerRev);
       return this.store.assignQueueExecutor(queueId, request, requiresPilot);
     });
   }
@@ -1857,7 +1944,9 @@ export class Worker {
         ...(isPilotSlot && { pilotAssessment: (task) => this.freellmPilotAssessment(task) }),
         taskFilter: (task) =>
           (!previousFilter || previousFilter(task)) &&
-          (isPilotSlot ? this.freellmPilotTask(task) : !this.freellmPilotTask(task)),
+          (isPilotSlot
+            ? this.freellmPilotTask(task)
+            : !this.freellmPilotTask(task) || this.artifactEnrollmentRequired(task)),
       };
     }
     const preparedTargets = new Set();
@@ -3103,9 +3192,10 @@ export class Worker {
     )
       return;
     task = current;
-    if (task.queueAssignment?.queueGeneration === task.queueGeneration) {
+    const enrolled = this.artifactEnrollment(task);
+    if (enrolled || task.queueAssignment?.queueGeneration === task.queueGeneration) {
       try {
-        await this.requireQueueAssignmentTracker(task);
+        await this.requireQueueAssignmentTracker(task, enrolled?.grant.trackerRev);
       } catch {
         // The signed tracker queueClaim remains the final barrier in the runner.
         // Do not change status, attempt count or ordering on a stale/unreachable tracker.
@@ -3113,7 +3203,8 @@ export class Worker {
       }
     }
     const pilot = this.freellmPilotActive();
-    if (pilot && (provider === SLOT_FREELLM) !== this.freellmPilotTask(task)) return;
+    if (this.artifactEnrollmentRequired(task) && (!enrolled || !this.artifactProviderReady(enrolled, provider))) return;
+    if (!enrolled && pilot && (provider === SLOT_FREELLM) !== this.freellmPilotTask(task)) return;
     if (
       pilot &&
       provider === SLOT_FREELLM &&
@@ -3149,9 +3240,14 @@ export class Worker {
     const started = await this.instanceFor(provider).start(task, {
       reason,
       ...(pilot && provider === SLOT_FREELLM && { exactModel: this.freellm.model }),
+      ...(enrolled && {
+        exactModel: provider === SLOT_NVIDIA ? enrolled.grant.model : FREE_ARTIFACT_MODEL,
+        artifactGrant: { digest: enrolled.digest, trackerRev: enrolled.grant.trackerRev },
+      }),
       delegation: this.model.delegation ?? {},
       selection: this.model.selection ?? null,
     });
+    if (enrolled && !started.ok && reservation) this.store.releaseQuota(reservation.id);
     if (!started.ok && !started.blocked) {
       const failed = this.store.get(task.id);
       this.finalizeAttempt(failed, failed.attempts.at(-1), {
@@ -3520,7 +3616,7 @@ export class Worker {
     }
     // Автоповтор — только если повтор безопасен: без инструментов агента и без зацикливания
     const pilotAttempt = attempt.pilot === true;
-    if (pilotAttempt && !result.ok && result.network?.status === 429) {
+    if (pilotAttempt && attempt.provider === SLOT_FREELLM && !result.ok && result.network?.status === 429) {
       this.freellm.failed = true;
       this.freellm.error = 'FreeLLMAPI 429: превышен лимит, следующий запуск отложен';
       this.freellm.cooldownUntil =
@@ -4263,6 +4359,27 @@ export class Worker {
         return;
       }
       const pilot = this.freellmPilotActive();
+      const enrollment = this.config.nvidiaArtifactOnly;
+      if (enrollment) {
+        const enrollmentRows = this.store
+          .list()
+          .filter((task) => task.devId === enrollment.devId && ['pending', 'blocked'].includes(task.status));
+        for (const task of enrollmentRows)
+          if (!task.artifactEnrollmentRequired) this.store.update(task.id, { artifactEnrollmentRequired: true });
+        if (enrollmentRows.some((task) => this.artifactEnrollment(task))) {
+          const key = readArtifactInferenceKey(this.artifactEnvironment());
+          if (key) {
+            const fingerprint = createHash('sha256').update(key).digest('hex');
+            const probeId = `artifact-nvidia:${enrollment.model}:${fingerprint}`;
+            for (const id of this.dispatchProbes?.keys() ?? [])
+              if (id.startsWith('artifact-nvidia:') && id !== probeId) this.dispatchProbes.delete(id);
+            this.dispatchProbe(probeId, 30000, async () => {
+              const result = await controlRequest({ key, model: nvidiaCatalogId(enrollment.model), timeoutMs: 12000 });
+              return result.ok ? enrollment.model : null;
+            });
+          }
+        }
+      }
       // В двухслотовом режиме медленная недоступная модель не останавливает другой слот.
       // Пока собственной свежей проверки нет, слот не выбираем.
       const main = this.dispatchProbe(SLOT_NVIDIA, 30000, async () => {
@@ -4275,12 +4392,21 @@ export class Worker {
         pilot ? Math.min(30000, this.config.freellmapiCheckMs) : 30000,
         async () => ((await this.freellmapiReady()) ? { model: this.freellm.model } : null),
       );
+      const artifactNvidia =
+        enrollment &&
+        this.store
+          .list()
+          .some(
+            (task) =>
+              ['pending', 'blocked'].includes(task.status) &&
+              this.artifactProviderReady(this.artifactEnrollment(task), SLOT_NVIDIA),
+          );
       const providers = [
         {
           name: SLOT_NVIDIA,
           enabled: true,
           key: true,
-          ready: Boolean(main),
+          ready: Boolean(main || artifactNvidia),
           slot: 0,
           catalog: main ? [nvidiaCatalogId(main.model)] : [],
         },
@@ -4325,7 +4451,9 @@ export class Worker {
           ...dispatchOptions(provider),
           dispatchOnly: true,
           networkReady,
-          taskFilter: (task) => task.id !== excluded,
+          taskFilter: (task) =>
+            task.id !== excluded &&
+            (provider.name !== SLOT_NVIDIA || Boolean(main) || this.artifactEnrollmentRequired(task)),
         }),
       );
       for (const { provider, selected: next } of plan) {
@@ -4370,6 +4498,7 @@ export class Worker {
           const root = await this.nextReady({
             ...dispatchOptions(provider),
             taskFilter: (task) =>
+              (provider.name !== SLOT_NVIDIA || Boolean(main) || this.artifactEnrollmentRequired(task)) &&
               !task.cancelRequested &&
               (!task.waitNetwork || networkReady) &&
               Object.hasOwn(this.config.projects, task.project),

@@ -561,7 +561,17 @@ export function opencodeConfig(model) {
 
 /** Dedicated pilot config for OpenCode. No credentials in the config, only a slot-local env name. */
 export function pilotOpenCodeConfig({ model, url }) {
-  const id = catalogId(model);
+  return artifactOnlyOpenCodeConfig({
+    model,
+    id: catalogId(model),
+    provider,
+    label: 'FreeLLMAPI',
+    keyName: 'FREELLMAPI_API_KEY',
+    baseURL: `${url.replace(/\/+$/, '')}/v1`,
+  });
+}
+
+export function artifactOnlyOpenCodeConfig({ model, id, provider, label, keyName, baseURL }) {
   return {
     enabled_providers: [provider],
     permission: {
@@ -578,9 +588,9 @@ export function pilotOpenCodeConfig({ model, url }) {
     provider: {
       [provider]: {
         npm: '@ai-sdk/openai-compatible',
-        name: 'FreeLLMAPI',
-        env: ['FREELLMAPI_API_KEY'],
-        options: { baseURL: `${url.replace(/\/+$/, '')}/v1` },
+        name: label,
+        env: [keyName],
+        options: { baseURL },
         models: { [id]: { name: id, limit: { context: 65536, output: 1536 } } },
       },
     },
@@ -589,6 +599,15 @@ export function pilotOpenCodeConfig({ model, url }) {
 
 /** A separate HOME and allowlisted environment: no operator SSH, GitHub, npm or tracker credentials. */
 export function pilotOpenCodeEnvironment({ home, config, key }) {
+  return artifactOnlyOpenCodeEnvironment({
+    home,
+    key,
+    keyName: 'FREELLMAPI_API_KEY',
+    openCodeConfig: pilotOpenCodeConfig({ model: config.model, url: config.freellmapiUrl }),
+  });
+}
+
+export function artifactOnlyOpenCodeEnvironment({ home, key, keyName, openCodeConfig }) {
   return {
     HOME: home,
     XDG_CONFIG_HOME: path.join(home, '.config'),
@@ -600,8 +619,8 @@ export function pilotOpenCodeEnvironment({ home, config, key }) {
     OPENCODE_DISABLE_MODELS_FETCH: '1',
     OPENCODE_DISABLE_AUTOUPDATE: '1',
     OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-    FREELLMAPI_API_KEY: key,
-    OPENCODE_CONFIG_CONTENT: JSON.stringify(pilotOpenCodeConfig({ model: config.model, url: config.freellmapiUrl })),
+    [keyName]: key,
+    OPENCODE_CONFIG_CONTENT: JSON.stringify(openCodeConfig),
   };
 }
 

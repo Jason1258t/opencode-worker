@@ -18,7 +18,7 @@
     "contracts": "node contracts.mjs",
     "distribution:check": "node check-distribution.mjs .",
     "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run test:pilot && node test/queue-assignment.mjs && node test/dynamic-dispatch.mjs && npm run distribution:check",
-    "test:pilot": "node test/pilot-fixture.mjs && node test/pilot-local-preparation.mjs"
+    "test:pilot": "node test/pilot-fixture.mjs && node test/pilot-local-preparation.mjs && node test/artifact-only-runner.mjs"
   },
   "devDependencies": {
     "oxlint": "^1.81.0",

@@ -95,7 +95,7 @@ async function registeredClone(repository) {
 }
 
 /** A fresh snapshot of explicitly reviewed, regular tracked documentation. No Git metadata, symlinks or hooks. */
-export async function makePilotWorkspace({ repository, root, files }) {
+export async function makePilotWorkspace({ repository, root, files, expectedCommit }) {
   if (
     !Array.isArray(files) ||
     !files.length ||
@@ -107,6 +107,8 @@ export async function makePilotWorkspace({ repository, root, files }) {
   const source = await registeredClone(repository);
   const { stdout: revision } = await gitObject(source, ['rev-parse', '--verify', 'HEAD^{commit}']);
   const commit = revision.trim();
+  if (expectedCommit !== undefined && commit !== expectedCommit)
+    throw new Error('Artifact-only: утверждённый коммит документов больше не текущий HEAD');
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit))
     throw new Error('FreeLLMAPI pilot: cannot pin local committed HEAD');
   const contents = [];

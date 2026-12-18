@@ -1,3 +1,4 @@
+import { artifactNvidiaModel } from './artifact-only-runner.mjs';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import fs from 'node:fs';
@@ -295,6 +296,27 @@ export function loadConfig(file = defaultConfigPath()) {
     throw new Error(
       'freellmapiPilotFiles: нужны project, files (.md/.mdx), prompt до 2 КиБ и для v2 один новый expectedFile (.md)',
     );
+  if (config.nvidiaArtifactOnly !== undefined) {
+    const grant = config.nvidiaArtifactOnly;
+    if (
+      !grant ||
+      typeof grant !== 'object' ||
+      Reflect.ownKeys(grant).length !== 7 ||
+      !exactTasks.includes(grant.devId) ||
+      pilotVersion !== 2 ||
+      !config.freellmapiEnabled ||
+      config.agentName?.toLowerCase() !== 'ocworker' ||
+      pilotFiles[grant.devId]?.project !== grant.project ||
+      !/^[\w-]{1,64}$/.test(grant.queueId ?? '') ||
+      !Number.isSafeInteger(grant.queueGeneration) ||
+      grant.queueGeneration < 1 ||
+      !Number.isSafeInteger(grant.trackerRev) ||
+      grant.trackerRev < 1 ||
+      !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(grant.sourceCommit ?? '') ||
+      !artifactNvidiaModel(grant.model)
+    )
+      throw new Error('nvidiaArtifactOnly: нужен защищённый допуск конкретной постановки v2');
+  }
   // Аналитика generación: все поля опциональны; без credentials — работа не блокируется, честный статус.
   if (config.ocwAnalyticsUrl !== undefined && config.ocwAnalyticsUrl !== null && config.ocwAnalyticsUrl !== '') {
     if (!config.ocwAnalyticsUrl.startsWith('https://')) throw new Error('ocwAnalyticsUrl: нужен https-URL');
