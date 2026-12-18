@@ -3283,6 +3283,57 @@ export function linkWorkspaces(wt) {
     }
   });
 
+  await step('Выпуск', 'Прерывание после push восстанавливает только подтверждённый Git ref', async () => {
+    const fixture = path.join(temp, 'delivery-intent');
+    const repo = makeRepo(fixture);
+    const bare = path.join(fixture, 'origin.git');
+    git(repo, 'clone', '--bare', repo, bare);
+    git(repo, 'remote', 'add', 'origin', bare);
+    const original = git(bare, 'rev-parse', 'main');
+    const { worker: w, config } = makeWorker(fixture, { repo });
+    const jobs = [71, 72, 73].map((id) => w.store.add('tfc-plans', `Dev-задача #69${id}`));
+    const ref = 'refs/heads/main';
+    const originFingerprint = await w.releaseOriginFingerprint(repo);
+    fs.writeFileSync(path.join(repo, 'pushed.md'), 'synthetic');
+    git(repo, 'add', 'pushed.md');
+    git(repo, 'commit', '-m', 'fixture candidate');
+    const commit = git(repo, 'rev-parse', 'HEAD');
+    const intent = { project: 'tfc-plans', ref, commit, originFingerprint, siteDeployRequested: false };
+    for (const job of jobs) w.store.finalizeAttempt(job.id, 1, { outcome: 'completed', result: { ok: true } });
+    assert.equal(w.store.recordAttemptReleaseIntent(jobs[0].id, 1, intent), true);
+    assert.equal(w.store.recordAttemptReleaseIntent(jobs[0].id, 1, { ...intent, commit: original }), false);
+    assert.equal(w.store.recordAttemptReleaseIntent(jobs[1].id, 1, { ...intent, siteDeployRequested: true }), true);
+    assert.equal(w.store.recordAttemptReleaseIntent(jobs[2].id, 1, { ...intent, commit: original }), true);
+    assert.equal(git(bare, 'rev-parse', 'main'), original);
+    git(repo, 'push', 'origin', 'main');
+    assert.equal(w.store.attemptRelease(jobs[0].id, 1), null);
+    await w.shutdown();
+    const marker = path.join(fixture, 'unexpected-second-push');
+    fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, {
+      mode: 0o700,
+    });
+    const reopened = new Worker(config, new FakeExecutor());
+    try {
+      for (let i = 0; i < 4; i++) await reopened.recoverDeliveryIntents();
+      const push = reopened.store.attemptRelease(jobs[0].id, 1);
+      const site = reopened.store.attemptRelease(jobs[1].id, 1);
+      const unknown = reopened.store.attemptRelease(jobs[2].id, 1);
+      assert.equal(push.delivery, 'pushed');
+      assert.equal(push.commit, commit);
+      assert.equal(push.ref, ref);
+      assert.equal(site.delivery, 'deploy-unknown');
+      assert.equal(site.commit, commit);
+      assert.equal(site.ready, false);
+      assert.equal(unknown.delivery, 'verification-failed');
+      assert.equal(unknown.commit, undefined);
+      assert.equal(fs.existsSync(marker), false);
+      assert.equal(reopened.store.pendingAttemptRelease().length, 0);
+      assert.equal(git(bare, 'rev-parse', 'main'), commit);
+    } finally {
+      await reopened.shutdown();
+    }
+  });
+
   await step('Трекер', 'Успешная попытка при не закрытой агентом задаче оставляет владельцу заметку', async () => {
     const tracker = makeFakeTracker();
     const cl = makeWorker(path.join(temp, 'closure'), { repo, tracker });
