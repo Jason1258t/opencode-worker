@@ -3683,6 +3683,12 @@ export class Worker {
           const base = (await git(repo, 'rev-parse', 'origin/main')).stdout.trim();
           if ((await git(repo, 'branch', '--show-current')).stdout.trim() !== 'main')
             return receipt('not-run', 'blocked', 'Основной клон не на main; выпуск не начинался.');
+          if ((await git(repo, 'rev-parse', 'HEAD')).stdout.trim() !== base)
+            return receipt(
+              'not-run',
+              'blocked',
+              'Локальный main не совпадает с origin/main; повторная отправка запрещена.',
+            );
           const ancestor = await run('git', ['merge-base', '--is-ancestor', base, 'HEAD'], {
             cwd: worktree,
             allowFailure: true,

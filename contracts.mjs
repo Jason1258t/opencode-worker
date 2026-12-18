@@ -3132,7 +3132,15 @@ export function linkWorkspaces(wt) {
           assert.equal(release.commit, undefined);
         }
         assert.equal(next, deliveredOrNotNeeded ? 1 : 0);
-        if (mode === 'rejected') assert.match(w.store.get(job.id).notice, /доставка не подтверждена/);
+        if (mode === 'rejected') {
+          assert.match(w.store.get(job.id).notice, /доставка не подтверждена/);
+          assert.notEqual(git(repo, 'rev-parse', 'main'), base);
+          fs.rmSync(path.join(bare, 'hooks', 'pre-receive'));
+          const held = await w.releaseStage({ task: job, attempt, result: execution.result });
+          assert.equal(held.delivery, 'blocked');
+          assert.match(held.reason, /повторная отправка запрещена/);
+          assert.equal(git(bare, 'rev-parse', 'main'), base);
+        }
         assert.equal((await w.snapshot()).history.find((item) => item.queueId === job.id).release.delivery, expected);
         await w.shutdown();
         const reopened = new Worker(config, new FakeExecutor());
