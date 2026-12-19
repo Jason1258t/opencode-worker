@@ -1,4 +1,5 @@
 /** Только подтверждённое дерево ведущей сессии: у каждого исполнителя свой durable cursor. */
+import { NativeGeneration } from './native-generation.mjs';
 import { SessionProjection } from './opencode-events.mjs';
 import { SessionFailureGuard, SessionSilenceGuard } from './loop.mjs';
 import { TokenUsage, totalTokens } from './token-usage.mjs';
@@ -7,8 +8,19 @@ const USAGE_FIELDS = ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite']
 const USAGE_TEXT_MAX = 200;
 
 export class OpenCodeTree {
-  constructor({ sessionId, request, readLog, onStalled = () => {}, onUsage, childIdleTimeoutMs = 600000, ...options }) {
+  constructor({
+    sessionId,
+    request,
+    readLog,
+    onStalled = () => {},
+    onUsage,
+    onGeneration,
+    observationVersion,
+    childIdleTimeoutMs = 600000,
+    ...options
+  }) {
     this.root = sessionId;
+    this.generation = new NativeGeneration({ version: observationVersion, onChange: onGeneration });
     this.usage = new TokenUsage(sessionId, onUsage);
     this.redact = typeof options.redact === 'function' ? options.redact : (value) => String(value);
     /** Итоговый статус сессии дерева: completed/failed; ставится последним событием этой сессии. */
@@ -104,6 +116,8 @@ export class OpenCodeTree {
       this.cursors.set(d.sessionID, seq);
       this.seedable.delete(d.sessionID);
     }
+    if (!this.boundary || event.created >= this.boundary)
+      this.generation.accept(event, { parentSessionId: this.projection.sessions.get(d.sessionID)?.parentID ?? null });
     this.usage.accept(event);
     this.noteStatus(event);
     this.projection.accept(event);
@@ -202,6 +216,10 @@ export class OpenCodeTree {
           if (apply) this.usage.accept(event);
           if (apply && (!this.boundary || event.created >= this.boundary)) {
             if (event.type === 'session.created') this.register({ ...event.data, id });
+            this.generation.accept(event, {
+              replay: true,
+              parentSessionId: this.projection.sessions.get(id)?.parentID ?? null,
+            });
             this.projection.accept(event, { replay: true });
             this.checkFailure(event);
             this.silenceGuard.accept(event, { replay: true });

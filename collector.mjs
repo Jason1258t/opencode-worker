@@ -22,6 +22,7 @@ export class Collector {
     this.producerId = producerId;
     this.outbound = outbound;
     this.log = log;
+    this.nativeSnapshots = new Map();
   }
 
   subscribe() {
@@ -105,7 +106,88 @@ export class Collector {
       reportedEstimated: id(event.reportedEstimated),
       durationMs: finiteCount(event.durationMs),
       ttftMs: finiteCount(event.ttftMs),
+      firstAnswerLatencyMs: finiteCount(event.firstAnswerLatencyMs),
+      streamDurationMs: finiteCount(event.streamDurationMs),
+      decodeDurationMs: finiteCount(event.decodeDurationMs),
+      observationSource: id(event.observationSource),
+      observationVersion: id(event.observationVersion),
     });
+  }
+
+  /** Снимок runner: только метаданные подтверждённых SDK-шагов, не physical-call. */
+  async recordNativeGeneration({ attemptDir, context } = {}) {
+    if (!this.store || !attemptDir || !context?.attemptId) return [];
+    let rows, snapshot;
+    try {
+      const handle = await fs.open(
+        path.join(attemptDir, 'generation.json'),
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return [this.persist(null)];
+        snapshot = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+        if (this.nativeSnapshots.get(context.attemptId) === snapshot) return [];
+        const buffer = Buffer.alloc(stat.size + 1);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+        if (bytesRead !== stat.size) return [this.persist(null)];
+        rows = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+      } finally {
+        await handle.close();
+      }
+    } catch (e) {
+      return e.code === 'ENOENT' ? [] : [this.persist(null)];
+    }
+    if (!Array.isArray(rows) || rows.length > 4096) return [this.persist(null)];
+    const results = rows.map((row) => {
+      if (
+        !id(row?.id) ||
+        !id(row.sessionId) ||
+        !id(row.model) ||
+        !stamp(row.endedAt) ||
+        row.observationSource !== 'opencode-sdk'
+      )
+        return this.persist(null);
+      const eventId = GENERATION_EVENT_PREFIX + 'sdk-step:' + hash([context.attemptId, row.id]);
+      const parent = id(row.parentSessionId);
+      return this.persist({
+        ...context,
+        producerId: this.producerId,
+        eventId,
+        eventType: 'end',
+        occurredAt: row.endedAt,
+        receivedAt: Date.now(),
+        sessionId: row.sessionId,
+        parentSessionId: parent,
+        role: parent ? 'исполнитель' : 'ведущий',
+        logicalRequestId: row.id,
+        physicalCallId: row.id,
+        model: row.model,
+        origin: 'live',
+        outcome: knownOutcome(row.outcome),
+        errorClass: id(row.errorClass),
+        tokens: tokens(row.tokens),
+        usageSemantics: 'sdk-reported-unknown-overlap',
+        reportedEstimated: row.tokens ? 'reported' : null,
+        durationMs: finiteCount(row.durationMs),
+        ttftMs: finiteCount(row.ttftMs),
+        firstAnswerLatencyMs: finiteCount(row.firstAnswerLatencyMs),
+        streamDurationMs: finiteCount(row.streamDurationMs),
+        decodeDurationMs: finiteCount(row.decodeDurationMs),
+        observationSource: 'opencode-sdk',
+        observationVersion: id(row.observationVersion),
+        timingJson: JSON.stringify(
+          Object.fromEntries(
+            ['requestAt', 'firstTokenAt', 'firstAnswerAt', 'streamEndAt', 'endedAt'].map((k) => [k, stamp(row[k])]),
+          ),
+        ),
+      });
+    });
+    if (!results.includes('unavailable')) {
+      this.nativeSnapshots.set(context.attemptId, snapshot);
+      if (this.nativeSnapshots.size > 256) this.nativeSnapshots.delete(this.nativeSnapshots.keys().next().value);
+    }
+    return results;
   }
 
   /** Итог по сессии из дерева OpenCode — не физический вызов и не доказательство приёмки. */

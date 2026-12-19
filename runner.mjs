@@ -888,6 +888,15 @@ ${JSON.stringify(detail, null, 2)}
   failureStage = 'model';
   nativeSession = await startOpenCodeSession({
     onNativeEvent: (event) => nvidiaNativeObservation?.accept(event),
+    onGeneration: (rows) => {
+      try {
+        const file = path.join(attempt.dir, 'generation.json');
+        fs.writeFileSync(file + '.tmp', JSON.stringify(rows), { mode: 0o600 });
+        fs.renameSync(file + '.tmp', file);
+      } catch {
+        /* Метрики не меняют исход выполнения. */
+      }
+    },
     command: config.opencode,
     cwd: modelWorkspace,
     env: modelEnv,
