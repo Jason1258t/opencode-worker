@@ -21,7 +21,7 @@ export function validateTrackerPrivateRoute(route) {
     isIP(url.hostname) ||
     typeof ipv4 !== 'string' ||
     isIP(ipv4) !== 4 ||
-    !/^100\./.test(ipv4) ||
+    !ipv4.startsWith('100.') ||
     +ipv4.split('.')[1] < 64 ||
     +ipv4.split('.')[1] > 127 ||
     !Number.isInteger(port) ||
