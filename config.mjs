@@ -1,3 +1,4 @@
+import { validateScreenshotApproval } from './trusted-screenshot.mjs';
 import { validatedOrdinaryProfile } from './ordinary-execution.mjs';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
@@ -17,6 +18,7 @@ export function loadConfig(file = defaultConfigPath()) {
     host: '127.0.0.1',
     port: 8790,
     pollMs: 3000,
+    workspaceManagerReviewEnabled: false,
     /** Попытка + до трёх автоповторов: повторяется любая ошибка до внешних действий агента */
     maxAttempts: 4,
     retryBaseMs: 30000,
@@ -405,6 +407,9 @@ export function loadConfig(file = defaultConfigPath()) {
   config.file = path.resolve(file);
   config.stateDir = path.resolve(config.stateDir);
   fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
+  config.trustedScreenshot = validateScreenshotApproval(config.trustedScreenshot, config.projects);
+  if (typeof config.workspaceManagerReviewEnabled !== 'boolean')
+    throw new Error('workspaceManagerReviewEnabled: boolean');
   return config;
 }
 
