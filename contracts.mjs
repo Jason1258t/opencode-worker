@@ -181,7 +181,8 @@ function crashAttempt(worker, executor, repo, temp, taskId, { resumeable = true 
       resumeable,
       sessionId: 'ses_net1',
       agentStarted: true,
-      toolUsed: true,
+      toolUsed: false,
+      provenance: { queueId: running.id, attemptNumber: attempt.number, rootSessionId: 'ses_net1' },
       network: failure,
       finishedAt: Date.now(),
       result: '',
@@ -2555,7 +2556,7 @@ export function linkWorkspaces(wt) {
     return `попыток ${after.attempts.length}, статус ${after.status}`;
   });
 
-  await step('Сбой сети', 'Повтор одного сбоя без прогресса останавливает автопродолжение', async () => {
+  await step('Сбой сети', 'Одно подтверждённое сетевое автопродолжение не открывает второй запуск', async () => {
     const task = worker.store.add('tfc-plans', 'Dev-задача #4 «Сбой сети» — dev_get id=4');
     await worker.launch(worker.store.get(task.id));
     await crashAttempt(worker, executor, repo, temp, task.id);
@@ -2565,9 +2566,10 @@ export function linkWorkspaces(wt) {
     await crashAttempt(worker, executor, repo, temp, task.id);
     await worker.reconcile(worker.store.get(task.id));
     const after = worker.store.get(task.id);
-    assert.equal(after.status, 'failed', 'зацикливание останавливает автопродолжение');
-    assert.equal(after.loop?.detected, true, 'повтор подписи без прогресса распознан');
-    return after.loop?.reason ?? 'зацикливание распознано';
+    assert.equal(after.status, 'failed', 'повторное автопродолжение запрещено');
+    assert.equal(after.attempts.length, 2);
+    assert.equal(after.recovery, null);
+    return 'единственное автопродолжение не создаёт третью попытку';
   });
 
   await step(
