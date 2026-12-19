@@ -1,3 +1,4 @@
+import { staleLoopProgress } from './stale-loop-recovery.mjs';
 import { safeStreamRecovery } from './interruption-recovery.mjs';
 import { createWorkspaceHygiene } from './workspace-hygiene.mjs';
 import { TrustedScreenshot } from './trusted-screenshot.mjs';
@@ -1589,11 +1590,15 @@ export class Worker {
         );
       if (!['failed', 'cancelled'].includes(task.status) || task.cleanupError)
         throw new Error('Повтор доступен после завершённой ошибки или отмены');
-      if (task.loop?.detected && !force)
-        throw new Error(
+      const loopHeld = task.loop?.detected && !force;
+      const loopError = () =>
+        new Error(
           `Обнаружен повтор одного шага без прогресса (${task.loop.reason ?? task.loop.signature ?? 'подробности в ocw diagnose'}). ` +
             'Повтор без --force запрещён: неизвестные побочные эффекты повторять нельзя.',
         );
+      const latest = task.attempts.at(-1);
+      if (loopHeld && (!resume || !this.tracker || !latest?.worktree || !fs.existsSync(latest.worktree)))
+        throw loopError();
       let recovery = null;
       if (resume) {
         const attempt = task.attempts.at(-1);
@@ -1611,7 +1616,44 @@ export class Worker {
         recovery = await recoverAttempt(project, attempt, this.config);
       }
       let queuedCard = null;
-      if (this.tracker) {
+      let loopResolvedThrough = null;
+      if (loopHeld) {
+        const progress = staleLoopProgress({
+          task,
+          recovery,
+          loadResult: (a) => this.store.attemptResult(task.id, a.number),
+          loadJournal: (a) => readJournal(a.dir, { limit: 0 }),
+          threshold: this.config.loopThreshold ?? 2,
+        });
+        if (!progress) throw loopError();
+        for (const sha of progress.commits) {
+          const checked = await run('git', ['-C', recovery.worktree, 'merge-base', '--is-ancestor', sha, 'HEAD'], {
+            timeout: 5000,
+            allowFailure: true,
+          });
+          const afterBase = await run(
+            'git',
+            ['-C', recovery.worktree, 'merge-base', '--is-ancestor', recovery.base, sha],
+            {
+              timeout: 5000,
+              allowFailure: true,
+            },
+          );
+          if (checked.code !== 0 || afterBase.code !== 0 || sha === recovery.base) throw loopError();
+        }
+        // No release or replay of a possibly accepted tracker write. Only use an exact fresh queue row.
+        const row = await this.requireQueueAssignmentTracker(task);
+        if (row.claimId) throw loopError();
+        queuedCard = { task: row };
+        loopResolvedThrough = progress.attemptNumber;
+        appendJournal(latest.dir, {
+          stage: 'resume',
+          event: 'stale-loop-reconciled',
+          status: 'ok',
+          detail: 'Позднее подтверждённое завершение в той же сессии проверено по Git и текущему поколению очереди',
+          attempt: latest.number,
+        });
+      } else if (this.tracker) {
         // Повтор возможен, только если задача снова в очереди трекера; чужую в работе он не отдаст
         const note = resume ? 'Повтор с продолжением сессии' : 'Повтор задачи';
         try {
@@ -1645,6 +1687,7 @@ export class Worker {
           queueGeneration: queuedCard.task.queueGeneration,
         }),
         recovery,
+        ...(loopResolvedThrough && { loop: null, loopResolvedThrough }),
         status: 'pending',
         error: null,
         cancelRequested: false,
@@ -3519,14 +3562,17 @@ export class Worker {
    * автоматический повтор запрещён — неизвестные побочные эффекты повторять нельзя.
    */
   detectLoop(task) {
-    const attempts = task.attempts.map((attempt) => ({
-      number: attempt.number,
-      journal: readJournal(attempt.dir, { limit: 0 }),
-      commits:
-        attempt.result?.commits?.length ??
-        this.store.attemptResult(task.id, attempt.number)?.result?.commits?.length ??
-        0,
-    }));
+    const resolved = Number.isSafeInteger(task.loopResolvedThrough) ? task.loopResolvedThrough : 0;
+    const attempts = task.attempts
+      .filter((a) => a.number > resolved)
+      .map((attempt) => ({
+        number: attempt.number,
+        journal: readJournal(attempt.dir, { limit: 0 }),
+        commits:
+          attempt.result?.commits?.length ??
+          this.store.attemptResult(task.id, attempt.number)?.result?.commits?.length ??
+          0,
+      }));
     return detectLoop(attempts, { threshold: this.config.loopThreshold ?? 2 });
   }
   saveLoopSnapshot(task, attempt, loop) {
