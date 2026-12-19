@@ -71,6 +71,7 @@ export async function startOpenCodeSession({
   emit,
   onNativeEvent,
   onUsage,
+  onGeneration,
   redact,
   secrets,
   identity,
@@ -197,7 +198,7 @@ export async function startOpenCodeSession({
       server.once('exit', onExit);
       lines.on('line', onLine);
     });
-    await request('/api/info');
+    const serverInfo = await request('/api/info');
     const recovery = Boolean(sessionId);
     if (!sessionId) {
       const created = await request('/api/session', {
@@ -212,6 +213,8 @@ export async function startOpenCodeSession({
       sessionId,
       emit,
       onUsage,
+      onGeneration,
+      observationVersion: serverInfo?.version ?? serverInfo?.data?.version ?? null,
       redact,
       secrets,
       identity: { ...identity, title },

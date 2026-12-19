@@ -3576,6 +3576,10 @@ export class Worker {
   async reconcile(task) {
     const attempt = task.attempts.at(-1);
     if (!attempt) throw new Error('Running без попытки');
+    await this.collector.recordNativeGeneration({
+      attemptDir: attempt.dir,
+      context: attemptContext({ project: task.project, taskId: task.id, attemptNumber: attempt.number, attempt }),
+    });
     const alreadyFinalized = this.store.attemptResult(task.id, attempt.number);
     const observedAt = Date.now();
     const previous = attempt.systemdObservation;

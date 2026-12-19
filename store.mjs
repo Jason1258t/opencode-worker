@@ -117,6 +117,22 @@ export class Store {
         CREATE INDEX IF NOT EXISTS idx_generation_events_physical_call ON generation_events(physical_call_id);
         CREATE INDEX IF NOT EXISTS idx_generation_events_received ON generation_events(received_at);`,
       );
+    // Аддитивная миграция: старые записи остаются с неизвестными границами.
+    const generationColumns = new Set(
+      this.db
+        .prepare('pragma table_info(generation_events)')
+        .all()
+        .map((c) => c.name),
+    );
+    for (const [name, type] of Object.entries({
+      first_answer_latency_ms: 'INTEGER',
+      stream_duration_ms: 'INTEGER',
+      decode_duration_ms: 'INTEGER',
+      observation_source: 'TEXT',
+      observation_version: 'TEXT',
+      timing_json: 'TEXT',
+    }))
+      if (!generationColumns.has(name)) this.db.exec(`ALTER TABLE generation_events ADD COLUMN ${name} ${type}`);
     // Локальная durable outbox: удержание событий при недоступности Supabase, фоновая доставка
     // с backoff, ripetizione, dead-letter при исчерпании, initial failure не стирается.
     if (
@@ -919,6 +935,12 @@ export class Store {
       tokenizerId = null,
       durationMs = null,
       ttftMs = null,
+      firstAnswerLatencyMs = null,
+      streamDurationMs = null,
+      decodeDurationMs = null,
+      observationSource = null,
+      observationVersion = null,
+      timingJson = null,
     } = event;
     if (
       ![producerId, eventId, sessionId, logicalRequestId, physicalCallId, model, executor].every(
@@ -938,8 +960,8 @@ export class Store {
           (schema_version,producer_id,event_id,event_type,occurred_at,received_at,project,task_id,task_revision,attempt_id,
            executor,config_json,session_id,parent_session_id,role,logical_request_id,physical_call_id,retry_index,
            model,subprovider,endpoint,origin,outcome,error_class,tokens_json,usage_semantics,reported_estimated,tokenizer_id,
-           duration_ms,ttft_ms)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           duration_ms,ttft_ms,first_answer_latency_ms,stream_duration_ms,decode_duration_ms,observation_source,observation_version,timing_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(producer_id, event_id) DO NOTHING`,
       )
       .run(
@@ -973,6 +995,12 @@ export class Store {
         tokenizerId,
         typeof durationMs === 'number' ? durationMs : null,
         typeof ttftMs === 'number' ? ttftMs : null,
+        firstAnswerLatencyMs,
+        streamDurationMs,
+        decodeDurationMs,
+        observationSource,
+        observationVersion,
+        timingJson,
       );
     return inserted.changes > 0;
   }
@@ -1037,35 +1065,71 @@ export class Store {
     const rows = this.db
       .prepare(
         `SELECT
-           project, model, subprovider, endpoint, executor, role, origin,
+           project, model, subprovider, endpoint, executor, role, origin, observation_source, observation_version,
            CASE WHEN event_id LIKE 'g1:session:%' THEN 'session'
                 WHEN event_id LIKE 'g1:call:%' THEN 'physical-call'
+                WHEN event_id LIKE 'g1:sdk-step:%' THEN 'sdk-step'
                 ELSE 'legacy' END AS sample_kind,
            COUNT(*) AS steps,
+           COUNT(ttft_ms) AS ttft_n,
+           COUNT(first_answer_latency_ms) AS answer_n,
+           COUNT(stream_duration_ms) AS stream_n,
+           COUNT(decode_duration_ms) AS decode_n,
+           COUNT(tokens_json) AS usage_n,
+           json_group_array(ttft_ms) AS ttft_values,
+           json_group_array(first_answer_latency_ms) AS answer_values,
+           json_group_array(stream_duration_ms) AS stream_values,
+           json_group_array(decode_duration_ms) AS decode_values,
            SUM(CASE WHEN outcome NOT IN ('completed','failed','cancelled') THEN 1 ELSE 0 END) AS unknown,
            SUM(CASE WHEN outcome='cancelled' THEN 1 ELSE 0 END) AS cancelled,
            SUM(CASE WHEN event_id LIKE 'g1:call:%' AND retry_index > 0 THEN 1 ELSE 0 END) AS retries,
            SUM(CASE WHEN outcome='completed' THEN 1 ELSE 0 END) AS completed,
            SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END) AS failed,
            SUM(CASE WHEN error_class IS NOT NULL THEN 1 ELSE 0 END) AS errors,
-           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.input') ELSE 0 END),0) AS input_tokens,
-           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.output') ELSE 0 END),0) AS output_tokens,
-           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.reasoning') ELSE 0 END),0) AS reasoning_tokens,
-           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheRead') ELSE 0 END),0) AS cache_read_tokens,
-           COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheWrite') ELSE 0 END),0) AS cache_write_tokens,
+           SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.input') END) AS input_tokens,
+           SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.output') END) AS output_tokens,
+           SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.reasoning') END) AS reasoning_tokens,
+           SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheRead') END) AS cache_read_tokens,
+           SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheWrite') END) AS cache_write_tokens,
            COALESCE(SUM(duration_ms),0) AS duration_ms,
-           MAX(received_at) AS last_at
+           MAX(occurred_at) AS measured_at, MAX(received_at) AS last_at
          FROM generation_events
          ${where}
-         GROUP BY project, model, subprovider, endpoint, executor, role, origin, sample_kind
+         GROUP BY project, model, subprovider, endpoint, executor, role, origin, sample_kind, observation_source, observation_version
          ORDER BY steps DESC`,
       )
       .all(...params);
+    const timing = (values) => {
+      const sorted = JSON.parse(values)
+        .filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+        .sort((a, b) => a - b);
+      const quantile = (q) => (sorted.length ? sorted[Math.max(0, Math.ceil(sorted.length * q) - 1)] : null);
+      return { n: sorted.length, p50Ms: quantile(0.5), p95Ms: quantile(0.95) };
+    };
     return rows.map((row) => ({
       project: row.project,
       model: row.model,
       sampleKind: row.sample_kind,
       samples: row.steps,
+      transportRetriesKnown: row.sample_kind === 'sdk-step' ? false : null,
+      timingState: !row.stream_n
+        ? 'unknown'
+        : Date.now() - row.measured_at > 86400000
+          ? 'stale'
+          : row.stream_n < 20
+            ? 'insufficient'
+            : 'available',
+      timing: {
+        source: row.observation_source,
+        version: row.observation_version,
+        ttft: timing(row.ttft_values),
+        firstAnswer: timing(row.answer_values),
+        stream: timing(row.stream_values),
+        decode: timing(row.decode_values),
+      },
+      usageSamples: row.usage_n,
+      measuredAt: row.measured_at,
+      comparableWorkload: row.sample_kind === 'sdk-step' ? false : null,
       subprovider: row.subprovider,
       endpoint: row.endpoint,
       executor: row.executor,
@@ -1078,14 +1142,17 @@ export class Store {
       cancelled: row.cancelled,
       retries: row.retries,
       errors: row.errors,
-      tokens: {
-        input: row.input_tokens || 0,
-        output: row.output_tokens || 0,
-        reasoning: row.reasoning_tokens || 0,
-        cacheRead: row.cache_read_tokens || 0,
-        cacheWrite: row.cache_write_tokens || 0,
-      },
-      durationMs: row.duration_ms || 0,
+      tokens:
+        row.sample_kind === 'sdk-step' && !row.usage_n
+          ? null
+          : {
+              input: row.input_tokens ?? (row.sample_kind === 'sdk-step' ? null : 0),
+              output: row.output_tokens ?? (row.sample_kind === 'sdk-step' ? null : 0),
+              reasoning: row.reasoning_tokens ?? (row.sample_kind === 'sdk-step' ? null : 0),
+              cacheRead: row.cache_read_tokens ?? (row.sample_kind === 'sdk-step' ? null : 0),
+              cacheWrite: row.cache_write_tokens ?? (row.sample_kind === 'sdk-step' ? null : 0),
+            },
+      durationMs: row.sample_kind === 'sdk-step' && !row.stream_n ? null : row.duration_ms || 0,
       lastAt: row.last_at,
     }));
   }
@@ -1658,11 +1725,11 @@ export class Store {
       .prepare(
         `SELECT
           COALESCE(SUM(total),0) AS total,
-          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.input') ELSE 0 END),0) AS input,
-          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.output') ELSE 0 END),0) AS output,
-          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.reasoning') ELSE 0 END),0) AS reasoning,
-          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheRead') ELSE 0 END),0) AS cacheRead,
-          COALESCE(SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheWrite') ELSE 0 END),0) AS cacheWrite
+          SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.input') END) AS input,
+          SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.output') END) AS output,
+          SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.reasoning') END) AS reasoning,
+          SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheRead') END) AS cacheRead,
+          SUM(CASE WHEN json_valid(tokens_json) THEN json_extract(tokens_json,'$.cacheWrite') END) AS cacheWrite
         FROM quota_usage WHERE pool_id=? AND at >= ?`,
       )
       .get(Number(poolId), Number(since));
