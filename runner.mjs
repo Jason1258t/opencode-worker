@@ -6,7 +6,7 @@ import { observeNvidiaNativeTransient } from './nvidia-failover.mjs';
 import { hasUnknownBaseChanges } from './registered-worktrees.mjs';
 import { runOrdinaryCode } from './ordinary-runtime.mjs';
 import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pilot-workspace.mjs';
-import { projectProfile } from './project-profiles.mjs';
+import { automaticReleaseOwnsDelivery, projectProfile } from './project-profiles.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
@@ -807,6 +807,7 @@ async function main() {
     : standaloneProfile
       ? { skipped: true, reason: 'Подготовка самостоятельного репозитория не требует игрового стенда' }
       : await standSelfCheck(attempt, workflowRepo, env);
+  const controllerOwnsRelease = automaticReleaseOwnsDelivery(task.project, project);
   const instructions = attempt.pilot
     ? `Ограниченный пилот FreeLLMAPI. Исправления и отчёт пиши по-русски.
 Работай только с исходниками и документацией в текущей рабочей копии. Доступны чтение, поиск и редактирование; shell и внешние инструменты не предоставляются.
@@ -815,12 +816,13 @@ async function main() {
 ${pilotScope.expectedFile ? `Один итоговый файл в корне: ${pilotScope.expectedFile} (UTF-8, непустой, до 16 КиБ и 200 строк). Не меняй входные документы и не создавай другие файлы. Ответ в чате не заменяет файл.` : ''}
 `
     : `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
-${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и выпуск.` : ''}
+${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и следуй указанному ниже порядку выпуска.` : ''}
 ${attempt.recovery?.note === 'false-blocker' ? 'Прошлая попытка заявила недоступность стенда, не вызвав ни одного стендового инструмента, хотя самопроверка воркера прошла. Это не факт, а незавершённая работа: выполни инструмент и приложи его вывод, повторять заявление без вызова нельзя.' : ''}
 Текущее устройство: ${os.hostname()} (${process.platform}), а не компьютер владельца.
 ${config.hostContext ?? ''}
-${standaloneProfile ? 'Самостоятельный профиль: только подготовка кода, собственные проверки, merge/push. Не выполняй npm publish, deploy:site, установку/перезапуск production или смену хостовых конфигов. Общие процедуры TFC не заменяют правила целевого repo.' : ''}
-Работай по AGENTS.md целевого репозитория и стандартным навыкам проекта, включая dev-session, проверки, ship, merge, push и deploy.
+${standaloneProfile ? 'Самостоятельный профиль: подготовка кода и собственные проверки; соблюдай указанный ниже порядок выпуска. Не выполняй npm publish, deploy:site, установку/перезапуск production или смену хостовых конфигов. Общие процедуры TFC не заменяют правила целевого repo.' : ''}
+Работай по AGENTS.md целевого репозитория и стандартным навыкам проекта, включая dev-session и проверки.
+${controllerOwnsRelease ? 'Автоматический выпуск этого проекта выполняет контроллер после твоего завершения. Проверяй и коммить только в назначенном worktree; оставь его и ветку на месте. Не запускай ship, не сливай в main, не отправляй push, не запускай deploy, не удаляй рабочую копию или ветку.' : 'Автоматический выпуск отключён: для ручного выпуска используй стандартные навыки проекта (ship, merge, push и deploy) и их подтверждения.'}
 ${preparationProfile ? 'Общие навыки TFC для справки, действуют правила AGENTS.md выбранного repo.' : `Общие навыки TFC доступны в ${workflowRepo}/.claude/skills.`} Исходники отдельного ядра стенда: ${config.standRepo ?? 'не настроены'}.
 Для задач по SDK стенда читай его собственные AGENTS.md, README.md, INSTALL.md и MIGRATION.md; не правь установленный read-only выпуск.
 ${stand?.skipped ? '' : 'Живая приёмка идёт через мост отправителя: stand_runtime, stand_jobs, stand_submit, stand_wait, stand_log,\npack_client, addon_stand — тем же путём, что у воркера, без SSH к master и без socket/CAS.\n'}
@@ -829,12 +831,12 @@ ${standFactsText(stand)}
 Пользователь явно разрешил стандартный выпуск для задач этой очереди. Соблюдай ограничения и отдельные подтверждения, которые требуют навыки.
 Dev-задача уже взята от имени ${config.agentName}; отдельный worktree уже создан: ${attempt.worktree}, ветка ${attempt.branch}.
 Абсолютные пути Mac из примеров навыков заменяй фактическими путями этого сервера.
-Не создавай ещё один worktree. Основной clone ${project.repo} остаётся на main и открыт только для чтения: не создавай и не меняй в нём файлы — ни во время работы, ни после ship; всё новое, включая документацию, вноси в свой worktree до ship. Не бери другие dev-задачи.
+Не создавай ещё один worktree. Основной clone ${project.repo} остаётся на main и открыт только для чтения: не создавай и не меняй в нём файлы; всё новое, включая документацию, вноси в свой worktree. Не бери другие dev-задачи.
 Для dev tracker используй shell MCP: ${trackerCommand} <tool> '<json>'.
 План работы — пункты чек-листа dev-задачи: до делегирования зафиксируй крупные подзадачи пунктами
 (dev_check add/edit), отмечай пункт (dev_check done) сразу после приёмки. По этим пунктам сайт показывает прогресс.
 Git-инструменты этого MCP относятся только к TFC clone ${workflowRepo}. Для другого репозитория выполняй Git по его AGENTS.md
-из его worktree, не сливай его ветку через TFC ship. Доступны npm, git и средства деплоя сайта.
+из его worktree, не сливай его ветку через TFC ship. Доступны npm и git; средства деплоя сайта используй только согласно указанному выше порядку выпуска.
 Если не хватает утилиты, сначала проверь PATH, доступные аналоги и зависимости репозитория.
 По возможности установи её без root в собственный HOME (например, ~/.local/bin, отдельный Python venv)
 из официального источника с закреплённой версией; не запускай скачанные shell-скрипты через curl | sh.
