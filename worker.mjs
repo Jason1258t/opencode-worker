@@ -1,3 +1,4 @@
+import { createWorkspaceManagerHandoff } from './workspace-manager-handoff.mjs';
 import { safeStreamRecovery } from './interruption-recovery.mjs';
 import { createWorkspaceHygiene } from './workspace-hygiene.mjs';
 import { TrustedScreenshot } from './trusted-screenshot.mjs';
@@ -167,7 +168,25 @@ export class Worker {
     this.sensor = sensor;
     this.tracker = tracker;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
-    this.workspaceHygiene = createWorkspaceHygiene();
+    const observeWorkspace = createWorkspaceHygiene();
+    const managerHandoff = createWorkspaceManagerHandoff(this.store.db, {
+      enabled: config.workspaceManagerReviewEnabled,
+    });
+    this.workspaceHygiene = async (input) => {
+      const audit = await observeWorkspace(input);
+      if (!audit) return audit;
+      const selection = this.model?.selection;
+      const handoff = managerHandoff({
+        task: input.task,
+        audit,
+        readiness: {
+          provider: selection?.provider,
+          ok: selection?.ok === true && !this.model.failed,
+          checkedAt: this.model?.checkedAt,
+        },
+      });
+      return handoff ? { ...audit, managerHandoff: handoff } : audit;
+    };
     this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot);
     this.sample = { mode: 'unknown' };
     this.error = null;

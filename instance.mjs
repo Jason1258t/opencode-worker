@@ -328,6 +328,7 @@ export class Instance {
               status: audit.finding === 'clear' ? 'ok' : 'info',
               detail: audit.advisor ? audit.finding + ': ' + audit.advisor.nextAction : audit.finding,
               ...(audit.remediation && { remediation: audit.remediation }),
+              ...(audit.managerHandoff && { managerHandoff: audit.managerHandoff }),
               attempt: n,
             });
         } catch {
