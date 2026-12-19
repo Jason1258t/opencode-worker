@@ -1616,6 +1616,7 @@ export class Worker {
         recovery = await recoverAttempt(project, attempt, this.config);
       }
       let queuedCard = null;
+      let loopResolvedThrough = null;
       if (loopHeld) {
         const progress = staleLoopProgress({
           task,
@@ -1644,6 +1645,7 @@ export class Worker {
         const row = await this.requireQueueAssignmentTracker(task);
         if (row.claimId) throw loopError();
         queuedCard = { task: row };
+        loopResolvedThrough = progress.attemptNumber;
         appendJournal(latest.dir, {
           stage: 'resume',
           event: 'stale-loop-reconciled',
@@ -1685,7 +1687,7 @@ export class Worker {
           queueGeneration: queuedCard.task.queueGeneration,
         }),
         recovery,
-        ...(loopHeld && { loop: null }),
+        ...(loopResolvedThrough && { loop: null, loopResolvedThrough }),
         status: 'pending',
         error: null,
         cancelRequested: false,
@@ -3560,14 +3562,17 @@ export class Worker {
    * автоматический повтор запрещён — неизвестные побочные эффекты повторять нельзя.
    */
   detectLoop(task) {
-    const attempts = task.attempts.map((attempt) => ({
-      number: attempt.number,
-      journal: readJournal(attempt.dir, { limit: 0 }),
-      commits:
-        attempt.result?.commits?.length ??
-        this.store.attemptResult(task.id, attempt.number)?.result?.commits?.length ??
-        0,
-    }));
+    const resolved = Number.isSafeInteger(task.loopResolvedThrough) ? task.loopResolvedThrough : 0;
+    const attempts = task.attempts
+      .filter((a) => a.number > resolved)
+      .map((attempt) => ({
+        number: attempt.number,
+        journal: readJournal(attempt.dir, { limit: 0 }),
+        commits:
+          attempt.result?.commits?.length ??
+          this.store.attemptResult(task.id, attempt.number)?.result?.commits?.length ??
+          0,
+      }));
     return detectLoop(attempts, { threshold: this.config.loopThreshold ?? 2 });
   }
   saveLoopSnapshot(task, attempt, loop) {
