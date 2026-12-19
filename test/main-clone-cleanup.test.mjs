@@ -78,6 +78,17 @@ test('точный след восстанавливается после сух
   assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), original);
   assert.equal(fs.existsSync(f.file(newPath)), false);
   assert.equal(fs.readFileSync(path.join(f.logs, fs.readdirSync(f.logs)[0], '0.before'), 'utf8'), trace);
+  const archive = path.join(f.logs, fs.readdirSync(f.logs)[0]);
+  const seal = JSON.parse(fs.readFileSync(path.join(archive, 'quarantine-manifest.json'), 'utf8'));
+  assert.equal(seal.state, 'prepared');
+  assert.equal(seal.files.length, 2);
+  assert.equal(fs.statSync(archive).mode & 0o777, 0o700);
+  for (const item of seal.files) {
+    const backup = path.join(archive, item.backupName);
+    assert.equal(hash(fs.readFileSync(backup)), item.sha256);
+    assert.equal(fs.statSync(backup).mode & 0o777, 0o600);
+  }
+  assert.equal(JSON.parse(fs.readFileSync(path.join(archive, 'quarantine-completed.json'))).state, 'applied');
   assert.equal(await f.apply(f.plan()), 0);
 });
 
@@ -154,4 +165,23 @@ test('последующая правка предка или повторная
   await assert.rejects(f.apply(plan), /отпечаток|состояние изменилось/);
   assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), trace);
   assert.deepEqual(fs.readdirSync(f.logs), []);
+});
+
+test('failure to seal the full private backup does not alter any original file or index', async (t) => {
+  const f = fixture(t);
+  const plan = f.plan();
+  const originalOpen = fs.openSync;
+  const index = fs.readFileSync(f.file('.git/index'));
+  const mock = t.mock.method(fs, 'openSync', (...args) => {
+    if (typeof args[0] === 'string' && args[0].endsWith('/quarantine-manifest.json'))
+      throw new Error('injected seal failure');
+    return originalOpen(...args);
+  });
+  await assert.rejects(f.apply(plan), /injected seal failure/);
+  mock.mock.restore();
+  assert.equal(fs.readFileSync(f.file(newPath), 'utf8'), trace);
+  assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), trace);
+  assert.deepEqual(fs.readFileSync(f.file('.git/index')), index);
+  const archive = path.join(f.logs, fs.readdirSync(f.logs)[0]);
+  assert.equal(fs.existsSync(path.join(archive, 'quarantine-completed.json')), false);
 });

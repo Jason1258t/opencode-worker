@@ -3817,6 +3817,16 @@ export class Worker {
       ...(result.error ? { error: { message: result.error, ...(result.network ?? {}) } } : {}),
     });
     const retries = task.retryCount ?? 0;
+    const claimOutcomeUncertain =
+      result.ok === false &&
+      result.stageEvidence?.stage === 'tracker-claim' &&
+      result.stageEvidence.claimOutcomeUncertain === true &&
+      result.provenance?.queueId === task.id &&
+      result.provenance.attemptNumber === attempt.number;
+    if (claimOutcomeUncertain) {
+      result.retryable = false;
+      result.resumeable = false;
+    }
     const routeFault = !crashed && nvidiaRouteFault({ task, attempt, result });
     const safeNetworkRecovery = safeStreamRecovery(task, attempt, result);
     const safeFalseBlockerRecovery = result.falseBlocker === true && !task.cancelRequested;
@@ -3992,7 +4002,7 @@ export class Worker {
       !result.ok &&
       !pilotAttempt &&
       !loop.detected &&
-      (resume || retry || (networkError && !routeFault && canAttemptMore)) &&
+      (resume || retry || (networkError && !routeFault && !claimOutcomeUncertain && canAttemptMore)) &&
       !(await this.networkUp());
     const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
     const sameTier =
@@ -4082,7 +4092,16 @@ export class Worker {
     }
     // Автоповтор, автопродолжение и ожидание сети остаются в очереди; окончательный сбой — дроп:
     // задача возвращается в «Надо» (release), независимо от того, начал ли агент работу
-    if (!result.ok && !resume && !retry && !waitNetwork) {
+    if (claimOutcomeUncertain) {
+      appendJournal(attempt.dir, {
+        stage: 'tracker',
+        event: 'claim-outcome-unknown',
+        status: 'error',
+        detail: 'Ответ на запись потерян; перед повтором или снятием задачи проверьте состояние трекера',
+        attempt: attempt.number,
+      });
+    }
+    if (!result.ok && !resume && !retry && !waitNetwork && !claimOutcomeUncertain) {
       this.trackOutcome(final, this.agentStarted(attempt, result), { dropped: true });
       await this.afterFailure(final, attempt);
     }

@@ -3191,6 +3191,38 @@ export function linkWorkspaces(wt) {
     },
   );
 
+  await step('Трекер', 'Потерянный ответ на claim не повторяется и не снимает заявку', async () => {
+    const tracker = makeFakeTracker();
+    const fx = makeWorker(path.join(temp, 'claim-uncertain'), { repo, tracker });
+    tracker.seed(995, 'doing', 'OpenCode');
+    const task = fx.worker.store.add('tfc-plans', 'Dev-задача #995 «Claim ACK» — dev_get id=995');
+    await fx.worker.launch(fx.worker.store.get(task.id));
+    const a = fx.worker.store.get(task.id).attempts.at(-1);
+    fx.executor.state[a.unit] = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'failed' };
+    fs.writeFileSync(
+      path.join(a.dir, 'result.json'),
+      JSON.stringify({
+        ok: false,
+        error: 'synthetic lost response',
+        agentStarted: false,
+        retryable: true,
+        provenance: { queueId: task.id, attemptNumber: a.number },
+        stageEvidence: { stage: 'tracker-claim', claimOutcomeUncertain: true },
+        network: { operation: 'tracker POST', status: null, cause: { code: 'ETIMEDOUT' } },
+      }),
+    );
+    fx.worker.networkUp = async () => false;
+    await fx.worker.reconcile(fx.worker.store.get(task.id));
+    const after = fx.worker.store.get(task.id);
+    assert.equal(after.status, 'failed');
+    assert.equal(after.waitNetwork, false);
+    assert.equal(after.attempts.length, 1);
+    await fx.worker.flushTracker();
+    assert.ok(!tracker.calls.some((c) => c[0] === 'patch-todo'));
+    fx.worker.store.close();
+    return 'только ручная проверка; ни один внешний повтор или дроп не отправлен';
+  });
+
   await step('Трекер', 'Дроп после ошибки возвращает свою задачу в «Надо», даже если агент начал работу', async () => {
     const tracker = makeFakeTracker();
     const dp = makeWorker(path.join(temp, 'drop'), { repo, tracker });
