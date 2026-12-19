@@ -11,6 +11,11 @@ export function projectProfile(name, project = {}) {
   return profile;
 }
 
+/** Coordination only; the runner's shell permissions remain unchanged. */
+export function automaticReleaseOwnsDelivery(name, project = {}) {
+  return projectProfile(name, project) === 'site' ? project.autoDeploySite === true : project.autoPushMain === true;
+}
+
 /** Подготовка выпуска проверяет кандидата; установка production и npm publish сюда не входят. */
 export function projectChecks(name, project, repo, changed = []) {
   const profile = projectProfile(name, project);

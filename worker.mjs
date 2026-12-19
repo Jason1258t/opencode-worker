@@ -1299,7 +1299,11 @@ export class Worker {
         if (release) {
           row.release = { checks: release.checks, delivery: release.delivery };
           if (!release.ready && release.delivery !== 'pilot-hold') {
-            row.warning = [row.warning, 'Выполнение завершено, доставка не подтверждена.'].filter(Boolean).join(' ');
+            const warning =
+              release.delivery === 'git-confirmed'
+                ? 'Коммиты в origin/main; проверки выпуска и деплой не подтверждены.'
+                : 'Выполнение завершено, доставка не подтверждена.';
+            row.warning = [row.warning, warning].filter(Boolean).join(' ');
             row.completionKind = row.completionKind ?? 'warning';
           }
         }
@@ -4162,7 +4166,9 @@ export class Worker {
         });
         if (!receipt.ready) {
           const prior = this.store.get(final.id).notice;
-          const note = `Очередь воркера: выполнение попытки ${attempt.number} завершено, доставка не подтверждена. ${receipt.reason ?? ''}`;
+          const outcome =
+            receipt.delivery === 'git-confirmed' ? 'Git-доставка подтверждена' : 'доставка не подтверждена';
+          const note = `Очередь воркера: выполнение попытки ${attempt.number} завершено, ${outcome}. ${receipt.reason ?? ''}`;
           this.notice(final, prior ? `${prior}\n\n${note}` : note);
         } else {
           try {
@@ -4323,6 +4329,41 @@ export class Worker {
       this.store.recordAttemptRelease(taskId, number, receipt);
     }
   }
+  /** A removed worktree cannot be re-released. Observe exact committed Git delivery only. */
+  async observeReleaseWithoutWorktree(repo, commits) {
+    const ref = 'refs/heads/main';
+    const options = {
+      cwd: repo,
+      timeout: 8000,
+      allowFailure: true,
+      env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+    };
+    try {
+      await this.releaseOriginFingerprint(repo);
+      const reported = (await this.readReleaseRef(repo, ref)).split('\t');
+      const [head, observedRef] = reported;
+      if (reported.length !== 2 || observedRef !== ref || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head))
+        return { status: 'unverified' };
+      const objectIsCommit = async (hash) => {
+        const result = await run('git', ['cat-file', '-t', hash], options);
+        return result.code === 0 && result.stdout.trim() === 'commit';
+      };
+      if (!(await objectIsCommit(head))) {
+        const fetch = await run('git', ['fetch', '--no-tags', 'origin', ref], { ...options, timeout: 20000 });
+        if (fetch.code !== 0 || !(await objectIsCommit(head))) return { status: 'unverified' };
+      }
+      for (const hash of commits) {
+        if (!(await objectIsCommit(hash))) return { status: 'unverified' };
+        const ancestor = await run('git', ['merge-base', '--is-ancestor', hash, head], options);
+        if (ancestor.timedOut || (ancestor.code !== 0 && ancestor.code !== 1)) return { status: 'unverified' };
+        if (ancestor.code === 1) return { status: 'absent' };
+      }
+      if ((await this.readReleaseRef(repo, ref)) !== `${head}\t${ref}`) return { status: 'unverified' };
+      return { status: 'present', head, ref };
+    } catch {
+      return { status: 'unverified' };
+    }
+  }
   async releaseStage({ task, attempt, result = attempt.result, provider }) {
     const receipt = (checks, delivery, reason, extra = {}) => ({
       ready: ['not-requested', 'pushed', 'deployed'].includes(delivery),
@@ -4349,9 +4390,37 @@ export class Worker {
       withMainCloneLock(
         repo,
         async () => {
-          await git(repo, 'fetch', 'origin', 'main');
+          const observeMissingWorktree = async () => {
+            const observed = await this.observeReleaseWithoutWorktree(repo, commits);
+            if (observed.status === 'present')
+              return receipt(
+                'not-run',
+                'git-confirmed',
+                'Рабочая копия отсутствует. Все коммиты подтверждены в origin/main; проверки выпуска и деплой не подтверждены. Повторной отправки не было.',
+                { commit: observed.head, ref: observed.ref },
+              );
+            return receipt(
+              'not-run',
+              'blocked',
+              observed.status === 'absent'
+                ? 'Рабочая копия отсутствует, и не все коммиты есть в origin/main. Повторной отправки не было.'
+                : 'Рабочая копия отсутствует; не удалось подтвердить коммиты в origin/main. Повторной отправки не было.',
+            );
+          };
+          if (commits.length && (!worktree || !fs.existsSync(worktree))) return observeMissingWorktree();
+          try {
+            await git(repo, 'fetch', 'origin', 'main');
+          } catch {
+            return receipt('not-run', 'blocked', 'Не удалось обновить origin/main перед проверками выпуска.');
+          }
           const base = (await git(repo, 'rev-parse', 'origin/main')).stdout.trim();
-          const source = (await git(worktree, 'rev-parse', '--verify', 'HEAD')).stdout.trim();
+          let source;
+          try {
+            source = (await git(worktree, 'rev-parse', '--verify', 'HEAD')).stdout.trim();
+          } catch {
+            if (commits.length && (!worktree || !fs.existsSync(worktree))) return observeMissingWorktree();
+            return receipt('not-run', 'blocked', 'Не удалось прочитать HEAD рабочей копии перед проверками выпуска.');
+          }
           if (commits.length && (await git(repo, 'branch', '--show-current')).stdout.trim() !== 'main')
             return receipt('not-run', 'blocked', 'Основной клон не на main; выпуск не начинался.');
           if (commits.length && (await git(repo, 'rev-parse', 'HEAD')).stdout.trim() !== base)
