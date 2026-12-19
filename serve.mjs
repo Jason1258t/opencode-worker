@@ -29,8 +29,10 @@ try {
     token: env.TFC_PACK_TOKEN,
     agentName: config.agentName,
     siteUrl: config.trackerSiteUrl,
+    privateRoute: config.trackerPrivateRoute,
   });
-} catch {
+} catch (error) {
+  if (config.trackerPrivateRoute !== undefined) throw error;
   console.error(`Не удалось подключить трекер: только локальная очередь`);
 }
 const worker = new Worker(config, undefined, undefined, tracker);
