@@ -1,3 +1,4 @@
+import { classifyAttemptStage } from './attempt-stage.mjs';
 const idPattern = /^[a-f0-9-]{36}$/;
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const hold = (reason) => ({ action: 'hold', reason });
@@ -36,4 +37,22 @@ export function reconcileTrackerStart({ expected, response } = {}) {
   )
     return hold('receipt-not-current');
   return { action: 'continue-exact-attempt', committedRev: task.rev };
+}
+
+/** At most one read. Preserve the original decisive/ambiguous error if proof is not exact. */
+export async function performVerifiedTrackerStart({ expected, start, readCurrent }) {
+  try {
+    await start();
+    return { recovered: false };
+  } catch (original) {
+    if (!expected || !classifyAttemptStage('tracker-claim', original.network).claimOutcomeUncertain) throw original;
+    let proof;
+    try {
+      proof = reconcileTrackerStart({ expected, response: await readCurrent(expected.claimIdentity) });
+    } catch {
+      /* Deliberately retain original ambiguity rather than interpreting a failed GET. */
+    }
+    if (proof?.action !== 'continue-exact-attempt') throw original;
+    return { recovered: true };
+  }
 }

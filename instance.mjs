@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { recordedProjectWorktrees } from './registered-worktrees.mjs';
 import { ordinaryContract } from './ordinary-execution.mjs';
 /**
@@ -244,6 +245,11 @@ export class Instance {
       model,
       executorId: this.id,
       assignmentReason: reason ?? null,
+      ...(this.config.trackerStartReceiptsEnabled === true &&
+        !restricted &&
+        this.provider === SLOT_NVIDIA &&
+        this.config.agentName.toLowerCase() === 'ocworker' &&
+        task.queueGeneration > 0 && { trackerStartIdentity: randomUUID() }),
       ...(pilot && { pilot: true }),
       ...(ordinaryAdmission && { ordinaryAdmission }),
     };

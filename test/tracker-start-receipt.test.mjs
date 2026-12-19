@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { reconcileTrackerStart } from '../tracker-start-receipt.mjs';
+import { once } from 'node:events';
+import http from 'node:http';
+import { TfcPlansTracker } from '../tracker-tfc-plans.mjs';
+import { performVerifiedTrackerStart, reconcileTrackerStart } from '../tracker-start-receipt.mjs';
 
 const expected = {
   devId: 902,
@@ -41,4 +44,38 @@ test('legacy queued or doing and lease or prose cannot prove exact /start', () =
       }).reason,
       'no-exact-receipt',
     );
+});
+
+test('real HTTP adapter resumes exact receipt after transport loss with exactly one POST and one GET', async (t) => {
+  const calls = [];
+  let exact = true;
+  const server = http.createServer((req, res) => {
+    calls.push(req.method);
+    assert.equal(req.headers.authorization, 'Bearer synthetic-key');
+    if (req.method === 'POST') return req.socket.destroy();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ task, startReceipt: exact ? startReceipt : { ...startReceipt, attempt: 9 } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const tracker = new TfcPlansTracker({
+    url: 'http://127.0.0.1:' + server.address().port,
+    token: 'synthetic-key',
+    agentName: 'ocworker',
+    enabled: true,
+  });
+  const invoke = (p) =>
+    performVerifiedTrackerStart({
+      expected: p,
+      start: () => tracker.request('POST', 'tasks/902/start', {}),
+      readCurrent: (id) => tracker.request('GET', 'tasks/902/start-receipt?claimIdentity=' + id),
+    });
+  assert.deepEqual(await invoke(expected), { recovered: true });
+  assert.deepEqual(calls.splice(0), ['POST', 'GET']);
+  exact = false;
+  await assert.rejects(invoke(expected), /Dev tracker недоступен/);
+  assert.deepEqual(calls.splice(0), ['POST', 'GET']);
+  await assert.rejects(invoke(null), /Dev tracker недоступен/);
+  assert.deepEqual(calls, ['POST'], 'default-off never reads receipt or replays POST');
 });

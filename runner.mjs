@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { performVerifiedTrackerStart } from './tracker-start-receipt.mjs';
 import fs from 'node:fs';
 import { classifyAttemptStage } from './attempt-stage.mjs';
 import { createToolRecoveryEvidence } from './interruption-recovery.mjs';
@@ -712,10 +713,39 @@ async function main() {
   const generation =
     task.queueGeneration > 0 ? task.queueGeneration : (await dev('GET', `tasks/${task.devId}`)).task?.queueGeneration;
   failureStage = 'tracker-claim';
-  await dev('POST', `tasks/${task.devId}/start`, {
-    ...(!attempt.pilot && { branch: attempt.branch }),
-    ...(config.agentName.toLowerCase() === 'ocworker' && { queueClaim: { id: task.id, generation } }),
-    note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
+  const expected =
+    config.trackerStartReceiptsEnabled === true &&
+    !attempt.pilot &&
+    slot === 'nvidia' &&
+    config.agentName.toLowerCase() === 'ocworker' &&
+    attempt.trackerStartIdentity &&
+    task.queueGeneration > 0
+      ? {
+          devId: task.devId,
+          project: task.project,
+          queueId: task.id,
+          generation,
+          attempt: attempt.number,
+          claimIdentity: attempt.trackerStartIdentity,
+          holder: config.agentName,
+        }
+      : null;
+  const claim = await performVerifiedTrackerStart({
+    expected,
+    start: () =>
+      dev('POST', `tasks/${task.devId}/start`, {
+        ...(!attempt.pilot && { branch: attempt.branch }),
+        ...(config.agentName.toLowerCase() === 'ocworker' && {
+          queueClaim: {
+            id: task.id,
+            generation,
+            ...(expected && { attempt: expected.attempt, claimIdentity: expected.claimIdentity }),
+          },
+        }),
+        note: `Запуск очереди ${task.id}, попытка ${task.attempts.length}.${attempt.recovery ? ` Продолжение сессии попытки ${attempt.recovery.from}.` : ''}`,
+      }),
+    readCurrent: (identity) =>
+      dev('GET', `tasks/${task.devId}/start-receipt?claimIdentity=${encodeURIComponent(identity)}`),
   }).catch((e) => {
     // Незавершённый предшественник (связи blocks) — не провал попытки, а ожидание зависимости:
     // трекер не отдаёт задачу в работу. Очередь исчерпала бы попытки на задаче, которая ещё не готова.
@@ -723,6 +753,13 @@ async function main() {
       throw Object.assign(new Error(e.message), { dependencyBlocked: true, retryAfterMs: e.retryAfterMs });
     throw e;
   });
+  if (claim.recovered)
+    appendJournal(attempt.dir, {
+      stage: 'tracker',
+      event: 'start-receipt-verified',
+      status: 'ok',
+      detail: 'Точный текущий запуск подтверждён чтением квитанции',
+    });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'ok', detail: `dev #${task.devId}` });
   failureStage = 'tracker-read';
   const detail = await dev('GET', `tasks/${task.devId}?notes=20`);
