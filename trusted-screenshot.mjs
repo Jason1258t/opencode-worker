@@ -31,6 +31,35 @@ export function validateScreenshotApproval(value, projects) {
   return value;
 }
 
+export function validateScreenshotAccess(value, projects) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 100)
+    throw new Error('trustedScreenshotAccess: ожидается список из не более 100 разрешений');
+  const seen = new Set();
+  return value.map((rule) => {
+    if (
+      !rule ||
+      typeof rule !== 'object' ||
+      Array.isArray(rule) ||
+      Object.keys(rule).sort().join(',') !== 'devId,fixtureId,manifestSha256,project' ||
+      typeof rule.project !== 'string' ||
+      !Object.hasOwn(projects, rule.project) ||
+      !positive(rule.devId) ||
+      typeof rule.fixtureId !== 'string' ||
+      !Object.hasOwn(fixtures, rule.fixtureId) ||
+      typeof rule.manifestSha256 !== 'string' ||
+      !hex.test(rule.manifestSha256)
+    )
+      throw new Error(
+        'trustedScreenshotAccess: требуется проект, номер задачи, фиксированный fixture и SHA-256 манифеста',
+      );
+    const key = JSON.stringify([rule.project, rule.devId]);
+    if (seen.has(key)) throw new Error('trustedScreenshotAccess: повтор разрешения для проекта и задачи');
+    seen.add(key);
+    return Object.freeze({ ...rule });
+  });
+}
+
 function pack({ requestId, fixtureId, manifestSha256 }, data) {
   const keys = 'fixtureId,height,manifestSha256,pngBase64,pngSha256,requestId,version,width';
   if (
@@ -116,9 +145,10 @@ export function requestTrustedScreenshot(payload, { socket = socketPath, signal 
 }
 
 export class TrustedScreenshot {
-  constructor(db, approval, { capture = requestTrustedScreenshot, now = Date.now } = {}) {
+  constructor(db, approval, { access = [], capture = requestTrustedScreenshot, now = Date.now } = {}) {
     this.db = db;
     this.approval = approval;
+    this.access = access;
     this.capture = capture;
     this.now = now;
     db.exec(`CREATE TABLE IF NOT EXISTS trusted_ui_capture (
@@ -132,20 +162,30 @@ export class TrustedScreenshot {
   }
 
   async attach(task, attempt) {
-    const approval = this.approval;
     if (
-      !approval ||
-      approval.project !== task.project ||
-      approval.queueId !== task.id ||
-      approval.devId !== task.devId ||
-      approval.generation !== task.queueGeneration ||
-      approval.attempt !== attempt.number
+      typeof task.id !== 'string' ||
+      !queueUuid.test(task.id) ||
+      !positive(task.devId) ||
+      !positive(task.queueGeneration) ||
+      !positive(attempt.number)
     )
       return null;
+    const oneShot = this.approval;
+    const legacy =
+      oneShot &&
+      oneShot.project === task.project &&
+      oneShot.queueId === task.id &&
+      oneShot.devId === task.devId &&
+      oneShot.generation === task.queueGeneration &&
+      oneShot.attempt === attempt.number;
+    const approval = legacy
+      ? oneShot
+      : this.access.find((rule) => rule.project === task.project && rule.devId === task.devId);
+    if (!approval) return null;
     const binding = JSON.stringify([
       approval.project,
       approval.devId,
-      approval.generation,
+      task.queueGeneration,
       approval.fixtureId,
       approval.manifestSha256,
     ]);
@@ -156,7 +196,7 @@ export class TrustedScreenshot {
         : existing.status === 'captured'
           ? { status: 'captured', ...JSON.parse(existing.receipt) }
           : { status: 'unavailable' }; // On restart pending is uncertain; never resend.
-    const ms = approval.expiresAt - this.now();
+    const ms = legacy ? approval.expiresAt - this.now() : 20_000;
     if (ms <= 0 || ms > 86_400_000) return null; // Only short-lived, explicitly approved captures.
     const requestId = randomUUID();
     const started = this.db
@@ -170,7 +210,7 @@ export class TrustedScreenshot {
     const payload = { version: 1, requestId, fixtureId: approval.fixtureId, manifestSha256: approval.manifestSha256 };
     try {
       const captured = await this.capture(payload, { signal: AbortSignal.timeout(Math.min(ms, 20_000)) });
-      if (this.now() >= approval.expiresAt) throw new Error('expired-receipt');
+      if (legacy && this.now() >= approval.expiresAt) throw new Error('expired-receipt');
       this.db
         .prepare(
           `UPDATE trusted_ui_capture SET status='captured', receipt=?, png=?

@@ -1,5 +1,5 @@
 import { validateTrackerPrivateRoute } from './tracker-private-route.mjs';
-import { validateScreenshotApproval } from './trusted-screenshot.mjs';
+import { validateScreenshotAccess, validateScreenshotApproval } from './trusted-screenshot.mjs';
 import { validatedOrdinaryProfile } from './ordinary-execution.mjs';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
@@ -408,6 +408,7 @@ export function loadConfig(file = defaultConfigPath()) {
   config.stateDir = path.resolve(config.stateDir);
   fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   config.trustedScreenshot = validateScreenshotApproval(config.trustedScreenshot, config.projects);
+  config.trustedScreenshotAccess = validateScreenshotAccess(config.trustedScreenshotAccess, config.projects);
   if (config.trackerPrivateRoute !== undefined) validateTrackerPrivateRoute(config.trackerPrivateRoute);
   return config;
 }
