@@ -22,19 +22,27 @@ const row = (tier, id, status) => ({
   offered: ['nvidia'],
   provider: 'nvidia',
   checkedAt: now - 1000,
+  definitive: true,
 });
 const evidence = [
   ...modelTiers.B.map((id) => row('B', id, 'unavailable')),
   ...modelTiers.C.map((id) => row('C', id, 'disabled')),
   row('A', modelTiers.A[0], 'available'),
 ];
-const input = { task, approval, evidence, requestedTier: 'B', now };
+const input = { task, approval, evidence, requestedTier: 'B', launchEligible: true, now };
 
 test('only exact untouched task, fresh NVIDIA and historical order are eligible', () => {
   const planned = planAuthorizedTierTransition(input);
   assert.equal(planned.direction, 'promotion');
   assert.equal(planned.model, 'nvidia/' + modelTiers.A[0]);
   assert.equal(planAuthorizedTierTransition({ ...input, approval: null }).action, 'hold');
+  assert.equal(planAuthorizedTierTransition({ ...input, launchEligible: false }).reason, 'not-queue-eligible');
+  const demotion = planAuthorizedTierTransition({
+    ...input,
+    approval: { ...approval, toTier: 'C' },
+    evidence: [...evidence.filter((e) => e.tier !== 'C'), row('C', modelTiers.C[0], 'available')],
+  });
+  assert.equal(demotion.direction, 'demotion');
   assert.equal(planAuthorizedTierTransition({ ...input, task: { ...task, attempts: [{}] } }).action, 'hold');
   assert.equal(planAuthorizedTierTransition({ ...input, now: approval.expiresAt }).action, 'hold');
   assert.equal(planAuthorizedTierTransition({ ...input, approval: { ...approval, toTier: 'S' } }).action, 'hold');

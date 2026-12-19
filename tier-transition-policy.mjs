@@ -7,7 +7,14 @@ const provider = 'nvidia';
 const hold = (reason) => ({ action: 'hold', reason });
 
 /** Pure planning from existing trusted control results. No request, config write, or launch. */
-export function planAuthorizedTierTransition({ task, requestedTier, approval, evidence, now = Date.now() } = {}) {
+export function planAuthorizedTierTransition({
+  task,
+  requestedTier,
+  launchEligible,
+  approval,
+  evidence,
+  now = Date.now(),
+} = {}) {
   const validTier = order.includes(requestedTier);
   const target = approval?.toTier;
   if (
@@ -29,7 +36,7 @@ export function planAuthorizedTierTransition({ task, requestedTier, approval, ev
   if (!validTier || !matrix[requestedTier].includes(target)) return hold('transition-outside-matrix');
   if (!Array.isArray(task.attempts) || task.attempts.length || task.recovery || task.startedAt || task.cancelRequested)
     return hold('existing-or-ambiguous-execution');
-  if (!['pending', 'blocked'].includes(task.status)) return hold('not-queue-eligible');
+  if (launchEligible !== true || !['pending', 'blocked'].includes(task.status)) return hold('not-queue-eligible');
   if (!Array.isArray(evidence)) return hold('unknown-control-results');
   const current = (id, tier) => {
     const matches = evidence
@@ -50,7 +57,8 @@ export function planAuthorizedTierTransition({ task, requestedTier, approval, ev
   };
   const declared = (tier) => modelTiers[tier].map((id) => current(id, tier));
   const usable = (row) => row?.status === 'available' && row.offered?.includes(provider);
-  const definitivelyOut = (row) => row?.status === 'disabled' || row?.status === 'unavailable';
+  const definitivelyOut = (row) =>
+    row?.definitive === true && (row.status === 'disabled' || row.status === 'unavailable');
   const same = declared(requestedTier);
   if (same.some(usable)) return hold('same-tier-still-available');
   if (!same.every(definitivelyOut)) return hold('same-tier-not-proven-unavailable');
