@@ -161,3 +161,101 @@ test('only structured transient model failures accepted; repository/transport/au
     'retry',
   );
 });
+
+test('actual Worker reconcile, SQLite and Instance start use fresh same-tier reserve; no reserve holds and note delivered', async (t) => {
+  const { Worker } = await import('../worker.mjs');
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const temp = await fs.mkdtemp(path.join(tmpdir(), 'ocw-nvidia-live-path-'));
+  const starts = [];
+  const notices = [];
+  const config = {
+    stateDir: temp,
+    agentHome: temp,
+    agentName: 'fixture',
+    projects: { demo: { repo: temp } },
+    modelSource: 'auto',
+    modelTier: 'S',
+    model: previous.model,
+    modelChatUrl: 'http://127.0.0.1:9/v1/chat/completions',
+    maxAttempts: 4,
+    retryBaseMs: 0,
+    retryMaxMs: 0,
+    pollMs: 25,
+  };
+  const worker = new Worker(
+    config,
+    {
+      async inspect() {
+        return { LoadState: 'loaded', ActiveState: 'failed', SubState: 'failed', MainPID: 0, Result: 'exit-code' };
+      },
+      async start(row, attempt) {
+        starts.push({
+          row,
+          attempt,
+          input: JSON.parse(await fs.readFile(path.join(attempt.dir, 'input.json'), 'utf8')),
+        });
+      },
+    },
+    null,
+    {
+      async note(devId, message) {
+        notices.push([devId, message]);
+      },
+    },
+  );
+  t.after(async () => {
+    worker.store.close();
+    await fs.rm(temp, { recursive: true, force: true });
+  });
+  worker.workspaceHygiene = async () => null;
+  worker.networkUp = async () => true;
+  const row = worker.store.add('demo', 'Dev-задача #42');
+  const dir = path.join(temp, 'native-failed-attempt');
+  await fs.mkdir(dir);
+  const startedAt = Date.now() - 4000;
+  const attempt = { ...previous, dir, unit: 'fixture.service', startedAt, activeMs: 0 };
+  await fs.writeFile(
+    path.join(dir, 'result.json'),
+    JSON.stringify({
+      ...result,
+      finishedAt: Date.now() - 1000,
+      provenance: { queueId: row.id, attemptNumber: 1, rootSessionId: null },
+    }),
+  );
+  const running = worker.store.update(row.id, { status: 'running', slot: 0, queueGeneration: 7, attempts: [attempt] });
+  const read = () => worker.store.get(row.id);
+  const currentProbe = (model, status) => probe(model, { status, checkedAt: Date.now() - 20 });
+  worker.availability.records = [currentProbe(kimiId, 'unavailable'), currentProbe(glmId, 'unavailable')];
+  await worker.reconcile(running);
+  assert.equal(read().status, 'blocked');
+  assert.match(read().error, /Ожидание свежей проверки резерва NVIDIA/);
+  assert.equal(read().nvidiaFailover?.attempt, 1);
+  assert.equal(worker.store.attemptResult(row.id, 1).outcome, 'failed');
+  await worker.launch(read());
+  assert.equal(read().status, 'blocked');
+  assert.equal(read().attempts.length, 1);
+  assert.equal(starts.length, 0);
+  assert.equal(notices.filter(([, body]) => body.includes('Резерв NVIDIA')).length, 0);
+  worker.availability.records = [currentProbe(kimiId, 'available'), currentProbe(glmId, 'unavailable')];
+  await worker.launch(read(), 'freellmapi');
+  assert.equal(starts.length, 0);
+  await worker.launch(read(), 'nvidia');
+  assert.equal(read().status, 'running');
+  assert.equal(read().attempts.length, 2);
+  assert.equal(read().nvidiaFailover, null);
+  assert.equal(read().recovery, null);
+  assert.equal(starts[0].attempt.model, providerModel(kimiId));
+  assert.equal(starts[0].attempt.number, 2);
+  assert.equal(starts[0].input.config.model, providerModel(kimiId));
+  assert.equal(starts[0].input.config.modelDelegation.S.fullModel, providerModel(kimiId));
+  assert.deepEqual(Object.keys(starts[0].input.config.modelDelegation), ['S']);
+  assert.ok(
+    notices.some(
+      ([id, body]) => id === 42 && body.includes('Резерв NVIDIA того же тира S') && body.includes('kimi-k3.1-pro'),
+    ),
+  );
+  assert.equal(config.model, previous.model);
+  assert.match(await fs.readFile(path.join(dir, 'journal.jsonl'), 'utf8'), /same-tier-retry/);
+});

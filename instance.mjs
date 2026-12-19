@@ -261,6 +261,7 @@ export class Instance {
       status: 'running',
       slot: this.provider === SLOT_FREELLM ? 1 : 0,
       recovery: null,
+      nvidiaFailover: null,
       startedAt: now(),
       error: null,
       attempts: [...task.attempts, attempt],
