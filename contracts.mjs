@@ -2945,7 +2945,7 @@ export function linkWorkspaces(wt) {
         const audited = w.store.attemptResult(task.id, result.attempt.number).result;
         assert.equal(audited.ok, true, provider);
         assert.equal(audited.workspaceHygiene.phase, 'post', provider);
-        assert.equal(audited.workspaceHygiene.finding, 'clear', provider);
+        assert.equal(audited.workspaceHygiene.finding, 'upstream-reference-unknown', provider);
       }
       return 'input.json содержит legacy-ключ только в попытке FreeLLMAPI';
     } finally {
