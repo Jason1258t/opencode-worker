@@ -2311,6 +2311,29 @@ export function linkWorkspaces(wt) {
     return 'локальный коммит и файлы сохранены, решение истории остаётся оператору';
   });
 
+  await step(
+    'Гигиена основной копии',
+    'Коммит только на локальном main не сбрасывается и не объявляется без веток',
+    async () => {
+      const fx = addRepairService(makeRunnerFixture(path.join(temp, 'local-only-main-commit')));
+      fs.writeFileSync(path.join(fx.repo, 'only-local.txt'), 'только на локальном main\n');
+      git(fx.repo, 'add', 'only-local.txt');
+      git(fx.repo, 'commit', '-m', 'Только на локальном main');
+      const localHead = git(fx.repo, 'rev-parse', 'HEAD');
+      // origin/main уходит вперёд отдельным коммитом — main и origin/main расходятся, merge --ff-only упадёт
+      advanceRemote(fx.root, fx.remotes, 'plans');
+      git(fx.repo, 'fetch', path.join(fx.remotes, 'plans.git'), '+main:refs/remotes/origin/main');
+      const run = fx.run('local-only-main-commit');
+      assert.equal(run.result.setupBlocked, true);
+      assert.match(run.result.error, /достижимы только из локальной main/);
+      assert.match(run.result.error, /их нет в origin и в других ветках/);
+      assert.ok(!run.result.error.includes('не принадлежат ни одной ветке'), run.result.error);
+      assert.equal(git(fx.repo, 'rev-parse', 'HEAD'), localHead);
+      assert.equal(fs.readFileSync(path.join(fx.repo, 'only-local.txt'), 'utf8'), 'только на локальном main\n');
+      return 'локальный коммит и файл на месте, ошибка не утверждает отсутствие веток';
+    },
+  );
+
   await step('Попытка', 'Таймаут завершает попытку и задача ссылается на неё', async () => {
     const task = worker.store.add('tfc-plans', 'Dev-задача #1 «Проверка» — dev_get id=1');
     await worker.launch(worker.store.get(task.id));
