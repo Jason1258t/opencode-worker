@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { classifyAttemptStage } from './attempt-stage.mjs';
+import { createToolRecoveryEvidence } from './interruption-recovery.mjs';
+import { observeNvidiaNativeTransient } from './nvidia-failover.mjs';
 import { hasUnknownBaseChanges } from './registered-worktrees.mjs';
 import { runOrdinaryCode } from './ordinary-runtime.mjs';
 import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pilot-workspace.mjs';
@@ -18,6 +21,7 @@ import { startOpenCodeSession, confirmedExecution } from './opencode-session.mjs
 import { compactEvents } from './opencode-events.mjs';
 let nativeSession;
 let preparingGit = false;
+let failureStage = 'initialization';
 import { catalogId as freellmCatalogId, pilotOpenCodeEnvironment } from './freellmapi.mjs';
 import { verifyRecovery, confirmSession, slotAgentHome, SLOT_FREELLM } from './recovery.mjs';
 import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
@@ -296,13 +300,22 @@ function modelStats() {
     durationMs: Date.now() - progress.startedAt,
   };
 }
+const recoveryTools = createToolRecoveryEvidence();
+let nvidiaNativeObservation = null;
 function save(result) {
   const out = {
     ...result,
+    ...(nvidiaNativeObservation?.read() && { nvidiaNativeTransient: nvidiaNativeObservation.read() }),
     modelStats: modelStats(),
     sessionId,
-    provenance: { queueId: task.id, attemptNumber: attempt.number, rootSessionId: sessionId },
+    provenance: {
+      queueId: task.id,
+      queueGeneration: task.queueGeneration,
+      attemptNumber: attempt.number,
+      rootSessionId: sessionId,
+    },
     toolUsed,
+    completedReadOnlyTools: recoveryTools.completedReadOnly(),
     agentStarted,
     finishedAt: Date.now(),
     result: redact(lastText).slice(-60000),
@@ -533,6 +546,7 @@ async function main() {
       detail: `сессия ${attempt.recovery.sessionId}, worktree ${attempt.recovery.worktree}`,
     });
   } else {
+    failureStage = 'git';
     preparingGit = true;
     // Основная копия общая для обоих слотов: fetch, merge и npm ci нельзя выполнять одновременно —
     // второй слот ждёт первый под замком (иначе npm ci двух слотов ломает общий node_modules).
@@ -694,8 +708,10 @@ async function main() {
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'info', detail: `dev #${task.devId}` });
   // Старые локальные записи без поколения дополняем один раз; известное поколение не освежаем:
   // оно должно отклонить попытку из предыдущей постановки задачи в очередь.
+  failureStage = 'tracker-read';
   const generation =
     task.queueGeneration > 0 ? task.queueGeneration : (await dev('GET', `tasks/${task.devId}`)).task?.queueGeneration;
+  failureStage = 'tracker-claim';
   await dev('POST', `tasks/${task.devId}/start`, {
     ...(!attempt.pilot && { branch: attempt.branch }),
     ...(config.agentName.toLowerCase() === 'ocworker' && { queueClaim: { id: task.id, generation } }),
@@ -708,6 +724,7 @@ async function main() {
     throw e;
   });
   appendJournal(attempt.dir, { stage: 'tracker', event: 'start', status: 'ok', detail: `dev #${task.devId}` });
+  failureStage = 'tracker-read';
   const detail = await dev('GET', `tasks/${task.devId}?notes=20`);
   // План попытки — крупные подзадачи из чек-листа. Ведущий дополняет его по ходу, поэтому обновляем
   // не только на старте: секции прогресса на сайте должны совпадать с тем, что он реально раздаёт.
@@ -775,6 +792,7 @@ async function main() {
     ? trackerArgs.map((x) => "'" + x.replaceAll("'", "'\\''") + "'").join(' ')
     : `node ${workflowRepo}/scripts/mcp-call.mjs tfc-plans-dev`;
   // Факты стенда собирает воркер, а не модель: иначе «стенд недоступен» пишется без единого вызова.
+  failureStage = 'stand';
   const stand = attempt.pilot
     ? { skipped: true, reason: 'Локальный пилот без внешних инструментов' }
     : standaloneProfile
@@ -858,7 +876,9 @@ ${JSON.stringify(detail, null, 2)}
     : env;
   const pilotSteps = new Set();
   let pilotBudgetExceeded = false;
+  failureStage = 'model';
   nativeSession = await startOpenCodeSession({
+    onNativeEvent: (event) => nvidiaNativeObservation?.accept(event),
     command: config.opencode,
     cwd: modelWorkspace,
     env: modelEnv,
@@ -876,6 +896,7 @@ ${JSON.stringify(detail, null, 2)}
       saveProgress();
     },
     emit: (event) => {
+      recoveryTools.observe(event);
       if (attempt.pilot && event.k === 'step' && event.status === 'running') {
         pilotSteps.add(event.id);
         if (pilotSteps.size > 12 && !pilotBudgetExceeded) {
@@ -909,6 +930,8 @@ ${JSON.stringify(detail, null, 2)}
     diagnostic: (message) => log(`${message}\n`),
   });
   sessionId = nativeSession.sessionId;
+  if (slot === 'nvidia' && !attempt.pilot && !attempt.ordinaryAdmission)
+    nvidiaNativeObservation = observeNvidiaNativeTransient({ sessionId, model: attempt.model });
   progress.sessionId = sessionId;
   progress.rootSessionId = sessionId;
   saveProgress(true);
@@ -958,7 +981,10 @@ ${JSON.stringify(detail, null, 2)}
         const event = JSON.parse(line);
         const eventSession = event.sessionID ?? event.sessionId ?? event.session?.id ?? event.part?.sessionID;
         const isRootEvent = !eventSession || eventSession === sessionId;
-        if (event.type?.includes('tool') || event.part?.type === 'tool') toolUsed = true;
+        if (event.type?.includes('tool') || event.part?.type === 'tool') {
+          toolUsed = true;
+          recoveryTools.observeCli(event.part?.callID ?? event.callID ?? event.part?.callId ?? event.callId);
+        }
         if (isRootEvent && (event.type === 'error' || event.part?.type === 'error')) {
           errorEvent = redact(JSON.stringify(event));
           errorInfo = describeFailure(event);
@@ -1105,6 +1131,7 @@ ${JSON.stringify(detail, null, 2)}
     });
     throw Object.assign(new Error(message), { falseBlocker: true, retryable: true, resumeable: true });
   }
+  failureStage = 'artifact';
   let pilotArtifact = null;
   if (attempt.pilot && pilotScope.expectedFile) {
     try {
@@ -1166,6 +1193,7 @@ main().catch(async (e) => {
   await nativeSession?.stop();
   const message = redact(e.message);
   const failure = e.network ?? errorInfo?.failure ?? null;
+  const stageEvidence = classifyAttemptStage(failureStage, failure);
   log(`\nОшибка: ${message}\n`);
   sessionLine({ k: 'error', t: Date.now(), text: message.slice(0, 4000) });
   // Сбой сети узнаётся и по тексту: ssh и провайдер не всегда отдают структурированную ошибку
@@ -1205,8 +1233,9 @@ main().catch(async (e) => {
     ...(e.falseBlocker ? { falseBlocker: true } : {}),
     ...(e.pilotArtifactFailed ? { pilotArtifactFailed: true } : {}),
     ...(e.dependencyBlocked ? { dependencyBlocked: true } : {}),
-    retryable,
+    retryable: stageEvidence.claimOutcomeUncertain ? false : retryable,
     resumeable,
+    stageEvidence,
     retryAfterMs: e.retryAfterMs ?? retryAfterMs,
     ...(failure ? { network: failure } : {}),
   });

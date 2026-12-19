@@ -184,6 +184,25 @@ export function planMainCloneCleanup(repo, manifest) {
   return { files: moves.length, fingerprint: key(moves) };
 }
 
+function writePrivateDurable(file, bytes) {
+  const descriptor = fs.openSync(file, 'wx', 0o600);
+  try {
+    fs.writeFileSync(descriptor, bytes);
+    fs.fsyncSync(descriptor);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+function syncDirectory(directory) {
+  const descriptor = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  try {
+    fs.fsyncSync(descriptor);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
 export function applyMainCloneCleanup(repo, manifest, plan, runDir) {
   const verified = inspect(repo, manifest);
   if (key(verified.moves) !== plan.fingerprint) fail('состояние изменилось после плана');
@@ -197,7 +216,37 @@ export function applyMainCloneCleanup(repo, manifest, plan, runDir) {
   if (!canonical(runDir) || runDir === repo || inside(repo, runDir) || !fs.lstatSync(runDir).isDirectory())
     fail('небезопасное место резервной копии');
   const backup = fs.mkdtempSync(path.join(runDir, 'owned-main-'));
+  // Retain every original before the first result can alter the clone. The seal is an
+  // archive receipt, never automatic restore authority (especially on partial failure).
+  const files = [];
   for (const [i, move] of verified.moves.entries()) {
+    ownLock();
+    const backupName = i + '.before';
+    writePrivateDurable(path.join(backup, backupName), move.disk.bytes);
+    writePrivateDurable(path.join(backup, i + '.path'), move.file);
+    files.push({
+      path: move.file,
+      backupName,
+      bytes: move.disk.bytes.length,
+      sha256: sha256(move.disk.bytes),
+      mode: move.disk.permissions,
+    });
+  }
+  writePrivateDurable(
+    path.join(backup, 'quarantine-manifest.json'),
+    JSON.stringify({
+      schema: 1,
+      state: 'prepared',
+      baseHead: manifest.baseHead,
+      sourceCommit: manifest.sourceCommit,
+      sourceTree: manifest.sourceTree,
+      files,
+    }),
+  );
+  syncDirectory(backup);
+  syncDirectory(runDir);
+
+  for (const move of verified.moves) {
     ownLock();
     context(repo, manifest);
     const unchanged = () => {
@@ -208,8 +257,6 @@ export function applyMainCloneCleanup(repo, manifest, plan, runDir) {
       if (index !== (move.base ? `${move.base.mode} ${move.base.blob} 0\t${move.file}\0` : ''))
         fail('индекс изменился перед записью');
     };
-    fs.writeFileSync(path.join(backup, i + '.before'), move.disk.bytes, { flag: 'wx', mode: 0o600 });
-    fs.writeFileSync(path.join(backup, i + '.path'), move.file, { flag: 'wx', mode: 0o600 });
     if (!move.base) {
       unchanged();
       fs.unlinkSync(move.disk.full);
@@ -227,5 +274,10 @@ export function applyMainCloneCleanup(repo, manifest, plan, runDir) {
       fs.rmdirSync(tmp);
     }
   }
+  writePrivateDurable(
+    path.join(backup, 'quarantine-completed.json'),
+    JSON.stringify({ schema: 1, state: 'applied', files: files.length }),
+  );
+  syncDirectory(backup);
   return verified.moves.length;
 }

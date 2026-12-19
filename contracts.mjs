@@ -181,7 +181,8 @@ function crashAttempt(worker, executor, repo, temp, taskId, { resumeable = true 
       resumeable,
       sessionId: 'ses_net1',
       agentStarted: true,
-      toolUsed: true,
+      toolUsed: false,
+      provenance: { queueId: running.id, attemptNumber: attempt.number, rootSessionId: 'ses_net1' },
       network: failure,
       finishedAt: Date.now(),
       result: '',
@@ -2555,7 +2556,7 @@ export function linkWorkspaces(wt) {
     return `попыток ${after.attempts.length}, статус ${after.status}`;
   });
 
-  await step('Сбой сети', 'Повтор одного сбоя без прогресса останавливает автопродолжение', async () => {
+  await step('Сбой сети', 'Одно подтверждённое сетевое автопродолжение не открывает второй запуск', async () => {
     const task = worker.store.add('tfc-plans', 'Dev-задача #4 «Сбой сети» — dev_get id=4');
     await worker.launch(worker.store.get(task.id));
     await crashAttempt(worker, executor, repo, temp, task.id);
@@ -2565,9 +2566,10 @@ export function linkWorkspaces(wt) {
     await crashAttempt(worker, executor, repo, temp, task.id);
     await worker.reconcile(worker.store.get(task.id));
     const after = worker.store.get(task.id);
-    assert.equal(after.status, 'failed', 'зацикливание останавливает автопродолжение');
-    assert.equal(after.loop?.detected, true, 'повтор подписи без прогресса распознан');
-    return after.loop?.reason ?? 'зацикливание распознано';
+    assert.equal(after.status, 'failed', 'повторное автопродолжение запрещено');
+    assert.equal(after.attempts.length, 2);
+    assert.equal(after.recovery, null);
+    return 'единственное автопродолжение не создаёт третью попытку';
   });
 
   await step(
@@ -2739,6 +2741,56 @@ export function linkWorkspaces(wt) {
     },
   );
 
+  await step('Снимок #971', 'Только завершённая согласованная попытка получает доверенный артефакт', async () => {
+    const { worker: w, executor: ex } = makeWorker(path.join(temp, 'trusted-screenshot'), { repo });
+    try {
+      const row = w.store.add('tfc-plans', 'Dev-задача #971 «Synthetic screenshot» — dev_get id=971');
+      w.store.update(row.id, { queueGeneration: 4 });
+      await w.launch(w.store.get(row.id));
+      const running = w.store.get(row.id);
+      const attempt = running.attempts.at(-1);
+      const fixtureId = 'worker-dashboard';
+      const manifestSha256 = 'a'.repeat(64);
+      w.trustedScreenshot.approval = {
+        queueId: row.id,
+        project: row.project,
+        devId: row.devId,
+        generation: 4,
+        attempt: attempt.number,
+        fixtureId,
+        manifestSha256,
+        expiresAt: Date.now() + 60_000,
+      };
+      let launches = 0;
+      w.trustedScreenshot.capture = async (payload) => {
+        launches++;
+        assert.equal(payload.fixtureId, fixtureId);
+        assert.equal(payload.manifestSha256, manifestSha256);
+        return { receipt: { ...payload, pngSha256: 'b'.repeat(64) }, bytes: Buffer.from('mock transport result') };
+      };
+      fs.writeFileSync(
+        path.join(attempt.dir, 'result.json'),
+        JSON.stringify({
+          ok: true,
+          trustedScreenshot: { fixtureId: 'runner-forged' },
+        }),
+      );
+      await w.reconcile(running);
+      assert.equal(launches, 0, 'active runner must not capture');
+      ex.state[attempt.unit] = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' };
+      await w.reconcile(w.store.get(row.id));
+      assert.equal(launches, 1);
+      const result = w.store.attemptResult(row.id, attempt.number).result;
+      assert.equal(result.trustedScreenshot.status, 'captured');
+      assert.equal(result.trustedScreenshot.fixtureId, fixtureId);
+      assert.equal(w.store.get(row.id).status, 'completed');
+      assert.equal(w.trustedScreenshot.get(row.id, attempt.number).status, 'captured');
+      return 'active unit не делает запрос, результат runner не подменяет доверенные метаданные';
+    } finally {
+      w.store.close();
+    }
+  });
+
   await step('Ожидание стенда', 'Давление памяти не сокращает ожидание стенда, общие пределы сохраняются', async () => {
     const scenarios = [
       { name: 'stand', signal: true, mode: 'pressure', ageMs: 360000, expected: 'running' },
@@ -2895,7 +2947,7 @@ export function linkWorkspaces(wt) {
         const audited = w.store.attemptResult(task.id, result.attempt.number).result;
         assert.equal(audited.ok, true, provider);
         assert.equal(audited.workspaceHygiene.phase, 'post', provider);
-        assert.equal(audited.workspaceHygiene.finding, 'clear', provider);
+        assert.equal(audited.workspaceHygiene.finding, 'upstream-reference-unknown', provider);
       }
       return 'input.json содержит legacy-ключ только в попытке FreeLLMAPI';
     } finally {
@@ -3138,6 +3190,38 @@ export function linkWorkspaces(wt) {
       return 'сетевой сбой без сессии: ждал сеть, при возврате — в «Надо»';
     },
   );
+
+  await step('Трекер', 'Потерянный ответ на claim не повторяется и не снимает заявку', async () => {
+    const tracker = makeFakeTracker();
+    const fx = makeWorker(path.join(temp, 'claim-uncertain'), { repo, tracker });
+    tracker.seed(995, 'doing', 'OpenCode');
+    const task = fx.worker.store.add('tfc-plans', 'Dev-задача #995 «Claim ACK» — dev_get id=995');
+    await fx.worker.launch(fx.worker.store.get(task.id));
+    const a = fx.worker.store.get(task.id).attempts.at(-1);
+    fx.executor.state[a.unit] = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'failed' };
+    fs.writeFileSync(
+      path.join(a.dir, 'result.json'),
+      JSON.stringify({
+        ok: false,
+        error: 'synthetic lost response',
+        agentStarted: false,
+        retryable: true,
+        provenance: { queueId: task.id, attemptNumber: a.number },
+        stageEvidence: { stage: 'tracker-claim', claimOutcomeUncertain: true },
+        network: { operation: 'tracker POST', status: null, cause: { code: 'ETIMEDOUT' } },
+      }),
+    );
+    fx.worker.networkUp = async () => false;
+    await fx.worker.reconcile(fx.worker.store.get(task.id));
+    const after = fx.worker.store.get(task.id);
+    assert.equal(after.status, 'failed');
+    assert.equal(after.waitNetwork, false);
+    assert.equal(after.attempts.length, 1);
+    await fx.worker.flushTracker();
+    assert.ok(!tracker.calls.some((c) => c[0] === 'patch-todo'));
+    fx.worker.store.close();
+    return 'только ручная проверка; ни один внешний повтор или дроп не отправлен';
+  });
 
   await step('Трекер', 'Дроп после ошибки возвращает свою задачу в «Надо», даже если агент начал работу', async () => {
     const tracker = makeFakeTracker();
