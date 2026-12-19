@@ -168,7 +168,18 @@ try {
       });
     },
   });
+  // Даже capability probe не расходует неизвестную квоту общего профиля.
+  let ordinaryRouteReads = 0;
+  const originalCandidate = worker.ordinaryFreeCandidate;
+  worker.ordinaryFreeCandidate = () => ({ profile: 'ordinary-local-code-v1', route: 'auto:ocworker-free' });
+  worker.ordinaryRouteState = () => {
+    ordinaryRouteReads++;
+    return null;
+  };
   await worker.tick();
+  assert.equal(ordinaryRouteReads, 0);
+  worker.ordinaryFreeCandidate = originalCandidate;
+  delete worker.ordinaryRouteState;
   await new Promise((resolve) => setImmediate(resolve));
   await worker.tick();
   assert.deepEqual(calls, [[free.name, scope.devId]]);
