@@ -607,14 +607,22 @@ async function main() {
             { allowFailure: true, timeout: 120000 },
           );
           const stray = localOnly.stdout.trim().split('\n').filter(Boolean);
-          if (refs.code !== 0 || localOnly.code !== 0 || stray.length)
+          if (refs.code !== 0 || localOnly.code !== 0)
             throw new Error(
-              `Основной clone не догоняет origin/main, а коммиты ${
-                stray
-                  .slice(0, 5)
-                  .map((x) => x.slice(0, 8))
-                  .join(', ') || '(нет)'
-              } ` + `не принадлежат ни одной ветке — не трогаю: ${(merge.stderr || merge.stdout).trim().slice(-500)}`,
+              `Основной clone не догоняет origin/main, но не удалось собрать ссылки и коммиты для диагностики: ${(
+                merge.stderr || merge.stdout
+              )
+                .trim()
+                .slice(-500)}`,
+            );
+          if (stray.length)
+            throw new Error(
+              `Основной clone не догоняет origin/main, а коммиты ${stray
+                .slice(0, 5)
+                .map((x) => x.slice(0, 8))
+                .join(
+                  ', ',
+                )} достижимы только из локальной main: их нет в origin и в других ветках — не трогаю. Доставка main в origin требует отдельного согласования; не публиковать старые коммиты вслепую.`,
             );
           const dirty = await hasUnknownBaseChanges(project.repo, input.recordedWorktrees);
           if (dirty)
