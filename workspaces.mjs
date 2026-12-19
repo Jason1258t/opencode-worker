@@ -1,3 +1,4 @@
+import { hasUnknownBaseChanges } from './registered-worktrees.mjs';
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -126,10 +127,10 @@ export async function prepareTools(repo, worktree = repo, { env = process.env, p
 }
 
 /** Зависимости основной копии соответствуют lock-файлу после fetch/merge. */
-export async function prepareMain(repo, env) {
+export async function prepareMain(repo, env, { recordedWorktrees = [] } = {}) {
   if (!fs.existsSync(path.join(repo, 'package-lock.json'))) return;
   await run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: repo, env, timeout: 600000 });
-  if ((await git(repo, 'status', '--porcelain')).stdout.trim())
+  if (await hasUnknownBaseChanges(repo, recordedWorktrees))
     throw new Error('npm ci оставил изменения в основной копии — запуск остановлен');
 }
 

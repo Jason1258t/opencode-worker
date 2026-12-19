@@ -601,11 +601,9 @@ async function main() {
                   .join(', ') || '(нет)'
               } ` + `не принадлежат ни одной ветке — не трогаю: ${(merge.stderr || merge.stdout).trim().slice(-500)}`,
             );
-          const dirty = (await git(project.repo, 'status', '--porcelain', '--ignore-submodules')).stdout.trim();
+          const dirty = await hasUnknownBaseChanges(project.repo, input.recordedWorktrees);
           if (dirty)
-            throw new Error(
-              `Основной clone разошёлся с origin/main, но в нём есть незакоммиченное — не трогаю: ${dirty.slice(0, 300)}`,
-            );
+            throw new Error('Основной clone разошёлся с origin/main, но в нём есть незакоммиченное — не трогаю');
           throw new Error(
             'Основной clone разошёлся с origin/main; локальные коммиты видны в других ветках. ' +
               'Нужно отдельно согласовать историю main, основная копия не сбрасывалась.',
@@ -626,10 +624,11 @@ async function main() {
           status: 'ok',
           detail: 'подмодули (основной clone)',
         });
-        const dirty = (await git(project.repo, 'status', '--porcelain', '--ignore-submodules=none')).stdout.trim();
-        if (dirty) throw new Error(`Основной clone должен быть чистым и на main: ${dirty.slice(0, 300)}`);
+        const dirty = await hasUnknownBaseChanges(project.repo, input.recordedWorktrees);
+        if (dirty) throw new Error('Основной clone должен быть чистым и на main: есть неподтверждённые изменения');
         preparingGit = false;
-        if (!attempt.pilot && !preparationProfile) await prepareMain(project.repo, env);
+        if (!attempt.pilot && !preparationProfile)
+          await prepareMain(project.repo, env, { recordedWorktrees: input.recordedWorktrees });
         appendJournal(attempt.dir, {
           stage: 'git',
           event: 'dependencies',
