@@ -495,6 +495,7 @@ async function main() {
     token: env.TFC_PACK_TOKEN,
     agentName: config.agentName,
     siteUrl: config.trackerSiteUrl,
+    privateRoute: config.trackerPrivateRoute,
   });
   const dev = (method, endpoint, body) => {
     if (!tracker) throw new Error('Не настроен dev tracker');

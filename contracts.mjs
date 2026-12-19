@@ -2917,7 +2917,10 @@ export function linkWorkspaces(wt) {
     const key = 'sk-cp-contract-legacy-key';
     const { worker: w } = makeWorker(path.join(temp, 'instance-provider-key'), {
       repo: makeRepo(path.join(temp, 'instance-provider-clean-repo')),
-      extra: { freellmapiKey: key },
+      extra: {
+        freellmapiKey: key,
+        trackerPrivateRoute: { origin: 'https://pack.example.test', ipv4: '100.64.5.9', port: 28788 },
+      },
     });
     try {
       for (const [provider, devId] of [
@@ -2929,6 +2932,7 @@ export function linkWorkspaces(wt) {
         assert.equal(result.ok, true, provider);
         const input = JSON.parse(fs.readFileSync(path.join(result.dir, 'input.json'), 'utf8'));
         assert.equal(input.config.freellmapiKey, provider === 'freellmapi' ? key : undefined, provider);
+        assert.deepEqual(input.config.trackerPrivateRoute, w.config.trackerPrivateRoute, provider);
         assert.ok(
           fs.readFileSync(path.join(result.dir, 'journal.jsonl'), 'utf8').includes('workspace-hygiene-preflight'),
           provider,

@@ -1,3 +1,4 @@
+import { trackerTransport } from './tracker-private-route.mjs';
 /**
  * Адаптер dev-трекера над HTTP API сервера сборки tfc-plans (GET/POST/PATCH/PUT /dev/...).
  * Реализует интерфейс TrackerClient (tracker-client.mjs).
@@ -15,10 +16,12 @@ import { networkFailure } from './net.mjs';
 const IDLE_MS = 90_000;
 
 export class TfcPlansTracker extends TrackerClient {
-  constructor({ url, token, agentName, siteUrl, enabled = false } = {}) {
+  constructor({ url, token, agentName, siteUrl, privateRoute, enabled = false } = {}) {
     super({ enabled });
     this.url = url.replace(/\/$/, '');
     this.token = token;
+    this.privateRoute = privateRoute !== undefined;
+    this.transport = trackerTransport(this.url, privateRoute);
     this.agentName = agentName;
     this.siteUrl = siteUrl ?? '';
     this.enabled = Boolean(enabled && url && token);
@@ -29,7 +32,7 @@ export class TfcPlansTracker extends TrackerClient {
     const started = Date.now();
     let response;
     try {
-      response = await fetch(target, {
+      response = await this.transport(target, {
         method,
         headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
         body: body ? JSON.stringify({ ...body, by: this.agentName }) : undefined,
@@ -49,7 +52,10 @@ export class TfcPlansTracker extends TrackerClient {
         { network: failure },
       );
     }
-    const out = await response.json().catch(() => ({}));
+    const out = await response.json().catch((error) => {
+      if (this.privateRoute && response.ok) throw error;
+      return {};
+    });
     if (!response.ok)
       throw Object.assign(new Error(`Dev tracker HTTP ${response.status}: ${out.error ?? 'ошибка'}`), {
         retryAfterMs: retryAfter(response.headers.get('retry-after')),
@@ -116,9 +122,10 @@ export class TfcPlansTracker extends TrackerClient {
     const ctrl = new AbortController();
     const idle = setTimeout(() => ctrl.abort(new Error('канал молчит дольше 90 с')), IDLE_MS);
     const stop = () => ctrl.abort(signal.reason);
-    signal?.addEventListener('abort', stop, { once: true });
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
     try {
-      const response = await fetch(base, {
+      const response = await this.transport(base, {
         headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' },
         signal: ctrl.signal,
       });
@@ -153,7 +160,10 @@ export class TfcPlansTracker extends TrackerClient {
  * Фабрика трекера tfc-plans. Возвращает null, если нет url/token (трекер не настроен — локальная очередь).
  * Это точка входа для serve.mjs.
  */
-export function createTfcPlansTracker({ url, token, agentName, siteUrl }) {
-  if (!url || !token) return null;
-  return new TfcPlansTracker({ url, token, agentName, siteUrl, enabled: true });
+export function createTfcPlansTracker({ url, token, agentName, siteUrl, privateRoute }) {
+  if (!url || !token) {
+    if (privateRoute !== undefined) throw new Error('Tracker private route requires tracker settings');
+    return null;
+  }
+  return new TfcPlansTracker({ url, token, agentName, siteUrl, privateRoute, enabled: true });
 }
