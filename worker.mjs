@@ -1,3 +1,4 @@
+import { safeStreamRecovery } from './interruption-recovery.mjs';
 import { createWorkspaceHygiene } from './workspace-hygiene.mjs';
 import {
   ordinaryCandidate,
@@ -3513,7 +3514,7 @@ export class Worker {
         const message = critical
           ? 'Задача остановлена для защиты памяти'
           : idle
-            ? 'Нет вывода дольше разрешённого времени'
+            ? 'Нет прогресса дольше разрешённого времени; автоматический повтор не доказан безопасным'
             : 'Превышено время выполнения';
         await this.executor.stop(attempt.unit);
         appendJournal(attempt.dir, {
@@ -3530,7 +3531,26 @@ export class Worker {
           error: message,
           attempts: task.attempts,
         });
-        this.finalizeAttempt(failed, attempt, { outcome: 'failed', reason, error: message });
+        this.finalizeAttempt(failed, attempt, {
+          outcome: 'failed',
+          reason,
+          error: message,
+          ...(reason === REASONS.idle && {
+            result: {
+              ok: false,
+              error: message,
+              retryable: false,
+              resumeable: false,
+              interruption: {
+                kind: 'controller-idle',
+                observedMs: now - lastOutput,
+                limitMs: idleLimit,
+                resourceMode: mode,
+                nextAction: 'manual-session-review',
+              },
+            },
+          }),
+        });
         this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
         // Упавшая задача возвращается в «Надо», даже если агент уже начал работу — иначе она остаётся «В работе»
         this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
@@ -3676,6 +3696,12 @@ export class Worker {
       ...(result.error ? { error: { message: result.error, ...(result.network ?? {}) } } : {}),
     });
     const retries = task.retryCount ?? 0;
+    const safeNetworkRecovery = safeStreamRecovery(task, attempt, result);
+    const safeFalseBlockerRecovery = result.falseBlocker === true && !task.cancelRequested;
+    if (!result.ok && this.agentStarted(attempt, result)) {
+      result.retryable = false; // Never fall back to a fresh task after model start.
+      result.resumeable = safeNetworkRecovery || safeFalseBlockerRecovery;
+    }
     // Эксплуатационный контекст исполнителя для оценки #683 (не меняет исход попытки).
     // firstAccepted/regressed/accepted пишутся внешней приёмкой (#696); если их нет —
     // оценка считает их неизвестными (null), а не 0/100.
@@ -3785,6 +3811,7 @@ export class Worker {
     // агент сверит уже сделанное и закончит оставшееся. Заграждения те же: maxAttempts и зацикливание.
     let recovery = null;
     if (
+      (safeNetworkRecovery || safeFalseBlockerRecovery) &&
       !result.ok &&
       !pilotAttempt &&
       !loop.detected &&
@@ -3797,6 +3824,10 @@ export class Worker {
         // Продолжение после ложной блокировки: следующая попытка получит в промпте факты самопроверки
         // и прямое указание выполнить стендовый инструмент, а не повторять заявление.
         if (result.falseBlocker) recovery.note = 'false-blocker';
+        else {
+          recovery.note = 'verified-stream';
+          recovery.expectedModel = attempt.model;
+        }
       } catch (e) {
         appendJournal(attempt.dir, {
           stage: 'resume',
@@ -3814,6 +3845,7 @@ export class Worker {
       !pilotAttempt &&
       !resume &&
       result.retryable &&
+      (!this.agentStarted(attempt, result) || (result.toolUsed === false && !result.resumeable)) &&
       !loop.detected &&
       retries + 1 < this.config.maxAttempts;
     // Сеть недоступна: повтор не назначается сразу — задача ждёт возврата сети, счётчик попыток не растёт.
@@ -4631,7 +4663,7 @@ export class Worker {
         if (next.waitNetwork) {
           const lastAttempt = next.attempts.at(-1);
           const lastResult = lastAttempt ? (this.store.attemptResult(next.id, lastAttempt.number)?.result ?? {}) : {};
-          const canResume = lastResult.resumeable === true && lastResult.sessionId;
+          const canResume = lastResult.resumeable === true && next.recovery?.sessionId === lastResult.sessionId;
           const canRetry = lastResult.retryable === true && next.retryCount < this.config.maxAttempts;
           if (!canResume && !canRetry) {
             const released = this.store.update(next.id, {
@@ -4750,7 +4782,7 @@ export class Worker {
           const lastResult = lastAttempt
             ? (this.store.attemptResult(next.task.id, lastAttempt.number)?.result ?? {})
             : {};
-          const canResume = lastResult.resumeable === true && lastResult.sessionId;
+          const canResume = lastResult.resumeable === true && next.task.recovery?.sessionId === lastResult.sessionId;
           const canRetry = lastResult.retryable === true && next.task.retryCount < this.config.maxAttempts;
           if (!canResume && !canRetry) {
             const released = this.store.update(next.task.id, {

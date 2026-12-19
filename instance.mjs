@@ -210,6 +210,17 @@ export class Instance {
       model = selected.fullModel;
     }
 
+    if (
+      task.recovery?.expectedModel &&
+      (model !== task.recovery.expectedModel || this.provider !== task.recovery.provider)
+    ) {
+      this.store.update(task.id, {
+        status: 'blocked',
+        error: 'Продолжение ожидает исходную проверенную модель и провайдера',
+      });
+      return { ok: false, blocked: true };
+    }
+
     // Регистрация модели в OpenCode и профили исполнителей Advisor.
     if (!restricted) ensureOpencodeModel(this.config, model);
     if (!restricted && this.config.modelTier) {
