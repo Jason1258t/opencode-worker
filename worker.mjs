@@ -3546,6 +3546,9 @@ export class Worker {
                 observedMs: now - lastOutput,
                 limitMs: idleLimit,
                 resourceMode: mode,
+                availableMiB: Number.isFinite(this.sample.availableMiB) ? this.sample.availableMiB : null,
+                memoryPsi: Number.isFinite(this.sample.memoryPsi) ? this.sample.memoryPsi : null,
+                sampleAt: Number.isFinite(this.sample.checkedAt) ? this.sample.checkedAt : null,
                 nextAction: 'manual-session-review',
               },
             },
@@ -3699,7 +3702,9 @@ export class Worker {
     const safeNetworkRecovery = safeStreamRecovery(task, attempt, result);
     const safeFalseBlockerRecovery = result.falseBlocker === true && !task.cancelRequested;
     if (!result.ok && this.agentStarted(attempt, result)) {
-      result.retryable = false; // Never fall back to a fresh task after model start.
+      // A runner can still prove an existing non-network retry happened before every tool.
+      // A started stream interruption, however, must never fall back to a fresh task.
+      result.retryable = result.retryable === true && result.toolUsed === false && result.resumeable !== true;
       result.resumeable = safeNetworkRecovery || safeFalseBlockerRecovery;
     }
     // Эксплуатационный контекст исполнителя для оценки #683 (не меняет исход попытки).
@@ -3867,7 +3872,7 @@ export class Worker {
       status: result.ok ? 'completed' : waitNetwork ? 'blocked' : resume || retry ? 'pending' : 'failed',
       attempts: updated.attempts,
       result: updated.result,
-      ...(resume && { recovery }),
+      recovery: resume ? recovery : null,
       error: result.ok
         ? null
         : waitNetwork
