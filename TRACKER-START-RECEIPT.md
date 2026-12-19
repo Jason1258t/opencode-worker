@@ -6,7 +6,7 @@ or an idempotency receipt. The separate claimId belongs to the lease workflow, n
 A current queued card or lack of a lease cannot determine whether a timed-out POST committed;
 a doing card, matching author or note is also not a receipt.
 
-Minimal compatible server contract (not implemented or deployed here):
+Minimal compatible server contract (paired Pack source draft #7, not deployed):
 
 - Accept a durable, opaque client claim identity plus attempt number, alongside task/project,
   resolved worker principal, queue UUID and generation. Persist it in the same transaction as
@@ -20,4 +20,9 @@ Minimal compatible server contract (not implemented or deployed here):
   evidence. No POST replay, new session, adoption of another process or bare status inference.
   Missing receipt or any uncertainty remains held for explicit reconciliation.
 
-The isolated classifier defines positive and refusal cases; existing runtime is not wired.
+The normal NVIDIA runner offers this only with protected `trackerStartReceiptsEnabled: true`
+(default false), exact queue generation and one controller-generated attempt identity. Restricted
+pilot/ordinary-Free paths are unchanged. This must remain disabled until the actual authenticated
+Pack route (including any compatibility proxy) is verified; an absent or mismatched receipt is
+always a hold. Existing historical ambiguous attempts have no receipt and are not recovered by this
+change.
