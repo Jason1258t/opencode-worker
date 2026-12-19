@@ -643,6 +643,30 @@ export class Store {
     else delete task.trackerQueueHold;
     this.db.prepare('UPDATE tasks SET data=? WHERE id=?').run(JSON.stringify(task), id);
   }
+  rememberNvidiaRouteFault(fault) {
+    return (
+      this.db
+        .prepare(
+          `INSERT INTO settings (key,value) VALUES (?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      WHERE CAST(json_extract(settings.value,'$.observedAt') AS INTEGER)
+        < CAST(json_extract(excluded.value,'$.observedAt') AS INTEGER)`,
+        )
+        .run(`nvidia-route-fault:${fault.model}`, JSON.stringify(fault)).changes > 0
+    );
+  }
+  nvidiaRouteFaults() {
+    return this.db
+      .prepare("SELECT value FROM settings WHERE key GLOB 'nvidia-route-fault:*' LIMIT 16")
+      .all()
+      .flatMap((row) => {
+        try {
+          return [JSON.parse(row.value)];
+        } catch {
+          return [];
+        }
+      });
+  }
   executorPaused(id) {
     return this.db.prepare('SELECT value FROM settings WHERE key=?').get(`executor-paused:${id}`)?.value === 'true';
   }

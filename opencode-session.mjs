@@ -69,6 +69,7 @@ export async function startOpenCodeSession({
   title,
   sessionId,
   emit,
+  onNativeEvent,
   onUsage,
   redact,
   secrets,
@@ -274,7 +275,14 @@ export async function startOpenCodeSession({
             first = false;
             firstResolve();
           }
-          await readSSE(response.body, (event) => projection.accept(event), overflow);
+          await readSSE(
+            response.body,
+            (event) => {
+              projection.accept(event);
+              onNativeEvent?.(event);
+            },
+            overflow,
+          );
           if (!closed) throw new Error('Поток OpenCode закрыт');
         } catch (e) {
           if (closed) break;
