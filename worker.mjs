@@ -1,4 +1,6 @@
+import { safeStreamRecovery } from './interruption-recovery.mjs';
 import { createWorkspaceHygiene } from './workspace-hygiene.mjs';
+import { TrustedScreenshot } from './trusted-screenshot.mjs';
 import {
   ordinaryCandidate,
   BOUNDED_DOCS_PROFILE,
@@ -13,6 +15,12 @@ import {
 import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { projectProfile, projectChecks } from './project-profiles.mjs';
 import { modelTiers } from './model-tiers.mjs';
+import {
+  nvidiaRouteFault,
+  planNvidiaSameTierRetry,
+  planNvidiaUntouchedAdmission,
+  sameTierRetryOverride,
+} from './nvidia-failover.mjs';
 import {
   AVAILABILITY_STATUS,
   catalogSummary,
@@ -160,6 +168,7 @@ export class Worker {
     this.tracker = tracker;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
     this.workspaceHygiene = createWorkspaceHygiene();
+    this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot);
     this.sample = { mode: 'unknown' };
     this.error = null;
     this.syncError = null;
@@ -1929,7 +1938,16 @@ export class Worker {
     return queueAssignmentState(task).requiresPilot || this.config.freellmapiPilotDevIds?.includes(task.devId);
   }
   queueAssignmentAllowsProvider(task, provider) {
+    if (this.nvidiaRetryPending(task) && provider !== SLOT_NVIDIA) return false;
     const { executorId } = queueAssignmentState(task);
+    if (
+      provider === SLOT_FREELLM &&
+      executorId !== 'freellmapi' &&
+      this.nvidiaAdmissionDecision(task) &&
+      !this.freellmPilotTask(task) &&
+      !this.ordinaryFreeCandidate(task)
+    )
+      return false;
     if (executorId !== 'shared' && executorId !== this.executorId(provider)) return false;
     if (provider === SLOT_NVIDIA && this.boundedReviewRequested(task)) return false;
     if (this.queueAssignmentNeedsPilot(task)) return provider === SLOT_FREELLM && this.freellmPilotTask(task);
@@ -3269,6 +3287,52 @@ export class Worker {
     });
   }
 
+  nvidiaRetryPending(task) {
+    return Boolean(task.nvidiaFailover && task.nvidiaFailover.generation === task.queueGeneration);
+  }
+  nvidiaRetryDecision(task) {
+    const marker = this.nvidiaRetryPending(task) ? task.nvidiaFailover : null;
+    if (!marker) return null;
+    const attempt = task.attempts.at(-1);
+    const hold = { action: 'hold', reason: 'no-fresh-same-tier-reserve' };
+    if (
+      marker.generation !== task.queueGeneration ||
+      marker.attempt !== attempt?.number ||
+      marker.fromModel !== attempt?.model ||
+      !Number.isSafeInteger(marker.retries) ||
+      this.config.modelSource !== 'auto' ||
+      marker.tier !== this.config.modelTier
+    )
+      return hold;
+    const native = this.store.attemptResult(task.id, attempt.number);
+    if (native?.outcome !== 'failed') return hold;
+    const plan = planNvidiaSameTierRetry({
+      task: { ...task, retryCount: marker.retries },
+      attempt,
+      result: native.result,
+      disposition: 'fresh-retry',
+      modelSource: this.config.modelSource,
+      requestedTier: marker.tier,
+      availability: this.availability.records,
+      retryConfig: this.config,
+      random: () => 0,
+    });
+    if (plan.action !== 'retry') return plan.action === 'hold' ? plan : hold;
+    return sameTierRetryOverride(plan, { task, provider: SLOT_NVIDIA }) ? plan : hold;
+  }
+  nvidiaAdmissionDecision(task) {
+    const retry = this.nvidiaRetryDecision(task);
+    if (retry || task.attempts?.length !== 0 || !this.config.modelTier || this.config.modelSource !== 'auto')
+      return retry;
+    return planNvidiaUntouchedAdmission({
+      task,
+      modelSource: this.config.modelSource,
+      requestedTier: this.config.modelTier,
+      selectedModel: this.model.selection?.fullModel ?? this.config.model,
+      faults: this.store.nvidiaRouteFaults?.(),
+      availability: this.availability.records,
+    });
+  }
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
     const id = this.executorId(provider);
     const paused = () => this.store.paused() || this.executorPaused(id);
@@ -3281,6 +3345,15 @@ export class Worker {
     )
       return;
     task = current;
+    const nvidiaPlan = provider === SLOT_NVIDIA ? this.nvidiaAdmissionDecision(task) : null;
+    if (nvidiaPlan && (provider !== SLOT_NVIDIA || nvidiaPlan.action !== 'retry')) {
+      if (provider === SLOT_NVIDIA && task.error !== 'Ожидание свежей проверки резерва NVIDIA того же тира')
+        this.store.update(task.id, {
+          status: 'blocked',
+          error: 'Ожидание свежей проверки резерва NVIDIA того же тира',
+        });
+      return;
+    }
     const ordinary = provider === SLOT_FREELLM ? this.ordinaryFreeCandidate(task) : null;
     let ordinaryAdmission = null;
     if (ordinary || task.queueAssignment?.queueGeneration === task.queueGeneration) {
@@ -3334,6 +3407,36 @@ export class Worker {
       this.store.update(task.id, { blockedReason: `Неизвестный project ${task.project}` });
       return;
     }
+    const nvidiaSelection = nvidiaPlan && {
+      ok: true,
+      provider: SLOT_NVIDIA,
+      tier: nvidiaPlan.tier,
+      id: nvidiaCatalogId(nvidiaPlan.model),
+      fullModel: nvidiaPlan.model,
+      detail: 'Резерв NVIDIA того же тира после временного отказа',
+    };
+    if (nvidiaSelection) {
+      const detail = `Резерв NVIDIA того же тира ${nvidiaPlan.tier}: ${nvidiaPlan.fromModel} → ${nvidiaPlan.model}`;
+      if (task.modelNotice !== detail) {
+        try {
+          if (this.tracker && task.devId) await this.tracker.note(task.devId, detail);
+          this.store.update(task.id, { modelNotice: detail });
+        } catch {
+          return;
+        }
+      }
+      const refreshed = this.store.get(task.id);
+      if (
+        paused() ||
+        refreshed.status !== task.status ||
+        !this.queueAssignmentAllowsProvider(refreshed, provider) ||
+        this.nvidiaAdmissionDecision(refreshed)?.model !== nvidiaSelection.fullModel
+      )
+        return;
+      task = refreshed;
+      if (task.attempts.length)
+        appendJournal(task.attempts.at(-1).dir, { stage: 'model', event: 'same-tier-retry', status: 'info', detail });
+    }
     // Резерв квоты пула перед запуском: при 409 (недостаточно квоты / неизвестный лимит с консервативной политикой)
     // — не запускать, задача в blocked. Низкий/неизвестный лимит NVIDIA не блокирует (reserveTaskQuota вернёт null).
     let reservation = null;
@@ -3350,12 +3453,18 @@ export class Worker {
       }
       throw e;
     }
-    if (paused()) {
+    if (
+      paused() ||
+      (nvidiaSelection && this.nvidiaAdmissionDecision(this.store.get(task.id))?.model !== nvidiaSelection.fullModel)
+    ) {
       if (reservation) this.store.releaseQuota(reservation.id);
       return;
     }
     const started = await this.instanceFor(provider).start(task, {
       reason,
+      ...(nvidiaSelection && {
+        nvidiaAdmission: nvidiaPlan.reason === 'future-untouched-admission' ? 'future' : 'retry',
+      }),
       ...(pilot && provider === SLOT_FREELLM && { exactModel: this.freellm.model }),
       ...(ordinaryAdmission && {
         ordinaryAdmission,
@@ -3365,8 +3474,8 @@ export class Worker {
             throw new Error('ordinaryFree: подписанный запуск не подтверждён');
         },
       }),
-      delegation: this.model.delegation ?? {},
-      selection: this.model.selection ?? null,
+      delegation: nvidiaSelection ? { [nvidiaPlan.tier]: nvidiaSelection } : (this.model.delegation ?? {}),
+      selection: nvidiaSelection ?? this.model.selection ?? null,
     });
     if (ordinaryAdmission && !started.ok && reservation) this.store.releaseQuota(reservation.id);
     if (!started.ok && !started.blocked) {
@@ -3513,7 +3622,7 @@ export class Worker {
         const message = critical
           ? 'Задача остановлена для защиты памяти'
           : idle
-            ? 'Нет вывода дольше разрешённого времени'
+            ? 'Нет прогресса дольше разрешённого времени; автоматический повтор не доказан безопасным'
             : 'Превышено время выполнения';
         await this.executor.stop(attempt.unit);
         appendJournal(attempt.dir, {
@@ -3530,7 +3639,29 @@ export class Worker {
           error: message,
           attempts: task.attempts,
         });
-        this.finalizeAttempt(failed, attempt, { outcome: 'failed', reason, error: message });
+        this.finalizeAttempt(failed, attempt, {
+          outcome: 'failed',
+          reason,
+          error: message,
+          ...(reason === REASONS.idle && {
+            result: {
+              ok: false,
+              error: message,
+              retryable: false,
+              resumeable: false,
+              interruption: {
+                kind: 'controller-idle',
+                observedMs: now - lastOutput,
+                limitMs: idleLimit,
+                resourceMode: mode,
+                availableMiB: Number.isFinite(this.sample.availableMiB) ? this.sample.availableMiB : null,
+                memoryPsi: Number.isFinite(this.sample.memoryPsi) ? this.sample.memoryPsi : null,
+                sampleAt: Number.isFinite(this.sample.checkedAt) ? this.sample.checkedAt : null,
+                nextAction: 'manual-session-review',
+              },
+            },
+          }),
+        });
         this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
         // Упавшая задача возвращается в «Надо», даже если агент уже начал работу — иначе она остаётся «В работе»
         this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
@@ -3659,6 +3790,16 @@ export class Worker {
       }
     }
     const unitResult = state.Result ?? '';
+    // Only the protected controller can attach actual trusted captures; ignore any runner field.
+    delete result.trustedScreenshot;
+    if (!alreadyFinalized && terminal && unitResult === 'success' && !crashed && result.ok && !task.cancelRequested) {
+      try {
+        const screenshot = await this.trustedScreenshot.attach(task, attempt);
+        if (screenshot) result.trustedScreenshot = screenshot;
+      } catch {
+        result.trustedScreenshot = { status: 'unavailable' };
+      }
+    }
     const outcome = result.ok ? 'completed' : 'failed';
     const reason = result.ok
       ? REASONS.completed
@@ -3676,6 +3817,16 @@ export class Worker {
       ...(result.error ? { error: { message: result.error, ...(result.network ?? {}) } } : {}),
     });
     const retries = task.retryCount ?? 0;
+    const routeFault = !crashed && nvidiaRouteFault({ task, attempt, result });
+    const safeNetworkRecovery = safeStreamRecovery(task, attempt, result);
+    const safeFalseBlockerRecovery = result.falseBlocker === true && !task.cancelRequested;
+    if (!result.ok && this.agentStarted(attempt, result)) {
+      // A runner can still prove an existing non-network retry happened before every tool.
+      // A started stream interruption, however, must never fall back to a fresh task.
+      result.retryable =
+        !routeFault && result.retryable === true && result.toolUsed === false && result.resumeable !== true;
+      result.resumeable = safeNetworkRecovery || safeFalseBlockerRecovery;
+    }
     // Эксплуатационный контекст исполнителя для оценки #683 (не меняет исход попытки).
     // firstAccepted/regressed/accepted пишутся внешней приёмкой (#696); если их нет —
     // оценка считает их неизвестными (null), а не 0/100.
@@ -3713,6 +3864,15 @@ export class Worker {
       result,
       error: result.ok ? null : (result.error ?? 'Попытка завершилась ошибкой'),
     });
+    if (routeFault && this.store.rememberNvidiaRouteFault(routeFault)) {
+      appendJournal(attempt.dir, {
+        stage: 'model',
+        event: 'future-admission-degraded',
+        status: 'info',
+        detail: 'Временный отказ NVIDIA учитывается только для будущего запуска; модель этой сессии не меняется.',
+      });
+    }
+
     // Завершение попытки: заsettle резерв по фактическим токенам из usage.json, иначе release.
     if (attempt.quotaReservationId) {
       const actual = this.sumAttemptUsageTokens(attempt.dir);
@@ -3785,6 +3945,7 @@ export class Worker {
     // агент сверит уже сделанное и закончит оставшееся. Заграждения те же: maxAttempts и зацикливание.
     let recovery = null;
     if (
+      (safeNetworkRecovery || safeFalseBlockerRecovery) &&
       !result.ok &&
       !pilotAttempt &&
       !loop.detected &&
@@ -3797,6 +3958,10 @@ export class Worker {
         // Продолжение после ложной блокировки: следующая попытка получит в промпте факты самопроверки
         // и прямое указание выполнить стендовый инструмент, а не повторять заявление.
         if (result.falseBlocker) recovery.note = 'false-blocker';
+        else {
+          recovery.note = 'verified-stream';
+          recovery.expectedModel = attempt.model;
+        }
       } catch (e) {
         appendJournal(attempt.dir, {
           stage: 'resume',
@@ -3814,6 +3979,7 @@ export class Worker {
       !pilotAttempt &&
       !resume &&
       result.retryable &&
+      (!this.agentStarted(attempt, result) || (result.toolUsed === false && !result.resumeable)) &&
       !loop.detected &&
       retries + 1 < this.config.maxAttempts;
     // Сеть недоступна: повтор не назначается сразу — задача ждёт возврата сети, счётчик попыток не растёт.
@@ -3826,24 +3992,64 @@ export class Worker {
       !result.ok &&
       !pilotAttempt &&
       !loop.detected &&
-      (resume || retry || (networkError && canAttemptMore)) &&
+      (resume || retry || (networkError && !routeFault && canAttemptMore)) &&
       !(await this.networkUp());
     const delay = retryDelay(this.config, retries, result.retryAfterMs ?? 0);
+    const sameTier =
+      retry &&
+      !crashed &&
+      planNvidiaSameTierRetry({
+        task,
+        attempt,
+        result,
+        disposition: 'fresh-retry',
+        modelSource: this.config.modelSource,
+        requestedTier: this.config.modelTier,
+        availability: this.availability.records,
+        retryConfig: this.config,
+        random: () => 0,
+      });
+    // A provider 429 without trusted model scope keeps the existing normal retry
+    // policy and full Retry-After; it must not arm a model change.
+    const nvidiaFailover =
+      sameTier && sameTier.action !== 'unchanged' && sameTier.reason !== 'provider-rate-limit'
+        ? {
+            generation: task.queueGeneration,
+            attempt: attempt.number,
+            fromModel: attempt.model,
+            retries,
+            tier: this.config.modelTier,
+          }
+        : null;
     // Ожидание сети: пауза растёт с числом погасших попыток (счётчик retryCount при ожидании заморожен)
     const waitDelay = retryDelay(this.config, Math.min(task.attempts.length, 10), 0);
+    const waitingForSameTier = nvidiaFailover && sameTier.action === 'hold';
     const final = this.store.update(task.id, {
-      status: result.ok ? 'completed' : waitNetwork ? 'blocked' : resume || retry ? 'pending' : 'failed',
+      status: result.ok
+        ? 'completed'
+        : waitNetwork || waitingForSameTier
+          ? 'blocked'
+          : resume || retry
+            ? 'pending'
+            : 'failed',
       attempts: updated.attempts,
       result: updated.result,
-      ...(resume && { recovery }),
+      recovery: resume ? recovery : null,
+      nvidiaFailover,
       error: result.ok
         ? null
         : waitNetwork
           ? `Ожидание сети: ${failureText(result.network) || String(result.error ?? '').slice(0, 200)}`
-          : (updated.error ?? 'Попытка завершилась ошибкой'),
+          : waitingForSameTier
+            ? 'Ожидание свежей проверки резерва NVIDIA того же тира'
+            : (updated.error ?? 'Попытка завершилась ошибкой'),
       finishedAt: result.ok || waitNetwork || resume || retry ? null : Date.now(),
       retryCount: waitNetwork ? retries : resume || retry ? retries + 1 : retries,
-      notBefore: waitNetwork ? Date.now() + waitDelay : resume || retry ? Date.now() + delay : 0,
+      notBefore: waitNetwork
+        ? Date.now() + Math.max(waitDelay, result.retryAfterMs ?? 0)
+        : resume || retry
+          ? Date.now() + delay
+          : 0,
       waitNetwork,
       loop: loop.detected ? loop : null,
     });
@@ -4587,8 +4793,13 @@ export class Worker {
         else if (next.waitNetwork && !(await this.networkUp())) reason = next.error ?? 'Ожидание возврата сети';
         else if (!(await this.providerReady())) reason = 'Нужно настроить модель и ключ провайдера OpenCode';
         else {
-          const model = await this.ensureModel({ background: true });
-          if (!model.ok) reason = model.error;
+          const retryDecision = this.nvidiaAdmissionDecision(next);
+          if (retryDecision) {
+            if (retryDecision.action !== 'retry') reason = 'Ожидание свежей проверки резерва NVIDIA того же тира';
+          } else {
+            const model = await this.ensureModel({ background: true });
+            if (!model.ok) reason = model.error;
+          }
         }
         if (reason) {
           if (this.config.modelTier && this.model.waiting && this.tracker && next.devId) {
@@ -4606,7 +4817,7 @@ export class Worker {
             this.store.update(next.id, { status: 'blocked', error: reason });
           return;
         }
-        if (this.config.modelTier && this.tracker && next.devId) {
+        if (!this.nvidiaAdmissionDecision(next) && this.config.modelTier && this.tracker && next.devId) {
           const detail = [
             `Ведущий: ${this.model.selection?.detail ?? this.model.error}`,
             ...Object.entries(this.model.delegation ?? {}).map(
@@ -4631,7 +4842,7 @@ export class Worker {
         if (next.waitNetwork) {
           const lastAttempt = next.attempts.at(-1);
           const lastResult = lastAttempt ? (this.store.attemptResult(next.id, lastAttempt.number)?.result ?? {}) : {};
-          const canResume = lastResult.resumeable === true && lastResult.sessionId;
+          const canResume = lastResult.resumeable === true && next.recovery?.sessionId === lastResult.sessionId;
           const canRetry = lastResult.retryable === true && next.retryCount < this.config.maxAttempts;
           if (!canResume && !canRetry) {
             const released = this.store.update(next.id, {
@@ -4652,7 +4863,15 @@ export class Worker {
       const main = this.dispatchProbe(SLOT_NVIDIA, 30000, async () => {
         if (!(await this.providerReady())) return null;
         const model = await this.ensureModel({ background: true });
-        return model.ok && model.model ? { model: model.model } : null;
+        if (model.ok && model.model) return { model: model.model };
+        const marked = this.store
+          .list()
+          .find(
+            (task) =>
+              ['pending', 'blocked'].includes(task.status) && this.nvidiaAdmissionDecision(task)?.action === 'retry',
+          );
+        const backup = marked && this.nvidiaAdmissionDecision(marked);
+        return backup ? { model: backup.model, failoverOnly: true } : null;
       });
       const free = this.dispatchProbe(
         SLOT_FREELLM,
@@ -4731,7 +4950,11 @@ export class Worker {
           ...dispatchOptions(provider),
           dispatchOnly: true,
           networkReady,
-          taskFilter: (task) => task.id !== excluded,
+          taskFilter: (task) =>
+            task.id !== excluded &&
+            (provider.name !== SLOT_NVIDIA ||
+              (!main?.failoverOnly && !this.nvidiaAdmissionDecision(task)) ||
+              this.nvidiaAdmissionDecision(task)?.action === 'retry'),
         }),
       );
       for (const { provider, selected: next } of plan) {
@@ -4750,7 +4973,7 @@ export class Worker {
           const lastResult = lastAttempt
             ? (this.store.attemptResult(next.task.id, lastAttempt.number)?.result ?? {})
             : {};
-          const canResume = lastResult.resumeable === true && lastResult.sessionId;
+          const canResume = lastResult.resumeable === true && next.task.recovery?.sessionId === lastResult.sessionId;
           const canRetry = lastResult.retryable === true && next.task.retryCount < this.config.maxAttempts;
           if (!canResume && !canRetry) {
             const released = this.store.update(next.task.id, {

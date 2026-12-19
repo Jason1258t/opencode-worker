@@ -6,9 +6,32 @@ import { withMainCloneLock } from './workspaces.mjs';
 const actions = Object.freeze({
   'unresolved-base': 'review-exact-owner-provenance',
   'inspection-unavailable': 'wait-for-clone-or-check-access',
+  'local-main-ahead': 'preserve-local-commits-and-review-main',
+  'local-main-diverged': 'preserve-local-commits-and-review-divergence',
+  'base-not-main': 'verify-local-main-checkout-with-owner',
+  'upstream-reference-unknown': 'verify-origin-main-with-owner',
 });
 const cooldownMs = 60_000;
 const observeGit = (repo, ...args) => run('git', ['-C', repo, ...args], { timeout: 2000 });
+
+/** Observe cached tracking history only; never fetch, change refs, or print ref identities. */
+export async function inspectMainHistory(repo, gitCommand = observeGit) {
+  try {
+    const branch = await gitCommand(repo, 'symbolic-ref', '-q', '--short', 'HEAD');
+    if (branch.stdout.trim() !== 'main') return { finding: 'base-not-main' };
+    const { stdout } = await gitCommand(repo, 'rev-list', '--left-right', '--count', 'HEAD...refs/remotes/origin/main');
+    const match = /^(\d+)\s+(\d+)$/.exec(stdout.trim());
+    if (!match) return { finding: 'upstream-reference-unknown' };
+    const [ahead, behind] = match.slice(1).map(Number);
+    if (!Number.isSafeInteger(ahead) || !Number.isSafeInteger(behind)) return { finding: 'upstream-reference-unknown' };
+    return {
+      finding: ahead ? (behind ? 'local-main-diverged' : 'local-main-ahead') : 'clear',
+      history: { ahead, behind, source: 'cached-origin-main' },
+    };
+  } catch {
+    return { finding: 'upstream-reference-unknown' };
+  }
+}
 
 async function inspectChromiumSocket() {
   if (process.platform !== 'linux') return 'unknown';
@@ -30,6 +53,7 @@ async function inspectChromiumSocket() {
 export function createWorkspaceHygiene({
   clock = Date.now,
   inspect = hasUnknownBaseChanges,
+  inspectHistory = inspectMainHistory,
   lock = withMainCloneLock,
   inspectPrerequisite = inspectChromiumSocket,
 } = {}) {
@@ -39,13 +63,17 @@ export function createWorkspaceHygiene({
     if (!project?.repo) return null;
     const at = clock();
     let finding;
+    let history;
     try {
       const known = recordedProjectWorktrees(rows, task.project, project.repo);
-      const dirty = await lock(project.repo, () => inspect(project.repo, known, observeGit), {
-        timeoutMs: 1200,
-        staleMs: Infinity, // An observation must not break another slot's lock.
-      });
-      finding = dirty ? 'unresolved-base' : 'clear';
+      ({ finding, history } = await lock(
+        project.repo,
+        async () =>
+          (await inspect(project.repo, known, observeGit))
+            ? { finding: 'unresolved-base' }
+            : await inspectHistory(project.repo),
+        { timeoutMs: 1200, staleMs: Infinity }, // Don't break another slot's lock.
+      ));
     } catch {
       finding = 'inspection-unavailable';
     }
@@ -69,6 +97,7 @@ export function createWorkspaceHygiene({
       phase,
       finding,
       at,
+      ...(history && { history }),
       ...(remediation && { remediation }),
       // Bounded/sanitized recommendation, never an executable command or permission grant.
       ...(advise && { advisor: { nextAction: actions[finding], requiresGrant: true } }),
