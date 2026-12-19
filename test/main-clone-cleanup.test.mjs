@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { planMainCloneCleanup, applyMainCloneCleanup, observeOwnedMainFile } from '../main-clone-cleanup.mjs';
+import { exportAttempt } from '../artifacts.mjs';
 import { withMainCloneLock } from '../workspaces.mjs';
 
 const git = (repo, ...args) =>
@@ -89,6 +90,12 @@ test('точный след восстанавливается после сух
     assert.equal(fs.statSync(backup).mode & 0o777, 0o600);
   }
   assert.equal(JSON.parse(fs.readFileSync(path.join(archive, 'quarantine-completed.json'))).state, 'applied');
+  fs.writeFileSync(path.join(f.logs, 'result.json'), '{}');
+  const tarball = path.join(f.root, 'public-attempt.tgz');
+  await exportAttempt(f.logs, tarball, { includeArchive: true });
+  const members = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' });
+  assert.match(members, /result\.json/);
+  assert.doesNotMatch(members, /owned-main-|quarantine-manifest|\.before/);
   assert.equal(await f.apply(f.plan()), 0);
 });
 

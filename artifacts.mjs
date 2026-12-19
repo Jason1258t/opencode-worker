@@ -49,6 +49,7 @@ export async function exportAttempt(dir, out, { includeArchive = false } = {}) {
     '--exclude=./ordinary-home-*',
     '--exclude=./ordinary-review-*',
     '--exclude=./ordinary-prompt.txt',
+    '--exclude=./owned-main-*', // Recovery backups are local operator material, not task artifacts.
   ];
   if (!includeArchive) args.push('--exclude=./cancelled-worktree.tar.gz', '--exclude=./commits.bundle');
   args.push('-C', dir, '.');
