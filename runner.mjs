@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import { createToolRecoveryEvidence } from './interruption-recovery.mjs';
+import { observeNvidiaNativeTransient } from './nvidia-failover.mjs';
 import { hasUnknownBaseChanges } from './registered-worktrees.mjs';
 import { runOrdinaryCode } from './ordinary-runtime.mjs';
 import { makePilotWorkspace, pilotArtifactName, verifyPilotArtifact } from './pilot-workspace.mjs';
@@ -298,12 +299,19 @@ function modelStats() {
   };
 }
 const recoveryTools = createToolRecoveryEvidence();
+let nvidiaNativeObservation = null;
 function save(result) {
   const out = {
     ...result,
+    ...(nvidiaNativeObservation?.read() && { nvidiaNativeTransient: nvidiaNativeObservation.read() }),
     modelStats: modelStats(),
     sessionId,
-    provenance: { queueId: task.id, attemptNumber: attempt.number, rootSessionId: sessionId },
+    provenance: {
+      queueId: task.id,
+      queueGeneration: task.queueGeneration,
+      attemptNumber: attempt.number,
+      rootSessionId: sessionId,
+    },
     toolUsed,
     completedReadOnlyTools: recoveryTools.completedReadOnly(),
     agentStarted,
@@ -862,6 +870,7 @@ ${JSON.stringify(detail, null, 2)}
   const pilotSteps = new Set();
   let pilotBudgetExceeded = false;
   nativeSession = await startOpenCodeSession({
+    onNativeEvent: (event) => nvidiaNativeObservation?.accept(event),
     command: config.opencode,
     cwd: modelWorkspace,
     env: modelEnv,
@@ -913,6 +922,8 @@ ${JSON.stringify(detail, null, 2)}
     diagnostic: (message) => log(`${message}\n`),
   });
   sessionId = nativeSession.sessionId;
+  if (slot === 'nvidia' && !attempt.pilot && !attempt.ordinaryAdmission)
+    nvidiaNativeObservation = observeNvidiaNativeTransient({ sessionId, model: attempt.model });
   progress.sessionId = sessionId;
   progress.rootSessionId = sessionId;
   saveProgress(true);

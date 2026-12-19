@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planNvidiaSameTierRetry, sameTierRetryOverride } from '../nvidia-failover.mjs';
+import {
+  planNvidiaSameTierRetry,
+  sameTierRetryOverride,
+  observeNvidiaNativeTransient,
+  nvidiaRouteFault,
+  planNvidiaUntouchedAdmission,
+} from '../nvidia-failover.mjs';
 import { modelTiers } from '../model-tiers.mjs';
 import { providerModel } from '../model.mjs';
 const now = 1760000000000;
@@ -258,4 +264,85 @@ test('actual Worker reconcile, SQLite and Instance start use fresh same-tier res
   );
   assert.equal(config.model, previous.model);
   assert.match(await fs.readFile(path.join(dir, 'journal.jsonl'), 'utf8'), /same-tier-retry/);
+});
+
+test('native SSE must bind exact root/model/provider, durable step and typed failure, not subagent or 429', () => {
+  const root = 'ses_fixture_root';
+  const base = (type, seq, data = {}, sessionID = root) => ({
+    type,
+    created: now + seq,
+    durable: { version: 1, aggregateID: sessionID, seq },
+    data: { sessionID, assistantMessageID: 'msg_1', ...data },
+  });
+  const start = (id = superId, providerID = 'nvidia') => base('session.step.started', 1, { model: { id, providerID } });
+  const error = (status = 503) => ({ error: { status, type: 'provider.internal' } });
+  const retry = (status, sessionID) => base('session.retry.scheduled', 2, error(status), sessionID);
+  const observe = () => observeNvidiaNativeTransient({ sessionId: root, model: previous.model });
+  for (const first of [
+    null,
+    start(undefined, 'freellmapi'),
+    start(kimiId),
+    start('unknown'),
+    { ...start(), durable: undefined },
+  ]) {
+    const observer = observe();
+    if (first) observer.accept(first);
+    observer.accept(retry(503));
+    assert.equal(observer.read(), null);
+  }
+  const observer = observe();
+  observer.accept(start());
+  observer.accept(retry(503, 'ses_fixture_child'));
+  observer.accept(retry(429));
+  observer.accept(base('session.retry.scheduled', 2, { ...error(503), assistantMessageID: 'msg_other' }));
+  assert.equal(observer.read(), null);
+  observer.accept(retry(503));
+  const evidence = observer.read();
+  assert.equal(evidence.model, previous.model);
+  const nTask = { ...task, queueGeneration: 7 };
+  const started = { ...previous, startedAt: now };
+  const native = {
+    ...result,
+    agentStarted: true,
+    sessionId: root,
+    finishedAt: now + 3,
+    network: { operation: 'model', status: 400 },
+    provenance: { rootSessionId: root, attemptNumber: 1, queueId: task.id, queueGeneration: 7 },
+    nvidiaNativeTransient: evidence,
+  };
+  const fault = (value = native, current = nTask) =>
+    nvidiaRouteFault({ task: current, attempt: started, result: value, now: now + 4 });
+  assert.equal(fault().model, previous.model);
+  assert.equal(fault({ ...native, nvidiaNativeTransient: null, network: { operation: 'model', status: 503 } }), null);
+  assert.equal(fault(native, { ...nTask, queueGeneration: 8 }), null);
+  assert.equal(fault({ ...native, nvidiaNativeTransient: { ...evidence, status: 429 } }), null);
+  assert.equal(fault({ ...native, network: { operation: 'model', status: 429 } }), null);
+  assert.equal(fault({ ...native, nvidiaNativeTransient: { ...evidence, model: providerModel(kimiId) } }), null);
+});
+
+test('future fault applies only to first untouched NVIDIA admission, expires, and cannot use stale or down-tier proof', () => {
+  const future = { id: 'fixture-next', attempts: [], queueGeneration: 4 };
+  const fault = { model: previous.model, tier: 'S', observedAt: now - 1000, notBefore: now + 60000 };
+  const args = {
+    task: future,
+    modelSource: 'auto',
+    requestedTier: 'S',
+    selectedModel: previous.model,
+    faults: [fault],
+    now,
+  };
+  assert.equal(planNvidiaUntouchedAdmission({ ...args, availability: [probe(aId)] }).action, 'hold');
+  const available = [probe(kimiId)];
+  assert.equal(planNvidiaUntouchedAdmission({ ...args, availability: available }).model, providerModel(kimiId));
+  assert.equal(planNvidiaUntouchedAdmission({ ...args, task, result, availability: available }), null);
+  assert.equal(
+    planNvidiaUntouchedAdmission({
+      ...args,
+      task: { ...future, recovery: { sessionId: 'old' } },
+      availability: available,
+    }),
+    null,
+  );
+  assert.equal(planNvidiaUntouchedAdmission({ ...args, modelSource: 'manual', availability: available }), null);
+  assert.equal(planNvidiaUntouchedAdmission({ ...args, now: now + 16 * 60_000, availability: available }), null);
 });

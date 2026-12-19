@@ -1,3 +1,5 @@
+import { Worker } from '../worker.mjs';
+import { modelTiers } from '../model-tiers.mjs';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -105,9 +107,47 @@ try {
       trackingURL +
       '\nTFC_PACK_TOKEN=fixture-tracker-credential\n',
   );
+  const fakeStarts = [];
+  const notices = [];
+  const worker = new Worker(
+    {
+      stateDir: path.join(temp, 'state'),
+      agentHome: home,
+      agentName: 'fixture',
+      projects: { demo: { repo } },
+      modelSource: 'auto',
+      modelTier: 'S',
+      model: 'nvidia/' + modelId,
+      modelChatUrl: inferURL + '/v1/chat/completions',
+      maxAttempts: 4,
+      retryBaseMs: 0,
+      retryMaxMs: 0,
+      pollMs: 25,
+    },
+    {
+      async inspect() {
+        return { LoadState: 'loaded', ActiveState: 'failed', SubState: 'failed', MainPID: 0, Result: 'exit-code' };
+      },
+      async start(row, run) {
+        fakeStarts.push({ row, run, input: JSON.parse(await fs.readFile(path.join(run.dir, 'input.json'), 'utf8')) });
+      },
+    },
+    null,
+    {
+      async note(id, message) {
+        notices.push([id, message]);
+      },
+    },
+  );
+  worker.workspaceHygiene = async () => null;
+  worker.networkUp = async () => true;
+  const row = worker.store.add('demo', 'Dev-задача #42');
   const attempt = {
     dir: attemptDir,
     number: 1,
+    startedAt: Date.now(),
+    unit: 'fixture-native.service',
+    activeMs: 0,
     worktree,
     branch: 'fixture-failure',
     provider: 'nvidia',
@@ -115,7 +155,7 @@ try {
     model: 'nvidia/' + modelId,
   };
   const task = {
-    id: 'fixture-native-nvidia',
+    id: row.id,
     devId: 42,
     project: 'demo',
     queueGeneration: 7,
@@ -178,6 +218,47 @@ try {
   assert.equal(result.toolUsed, false);
   assert.equal(result.sessionId, first.sessionId);
   assert.equal(result.result.trim(), '');
+  assert.equal(result.nvidiaNativeTransient?.status, 503);
+  assert.equal(result.nvidiaNativeTransient.model, attempt.model);
+  assert.equal(result.nvidiaNativeTransient.sessionId, result.sessionId);
+  const running = worker.store.update(row.id, { status: 'running', slot: 0, queueGeneration: 7, attempts: [attempt] });
+  await worker.reconcile(running);
+  const old = worker.store.get(row.id);
+  assert.equal(worker.store.nvidiaRouteFaults()[0]?.model, attempt.model);
+  assert.equal(old.status, 'failed');
+  assert.equal(old.attempts.length, 1);
+  assert.equal(old.attempts[0].model, attempt.model);
+  assert.equal(old.recovery, null);
+  assert.equal(old.nvidiaFailover, null);
+  const next = worker.store.add('demo', 'Dev-задача #43');
+  await worker.launch(next);
+  assert.equal(worker.store.get(next.id).status, 'blocked');
+  assert.equal(fakeStarts.length, 0);
+  const backupId = modelTiers.S[1];
+  worker.availability.records = [
+    {
+      id: backupId,
+      provider: 'nvidia',
+      tier: 'S',
+      status: 'available',
+      offered: ['nvidia'],
+      checkedAt: Date.now() - 1,
+    },
+  ];
+  await worker.launch(next, 'freellmapi');
+  assert.equal(fakeStarts.length, 0);
+  await worker.launch(next, 'nvidia');
+  assert.equal(fakeStarts.length, 1);
+  const launched = fakeStarts[0];
+  assert.equal(launched.run.number, 1);
+  assert.equal(launched.run.model, 'nvidia/' + backupId);
+  assert.equal(launched.input.config.model, 'nvidia/' + backupId);
+  assert.equal(launched.run.recovery, undefined);
+  assert.ok(notices.some(([id, body]) => id === 43 && body.includes('Резерв NVIDIA того же тира')));
+  assert.equal(worker.store.get(row.id).attempts.length, 1);
+  assert.match(await fs.readFile(path.join(launched.run.dir, 'journal.jsonl'), 'utf8'), /same-tier-new-admission/);
+  worker.store.close();
+
   console.log(
     JSON.stringify({
       exit,
@@ -189,6 +270,8 @@ try {
       finalAgentStarted: result.agentStarted,
       finalToolUsed: result.toolUsed,
       finalStatus: result.network?.status,
+      trustedNative503: result.nvidiaNativeTransient?.status,
+      followingUntouchedTaskUsedReserve: fakeStarts.length === 1 && launched.run.model === 'nvidia/' + backupId,
       finalResumeable: result.resumeable,
     }),
   );

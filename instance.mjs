@@ -152,6 +152,7 @@ export class Instance {
       selection: primarySelection = null,
       exactModel = null,
       ordinaryAdmission = null,
+      nvidiaAdmission = null,
       beforeStart = null,
     } = {},
   ) {
@@ -272,7 +273,7 @@ export class Instance {
     if (this.config.modelTier) {
       appendJournal(dir, {
         stage: 'model',
-        event: 'tier-selection',
+        event: nvidiaAdmission === 'future' ? 'same-tier-new-admission' : 'tier-selection',
         status: 'info',
         detail: model,
         selection: model,
