@@ -15,7 +15,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "smoke": "node smoke.mjs",
-    "contracts": "node contracts.mjs && node --test test/main-clone-cleanup.test.mjs test/registered-worktrees.test.mjs test/interruption-recovery.test.mjs test/workspace-hygiene.test.mjs test/workspace-remediation-policy.test.mjs test/trusted-screenshot.test.mjs test/generation-telemetry.test.mjs test/speed-probe.test.mjs test/analytics-approval.test.mjs test/nvidia-failover.test.mjs test/tier-transition-policy.test.mjs test/v1-diagnostic.test.mjs",
+    "contracts": "node contracts.mjs && node --test test/main-clone-cleanup.test.mjs test/registered-worktrees.test.mjs test/interruption-recovery.test.mjs test/workspace-hygiene.test.mjs test/workspace-remediation-policy.test.mjs test/trusted-screenshot.test.mjs test/generation-telemetry.test.mjs test/speed-probe.test.mjs test/analytics-approval.test.mjs test/nvidia-failover.test.mjs test/tier-transition-policy.test.mjs test/tier-transition-tracker.test.mjs test/v1-diagnostic.test.mjs",
     "distribution:check": "node check-distribution.mjs .",
     "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run test:pilot && node test/queue-assignment.mjs && node test/dynamic-dispatch.mjs && node test/ordinary-execution.mjs && npm run distribution:check",
     "test:pilot": "node test/pilot-fixture.mjs && node test/pilot-local-preparation.mjs"
