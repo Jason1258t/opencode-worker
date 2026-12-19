@@ -168,7 +168,9 @@ export class Worker {
     this.tracker = tracker;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
     this.workspaceHygiene = createWorkspaceHygiene();
-    this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot);
+    this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot, {
+      access: config.trustedScreenshotAccess,
+    });
     this.sample = { mode: 'unknown' };
     this.error = null;
     this.syncError = null;

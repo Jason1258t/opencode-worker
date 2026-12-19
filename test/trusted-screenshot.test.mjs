@@ -9,7 +9,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { createApi } from '../api.mjs';
-import { TrustedScreenshot, requestTrustedScreenshot, validateScreenshotApproval } from '../trusted-screenshot.mjs';
+import {
+  TrustedScreenshot,
+  requestTrustedScreenshot,
+  validateScreenshotAccess,
+  validateScreenshotApproval,
+} from '../trusted-screenshot.mjs';
 
 const queueId = 'c78b0690-093c-4cfd-8bbf-90fee4fa3a9e';
 const task = { id: queueId, project: 'tfc-plans', devId: 971, queueGeneration: 4 };
@@ -136,6 +141,36 @@ test('exact opt-in, real Unix transport, stored PNG and authorization boundary',
   assert.deepEqual(await bad.attach(task, { number: 3 }), { status: 'unavailable' });
   assert.equal(calls, 2, 'invalid response is not retried');
   assert.equal(bad.png(queueId, 3), null);
+
+  invalidReceipts = false;
+  const rule = { project: task.project, devId: task.devId, fixtureId, manifestSha256: approval.manifestSha256 };
+  const projects = { [task.project]: {} };
+  for (const invalid of [
+    [rule, rule],
+    [{ ...rule, url: 'http://example.test' }],
+    [{ ...rule, fixtureId: 'other' }],
+    [{ ...rule, manifestSha256: 'bad' }],
+  ])
+    assert.throws(() => validateScreenshotAccess(invalid, projects), /trustedScreenshotAccess/);
+  const access = validateScreenshotAccess([rule], projects);
+  const persistent = new TrustedScreenshot(db, null, { ...options, access });
+  assert.equal(await persistent.attach({ ...task, devId: 972 }, attempt), null);
+  assert.equal(await persistent.attach({ ...task, project: 'another' }, attempt), null);
+  assert.equal(await persistent.attach({ ...task, queueGeneration: null }, attempt), null);
+  assert.equal(await persistent.attach({ ...task, id: 'invalid' }, attempt), null);
+  assert.equal(calls, 2);
+  assert.deepEqual(
+    await persistent.attach(task, attempt),
+    receipt,
+    'legacy receipt stays idempotent across config change',
+  );
+  const nextTask = { ...task, id: 'c78b0690-093c-4cfd-8bbf-90fee4fa3a91', queueGeneration: 5 };
+  const next = await persistent.attach(nextTask, { number: 1 });
+  assert.equal(next.status, 'captured');
+  assert.equal(await persistent.attach({ ...nextTask, queueGeneration: 6 }, { number: 1 }), null);
+  assert.deepEqual(await new TrustedScreenshot(db, null, { ...options, access }).attach(nextTask, { number: 1 }), next);
+  assert.equal((await persistent.attach(nextTask, { number: 2 })).status, 'captured');
+  assert.equal(calls, 4, 'one capture per actual queue incarnation and attempt');
 });
 
 test('restart after durable pre-send claim cannot rerun unknown capture', async () => {
