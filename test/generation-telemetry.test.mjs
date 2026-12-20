@@ -100,6 +100,8 @@ test('два слота: реальный reconcile → SQLite/outbox и HTTP /s
     }
     const a = await add(10, 'nvidia', 'main', true, true);
     const b = await add(11, 'freellmapi', 'freellmapi', true, false);
+    worker.store.update(a.row.id, { createdAt: now - 500, readyAt: now - 75, readyGeneration: 3, queueGeneration: 3 });
+    worker.store.update(b.row.id, { createdAt: now - 500, readyAt: now - 75, readyGeneration: 2, queueGeneration: 3 });
     assert.equal(worker.store.list().filter((x) => x.status === 'running').length, 2);
     // Две физические пробы того же времени не привязываются к любой из двух попыток.
     const probe = { at: now, kind: 'probe', key: 'actual/probe', outcome: 'completed' };
@@ -135,6 +137,11 @@ test('два слота: реальный reconcile → SQLite/outbox и HTTP /s
     assert.equal(saved.find((x) => x.model === 'actual/probe').task_id, null);
     assert.equal(worker.store.attemptResult(a.row.id, 1).result.runnerOutcome, 'completed');
     assert.equal(worker.store.attemptResult(b.row.id, 1).result.runnerOutcome, 'failed');
+    assert.equal(worker.store.attemptResult(a.row.id, 1).result.queueMs, 75);
+    assert.equal(worker.store.attemptResult(a.row.id, 1).result.queueTiming, 'observed-ready-v1');
+    assert.equal(worker.store.attemptResult(a.row.id, 1).result.enqueuedMs, 500);
+    assert.equal(worker.store.attemptResult(b.row.id, 1).result.queueMs, null);
+    assert.equal(worker.store.attemptResult(blank.row.id, 1).result.queueMs, null);
     const unknown = collectExecutorMetrics({ store: worker.store, executor: 'main', project: 'fixture' });
     assert.equal(unknown.nSteps, 0);
     assert.equal(unknown.stageOutcome.runner.completed, 1);
@@ -197,4 +204,114 @@ test('два слота: реальный reconcile → SQLite/outbox и HTTP /s
     await worker.shutdown();
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test('готовность очереди наблюдается после снятия блокеров и сохраняется при рестарте', async () => {
+  const { Store } = await import('../store.mjs');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ocw984-ready-'));
+  let store = new Store(path.join(root, 'queue.db'));
+  const config = { projects: { fixture: {} } };
+  const worker = Object.assign(Object.create(Worker.prototype), { store, config });
+  try {
+    const task = store.add('fixture', 'Dev-задача #984: fixture', Date.now() - 60000, 7);
+    store.update(task.id, { updatedAt: 123 });
+    const revisionAt = store.get(task.id).updatedAt;
+    const row = {
+      id: 984,
+      project: 'fixture',
+      queueGeneration: 7,
+      workerMayTake: true,
+      kind: 'docs',
+      area: 'public-docs-review',
+    };
+    worker.refreshQueueOrder([row]);
+    assert.equal(store.get(task.id).updatedAt, revisionAt);
+    assert.throws(() => store.setQueueObservation(task.id, { updatedAt: 999 }), /Недопустимое/);
+    worker.refreshQueueOrder([{ ...row, blockedReason: 'Зависимость' }]);
+    assert.equal(store.get(task.id).readyAt, null);
+    const observed = Date.now();
+    worker.refreshQueueOrder([row]);
+    const readyRevisionAt = store.get(task.id).updatedAt;
+    const readyAt = store.get(task.id).readyAt;
+    assert.equal(store.get(task.id).trackerKind, 'docs');
+    assert.equal(store.get(task.id).trackerArea, 'public-docs-review');
+    assert.ok(readyAt >= observed);
+    assert.ok(readyAt > task.createdAt);
+    worker.refreshQueueOrder([row]);
+    assert.equal(store.get(task.id).readyAt, readyAt);
+    assert.equal(store.get(task.id).updatedAt, readyRevisionAt);
+    store.close();
+    store = new Store(path.join(root, 'queue.db'));
+    worker.store = store;
+    worker.refreshQueueOrder([row]);
+    assert.equal(store.get(task.id).readyAt, readyAt);
+    for (const patch of [
+      { waitNetwork: true },
+      { notBefore: Date.now() + 60000 },
+      { trackerQueueHold: true },
+      { cancelRequested: true },
+    ]) {
+      store.update(task.id, patch);
+      worker.refreshQueueOrder([row]);
+      assert.equal(store.get(task.id).readyAt, null);
+      store.update(task.id, { waitNetwork: false, notBefore: 0, trackerQueueHold: false, cancelRequested: false });
+      worker.refreshQueueOrder([row]);
+      assert.ok(Number.isSafeInteger(store.get(task.id).readyAt));
+    }
+    for (const changed of [
+      { ...row, workerMayTake: false },
+      { ...row, queueGeneration: 8 },
+      { ...row, project: 'unknown' },
+    ]) {
+      worker.refreshQueueOrder([changed]);
+      assert.equal(store.get(task.id).readyAt, null);
+    }
+  } finally {
+    store.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('сравнимая выборка исключает чужой класс, профиль и неизвестные версии', () => {
+  const result = {
+    project: 'fixture',
+    model: 'model',
+    harness: 'opencode',
+    taskBucket: 'docs',
+    taskClass: 'public-docs-review',
+    configVersion: 'v1',
+    executionProfile: 'bounded-docs-review-v1',
+    queueMs: 10,
+    queueTiming: 'observed-ready-v1',
+  };
+  const attempts = [
+    result,
+    { ...result, taskBucket: 'code' },
+    { ...result, executionProfile: 'ordinary' },
+    { ...result, configVersion: undefined },
+    { ...result, taskClass: 'infra' },
+  ];
+  const metrics = collectExecutorMetrics({
+    store: { attemptResultsByExecutor: () => attempts.map((result) => ({ result })), generationAggregates: () => [] },
+    executor: 'main',
+    ...result,
+  });
+  assert.equal(metrics.nTasks, 1);
+  assert.equal(metrics.timings.queue.p50Ms, 10);
+  assert.equal(metrics.stageOutcome.acceptance.unknown, 1);
+  const legacy = collectExecutorMetrics({
+    store: {
+      attemptResultsByExecutor: () => [
+        { result },
+        { result: { ...result, queueTiming: undefined, queueMs: 9999 } },
+        { result: { ...result, queueMs: -1 } },
+        { result: { ...result, queueMs: Infinity } },
+      ],
+      generationAggregates: () => [],
+    },
+    executor: 'main',
+  });
+  assert.equal(legacy.nTasks, 4);
+  assert.deepEqual(legacy.queueMs, [10]);
+  assert.equal(legacy.timings.queue.n, 1);
 });

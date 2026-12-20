@@ -138,9 +138,11 @@ function timings(values) {
 export function collectExecutorMetrics({
   store,
   executor,
-  harness = 'opencode',
-  taskBucket = 'code',
-  configVersion = '',
+  harness = null,
+  taskBucket = null,
+  configVersion = null,
+  taskClass = null,
+  executionProfile = null,
   since = 0,
   project = null,
   model = null,
@@ -186,7 +188,16 @@ export function collectExecutorMetrics({
   for (const attempt of attempts) {
     if (since && attempt.finalizedAt && attempt.finalizedAt < since) continue;
     const result = attempt.result || {};
-    if ((project && result.project !== project) || (model && result.model !== model)) continue;
+    if (
+      (project && result.project !== project) ||
+      (model && result.model !== model) ||
+      (harness && result.harness !== harness) ||
+      (taskBucket && result.taskBucket !== taskBucket) ||
+      (configVersion && result.configVersion !== configVersion) ||
+      (taskClass && result.taskClass !== taskClass) ||
+      (executionProfile && result.executionProfile !== executionProfile)
+    )
+      continue;
     nTasks += 1;
     const accepted = result.accepted === true;
     const firstPass = result.firstAccepted === true;
@@ -207,7 +218,8 @@ export function collectExecutorMetrics({
     const count = Number.isFinite(attempt.attempts) ? attempt.attempts : 1;
     totalAttempts += count;
     attemptCounts.push(count);
-    if (typeof result.queueMs === 'number') queueMs.push(result.queueMs);
+    if (result.queueTiming === 'observed-ready-v1' && Number.isFinite(result.queueMs) && result.queueMs >= 0)
+      queueMs.push(result.queueMs);
     if (typeof result.activeMs === 'number') activeMs.push(result.activeMs);
     if (typeof result.wallMs === 'number') wallMs.push(result.wallMs);
     if (typeof result.toolMs === 'number') toolMs.push(result.toolMs);
@@ -230,6 +242,14 @@ export function collectExecutorMetrics({
 
   for (const row of genRows) {
     if (since && row.lastAt && row.lastAt < since) continue;
+    if (
+      (harness && row.harness !== harness) ||
+      (taskBucket && row.taskBucket !== taskBucket) ||
+      (configVersion && row.configVersion !== configVersion) ||
+      (taskClass && row.taskClass !== taskClass) ||
+      (executionProfile && row.executionProfile !== executionProfile)
+    )
+      continue;
     if (row.sampleKind !== 'physical-call' || row.origin !== 'live') continue;
     genSteps += row.samples || 0;
     genErrors += row.errors || 0;
@@ -253,6 +273,8 @@ export function collectExecutorMetrics({
     harness,
     taskBucket,
     configVersion,
+    taskClass,
+    executionProfile,
     nTasks,
     nAccepted,
     nAcceptanceObserved,
