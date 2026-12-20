@@ -21,6 +21,7 @@ function distribution(values, eligible, measuredAt, asOf) {
   };
 }
 export function passiveStats(db, { asOf = Date.now(), limit = 30 } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 30) throw new TypeError('Неверный лимит групп');
   if (!Number.isSafeInteger(asOf) || asOf <= 0) throw new TypeError('Неверная граница окна');
   const rows = db
     .prepare(
@@ -90,7 +91,7 @@ export function passiveStats(db, { asOf = Date.now(), limit = 30 } = {}) {
       groups: all.slice(0, limit),
     };
   });
-  return {
+  const summary = {
     schemaVersion: 1,
     policyVersion: PASSIVE_POLICY,
     asOf,
@@ -119,4 +120,10 @@ export function passiveStats(db, { asOf = Date.now(), limit = 30 } = {}) {
     lateEvents: 'recomputed-from-raw',
     persistedAggregates: false,
   };
+  // Оставляем место истории и остальным полям в серверном лимите снимка 256 КБ.
+  while (Buffer.byteLength(JSON.stringify(summary)) > 48 * 1024 && summary.rows.length) {
+    const removed = summary.rows.pop();
+    summary.windows.find((w) => w.days === removed.days).truncated = true;
+  }
+  return summary;
 }

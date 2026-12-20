@@ -76,3 +76,32 @@ test('адресное чтение passive API требует авториза�
     store.db.close();
   }
 });
+
+test('лимит размера оставляет место истории снимка и явно отмечает обрезку', () => {
+  const store = new Store(':memory:');
+  const asOf = Date.now();
+  try {
+    for (let i = 0; i < 45; i++)
+      store.recordGenerationEvent({
+        producerId: 'fixture',
+        eventId: 'g1:sdk-step:' + i,
+        occurredAt: asOf - 1,
+        receivedAt: asOf,
+        sessionId: 'session',
+        logicalRequestId: String(i),
+        physicalCallId: String(i),
+        model: 'м'.repeat(480) + i,
+        project: 'п'.repeat(480),
+        executor: 'main',
+        origin: 'live',
+        outcome: 'completed',
+      });
+    const result = passiveStats(store.db, { asOf });
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 48 * 1024);
+    assert.ok(result.windows.every((w) => w.truncated && w.totalGroups === 45));
+    assert.ok(result.rows.every((r) => Object.keys(r).length <= 40));
+    assert.throws(() => passiveStats(store.db, { asOf, limit: 31 }), TypeError);
+  } finally {
+    store.db.close();
+  }
+});
