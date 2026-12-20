@@ -20,7 +20,6 @@ const queueId = 'c78b0690-093c-4cfd-8bbf-90fee4fa3a9e';
 const task = { id: queueId, project: 'tfc-plans', devId: 971, queueGeneration: 4 };
 const attempt = { number: 2 };
 const fixtureId = process.env.OCW_REAL_FIXTURE_ID ?? 'freellmapi-mobile';
-const [width, height] = fixtureId === 'worker-dashboard' ? [1440, 900] : [390, 844];
 function blankPng(width, height) {
   const block = (name, data) => {
     const bytes = Buffer.concat([Buffer.from(name), data]);
@@ -52,126 +51,156 @@ const approval = {
   expiresAt: 6000,
 };
 
-test('exact opt-in, real Unix transport, stored PNG and authorization boundary', async (t) => {
-  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ocwshot-'));
-  t.after(() => fs.rm(temp, { recursive: true, force: true }));
-  const db = new DatabaseSync(path.join(temp, 'db'));
-  t.after(() => db.close());
-  const png = process.env.OCW_REAL_FIXTURE_PNG
-    ? await fs.readFile(process.env.OCW_REAL_FIXTURE_PNG)
-    : blankPng(width, height);
-  const pngSha256 = createHash('sha256').update(png).digest('hex');
-  let calls = 0;
-  let invalidReceipts = false;
-  const server = http.createServer(async (req, res) => {
-    calls++;
-    assert.equal(req.method, 'POST');
-    assert.equal(req.url, '/v1/capture');
-    let body = '';
-    for await (const data of req) body += data.toString();
-    const payload = JSON.parse(body);
-    assert.deepEqual(Object.keys(payload).sort(), ['fixtureId', 'manifestSha256', 'requestId', 'version']);
-    assert.equal(payload.fixtureId, approval.fixtureId);
-    assert.equal(payload.manifestSha256, approval.manifestSha256);
-    const out = JSON.stringify({
-      ...payload,
-      width,
-      height,
-      pngSha256: invalidReceipts ? '0'.repeat(64) : pngSha256,
-      pngBase64: png.toString('base64'),
+for (const scenario of process.env.OCW_REAL_FIXTURE_ID
+  ? [fixtureId]
+  : ['freellmapi-mobile', 'freellmapi-mobile-loading']) {
+  test(`${scenario}: точное разрешение, Unix socket, PNG и границы доступа`, async (t) => {
+    const fixtureId = scenario;
+    const [width, height] = fixtureId === 'worker-dashboard' ? [1440, 900] : [390, 844];
+    const scenarioApproval = { ...approval, fixtureId };
+    const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ocwshot-'));
+    t.after(() => fs.rm(temp, { recursive: true, force: true }));
+    const db = new DatabaseSync(path.join(temp, 'db'));
+    t.after(() => db.close());
+    const png = process.env.OCW_REAL_FIXTURE_PNG
+      ? await fs.readFile(process.env.OCW_REAL_FIXTURE_PNG)
+      : blankPng(width, height);
+    const pngSha256 = createHash('sha256').update(png).digest('hex');
+    let calls = 0;
+    let invalidReceipts = false;
+    const server = http.createServer(async (req, res) => {
+      calls++;
+      assert.equal(req.method, 'POST');
+      assert.equal(req.url, '/v1/capture');
+      let body = '';
+      for await (const data of req) body += data.toString();
+      const payload = JSON.parse(body);
+      assert.deepEqual(Object.keys(payload).sort(), ['fixtureId', 'manifestSha256', 'requestId', 'version']);
+      assert.equal(payload.fixtureId, scenarioApproval.fixtureId);
+      assert.equal(payload.manifestSha256, scenarioApproval.manifestSha256);
+      const out = JSON.stringify({
+        ...payload,
+        width,
+        height,
+        pngSha256: invalidReceipts ? '0'.repeat(64) : pngSha256,
+        pngBase64: png.toString('base64'),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(out) });
+      res.end(out);
     });
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(out) });
-    res.end(out);
+    const socket = path.join(temp, 'canary.sock');
+    server.listen(socket);
+    await once(server, 'listening');
+    t.after(() => server.close());
+    const options = {
+      now: () => 5000,
+      capture: (payload, opts) => requestTrustedScreenshot(payload, { socket, ...opts }),
+    };
+    assert.equal(validateScreenshotApproval(undefined, {}), null);
+    assert.throws(() =>
+      validateScreenshotApproval({ ...scenarioApproval, url: 'http://example.test' }, { [task.project]: {} }),
+    );
+    assert.deepEqual(validateScreenshotApproval(scenarioApproval, { [task.project]: {} }), scenarioApproval);
+    const screens = new TrustedScreenshot(db, scenarioApproval, options);
+    assert.equal(await screens.attach({ ...task, queueGeneration: 3 }, attempt), null);
+    assert.equal(await screens.attach({ ...task, project: 'another' }, attempt), null);
+    assert.equal(await screens.attach({ ...task, devId: 973 }, attempt), null);
+    assert.equal(await screens.attach(task, { number: 1 }), null);
+    assert.equal(await new TrustedScreenshot(db, null, options).attach(task, attempt), null);
+    assert.equal(
+      await new TrustedScreenshot(db, scenarioApproval, { ...options, now: () => 7000 }).attach(task, attempt),
+      null,
+    );
+    assert.equal(calls, 0);
+    const receipt = await screens.attach(task, attempt);
+    assert.equal(receipt.status, 'captured');
+    assert.equal(receipt.pngSha256, pngSha256);
+    const reopened = new TrustedScreenshot(db, scenarioApproval, options);
+    assert.deepEqual(await reopened.attach(task, attempt), receipt);
+    assert.deepEqual(reopened.png(queueId, 2), png);
+    assert.equal(calls, 1);
+    const otherFixture = fixtureId === 'freellmapi-mobile' ? 'freellmapi-mobile-loading' : 'freellmapi-mobile';
+    assert.equal(
+      await new TrustedScreenshot(db, { ...scenarioApproval, fixtureId: otherFixture }, options).attach(task, attempt),
+      null,
+      'другая фикстура не может переиспользовать PNG той же попытки',
+    );
+    assert.equal(calls, 1);
+    assert.throws(() =>
+      validateScreenshotApproval({ ...scenarioApproval, fixtureId: 'unknown' }, { [task.project]: {} }),
+    );
+
+    const bearer = 't'.repeat(32);
+    const api = createApi({
+      config: { token: bearer },
+      store: { attemptResult: () => ({ result: { trustedScreenshot: receipt } }) },
+      trustedScreenshot: reopened,
+      attachScheduler: () => {},
+    });
+    api.listen(0, '127.0.0.1');
+    await once(api, 'listening');
+    t.after(() => api.close());
+    const url = `http://127.0.0.1:${api.address().port}/tasks/${queueId}/attempts/2/trusted-screenshot`;
+    assert.equal((await fetch(url)).status, 401);
+    assert.equal(
+      (await fetch(url, { headers: { authorization: `Bearer ${bearer}`, origin: 'https://example.test' } })).status,
+      403,
+    );
+    const downloaded = await fetch(url, { headers: { authorization: `Bearer ${bearer}` } });
+    assert.equal(downloaded.status, 200);
+    assert.equal(downloaded.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), png);
+    assert.equal(
+      (await fetch(url.replace('/2/', '/3/'), { headers: { authorization: `Bearer ${bearer}` } })).status,
+      404,
+    );
+
+    invalidReceipts = true;
+    const bad = new TrustedScreenshot(db, { ...scenarioApproval, attempt: 3 }, options);
+    assert.deepEqual(await bad.attach(task, { number: 3 }), { status: 'unavailable' });
+    assert.deepEqual(await bad.attach(task, { number: 3 }), { status: 'unavailable' });
+    assert.equal(calls, 2, 'invalid response is not retried');
+    assert.equal(bad.png(queueId, 3), null);
+
+    invalidReceipts = false;
+    const rule = {
+      project: task.project,
+      devId: task.devId,
+      fixtureId,
+      manifestSha256: scenarioApproval.manifestSha256,
+    };
+    const projects = { [task.project]: {} };
+    for (const invalid of [
+      [rule, rule],
+      [{ ...rule, url: 'http://example.test' }],
+      [{ ...rule, fixtureId: 'other' }],
+      [{ ...rule, manifestSha256: 'bad' }],
+    ])
+      assert.throws(() => validateScreenshotAccess(invalid, projects), /trustedScreenshotAccess/);
+    const access = validateScreenshotAccess([rule], projects);
+    const persistent = new TrustedScreenshot(db, null, { ...options, access });
+    assert.equal(await persistent.attach({ ...task, devId: 972 }, attempt), null);
+    assert.equal(await persistent.attach({ ...task, project: 'another' }, attempt), null);
+    assert.equal(await persistent.attach({ ...task, queueGeneration: null }, attempt), null);
+    assert.equal(await persistent.attach({ ...task, id: 'invalid' }, attempt), null);
+    assert.equal(calls, 2);
+    assert.deepEqual(
+      await persistent.attach(task, attempt),
+      receipt,
+      'legacy receipt stays idempotent across config change',
+    );
+    const nextTask = { ...task, id: 'c78b0690-093c-4cfd-8bbf-90fee4fa3a91', queueGeneration: 5 };
+    const next = await persistent.attach(nextTask, { number: 1 });
+    assert.equal(next.status, 'captured');
+    assert.equal(await persistent.attach({ ...nextTask, queueGeneration: 6 }, { number: 1 }), null);
+    assert.deepEqual(
+      await new TrustedScreenshot(db, null, { ...options, access }).attach(nextTask, { number: 1 }),
+      next,
+    );
+    assert.equal((await persistent.attach(nextTask, { number: 2 })).status, 'captured');
+    assert.equal(calls, 4, 'one capture per actual queue incarnation and attempt');
   });
-  const socket = path.join(temp, 'canary.sock');
-  server.listen(socket);
-  await once(server, 'listening');
-  t.after(() => server.close());
-  const options = {
-    now: () => 5000,
-    capture: (payload, opts) => requestTrustedScreenshot(payload, { socket, ...opts }),
-  };
-  assert.equal(validateScreenshotApproval(undefined, {}), null);
-  assert.throws(() => validateScreenshotApproval({ ...approval, url: 'http://example.test' }, { [task.project]: {} }));
-  assert.deepEqual(validateScreenshotApproval(approval, { [task.project]: {} }), approval);
-  const screens = new TrustedScreenshot(db, approval, options);
-  assert.equal(await screens.attach({ ...task, queueGeneration: 3 }, attempt), null);
-  assert.equal(await screens.attach({ ...task, project: 'another' }, attempt), null);
-  assert.equal(await screens.attach({ ...task, devId: 973 }, attempt), null);
-  assert.equal(await screens.attach(task, { number: 1 }), null);
-  assert.equal(await new TrustedScreenshot(db, null, options).attach(task, attempt), null);
-  assert.equal(await new TrustedScreenshot(db, approval, { ...options, now: () => 7000 }).attach(task, attempt), null);
-  assert.equal(calls, 0);
-  const receipt = await screens.attach(task, attempt);
-  assert.equal(receipt.status, 'captured');
-  assert.equal(receipt.pngSha256, pngSha256);
-  const reopened = new TrustedScreenshot(db, approval, options);
-  assert.deepEqual(await reopened.attach(task, attempt), receipt);
-  assert.deepEqual(reopened.png(queueId, 2), png);
-  assert.equal(calls, 1);
-
-  const bearer = 't'.repeat(32);
-  const api = createApi({
-    config: { token: bearer },
-    store: { attemptResult: () => ({ result: { trustedScreenshot: receipt } }) },
-    trustedScreenshot: reopened,
-    attachScheduler: () => {},
-  });
-  api.listen(0, '127.0.0.1');
-  await once(api, 'listening');
-  t.after(() => api.close());
-  const url = `http://127.0.0.1:${api.address().port}/tasks/${queueId}/attempts/2/trusted-screenshot`;
-  assert.equal((await fetch(url)).status, 401);
-  assert.equal(
-    (await fetch(url, { headers: { authorization: `Bearer ${bearer}`, origin: 'https://example.test' } })).status,
-    403,
-  );
-  const downloaded = await fetch(url, { headers: { authorization: `Bearer ${bearer}` } });
-  assert.equal(downloaded.status, 200);
-  assert.equal(downloaded.headers.get('content-type'), 'image/png');
-  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), png);
-  assert.equal(
-    (await fetch(url.replace('/2/', '/3/'), { headers: { authorization: `Bearer ${bearer}` } })).status,
-    404,
-  );
-
-  invalidReceipts = true;
-  const bad = new TrustedScreenshot(db, { ...approval, attempt: 3 }, options);
-  assert.deepEqual(await bad.attach(task, { number: 3 }), { status: 'unavailable' });
-  assert.deepEqual(await bad.attach(task, { number: 3 }), { status: 'unavailable' });
-  assert.equal(calls, 2, 'invalid response is not retried');
-  assert.equal(bad.png(queueId, 3), null);
-
-  invalidReceipts = false;
-  const rule = { project: task.project, devId: task.devId, fixtureId, manifestSha256: approval.manifestSha256 };
-  const projects = { [task.project]: {} };
-  for (const invalid of [
-    [rule, rule],
-    [{ ...rule, url: 'http://example.test' }],
-    [{ ...rule, fixtureId: 'other' }],
-    [{ ...rule, manifestSha256: 'bad' }],
-  ])
-    assert.throws(() => validateScreenshotAccess(invalid, projects), /trustedScreenshotAccess/);
-  const access = validateScreenshotAccess([rule], projects);
-  const persistent = new TrustedScreenshot(db, null, { ...options, access });
-  assert.equal(await persistent.attach({ ...task, devId: 972 }, attempt), null);
-  assert.equal(await persistent.attach({ ...task, project: 'another' }, attempt), null);
-  assert.equal(await persistent.attach({ ...task, queueGeneration: null }, attempt), null);
-  assert.equal(await persistent.attach({ ...task, id: 'invalid' }, attempt), null);
-  assert.equal(calls, 2);
-  assert.deepEqual(
-    await persistent.attach(task, attempt),
-    receipt,
-    'legacy receipt stays idempotent across config change',
-  );
-  const nextTask = { ...task, id: 'c78b0690-093c-4cfd-8bbf-90fee4fa3a91', queueGeneration: 5 };
-  const next = await persistent.attach(nextTask, { number: 1 });
-  assert.equal(next.status, 'captured');
-  assert.equal(await persistent.attach({ ...nextTask, queueGeneration: 6 }, { number: 1 }), null);
-  assert.deepEqual(await new TrustedScreenshot(db, null, { ...options, access }).attach(nextTask, { number: 1 }), next);
-  assert.equal((await persistent.attach(nextTask, { number: 2 })).status, 'captured');
-  assert.equal(calls, 4, 'one capture per actual queue incarnation and attempt');
-});
+}
 
 test('restart after durable pre-send claim cannot rerun unknown capture', async () => {
   const db = new DatabaseSync(':memory:');
