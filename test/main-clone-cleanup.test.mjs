@@ -174,6 +174,44 @@ test('последующая правка предка или повторная
   assert.deepEqual(fs.readdirSync(f.logs), []);
 });
 
+test('fresh proof permits restrictive regular-file permissions and leaves legacy manifests valid', async (t) => {
+  const f = fixture(t);
+  const legacy = { ...f.manifest, files: f.manifest.files.map(({ permissions: _permissions, ...row }) => row) };
+  assert.equal(planMainCloneCleanup(f.repo, legacy).files, 2);
+  fs.chmodSync(f.file(tracked), 0o600);
+  f.manifest.files[0] = observeOwnedMainFile(f.repo, tracked);
+  assert.equal(f.manifest.files[0].permissions, 0o600);
+  assert.throws(() => planMainCloneCleanup(f.repo, legacy), /отпечаток/);
+  const plan = f.plan();
+  assert.equal(await f.apply(plan), 2);
+  assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), original);
+  assert.equal(fs.statSync(f.file(tracked)).mode & 0o777, 0o600);
+  const archive = path.join(f.logs, fs.readdirSync(f.logs)[0]);
+  const backup = JSON.parse(fs.readFileSync(path.join(archive, 'quarantine-manifest.json'), 'utf8'));
+  assert.equal(backup.files.find((entry) => entry.path === tracked).mode, 0o600);
+});
+
+test('matching proof never accepts added access, changed executable bits or stale chmod', async (t) => {
+  const f = fixture(t);
+  for (const mode of [0o664, 0o744]) {
+    fs.chmodSync(f.file(tracked), mode);
+    f.manifest.files[0] = observeOwnedMainFile(f.repo, tracked);
+    assert.throws(f.plan, /отпечаток|манифест/);
+  }
+  fs.chmodSync(f.file(tracked), 0o4644);
+  const observed = observeOwnedMainFile(f.repo, tracked);
+  // Some sandboxes strip special bits during chmod; test rejection of the manifest regardless.
+  f.manifest.files[0] = { ...observed, permissions: 0o4644 };
+  assert.throws(f.plan, /манифест/);
+  fs.chmodSync(f.file(tracked), 0o640);
+  f.manifest.files[0] = observeOwnedMainFile(f.repo, tracked);
+  const plan = f.plan();
+  fs.chmodSync(f.file(tracked), 0o600);
+  await assert.rejects(f.apply(plan), /отпечаток/);
+  assert.equal(fs.readFileSync(f.file(tracked), 'utf8'), trace);
+  assert.deepEqual(fs.readdirSync(f.logs), []);
+});
+
 test('failure to seal the full private backup does not alter any original file or index', async (t) => {
   const f = fixture(t);
   const plan = f.plan();
