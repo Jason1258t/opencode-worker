@@ -3951,7 +3951,7 @@ export class Worker {
       status: result.ok ? 'ok' : 'error',
       detail: `unit ${attempt.unit}: ${state.Result ?? state.ActiveState ?? 'завершён'}`,
       attempt: attempt.number,
-      ...(result.error ? { error: { message: result.error, ...(result.network ?? {}) } } : {}),
+      ...(result.error ? { error: { message: result.error, ...result.network } } : {}),
     });
     const retries = task.retryCount ?? 0;
     const claimOutcomeUncertain =
@@ -4557,6 +4557,8 @@ export class Worker {
             if (commits.length && (!worktree || !fs.existsSync(worktree))) return observeMissingWorktree();
             return receipt('not-run', 'blocked', 'Не удалось прочитать HEAD рабочей копии перед проверками выпуска.');
           }
+          if ((await git(worktree, 'status', '--porcelain', '--untracked-files=all')).stdout.trim())
+            return receipt('not-run', 'blocked', 'В рабочей копии есть несохранённые изменения; выпуск не начинался.');
           if (commits.length && (await git(repo, 'branch', '--show-current')).stdout.trim() !== 'main')
             return receipt('not-run', 'blocked', 'Основной клон не на main; выпуск не начинался.');
           if (commits.length && (await git(repo, 'rev-parse', 'HEAD')).stdout.trim() !== base)
@@ -4582,7 +4584,7 @@ export class Worker {
           if (commits.length !== observedCommits.length || commits.some((hash, i) => hash !== observedCommits[i]))
             return receipt('not-run', 'blocked', 'Фактические коммиты worktree не совпали с результатом попытки.');
           const profile = projectProfile(task.project, project);
-          if (commits.length && profile === 'site' && project.autoDeploySite !== true)
+          if (commits.length && profile === 'site' && project.autoDeploySite !== true && project.autoPushMain !== true)
             return receipt('not-run', 'site-hold', 'Автовыпуск сайта не включён; Git push и деплоя не было.');
           if (commits.length && profile !== 'site' && project.autoPushMain !== true)
             return receipt(
@@ -4617,7 +4619,7 @@ export class Worker {
               commit: candidate,
               ref,
               originFingerprint,
-              siteDeployRequested: profile === 'site',
+              siteDeployRequested: profile === 'site' && project.autoDeploySite === true,
               preparedAt: Date.now(),
             })
           )
@@ -4652,7 +4654,7 @@ export class Worker {
               'Прочитанный origin/main не совпал с отправленным коммитом.',
             );
           const verified = { ref, commit: candidate, base, provider };
-          if (profile !== 'site')
+          if (profile !== 'site' || project.autoDeploySite !== true)
             return receipt('passed', 'pushed', 'Коммит подтверждён чтением origin/main.', verified);
           try {
             await runScoped('npm', ['run', 'deploy:site'], { cwd: repo, timeout: 600000 });

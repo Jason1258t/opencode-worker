@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { checkpointWorktree } from './save-worktree.mjs';
 import { classifyAttemptStage } from './attempt-stage.mjs';
 import { createToolRecoveryEvidence } from './interruption-recovery.mjs';
 import { observeNvidiaNativeTransient } from './nvidia-failover.mjs';
@@ -229,7 +230,7 @@ const activeStandTools = new Set();
 const heartbeatEvents = new Map();
 function isUsefulProgress(event) {
   if (['activity', 'session', 'error', 'end'].includes(event.k)) return false;
-  const { t, ...content } = event;
+  const { t: _t, ...content } = event;
   const key = event.id ?? event.k;
   const signature = createHash('sha256').update(JSON.stringify(content)).digest('hex');
   if (heartbeatEvents.get(key) === signature) return false;
@@ -1162,6 +1163,16 @@ ${JSON.stringify(detail, null, 2)}
         pilotArtifactFailed: true,
       });
     }
+  }
+  if (!attempt.pilot && controllerOwnsRelease && fs.existsSync(attempt.worktree)) {
+    const checkpoint = await checkpointWorktree(attempt.worktree, attempt.branch, task.devId ?? task.id);
+    if (checkpoint)
+      appendJournal(attempt.dir, {
+        stage: 'git',
+        event: 'checkpoint',
+        status: 'ok',
+        detail: `Результат сохранён: ${checkpoint}`,
+      });
   }
   let commits = [];
   if (!attempt.pilot) {

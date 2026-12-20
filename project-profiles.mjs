@@ -11,9 +11,9 @@ export function projectProfile(name, project = {}) {
   return profile;
 }
 
-/** Coordination only; the runner's shell permissions remain unchanged. */
+/** Координация сдачи: права shell раннера этим флагом не меняются. */
 export function automaticReleaseOwnsDelivery(name, project = {}) {
-  return projectProfile(name, project) === 'site' ? project.autoDeploySite === true : project.autoPushMain === true;
+  return project.autoPushMain === true || (projectProfile(name, project) === 'site' && project.autoDeploySite === true);
 }
 
 /** Подготовка выпуска проверяет кандидата; установка production и npm publish сюда не входят. */
