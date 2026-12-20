@@ -74,12 +74,10 @@ export function passiveStats(db, { asOf = Date.now(), limit = 30 } = {}) {
                 samples.map((x) => x[column]),
                 samples.length,
                 measuredAt,
-          receivedAt: samples.reduce((latest, x) => Math.max(latest, x.received_at), 0),
                 asOf,
               ),
             ]),
           ),
-
         };
       })
       .sort((a, b) => b.samples - a.samples || JSON.stringify(a).localeCompare(JSON.stringify(b)));
