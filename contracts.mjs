@@ -2817,7 +2817,15 @@ export function linkWorkspaces(wt) {
   await step('Ожидание стенда', 'Давление памяти не сокращает ожидание стенда, общие пределы сохраняются', async () => {
     const scenarios = [
       { name: 'stand', signal: true, mode: 'pressure', ageMs: 360000, expected: 'running' },
-      { name: 'no-signal', signal: false, mode: 'pressure', ageMs: 360000, expected: 'failed', reason: 'idle' },
+      {
+        name: 'no-signal',
+        signal: false,
+        mode: 'pressure',
+        ageMs: 360000,
+        expected: 'failed',
+        reason: 'idle',
+        memoryIdle: true,
+      },
       { name: 'normal-limit', signal: true, mode: 'pressure', ageMs: 3600001, expected: 'failed', reason: 'idle' },
       { name: 'critical', signal: true, mode: 'critical', ageMs: 360000, expected: 'failed', reason: 'memory' },
       {
@@ -2854,6 +2862,15 @@ export function linkWorkspaces(wt) {
         const after = w.store.get(task.id);
         assert.equal(after.status, scenario.expected, scenario.name);
         if (scenario.reason) assert.equal(after.result.reason, scenario.reason, scenario.name);
+        if (scenario.reason === 'idle') {
+          const outcome = w.store.attemptResult(task.id, attempt.number).result;
+          assert.equal(outcome.interruption.kind, 'controller-idle', scenario.name);
+          assert.equal(outcome.interruption.shortenedByMemoryPressure, Boolean(scenario.memoryIdle), scenario.name);
+          assert.equal(outcome.retryable, false, scenario.name);
+          assert.equal(outcome.resumeable, false, scenario.name);
+          assert.equal(outcome.interruption.nextAction, 'manual-session-review', scenario.name);
+          assert.equal(Boolean(after.recovery), false, scenario.name);
+        }
         assert.equal(ex.stopped.length, scenario.expected === 'failed' ? 1 : 0, scenario.name);
       } finally {
         w.store.close();
@@ -3363,6 +3380,7 @@ export function linkWorkspaces(wt) {
           ok: true,
           commits: mode === 'mismatch' ? [] : commits,
           result: 'синтетическое выполнение',
+          ...(mode === 'push-hold' && { warning: 'Остаток действительно требует проверки.' }),
         });
         const execution = w.store.attemptResult(job.id, 1);
         const release = w.store.attemptRelease(job.id, 1);
@@ -3402,7 +3420,16 @@ export function linkWorkspaces(wt) {
           assert.match(held.reason, /повторная отправка запрещена/);
           assert.equal(git(bare, 'rev-parse', 'main'), base);
         }
-        assert.equal((await w.snapshot()).history.find((item) => item.queueId === job.id).release.delivery, expected);
+        const history = (await w.snapshot()).history.find((item) => item.queueId === job.id);
+        assert.equal(history.release.delivery, expected);
+        assert.equal(
+          history.warning ?? null,
+          mode === 'push-hold' ? 'Остаток действительно требует проверки.' : null,
+          'неподтверждённая доставка не является оговоркой модели и не заглушает настоящую',
+        );
+        assert.equal(history.completionKind ?? null, mode === 'push-hold' ? 'warning' : null);
+        assert.equal(Boolean(history.release.warning), !release.ready);
+
         await w.shutdown();
         const reopened = new Worker(config, new FakeExecutor());
         try {

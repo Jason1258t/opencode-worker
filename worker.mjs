@@ -1337,14 +1337,13 @@ export class Worker {
         const release = this.store.attemptRelease(attempt.queueId, attempt.number);
         if (release) {
           row.release = { checks: release.checks, delivery: release.delivery };
-          if (!release.ready && release.delivery !== 'pilot-hold') {
-            const warning =
+          // Акт доставки хранится отдельно от фактического результата модели.
+          // Не читаем произвольные поля/сырой reason из штатной квитанции в публичный снимок.
+          if (!release.ready && release.delivery !== 'pilot-hold')
+            row.release.warning =
               release.delivery === 'git-confirmed'
                 ? 'Коммиты в origin/main; проверки выпуска и деплой не подтверждены.'
-                : 'Выполнение завершено, доставка не подтверждена.';
-            row.warning = [row.warning, warning].filter(Boolean).join(' ');
-            row.completionKind = row.completionKind ?? 'warning';
-          }
+                : 'Доставка не подтверждена.';
         }
       }
       if (!globalNewest) {
@@ -3758,7 +3757,9 @@ export class Worker {
         mode === 'pressure' && !waitingForStand
           ? Math.min(this.config.idleTimeoutMs, this.config.memoryIdleTimeoutMs)
           : this.config.idleTimeoutMs;
-      const idle = mode !== 'critical' && now - lastOutput > idleLimit;
+      const noProgressMs = now - lastOutput;
+      const idle = mode !== 'critical' && noProgressMs > idleLimit;
+      const shortenedIdle = idle && idleLimit < this.config.idleTimeoutMs && noProgressMs <= this.config.idleTimeoutMs;
       const exhausted = attempt.activeMs > this.config.timeoutMs;
       const critical = mode === 'critical' && now - this.criticalSince > this.config.criticalGraceMs;
       if (idle || exhausted || critical) {
@@ -3766,7 +3767,9 @@ export class Worker {
         const message = critical
           ? 'Задача остановлена для защиты памяти'
           : idle
-            ? 'Нет прогресса дольше разрешённого времени; автоматический повтор не доказан безопасным'
+            ? shortenedIdle
+              ? 'Нет прогресса дольше сокращённого лимита при давлении памяти; требуется ручная проверка сессии'
+              : 'Нет прогресса дольше разрешённого времени; автоматический повтор не доказан безопасным'
             : 'Превышено время выполнения';
         await this.executor.stop(attempt.unit);
         appendJournal(attempt.dir, {
@@ -3795,8 +3798,9 @@ export class Worker {
               resumeable: false,
               interruption: {
                 kind: 'controller-idle',
-                observedMs: now - lastOutput,
+                observedMs: noProgressMs,
                 limitMs: idleLimit,
+                shortenedByMemoryPressure: shortenedIdle,
                 resourceMode: mode,
                 availableMiB: Number.isFinite(this.sample.availableMiB) ? this.sample.availableMiB : null,
                 memoryPsi: Number.isFinite(this.sample.memoryPsi) ? this.sample.memoryPsi : null,
