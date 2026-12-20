@@ -11,6 +11,11 @@ export function projectProfile(name, project = {}) {
   return profile;
 }
 
+/** Координация сдачи: права shell раннера этим флагом не меняются. */
+export function automaticReleaseOwnsDelivery(name, project = {}) {
+  return project.autoPushMain === true || (projectProfile(name, project) === 'site' && project.autoDeploySite === true);
+}
+
 /** Подготовка выпуска проверяет кандидата; установка production и npm publish сюда не входят. */
 export function projectChecks(name, project, repo, changed = []) {
   const profile = projectProfile(name, project);
