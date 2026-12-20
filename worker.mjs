@@ -40,7 +40,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { Store, SLOT_NVIDIA, SLOT_FREELLM } from './store.mjs';
+import { Store, SLOT_NVIDIA, SLOT_FREELLM, SLOT_OLLAMA } from './store.mjs';
 import { Executor, archiveAndRemove } from './executor.mjs';
 import { classifyResources, memoryPolicy, readResources } from './resources.mjs';
 import { retryDelay, retryAfter } from './retry.mjs';
@@ -51,6 +51,7 @@ import {
   readEnvironment,
   readOptionalEnvironment,
   resolveFreellmapiKey,
+  resolveOllamaKey,
   saveModelChoice,
 } from './config.mjs';
 import { recoverAttempt } from './recovery.mjs';
@@ -81,8 +82,17 @@ import {
   freellmapiCooldownMs,
 } from './freellmapi.mjs';
 import {
+  createOllamaAdapter,
+  fetchCatalog as ollamaFetchCatalog,
+  candidates as ollamaCandidates,
+  controlRequest as ollamaControlRequest,
+  providerModel as ollamaProviderModel,
+  isChatModel as ollamaIsChatModel,
+} from './ollama.mjs';
+import {
   PROVIDER_NVIDIA,
   PROVIDER_FREELLM,
+  PROVIDER_OLLAMA,
   getProviderAdapter,
   pickBest,
   providerOfModel,
@@ -211,6 +221,10 @@ export class Worker {
         providersUrl: this.config.freellmapiProvidersUrl,
       }),
     );
+    // Ollama регистрируется как третий провайдер (слот ollama). Ключ читается лениво
+    // из окружения при первом вызове адаптера.
+    const ollamaReadKey = () => resolveOllamaKey(this.config, this.environment());
+    register(createOllamaAdapter({ url: this.config.ollamaUrl, readKey: ollamaReadKey }));
     this.model = {
       checkedAt: 0,
       failed: false,
@@ -234,6 +248,18 @@ export class Worker {
       /** Шлюзы (подпровайдеры) FreeLLMAPI и их модели. */
       gateways: [],
       /** До этого момента контрольный запрос не повторяют: пауза после неудачной пробы. */
+      cooldownUntil: null,
+    };
+    /** Состояние провайдера Ollama (третий слот, по умолчанию выключен). */
+    this.ollama = {
+      checkedAt: 0,
+      failed: false,
+      checking: false,
+      progress: null,
+      catalogCount: 0,
+      candidates: [],
+      model: null,
+      error: null,
       cooldownUntil: null,
     };
     /**
@@ -835,14 +861,19 @@ export class Worker {
   taskProvider(task) {
     const attempt = task?.attempts?.at(-1);
     if (attempt?.provider === SLOT_FREELLM || task?.slot === SLOT_FREELLM) return SLOT_FREELLM;
+    if (attempt?.provider === SLOT_OLLAMA || task?.slot === SLOT_OLLAMA) return SLOT_OLLAMA;
     if (attempt?.provider === SLOT_NVIDIA || task?.slot === SLOT_NVIDIA) return SLOT_NVIDIA;
     return SLOT_NVIDIA;
   }
   executorId(provider) {
-    return provider === SLOT_NVIDIA ? 'main' : provider === SLOT_FREELLM ? 'freellmapi' : null;
+    return provider === SLOT_NVIDIA ? 'main' : provider === SLOT_FREELLM ? 'freellmapi' : provider === SLOT_OLLAMA ? 'ollama' : null;
   }
   executorEnabled(id) {
-    return id === 'main' || (id === 'freellmapi' && Boolean(this.config.freellmapiEnabled));
+    return (
+      id === 'main' ||
+      (id === 'freellmapi' && Boolean(this.config.freellmapiEnabled)) ||
+      (id === 'ollama' && Boolean(this.config.ollamaEnabled))
+    );
   }
   executorPaused(id) {
     return this.executorEnabled(id) && this.store.executorPaused(id);
@@ -1019,6 +1050,7 @@ export class Worker {
     return {
       nvidia: this.providerAvailable ?? true,
       freellmapi: Boolean(this.config.freellmapiEnabled) && !this.freellm.failed && Boolean(this.freellm.model),
+      ollama: Boolean(this.config.ollamaEnabled) && !this.ollama.failed && Boolean(this.ollama.model),
     };
   }
   /** Квоты для подбора пар: актуальные данные из store.quotaSnapshot() (этап 2), без второго планировщика.
@@ -2282,6 +2314,71 @@ export class Worker {
         checkedAt: Date.now(),
         failed: true,
         error: e.message || 'FreeLLMAPI недоступен',
+      };
+      return false;
+    }
+  }
+  /** Готовность Ollama: ключ + каталог + модель. Пробует не чаще раза в 30 с, уважает cooldown. */
+  async ollamaReady() {
+    if (!this.config.ollamaEnabled) return false;
+    if (Date.now() - (this.ollama.checkedAt ?? 0) < 30000) return !this.ollama.failed && Boolean(this.ollama.model);
+    if (this.ollama.cooldownUntil && Date.now() < this.ollama.cooldownUntil) return false;
+    this.ollama.checkedAt = Date.now();
+    try {
+      const env = this.environment();
+      const key = resolveOllamaKey(this.config, env);
+      const catalog = await ollamaFetchCatalog({
+        url: this.config.ollamaUrl,
+        key,
+        timeoutMs: this.config.modelCatalogTimeoutMs,
+      });
+      const ordered = ollamaCandidates(catalog).ordered;
+      if (!ordered.length) {
+        this.ollama = {
+          ...this.ollama,
+          checkedAt: Date.now(),
+          failed: true,
+          error: 'В каталоге Ollama нет подходящих моделей',
+          catalogCount: catalog.length,
+        };
+        return false;
+      }
+      const model = ollamaProviderModel(ordered[0]);
+      const control = await ollamaControlRequest({
+        url: this.config.ollamaUrl,
+        key,
+        model,
+        timeoutMs: this.config.modelControlTimeoutMs,
+      });
+      if (!control.ok) {
+        this.ollama = {
+          ...this.ollama,
+          checkedAt: Date.now(),
+          failed: true,
+          error: control.detail,
+          catalogCount: catalog.length,
+          cooldownUntil: Date.now() + (this.config.freellmapiCooldownMs ?? 60000),
+        };
+        return false;
+      }
+      this.ollama = {
+        ...this.ollama,
+        checkedAt: Date.now(),
+        checking: false,
+        failed: false,
+        catalogCount: catalog.length,
+        candidates: [...catalog],
+        model,
+        error: null,
+        cooldownUntil: null,
+      };
+      return true;
+    } catch (e) {
+      this.ollama = {
+        ...this.ollama,
+        checkedAt: Date.now(),
+        failed: true,
+        error: e.message || 'Ollama недоступен',
       };
       return false;
     }
@@ -4979,6 +5076,17 @@ export class Worker {
             pilotDevIds: this.config.freellmapiPilotDevIds,
           }),
         },
+        ...(this.config.ollamaEnabled ? [
+          {
+            name: SLOT_OLLAMA,
+            enabled: true,
+            key: true, // Ollama на loopback работает без ключа
+            ready: Boolean(this.ollama.model) && !this.ollama.failed,
+            slot: 2,
+            tier: this.config.ollamaModelTier,
+            catalog: [...(this.ollama.candidates ?? [])],
+          },
+        ] : []),
       ];
       const queued = this.store.list();
       const networkReady =
@@ -5008,7 +5116,8 @@ export class Worker {
             task.id !== excluded &&
             (provider.name !== SLOT_NVIDIA ||
               (!main?.failoverOnly && !this.nvidiaAdmissionDecision(task)) ||
-              this.nvidiaAdmissionDecision(task)?.action === 'retry'),
+              this.nvidiaAdmissionDecision(task)?.action === 'retry') &&
+            (provider.name !== SLOT_OLLAMA || this.ollamaReady()),
         }),
       );
       for (const { provider, selected: next } of plan) {

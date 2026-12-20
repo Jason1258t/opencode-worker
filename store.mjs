@@ -11,6 +11,7 @@ export const TERMINAL = ['completed', 'failed', 'cancelled'];
 
 export const SLOT_NVIDIA = 'nvidia';
 export const SLOT_FREELLM = 'freellmapi';
+export const SLOT_OLLAMA = 'ollama';
 
 /** Порог «высокого бюджета» для консервативной политики при неизвестном остатке квоты FreeLLMAPI. */
 const HIGH_BUDGET_TOKENS = 60000;
@@ -271,6 +272,7 @@ export class Store {
       this.db.exec('alter table tasks add column queue_at integer');
     this.file = file;
     this.freellmapiEnabled = Boolean(opts.freellmapiEnabled);
+    this._ollamaEnabled = Boolean(opts.ollamaEnabled);
     this._nvidiaKey = opts.nvidiaKey ?? null;
     this._freellmapiKey = opts.freellmapiKey ?? null;
     // Локальный учёт зарезервированного бюджета FreeLLMAPI (токены). Не складывается с NVIDIA.
@@ -327,6 +329,17 @@ export class Store {
         key: Boolean(this._freellmapiKey),
         ready: Boolean(this._readiness.freellmapi ?? true),
         slot: 0,
+        catalog: [],
+      });
+    }
+    if (this._ollamaEnabled) {
+      // Ollama на loopback работает без ключа: ключ не обязателен, слот — третий.
+      providers.push({
+        name: SLOT_OLLAMA,
+        enabled: true,
+        key: true,
+        ready: Boolean(this._readiness.ollama ?? true),
+        slot: 2,
         catalog: [],
       });
     }
