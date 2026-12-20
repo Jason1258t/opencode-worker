@@ -384,11 +384,17 @@ export async function planReadyDispatch(providers, firstReady) {
     if (!selected) continue;
     // Дедупликация задач: если задача уже назначена другому провайдеру, пытаемся
     // освободить её (владелец уступает) или взять следующую.
+    const tried = new Set();
     while (selected && assignedIds.has(selected.task.id)) {
+      if (tried.has(selected.task.id)) {
+        selected = null;
+        break;
+      }
+      tried.add(selected.task.id);
       const holderIdx = pairs.findIndex((p) => p.selected.task.id === selected.task.id);
       const holder = pairs[holderIdx];
-      const holderAlt = await firstReady(holder.provider, selected.task.id);
-      if (holderAlt) {
+      const holderAlt = await firstReady(holder.provider, selected.task.id, assignedIds);
+      if (holderAlt && !assignedIds.has(holderAlt.task.id)) {
         // Владелец уступает оспариваемую задачу current и уходит в конец списка;
         // current занимает место владельца с оспариваемой задачей.
         pairs[holderIdx] = { provider, selected };
@@ -397,7 +403,7 @@ export async function planReadyDispatch(providers, firstReady) {
         selected = null;
         break;
       }
-      selected = await firstReady(provider, selected.task.id);
+      selected = await firstReady(provider, selected.task.id, tried);
     }
     if (selected) {
       assignedIds.add(selected.task.id);

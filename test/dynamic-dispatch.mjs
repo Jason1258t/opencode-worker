@@ -8,8 +8,8 @@ import { Worker } from '../worker.mjs';
 
 const main = { name: SLOT_NVIDIA, slot: 0 };
 const free = { name: SLOT_FREELLM, slot: 1 };
-const heads = (queue) => (provider, exclude) =>
-  queue.find((row) => row.task.id !== exclude && row.canUse.includes(provider.name));
+const heads = (queue) => (provider, exclude, excludedIds) =>
+  queue.find((row) => row.task.id !== exclude && !excludedIds?.has(row.task.id) && row.canUse.includes(provider.name));
 const ids = (plan) => plan.map(({ provider, selected }) => [provider.name, selected.task.id]);
 const both = { task: { id: 'shared' }, canUse: [main.name, free.name] };
 const onlyMain = { task: { id: 'main-only' }, canUse: [main.name] };
@@ -26,6 +26,15 @@ assert.deepEqual(ids(await planReadyDispatch([main, free], heads([both, onlyFree
 ]);
 assert.deepEqual(ids(await planReadyDispatch([main, free], heads([both]))), [[main.name, 'shared']]);
 assert.deepEqual(ids(await planReadyDispatch([], heads([both]))), []);
+
+const third = { name: 'ollama', slot: 2 };
+const sharedThree = [0, 1, 2].map((n) => ({ task: { id: 'shared-' + n }, canUse: [main.name, free.name, third.name] }));
+const three = await planReadyDispatch([main, free, third], heads(sharedThree));
+assert.equal(three.length, 3);
+assert.equal(new Set(three.map((p) => p.selected.task.id)).size, 3);
+const crowded = await planReadyDispatch([main, free, third], heads(sharedThree.slice(0, 2)));
+assert.equal(crowded.length, 2);
+assert.equal(new Set(crowded.map((p) => p.selected.task.id)).size, 2);
 
 const now = Date.now();
 const db = await fs.mkdtemp(path.join(os.tmpdir(), 'ocw-984-'));

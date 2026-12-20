@@ -87,12 +87,10 @@ import {
   candidates as ollamaCandidates,
   controlRequest as ollamaControlRequest,
   providerModel as ollamaProviderModel,
-  isChatModel as ollamaIsChatModel,
 } from './ollama.mjs';
 import {
   PROVIDER_NVIDIA,
   PROVIDER_FREELLM,
-  PROVIDER_OLLAMA,
   getProviderAdapter,
   pickBest,
   providerOfModel,
@@ -866,7 +864,13 @@ export class Worker {
     return SLOT_NVIDIA;
   }
   executorId(provider) {
-    return provider === SLOT_NVIDIA ? 'main' : provider === SLOT_FREELLM ? 'freellmapi' : provider === SLOT_OLLAMA ? 'ollama' : null;
+    return provider === SLOT_NVIDIA
+      ? 'main'
+      : provider === SLOT_FREELLM
+        ? 'freellmapi'
+        : provider === SLOT_OLLAMA
+          ? 'ollama'
+          : null;
   }
   executorEnabled(id) {
     return (
@@ -5029,6 +5033,9 @@ export class Worker {
         pilot ? Math.min(30000, this.config.freellmapiCheckMs) : 30000,
         async () => ((await this.freellmapiReady()) ? { model: this.freellm.model } : null),
       );
+      const ollama = this.config.ollamaEnabled
+        ? this.dispatchProbe(SLOT_OLLAMA, 30000, async () => (await this.ollamaReady()) || null)
+        : null;
       const knownOrdinaryQuota = !this.providerQuotas().freellmapi.unknown;
       const ordinaryPending = this.store.list().filter((task) => {
         if (!['pending', 'blocked'].includes(task.status)) return false;
@@ -5076,17 +5083,19 @@ export class Worker {
             pilotDevIds: this.config.freellmapiPilotDevIds,
           }),
         },
-        ...(this.config.ollamaEnabled ? [
-          {
-            name: SLOT_OLLAMA,
-            enabled: true,
-            key: true, // Ollama на loopback работает без ключа
-            ready: Boolean(this.ollama.model) && !this.ollama.failed,
-            slot: 2,
-            tier: this.config.ollamaModelTier,
-            catalog: [...(this.ollama.candidates ?? [])],
-          },
-        ] : []),
+        ...(this.config.ollamaEnabled
+          ? [
+              {
+                name: SLOT_OLLAMA,
+                enabled: true,
+                key: true, // Ollama на loopback работает без ключа
+                ready: Boolean(ollama) && Boolean(this.ollama.model) && !this.ollama.failed,
+                slot: 2,
+                tier: this.config.ollamaModelTier,
+                catalog: [...(this.ollama.candidates ?? [])],
+              },
+            ]
+          : []),
       ];
       const queued = this.store.list();
       const networkReady =
@@ -5107,17 +5116,18 @@ export class Worker {
         legacyFreeReady,
         ...(provider.name === SLOT_FREELLM && (pilot || !quotas.freellmapi.unknown) && { quotas }),
       });
-      const plan = await planReadyDispatch(freeProviders, (provider, excluded) =>
+      const plan = await planReadyDispatch(freeProviders, (provider, excluded, excludedIds) =>
         this.nextReady({
           ...dispatchOptions(provider),
           dispatchOnly: true,
           networkReady,
           taskFilter: (task) =>
             task.id !== excluded &&
+            !excludedIds?.has(task.id) &&
             (provider.name !== SLOT_NVIDIA ||
               (!main?.failoverOnly && !this.nvidiaAdmissionDecision(task)) ||
               this.nvidiaAdmissionDecision(task)?.action === 'retry') &&
-            (provider.name !== SLOT_OLLAMA || this.ollamaReady()),
+            (provider.name !== SLOT_OLLAMA || Boolean(ollama)),
         }),
       );
       for (const { provider, selected: next } of plan) {
