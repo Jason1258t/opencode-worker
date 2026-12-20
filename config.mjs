@@ -280,7 +280,7 @@ export function loadConfig(file = defaultConfigPath()) {
   if (!['A', 'B', 'C'].includes(config.freellmapiModelTier)) throw new Error('freellmapiModelTier: A, B или C');
   // Третий слот Ollama: все поля опциональны; без флага слот не используется.
   if (typeof config.ollamaEnabled !== 'boolean') throw new Error('ollamaEnabled: boolean');
-  if (!/^https:\/\//.test(config.ollamaUrl)) {
+  if (!config.ollamaUrl.startsWith('https://')) {
     if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(config.ollamaUrl))
       throw new Error('ollamaUrl: нужен https или http на loopback');
   }
@@ -458,7 +458,11 @@ export function resolveFreellmapiKey(config, env) {
  * на loopback, но читается из OLLAMA_API_KEY или ollamaKey, если задан.
  */
 export function resolveOllamaKey(config, env) {
-  return env.OLLAMA_API_KEY ? String(env.OLLAMA_API_KEY).trim() : config.ollamaKey ? String(config.ollamaKey).trim() : null;
+  return env.OLLAMA_API_KEY
+    ? String(env.OLLAMA_API_KEY).trim()
+    : config.ollamaKey
+      ? String(config.ollamaKey).trim()
+      : null;
 }
 
 export function readOptionalEnvironment(file) {
@@ -472,6 +476,7 @@ export function readOptionalEnvironment(file) {
 
 /** Передаём исполнителю только ключ его слота, не полагаясь на отсутствие лишних переменных. */
 export function isolateProviderEnvironment(env, config, provider) {
+  const nvidiaKey = provider === 'nvidia' ? env.NVIDIA_API_KEY : null;
   const freellmKey = provider === 'freellmapi' ? resolveFreellmapiKey(config, env) : null;
   const ollamaKey = provider === 'ollama' ? resolveOllamaKey(config, env) : null;
   delete env.FREELLMAPI_API_KEY;
@@ -482,6 +487,8 @@ export function isolateProviderEnvironment(env, config, provider) {
     if (freellmKey) env.FREELLMAPI_API_KEY = freellmKey;
   } else if (provider === 'ollama') {
     if (ollamaKey) env.OLLAMA_API_KEY = ollamaKey;
+  } else if (provider === 'nvidia' && nvidiaKey) {
+    env.NVIDIA_API_KEY = nvidiaKey;
   }
   return env;
 }

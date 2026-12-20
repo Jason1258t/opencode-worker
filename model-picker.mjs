@@ -113,7 +113,7 @@ export function tierCandidatesMulti({ requested, providers } = {}) {
     if (name === PROVIDER_FREELLM) {
       // FreeLLMAPI — только свой тир слота, только A/B/C, не S.
       if (!freellmapiTierAllowed(requested) || requested !== tier) continue;
-      ids = modelTiers[requested] ?? [];
+      ids = prov.exactModels ?? modelTiers[requested] ?? [];
     } else if (name === PROVIDER_OLLAMA) {
       // Ollama — модели из своего каталога, тир слота ollamaModelTier (A/B/C, не S).
       // Модель добавляет хозяин: Ollama не подмешивается в статический тирлист modelTiers.

@@ -222,7 +222,12 @@ export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
   try {
     response = await providerFetch(targetUrl, { headers, timeoutMs });
   } catch (e) {
-    const failure = networkFailure({ operation: 'catalog', url: targetUrl, error: e, durationMs: Date.now() - started });
+    const failure = networkFailure({
+      operation: 'catalog',
+      url: targetUrl,
+      error: e,
+      durationMs: Date.now() - started,
+    });
     throw Object.assign(new Error(`Каталог Ollama недоступен: ${failureText(failure)}`), {
       code: 'unavailable',
       network: failure,
@@ -231,7 +236,12 @@ export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
   if (response.status !== 200) {
     const text = response.body ?? '';
     const code = response.status === 401 || response.status === 403 ? 'unauthorized' : 'http';
-    const failure = networkFailure({ operation: 'catalog', url: targetUrl, status: response.status, durationMs: Date.now() - started });
+    const failure = networkFailure({
+      operation: 'catalog',
+      url: targetUrl,
+      status: response.status,
+      durationMs: Date.now() - started,
+    });
     throw Object.assign(new Error(`Каталог Ollama: HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`), {
       code,
       network: failure,
@@ -252,7 +262,9 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
   try {
     response = await providerFetch(targetUrl, {
       method: 'POST',
-      headers: key ? { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' },
+      headers: key
+        ? { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }
+        : { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: String(model ?? '').trim(),
         messages: [{ role: 'user', content: 'Ответь одним словом: OK' }],
@@ -263,7 +275,12 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
       timeoutMs,
     });
   } catch (e) {
-    const failure = networkFailure({ operation: 'control', url: targetUrl, error: e, durationMs: Date.now() - started });
+    const failure = networkFailure({
+      operation: 'control',
+      url: targetUrl,
+      error: e,
+      durationMs: Date.now() - started,
+    });
     return {
       ok: false,
       detail: `ответ не получен: ${failureText(failure)}`,
@@ -273,7 +290,12 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
   }
   if (response.status !== 200) {
     const text = response.body ?? '';
-    const failure = networkFailure({ operation: 'control', url: targetUrl, status: response.status, durationMs: Date.now() - started });
+    const failure = networkFailure({
+      operation: 'control',
+      url: targetUrl,
+      status: response.status,
+      durationMs: Date.now() - started,
+    });
     return {
       ok: false,
       detail: `HTTP ${response.status}${text ? ` — ${text.slice(0, 200)}` : ''}`,
@@ -470,7 +492,7 @@ function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
  * Ключ Ollama: OLLAMA_API_KEY из worker.env или ollamaKey в config.json.
  * Ollama на loopback обычно работает без ключа — отсутствие ключа не является ошибкой.
  */
-export async function readOllamaKey({ env = {}, timeoutMs = 20000 } = {}) {
+export async function readOllamaKey({ env = {} } = {}) {
   return env.OLLAMA_API_KEY ? String(env.OLLAMA_API_KEY).trim() : null;
 }
 
@@ -482,7 +504,8 @@ export async function providerReadiness({ url, key, timeoutMs = 20000 } = {}) {
   }
   try {
     const ids = await fetchCatalog({ url, key, timeoutMs });
-    if (ids.filter(isChatModel).length) return { ready: true, reason: `каталог Ollama доступен, ${ids.length} моделей` };
+    if (ids.filter(isChatModel).length)
+      return { ready: true, reason: `каталог Ollama доступен, ${ids.length} моделей` };
     return { ready: false, reason: 'в каталоге Ollama нет диалоговых моделей' };
   } catch (e) {
     return { ready: false, reason: e?.message || 'каталог Ollama недоступен' };
@@ -557,7 +580,10 @@ export function createOllamaAdapter({ url, readKey } = {}) {
             isNetwork,
           });
       // Cooldown с TTL при ошибках квоты/лимита/ёмкости.
-      if (error && (error.class === 'quota_exhausted' || error.class === 'rate_limited' || error.class === 'capacity')) {
+      if (
+        error &&
+        (error.class === 'quota_exhausted' || error.class === 'rate_limited' || error.class === 'capacity')
+      ) {
         setCooldown(model, error.retryAfterMs);
       }
       const event = {

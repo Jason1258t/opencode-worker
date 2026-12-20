@@ -87,12 +87,10 @@ import {
   candidates as ollamaCandidates,
   controlRequest as ollamaControlRequest,
   providerModel as ollamaProviderModel,
-  isChatModel as ollamaIsChatModel,
 } from './ollama.mjs';
 import {
   PROVIDER_NVIDIA,
   PROVIDER_FREELLM,
-  PROVIDER_OLLAMA,
   getProviderAdapter,
   pickBest,
   providerOfModel,
@@ -866,7 +864,13 @@ export class Worker {
     return SLOT_NVIDIA;
   }
   executorId(provider) {
-    return provider === SLOT_NVIDIA ? 'main' : provider === SLOT_FREELLM ? 'freellmapi' : provider === SLOT_OLLAMA ? 'ollama' : null;
+    return provider === SLOT_NVIDIA
+      ? 'main'
+      : provider === SLOT_FREELLM
+        ? 'freellmapi'
+        : provider === SLOT_OLLAMA
+          ? 'ollama'
+          : null;
   }
   executorEnabled(id) {
     return (
@@ -5047,17 +5051,19 @@ export class Worker {
             pilotDevIds: this.config.freellmapiPilotDevIds,
           }),
         },
-        ...(this.config.ollamaEnabled ? [
-          {
-            name: SLOT_OLLAMA,
-            enabled: true,
-            key: true, // Ollama на loopback работает без ключа
-            ready: Boolean(this.ollama.model) && !this.ollama.failed,
-            slot: 2,
-            tier: this.config.ollamaModelTier,
-            catalog: [...(this.ollama.candidates ?? [])],
-          },
-        ] : []),
+        ...(this.config.ollamaEnabled
+          ? [
+              {
+                name: SLOT_OLLAMA,
+                enabled: true,
+                key: true, // Ollama на loopback работает без ключа
+                ready: Boolean(this.ollama.model) && !this.ollama.failed,
+                slot: 2,
+                tier: this.config.ollamaModelTier,
+                catalog: [...(this.ollama.candidates ?? [])],
+              },
+            ]
+          : []),
       ];
       const queued = this.store.list();
       const networkReady =
