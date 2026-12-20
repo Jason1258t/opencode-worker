@@ -1,0 +1,52 @@
+{
+  "schemaVersion": "1",
+  "reportKey": "daily-worker-report:v1|UTC|2026-06-15",
+  "date": "2026-06-15",
+  "timeZone": "UTC",
+  "periodStart": 1781481600000,
+  "periodEnd": 1781568000000,
+  "generatedAt": 1781568000000,
+  "provenance": {
+    "generatedAt": 1781568000000,
+    "sources": {
+      "workerStore": "ok",
+      "attemptResults": "unknown",
+      "tracker": "unknown"
+    },
+    "coverage": {
+      "tasksRead": 1,
+      "attemptsRead": 1,
+      "sourceUnavailable": ["attemptResults", "tracker"]
+    },
+    "workerVersion": null,
+    "revision": null
+  },
+  "totals": {
+    "uniqueTasks": 1,
+    "attempts": 1,
+    "outcomes": {
+      "completed": 1,
+      "caveat": 0,
+      "failed": 0,
+      "cancelled": 0,
+      "unknown": 0
+    },
+    "acceptance": {
+      "confirmed": 0,
+      "manualPending": 0,
+      "notRecorded": 1
+    }
+  },
+  "entries": [
+    {
+      "devId": 1,
+      "attemptId": "1#1",
+      "commit": null,
+      "outcome": "completed",
+      "reason": "completed",
+      "acceptance": "not-recorded",
+      "finishedAt": 1781524800000
+    }
+  ],
+  "truncated": false
+}
