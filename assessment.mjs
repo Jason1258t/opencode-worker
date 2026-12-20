@@ -368,37 +368,43 @@ export function eligiblePairs({ task, assessment, providers = [], quotas = {}, r
 }
 
 /**
- * Текущий worker поддерживает один или два слота. План — только подсказка на этот тик:
- * готовый ряд не закрепляется и всё перепроверяется на launch. Когда обе головы одинаковы,
- * не отдаём общую голову первому слоту, если второй способен взять только её.
+ * План выдачи готовых задач на N провайдеров. План — только подсказку на этот тик:
+ * готовый ряд не закрепляется и всё перепроверяется на launch. Провайдеры обрабатываются
+ * по порядку; когда несколько провайдеров хотят одну и ту же задачу (одинаковый task.id),
+ * она назначается одному, а остальным предлагается следующая через
+ * firstReady(provider, excludedTaskId). Для двух провайдеров семантика сохраняется: при
+ * конфликте на общей голове первый слот уступает второму, если способен взять другую задачу,
+ * иначе второй уступает первому.
  */
 export async function planReadyDispatch(providers, firstReady) {
-  const [first, second] = providers;
-  if (!first) return [];
-  const a = await firstReady(first);
-  if (!second) return a ? [{ provider: first, selected: a }] : [];
-  const b = await firstReady(second);
-  if (!a) return b ? [{ provider: second, selected: b }] : [];
-  if (!b) return [{ provider: first, selected: a }];
-  if (a.task.id !== b.task.id)
-    return [
-      { provider: first, selected: a },
-      { provider: second, selected: b },
-    ];
-
-  const otherA = await firstReady(first, a.task.id);
-  if (otherA)
-    return [
-      { provider: second, selected: b },
-      { provider: first, selected: otherA },
-    ];
-  const otherB = await firstReady(second, b.task.id);
-  if (otherB)
-    return [
-      { provider: first, selected: a },
-      { provider: second, selected: otherB },
-    ];
-  return [{ provider: first, selected: a }];
+  const pairs = [];
+  const assignedIds = new Set();
+  for (const provider of providers) {
+    let selected = await firstReady(provider);
+    if (!selected) continue;
+    // Дедупликация задач: если задача уже назначена другому провайдеру, пытаемся
+    // освободить её (владелец уступает) или взять следующую.
+    while (selected && assignedIds.has(selected.task.id)) {
+      const holderIdx = pairs.findIndex((p) => p.selected.task.id === selected.task.id);
+      const holder = pairs[holderIdx];
+      const holderAlt = await firstReady(holder.provider, selected.task.id);
+      if (holderAlt) {
+        // Владелец уступает оспариваемую задачу current и уходит в конец списка;
+        // current занимает место владельца с оспариваемой задачей.
+        pairs[holderIdx] = { provider, selected };
+        pairs.push({ provider: holder.provider, selected: holderAlt });
+        assignedIds.add(holderAlt.task.id);
+        selected = null;
+        break;
+      }
+      selected = await firstReady(provider, selected.task.id);
+    }
+    if (selected) {
+      assignedIds.add(selected.task.id);
+      pairs.push({ provider, selected });
+    }
+  }
+  return pairs;
 }
 
 /**
