@@ -43,10 +43,21 @@ async function step(group, name, fn) {
 function makeStore(rows = [], attempts = []) {
   return {
     generationAggregates() {
-      return rows;
+      return rows.map((row) => ({ harness: 'opencode', taskBucket: 'code', configVersion: 'sv1', ...row }));
     },
     attemptResultsByExecutor(executor) {
-      return attempts.filter((a) => a.result && a.result.executor === executor);
+      return attempts
+        .filter((a) => a.result && a.result.executor === executor)
+        .map((a) => ({
+          ...a,
+          result: {
+            harness: 'opencode',
+            taskBucket: 'code',
+            configVersion: 'sv1',
+            queueTiming: 'observed-ready-v1',
+            ...a.result,
+          },
+        }));
     },
   };
 }

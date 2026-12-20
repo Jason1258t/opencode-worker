@@ -666,6 +666,23 @@ export class Store {
       throw e;
     }
   }
+  /** Наблюдение очереди не меняет ревизию или время последней активности задачи. */
+  setQueueObservation(id, fields) {
+    const allowed = ['trackerKind', 'trackerArea', 'readyAt', 'readyGeneration'];
+    if (!fields || Object.keys(fields).some((key) => !allowed.includes(key)))
+      throw new Error('Недопустимое поле наблюдения очереди');
+    const task = this.get(id);
+    if (!['pending', 'blocked'].includes(task.status)) return task;
+    let changed = false;
+    for (const key of allowed) {
+      if (Object.hasOwn(fields, key) && task[key] !== fields[key]) {
+        task[key] = fields[key];
+        changed = true;
+      }
+    }
+    if (changed) this.db.prepare('UPDATE tasks SET data=? WHERE id=?').run(JSON.stringify(task), id);
+    return task;
+  }
   /** Local scheduler guard, not a new task revision or tracker outcome. */
   setTrackerQueueHold(id, hold) {
     const task = this.get(id);

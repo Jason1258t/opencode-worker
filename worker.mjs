@@ -87,12 +87,10 @@ import {
   candidates as ollamaCandidates,
   controlRequest as ollamaControlRequest,
   providerModel as ollamaProviderModel,
-  isChatModel as ollamaIsChatModel,
 } from './ollama.mjs';
 import {
   PROVIDER_NVIDIA,
   PROVIDER_FREELLM,
-  PROVIDER_OLLAMA,
   getProviderAdapter,
   pickBest,
   providerOfModel,
@@ -2125,22 +2123,20 @@ export class Worker {
   /** Порядок трекера (queued_at) — ждущим записям очереди; запоминаем момент, чтобы запуск брал свежий */
   refreshQueueOrder(queued) {
     for (const t of queued) this.store.setQueueAt(t.id, t.queuedAt ?? null);
-    if (this.ordinaryFreePool()) {
-      const current = new Map(queued.map((t) => [t.id, t]));
-      for (const local of this.store.list()) {
-        const row = current.get(local.devId);
-        if (
-          !row ||
-          !['pending', 'blocked'].includes(local.status) ||
-          row.project !== local.project ||
-          row.queueGeneration !== local.queueGeneration
-        )
-          continue;
-        const trackerKind = row.kind ?? null,
-          trackerArea = row.area ?? null;
-        if (local.trackerKind !== trackerKind || local.trackerArea !== trackerArea)
-          this.store.update(local.id, { trackerKind, trackerArea });
-      }
+    const current = new Map(queued.map((t) => [t.id, t]));
+    for (const local of this.store.list()) {
+      const row = current.get(local.devId);
+      if (
+        !row ||
+        !['pending', 'blocked'].includes(local.status) ||
+        row.project !== local.project ||
+        row.queueGeneration !== local.queueGeneration
+      )
+        continue;
+      const trackerKind = row.kind ?? null,
+        trackerArea = row.area ?? null;
+      if (local.trackerKind !== trackerKind || local.trackerArea !== trackerArea)
+        this.store.setQueueObservation(local.id, { trackerKind, trackerArea });
     }
     // Незавершённый предшественник (связи blocks) приходит в списке очереди: отдельный запрос не нужен.
     this.store.setBlockedReasons(
@@ -2163,7 +2159,35 @@ export class Worker {
               : (t.blockedReason ?? null),
       ]),
     );
-    this.queueOrderAt = Date.now();
+    // Начало наблюдаемой логической готовности, а не возраст записи очереди.
+    const observedAt = Date.now();
+    const currentRows = new Map(queued.map((row) => [row.id, row]));
+    for (const local of this.store.list()) {
+      if (!['pending', 'blocked'].includes(local.status)) continue;
+      const row = currentRows.get(local.devId);
+      const ready = Boolean(
+        row &&
+        row.workerMayTake !== false &&
+        row.project === local.project &&
+        Object.hasOwn(this.config.projects, local.project) &&
+        Number.isSafeInteger(local.queueGeneration) &&
+        local.queueGeneration > 0 &&
+        row.queueGeneration === local.queueGeneration &&
+        !local.blockedReason &&
+        !local.trackerQueueHold &&
+        !local.cancelRequested &&
+        !local.waitNetwork &&
+        (local.notBefore ?? 0) <= observedAt,
+      );
+      const readyAt = ready
+        ? local.readyGeneration === local.queueGeneration && Number.isSafeInteger(local.readyAt)
+          ? local.readyAt
+          : observedAt
+        : null;
+      if (local.readyAt !== readyAt || local.readyGeneration !== local.queueGeneration)
+        this.store.setQueueObservation(local.id, { readyAt, readyGeneration: local.queueGeneration });
+    }
+    this.queueOrderAt = observedAt;
   }
   /**
    * Доступность сети: короткий запрос к адресу проверки (пустой networkProbeUrl — адрес трекера).
@@ -3966,11 +3990,14 @@ export class Worker {
     const elapsed = (end, start) =>
       Number.isSafeInteger(end) && Number.isSafeInteger(start) && start > 0 && end >= start ? end - start : null;
     result.queueMs =
-      typeof result.queueMs === 'number'
-        ? result.queueMs
-        : attempt.number === 1
-          ? elapsed(attempt.startedAt, task.createdAt)
-          : null;
+      attempt.number === 1 && task.readyGeneration === task.queueGeneration
+        ? elapsed(attempt.startedAt, task.readyAt)
+        : null;
+    result.queueTiming = 'observed-ready-v1';
+    result.enqueuedMs = attempt.number === 1 ? elapsed(attempt.startedAt, task.createdAt) : null;
+    result.taskBucket = task.trackerKind ?? null;
+    result.taskClass = task.trackerArea ?? null;
+    result.executionProfile = attempt.ordinaryAdmission?.profileId ?? (attempt.pilot ? 'markdown-pilot' : 'ordinary');
     result.activeMs = Number.isFinite(attempt.activeMs) && attempt.activeMs > 0 ? Math.round(attempt.activeMs) : null;
     result.wallMs = elapsed(result.finishedAt, attempt.startedAt);
     result.toolMs = typeof result.toolMs === 'number' ? result.toolMs : null;
@@ -5013,11 +5040,14 @@ export class Worker {
         pilot ? Math.min(30000, this.config.freellmapiCheckMs) : 30000,
         async () => ((await this.freellmapiReady()) ? { model: this.freellm.model } : null),
       );
+      const ollama = this.config.ollamaEnabled
+        ? this.dispatchProbe(SLOT_OLLAMA, 30000, async () => (await this.ollamaReady()) || null)
+        : null;
       const knownOrdinaryQuota = !this.providerQuotas().freellmapi.unknown;
       const ordinaryPending = this.store.list().filter((task) => {
         if (!['pending', 'blocked'].includes(task.status)) return false;
         const profile = this.ordinaryFreeCandidate(task);
-        return Boolean(profile && (!isBoundedDocs(profile) || knownOrdinaryQuota));
+        return Boolean(profile && knownOrdinaryQuota);
       });
       const ordinaryProfiles = new Map(
         ordinaryPending.map((task) => {
@@ -5066,7 +5096,8 @@ export class Worker {
                 name: SLOT_OLLAMA,
                 enabled: true,
                 key: true, // Ollama на loopback работает без ключа
-                ready: Boolean(this.ollama.model) && !this.ollama.failed,
+                ready: Boolean(ollama) && Boolean(this.ollama.model) && !this.ollama.failed,
+
                 slot: 2,
                 tier: this.config.ollamaModelTier,
                 catalog: [...(this.ollama.candidates ?? [])],
@@ -5093,17 +5124,18 @@ export class Worker {
         legacyFreeReady,
         ...(provider.name === SLOT_FREELLM && (pilot || !quotas.freellmapi.unknown) && { quotas }),
       });
-      const plan = await planReadyDispatch(freeProviders, (provider, excluded) =>
+      const plan = await planReadyDispatch(freeProviders, (provider, excluded, excludedIds) =>
         this.nextReady({
           ...dispatchOptions(provider),
           dispatchOnly: true,
           networkReady,
           taskFilter: (task) =>
             task.id !== excluded &&
+            !excludedIds?.has(task.id) &&
             (provider.name !== SLOT_NVIDIA ||
               (!main?.failoverOnly && !this.nvidiaAdmissionDecision(task)) ||
               this.nvidiaAdmissionDecision(task)?.action === 'retry') &&
-            (provider.name !== SLOT_OLLAMA || this.ollamaReady()),
+            (provider.name !== SLOT_OLLAMA || Boolean(ollama)),
         }),
       );
       for (const { provider, selected: next } of plan) {
