@@ -1,7 +1,11 @@
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 
-const fixtures = Object.freeze({ 'freellmapi-mobile': [390, 844], 'worker-dashboard': [1440, 900] });
+const fixtures = Object.freeze({
+  'freellmapi-mobile': [390, 844],
+  'freellmapi-mobile-loading': [390, 844],
+  'worker-dashboard': [1440, 900],
+});
 const signature = Buffer.from('89504e470d0a1a0a', 'hex');
 const iend = Buffer.from('0000000049454e44ae426082', 'hex');
 const maxPng = 1024 * 1024;
