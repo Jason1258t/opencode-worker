@@ -131,7 +131,12 @@ function snapshotFile(repo, file) {
 export function observeOwnedMainFile(repo, file) {
   if (!canonical(repo) || !safePath(file)) fail('небезопасный путь к файлу');
   const current = snapshotFile(repo, file);
-  return { path: file, sha256: sha256(current.bytes), fingerprint: sha256(current.identity) };
+  return {
+    path: file,
+    sha256: sha256(current.bytes),
+    fingerprint: sha256(current.identity),
+    permissions: current.permissions,
+  };
 }
 
 function inspect(repo, manifest) {
@@ -146,6 +151,8 @@ function inspect(repo, manifest) {
       !safePath(row.path) ||
       !/^[a-f0-9]{64}$/.test(row.sha256 ?? '') ||
       !/^[a-f0-9]{64}$/.test(row.fingerprint ?? '') ||
+      (Object.hasOwn(row, 'permissions') &&
+        (!Number.isInteger(row.permissions) || row.permissions < 0 || row.permissions > 0o777)) ||
       known.has(row.path)
     )
       fail('некорректный манифест путей');
@@ -164,14 +171,22 @@ function inspect(repo, manifest) {
     const index = git(repo, ['ls-files', '--stage', '-z', '--', file]);
     if (index !== (base ? `${base.mode} ${base.blob} 0\t${file}\0` : '')) fail('индекс изменился');
     const disk = snapshotFile(repo, file);
+    const proof = known.get(file);
+    const permissions = Object.hasOwn(proof, 'permissions') ? proof.permissions : source.permissions;
+    // Git cannot encode the checkout's restrictive umask. Only group/other bits may be removed.
+    const restricted = permissions !== source.permissions;
     if (
-      disk.permissions !== source.permissions ||
-      sha256(source.bytes) !== known.get(file).sha256 ||
-      sha256(disk.identity) !== known.get(file).fingerprint ||
+      disk.permissions !== permissions ||
+      (permissions & 0o700) !== (source.permissions & 0o700) ||
+      (permissions & ~source.permissions) !== 0 ||
+      sha256(source.bytes) !== proof.sha256 ||
+      sha256(disk.identity) !== proof.fingerprint ||
       !source.bytes.equals(disk.bytes)
     )
       fail('отпечаток файла изменился');
-    return { file, identity: disk.identity, base, disk };
+    // Keep any explicitly proven group/other restrictions when restoring the base blob.
+    const restorePermissions = base && (restricted ? base.permissions & (0o700 | permissions) : base.permissions);
+    return { file, identity: disk.identity, base, disk, restorePermissions };
   });
   return { repo, gitDir, moves };
 }
@@ -265,8 +280,8 @@ export function applyMainCloneCleanup(repo, manifest, plan, runDir) {
     const tmp = fs.mkdtempSync(path.join(path.dirname(move.disk.full), '.ocw-restore-'));
     const next = path.join(tmp, 'file');
     try {
-      fs.writeFileSync(next, move.base.bytes, { flag: 'wx', mode: move.base.permissions });
-      fs.chmodSync(next, move.base.permissions);
+      fs.writeFileSync(next, move.base.bytes, { flag: 'wx', mode: move.restorePermissions });
+      fs.chmodSync(next, move.restorePermissions);
       unchanged();
       fs.renameSync(next, move.disk.full);
     } finally {
