@@ -1,3 +1,4 @@
+import { passiveStats } from './passive-stats.mjs';
 import http from 'node:http';
 import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
@@ -90,6 +91,7 @@ export function createApi(worker, scheduler = null) {
           if (!job) return reply(404, { error: 'Проверка моделей не найдена' });
           return reply(200, job);
         }
+        if (url.pathname === '/stats/passive') return reply(200, passiveStats(store.db));
         if (url.pathname === '/stats') return reply(200, worker.store.generationAggregates());
         if (url.pathname === '/tasks') {
           const status = url.searchParams.get('status');

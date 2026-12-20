@@ -134,6 +134,8 @@ export class Store {
       timing_json: 'TEXT',
     }))
       if (!generationColumns.has(name)) this.db.exec(`ALTER TABLE generation_events ADD COLUMN ${name} ${type}`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_generation_sdk_window ON generation_events(occurred_at)
+      WHERE event_type='end' AND origin='live' AND event_id LIKE 'g1:sdk-step:%'`);
     // Локальная durable outbox: удержание событий при недоступности Supabase, фоновая доставка
     // с backoff, ripetizione, dead-letter при исчерпании, initial failure не стирается.
     if (

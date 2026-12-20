@@ -105,6 +105,7 @@ import { Instance, readProgress, REASONS } from './instance.mjs';
 import { LATEST_VERSION, VERSION_PATTERN, compareVersions } from './version.mjs';
 import { updaterRequest, updaterSocket } from './updater-client.mjs';
 import { withMainCloneLock } from './workspaces.mjs';
+import { passiveStats } from './passive-stats.mjs';
 import { AnalysisClient } from './analytics.mjs';
 import { Collector, attemptContext } from './collector.mjs';
 import { SpeedProbe } from './speed-probe.mjs';
@@ -866,7 +867,13 @@ export class Worker {
     return SLOT_NVIDIA;
   }
   executorId(provider) {
-    return provider === SLOT_NVIDIA ? 'main' : provider === SLOT_FREELLM ? 'freellmapi' : provider === SLOT_OLLAMA ? 'ollama' : null;
+    return provider === SLOT_NVIDIA
+      ? 'main'
+      : provider === SLOT_FREELLM
+        ? 'freellmapi'
+        : provider === SLOT_OLLAMA
+          ? 'ollama'
+          : null;
   }
   executorEnabled(id) {
     return (
@@ -1386,6 +1393,7 @@ export class Worker {
       waiting,
       opencode: this.opencodeUpdateState(),
       stats: this.store.modelStats(),
+      passiveStats: this.passiveStatsSnapshot(),
       history,
       updatedAt: Date.now(),
     };
@@ -1394,6 +1402,11 @@ export class Worker {
    * Публикация снимка: цикл serve.mjs зовёт раз в snapshotPollMs; при смене состояния уходит сразу,
    * без изменения — раз в snapshotHeartbeatMs, чтобы сайт видел, что воркер жив.
    */
+  passiveStatsSnapshot() {
+    const asOf = Math.floor(Date.now() / 60000) * 60000;
+    if (this._passiveStats?.asOf !== asOf) this._passiveStats = passiveStats(this.store.db, { asOf });
+    return this._passiveStats;
+  }
   publishSnapshot() {
     const result = (this.snapshotPublication ?? Promise.resolve()).catch(() => {}).then(() => this._publishSnapshot());
     this.snapshotPublication = result;
@@ -5047,17 +5060,19 @@ export class Worker {
             pilotDevIds: this.config.freellmapiPilotDevIds,
           }),
         },
-        ...(this.config.ollamaEnabled ? [
-          {
-            name: SLOT_OLLAMA,
-            enabled: true,
-            key: true, // Ollama на loopback работает без ключа
-            ready: Boolean(this.ollama.model) && !this.ollama.failed,
-            slot: 2,
-            tier: this.config.ollamaModelTier,
-            catalog: [...(this.ollama.candidates ?? [])],
-          },
-        ] : []),
+        ...(this.config.ollamaEnabled
+          ? [
+              {
+                name: SLOT_OLLAMA,
+                enabled: true,
+                key: true, // Ollama на loopback работает без ключа
+                ready: Boolean(this.ollama.model) && !this.ollama.failed,
+                slot: 2,
+                tier: this.config.ollamaModelTier,
+                catalog: [...(this.ollama.candidates ?? [])],
+              },
+            ]
+          : []),
       ];
       const queued = this.store.list();
       const networkReady =
