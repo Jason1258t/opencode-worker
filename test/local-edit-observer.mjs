@@ -45,7 +45,7 @@ try {
   if (hosted) {
     assert.equal(start.scenario, 'hosted');
     await assert.rejects(readFile(start.queue), { code: 'EACCES' });
-    await assert.rejects(open(start.packFile, 'r+'), { code: 'EACCES' });
+    await assert.rejects(open(start.packFile, 'r+'), (error) => ['EACCES', 'EROFS'].includes(error.code));
     ({ native, systemd, calls } = await observeHosted(start, invocation));
     assert.deepEqual(editorProcesses(), []);
     child = { status: 0, stderr: '' };

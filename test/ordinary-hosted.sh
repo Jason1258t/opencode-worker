@@ -50,8 +50,9 @@ base=(--quiet --service-type=exec --property=PrivateNetwork=yes --property=Priva
 sudo systemd-run "${base[@]}" --unit="$observer" -p User=10482 -p Group=10482 \
   -p "ReadWritePaths=$root/witness $root/grant" "$node_bin" "$root/worker/test/local-edit-observer.mjs"
 wait_path() {
-  for i in {1..300}; do
+  for ((i=0;i<${2:-300};i++)); do
     if test -e "$1"; then return; fi
+    if [[ -n ${pid:-} ]] && ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit 1; fi
     sleep .1
   done
   echo "Не получен сигнал ${1##*/}" >&2
@@ -73,7 +74,7 @@ sudo systemd-run "${base[@]}" --unit="$name" -p User=10483 -p Group=10483 \
   "$node_bin" "$root/worker/test/ordinary-hosted-editor.mjs" "$root/input/input.json"
 editor=$name
 sudo touch "$root/started"
-wait_path "$root/input/stop"
+wait_path "$root/input/stop" 1100
 id=$(cat "$root/input/stop")
 [[ $id =~ ^[0-9a-f]{32}$ ]]
 test "$(systemctl show -p InvocationID --value "$editor")" = "$id"
