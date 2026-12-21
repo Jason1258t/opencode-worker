@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run, git } from './process.mjs';
+import { validateScreenshotCanaryLimits } from './trusted-screenshot.mjs';
 
 const runner = fileURLToPath(new URL('./runner.mjs', import.meta.url));
 export class Executor {
-  constructor(config) {
+  constructor(config, { runnerPath = runner } = {}) {
     this.config = config;
+    this.runnerPath = runnerPath;
   }
   async inspect(unit) {
     const { stdout, code, signal, timedOut } = await run(
@@ -15,7 +17,7 @@ export class Executor {
         '--user',
         'show',
         unit,
-        '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp',
+        '--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,MemorySwapMax,RuntimeMaxUSec,ExitType,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp,InvocationID,ExecMainStartTimestampMonotonic,RemainAfterExit,ExecStart',
       ],
       { allowFailure: true, timeout: 10000 },
     );
@@ -80,9 +82,35 @@ export class Executor {
     fs.writeFileSync(file, text, { mode: 0o600 });
     return file;
   }
-  async start(task, attempt, project) {
+  /** Только положительное наблюдение фиксированной команды собственного запуска. */
+  startEvidence(attempt, state, acknowledged) {
+    const expected = [process.execPath, this.runnerPath, path.join(attempt.dir, 'input.json')];
+    if (expected.some((value) => /[\s;{}\\]/.test(value))) return false;
+    if (
+      (state.ExecStart?.match(/\bpath=/g) ?? []).length !== 1 ||
+      (state.ExecStart?.match(/argv\[\]=/g) ?? []).length !== 1
+    )
+      return false;
+    const binary = /\bpath=([^;]+);/.exec(state.ExecStart ?? '')?.[1]?.trim();
+    if (binary !== process.execPath) return false;
+    const argv = /(?:^|;\s*)argv\[\]=([^;]+);/.exec(state.ExecStart ?? '')?.[1]?.trim();
+    if (argv !== expected.join(' ')) return false;
+    if (acknowledged) return true;
+    if (!/^[1-9][0-9]*$/.test(String(state.MainPID ?? '')) || state.MainPID !== state.ExecMainPID) return false;
+    try {
+      return (
+        JSON.stringify(fs.readFileSync(`/proc/${state.MainPID}/cmdline`, 'utf8').split('\0').filter(Boolean)) ===
+        JSON.stringify(expected)
+      );
+    } catch {
+      return false;
+    }
+  }
+  async start(task, attempt, project, { retainResult = false } = {}) {
     const c = this.config;
     const isolatedLocal = attempt.pilot || attempt.ordinaryAdmission;
+    const limits = retainResult ? validateScreenshotCanaryLimits(c.trustedScreenshotCanary) : null;
+    if (retainResult && !limits) throw new Error('Доверенный снимок требует разрешённых лимитов canary');
     const properties = {
       Slice: 'ocw.slice',
       CPUWeight: 20,
@@ -96,6 +124,15 @@ export class Executor {
       KillMode: 'control-group',
       TimeoutStopSec: '15s',
       ...(isolatedLocal && { RuntimeMaxSec: '5min' }),
+      ...(limits && {
+        RemainAfterExit: 'yes',
+        // Keep the hard systemd deadline active until the last runner child exits.
+        ExitType: 'cgroup',
+        RuntimeMaxSec: limits.runtimeSeconds + 's',
+        TimeoutStartSec: '15s',
+        MemoryMax: limits.memoryMiB + 'M',
+        MemorySwapMax: String(limits.swapMiB * 1048576),
+      }),
       Nice: 10,
       IOSchedulingClass: 'best-effort',
       IOSchedulingPriority: 7,
@@ -135,7 +172,7 @@ export class Executor {
       `--working-directory=${isolatedLocal ? attempt.dir : project.repo}`,
       ...Object.entries(properties).map(([k, v]) => `--property=${k}=${v}`),
       process.execPath,
-      runner,
+      this.runnerPath,
       path.join(attempt.dir, 'input.json'),
     ];
     await run('systemd-run', args, { timeout: 15000 });
@@ -168,7 +205,7 @@ export class Executor {
       }
     }
   }
-  async mode(unit, mode, policy = {}) {
+  async mode(unit, mode, policy = {}, { retainResult = false } = {}) {
     if (mode === 'critical') {
       await run('systemctl', ['--user', 'freeze', unit], { timeout: 10000 });
     } else {
@@ -181,8 +218,10 @@ export class Executor {
           '--runtime',
           unit,
           `MemoryHigh=${policy.highMiB == null ? 'infinity' : policy.highMiB + 'M'}`,
-          'MemoryMax=infinity',
-          `MemorySwapMax=${mode === 'normal' ? 'infinity' : this.config.memorySwapMax}`,
+          // Retained units keep the hard limits actually applied at launch, even across a config change.
+          ...(retainResult
+            ? []
+            : ['MemoryMax=infinity', `MemorySwapMax=${mode === 'normal' ? 'infinity' : this.config.memorySwapMax}`]),
           `CPUQuota=${mode === 'normal' ? this.config.cpuQuota : this.config.busyCpuQuota}`,
           `CPUWeight=${mode === 'normal' ? 20 : 1}`,
           `IOWeight=${mode === 'normal' ? 10 : 1}`,

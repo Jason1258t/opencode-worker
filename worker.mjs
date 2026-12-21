@@ -1,3 +1,4 @@
+import { TrustedUnitLifecycle } from './trusted-unit-lifecycle.mjs';
 import { safeStreamRecovery } from './interruption-recovery.mjs';
 import { createWorkspaceHygiene } from './workspace-hygiene.mjs';
 import { TrustedScreenshot } from './trusted-screenshot.mjs';
@@ -180,6 +181,9 @@ export class Worker {
     this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot, {
       access: config.trustedScreenshotAccess,
     });
+    this.trustedUnits = new TrustedUnitLifecycle(this.store.db, (task, attempt) =>
+      this.trustedScreenshot.approvalFor(task, attempt),
+    );
     this.sample = { mode: 'unknown' };
     this.error = null;
     this.syncError = null;
@@ -1590,6 +1594,10 @@ export class Worker {
     try {
       if (attempt) {
         const state = await this.executor.inspect(attempt.unit);
+        if (this.trustedUnits.owns(task, attempt) && !this.trustedUnits.matches(task, attempt, state, true)) {
+          this.trustedUnits.unresolved(task, attempt, 'cancel-requires-operator');
+          throw new Error('Идентичность unit не подтверждена; остановка требует оператора');
+        }
         if (state.LoadState !== 'not-found') await this.executor.stop(attempt.unit);
         stopped = true;
         const cleanup =
@@ -3600,6 +3608,7 @@ export class Worker {
       return;
     }
     const started = await this.instanceFor(provider).start(task, {
+      trustedUnits: this.trustedUnits,
       reason,
       ...(nvidiaSelection && {
         nvidiaAdmission: nvidiaPlan.reason === 'future-untouched-admission' ? 'future' : 'retry',
@@ -3692,6 +3701,10 @@ export class Worker {
       context: attemptContext({ project: task.project, taskId: task.id, attemptNumber: attempt.number, attempt }),
     });
     const alreadyFinalized = this.store.attemptResult(task.id, attempt.number);
+    if (alreadyFinalized && this.trustedUnits.owns(task, attempt)) {
+      await this.trustedUnits.cleanup(task, attempt, this.executor).catch(() => false);
+      return;
+    }
     const observedAt = Date.now();
     const previous = attempt.systemdObservation;
     if (previous?.nextAt > observedAt) return;
@@ -3720,7 +3733,24 @@ export class Worker {
       observe('unknown', 'Состояние systemd недоступно; слот остаётся занят до подтверждения');
       return;
     }
-    const active = ['active', 'activating', 'deactivating', 'reloading', 'refreshing'].includes(state?.ActiveState);
+    const ownsRetainedUnit = this.trustedUnits.owns(task, attempt);
+    const retained = ownsRetainedUnit && state?.ActiveState === 'active' && state?.SubState === 'exited';
+    const retainedPresence = retained ? await this.executor.runnerPresence(attempt, state) : null;
+    if (retained && retainedPresence !== false) {
+      observe('retained-process', 'Защищённый unit ещё содержит процесс или отсутствие процесса не подтверждено');
+      return;
+    }
+    const retainedSuccess = retained && this.trustedUnits.success(task, attempt, state, retainedPresence);
+    const active =
+      !retained && ['active', 'activating', 'deactivating', 'reloading', 'refreshing'].includes(state?.ActiveState);
+    if (active && ownsRetainedUnit && !this.trustedUnits.matches(task, attempt, state, true)) {
+      this.trustedUnits.unresolved(task, attempt, 'active-identity-unconfirmed');
+      observe(
+        'retained-identity-unconfirmed',
+        'Идентичность запуска не подтверждена; автоматическое управление unit запрещено',
+      );
+      return;
+    }
     if (active) {
       if (state.ControlGroup?.startsWith('/')) attempt.unitControlGroup = state.ControlGroup;
       if (previous) {
@@ -3738,7 +3768,7 @@ export class Worker {
       this.sample.memoryHighMiB = policy.highMiB;
       this.sample.memoryUsedMiB = Number.isFinite(usedMiB) ? Math.round(usedMiB) : undefined;
       if (mode !== attempt.resourceMode || policy.highMiB !== attempt.memoryHighMiB) {
-        await this.executor.mode(attempt.unit, mode, policy);
+        await this.executor.mode(attempt.unit, mode, policy, { retainResult: ownsRetainedUnit });
         if (mode !== attempt.resourceMode)
           appendJournal(attempt.dir, {
             stage: 'resources',
@@ -3820,8 +3850,8 @@ export class Worker {
     const noMainPid = state?.MainPID === '0' || state?.MainPID === 0;
     const terminal =
       state?.LoadState === 'loaded' &&
-      ['inactive', 'failed'].includes(state.ActiveState) &&
-      ['dead', 'failed'].includes(state.SubState) &&
+      (retained ||
+        (['inactive', 'failed'].includes(state.ActiveState) && ['dead', 'failed'].includes(state.SubState))) &&
       noMainPid;
     const unloaded =
       state?.LoadState === 'not-found' && state.ActiveState === 'inactive' && state.SubState === 'dead' && noMainPid;
@@ -3940,7 +3970,19 @@ export class Worker {
     const unitResult = state.Result ?? '';
     // Only the protected controller can attach actual trusted captures; ignore any runner field.
     delete result.trustedScreenshot;
-    if (!alreadyFinalized && terminal && unitResult === 'success' && !crashed && result.ok && !task.cancelRequested) {
+    if (this.trustedUnits.owns(task, attempt) && !retainedSuccess) {
+      this.trustedUnits.unresolved(task, attempt, 'capture-systemd-unconfirmed');
+      result.trustedScreenshot = { status: 'unavailable', reason: 'systemd-proof-unconfirmed' };
+    }
+    if (
+      !alreadyFinalized &&
+      terminal &&
+      retainedSuccess &&
+      unitResult === 'success' &&
+      !crashed &&
+      result.ok &&
+      !task.cancelRequested
+    ) {
       try {
         const screenshot = await this.trustedScreenshot.attach(task, attempt);
         if (screenshot) result.trustedScreenshot = screenshot;
@@ -4025,6 +4067,7 @@ export class Worker {
       result,
       error: result.ok ? null : (result.error ?? 'Попытка завершилась ошибкой'),
     });
+    await this.trustedUnits.cleanup(task, attempt, this.executor).catch(() => false);
     if (routeFault && this.store.rememberNvidiaRouteFault(routeFault)) {
       appendJournal(attempt.dir, {
         stage: 'model',
@@ -4942,6 +4985,12 @@ export class Worker {
     this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
     return this.serial(async () => {
       if (this.stopping) return;
+      for (const row of this.store.list()) {
+        for (const attempt of row.attempts ?? []) {
+          if (this.store.attemptResult(row.id, attempt.number))
+            await this.trustedUnits.cleanup(row, attempt, this.executor).catch(() => false);
+        }
+      }
       try {
         await this.flushTracker();
       } catch (e) {

@@ -14,6 +14,7 @@ import {
   requestTrustedScreenshot,
   validateScreenshotAccess,
   validateScreenshotApproval,
+  validateScreenshotCanaryLimits,
 } from '../trusted-screenshot.mjs';
 
 const queueId = 'c78b0690-093c-4cfd-8bbf-90fee4fa3a9e';
@@ -227,4 +228,22 @@ test('restart after durable pre-send claim cannot rerun unknown capture', async 
   } finally {
     db.close();
   }
+});
+
+test('trusted screenshot retention requires explicit finite canary limits', () => {
+  assert.equal(validateScreenshotCanaryLimits(undefined), null);
+  const limits = { runtimeSeconds: 300, memoryMiB: 1024, swapMiB: 0 };
+  assert.deepEqual(validateScreenshotCanaryLimits(limits), limits);
+  for (const invalid of [
+    {},
+    { ...limits, extra: true },
+    { ...limits, runtimeSeconds: '300' },
+    { ...limits, runtimeSeconds: 301 },
+    { ...limits, runtimeSeconds: Infinity },
+    { ...limits, memoryMiB: 4097 },
+    { ...limits, memoryMiB: 255 },
+    { ...limits, swapMiB: -1 },
+    { ...limits, swapMiB: 1025 },
+  ])
+    assert.throws(() => validateScreenshotCanaryLimits(invalid), /trustedScreenshotCanary/);
 });

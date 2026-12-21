@@ -16,6 +16,22 @@ const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const socketPath = '/run/ocw-screenshot/capture.sock';
 
+/** Protected, explicitly approved resource envelope for exact screenshot attempts only. */
+export function validateScreenshotCanaryLimits(value) {
+  if (value === undefined || value === null) return null;
+  const within = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
+  if (
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).sort().join(',') !== 'memoryMiB,runtimeSeconds,swapMiB' ||
+    !within(value.runtimeSeconds, 1, 300) ||
+    !within(value.memoryMiB, 256, 4096) ||
+    !within(value.swapMiB, 0, 1024)
+  )
+    throw new Error('trustedScreenshotCanary: runtimeSeconds 1–300, memoryMiB 256–4096, swapMiB 0–1024');
+  return Object.freeze({ ...value });
+}
+
 export function validateScreenshotApproval(value, projects) {
   if (value === undefined || value === null) return null;
   if (
@@ -165,7 +181,7 @@ export class TrustedScreenshot {
     return this.db.prepare('SELECT * FROM trusted_ui_capture WHERE queue_id = ? AND attempt = ?').get(queueId, attempt);
   }
 
-  async attach(task, attempt) {
+  approvalFor(task, attempt) {
     if (
       typeof task.id !== 'string' ||
       !queueUuid.test(task.id) ||
@@ -186,6 +202,14 @@ export class TrustedScreenshot {
       ? oneShot
       : this.access.find((rule) => rule.project === task.project && rule.devId === task.devId);
     if (!approval) return null;
+    if (legacy && (approval.expiresAt <= this.now() || approval.expiresAt - this.now() > 86400000)) return null;
+    return approval;
+  }
+
+  async attach(task, attempt) {
+    const approval = this.approvalFor(task, attempt);
+    if (!approval) return null;
+    const legacy = approval === this.approval;
     const binding = JSON.stringify([
       approval.project,
       approval.devId,
