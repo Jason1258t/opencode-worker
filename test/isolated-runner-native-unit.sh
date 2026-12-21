@@ -183,6 +183,7 @@ if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
         set -euo pipefail
         test "$(ip -o link show | wc -l)" = 1
         ip link set lo up
+        cd "$2"
         exec sudo -u "$1" -- env -i PATH=/usr/bin:/bin \
           OCW_NATIVE_ROOT="$2" OCW_NATIVE_ORDER="$3" \
           OCW_PACK_DEV_MODULE="$2/pack-code/pack-server/lib/dev.mjs" \
