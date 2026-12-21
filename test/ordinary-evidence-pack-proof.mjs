@@ -17,7 +17,7 @@ import { terminalIntent } from '../terminal-reconciliation.mjs';
 const { openOrdinaryEvidence } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-evidence-ledger.mjs')
 );
-for (const scenario of ['success', 'tamper', 'partial', 'failed', 'cancelled', 'new-claim'])
+for (const scenario of ['success', 'tamper', 'partial', 'failed', 'cancelled', 'cancel-in-flight', 'new-claim'])
   test('Обычная попытка с раздельными свидетельствами — ' + scenario, { timeout: 20000 }, async (t) => {
     const tamper = scenario === 'tamper';
     const failed = scenario === 'failed';
@@ -201,6 +201,23 @@ for (const scenario of ['success', 'tamper', 'partial', 'failed', 'cancelled', '
       assert.equal(current.status, 'doing');
       return;
     }
+    if (scenario === 'cancel-in-flight') {
+      const gate = f.pauseTerminal();
+      const pending = f.client.deliver(intent);
+      await gate.arrived;
+      try {
+        store.update(task.id, { cancelRequested: true });
+        assert.equal((await f.client.revoke(receipt)).state, 'revoked');
+      } finally {
+        gate.release();
+      }
+      assert.equal((await pending).state, 'conflict');
+      f.restart();
+      assert.equal((await f.client.deliver(intent)).state, 'held');
+      assert.equal(f.counters.terminalWrites, 1);
+      assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+      return;
+    }
     if (scenario === 'cancelled') {
       store.update(task.id, { cancelRequested: true });
       assert.equal((await f.client.revoke(receipt)).state, 'revoked');
@@ -216,7 +233,11 @@ for (const scenario of ['success', 'tamper', 'partial', 'failed', 'cancelled', '
     f.faults.receiptOffline = true;
     assert.equal((await f.client.deliver(f.outbox.pending()[0])).state, 'unknown');
     f.restart();
+    store.close();
+    store = new Store(join(root, 'queue.db'));
+    assert.equal(store.attemptResult(task.id, 1).outcome, failed ? 'failed' : 'completed');
     f.faults.receiptOffline = false;
+    assert.equal((await f.client.revoke(receipt)).state, 'committed');
     const final = await f.client.deliver(f.outbox.pending()[0]);
     assert.equal(final.state, 'committed');
     f.outbox.settle(intent, final.receipt);
