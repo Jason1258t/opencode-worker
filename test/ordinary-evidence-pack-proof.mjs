@@ -387,6 +387,29 @@ if (!process.env.OCW_ORDINARY_DISPOSABLE) {
     const next = await f.queue(expected);
     assert.notEqual((await f.client.startExclusive(next, 'feat/later', randomUUID(), () => true)).state, 'started');
   });
+  test('Другой профиль или исполнитель не расходует прежнюю квитанцию', async (t) => {
+    const f = await fixture(t, {
+      exclusiveLaunch: true,
+      orderedControl: true,
+      admission: () => ({ id: randomUUID(), profileId: LOCAL_CODE_PROFILE }),
+    });
+    const expected = await f.queue();
+    const invocation = randomUUID();
+    assert.equal((await f.client.startExclusive(expected, 'feat/exact', invocation, () => false)).state, 'held');
+    const offline = createTerminalReconciliation({
+      enabled: true,
+      orderedControl: true,
+      exclusiveLaunch: true,
+      send: () => assert.fail('Недопустимый сетевой запрос'),
+    });
+    for (const delta of [{ executorId: 'main' }, { profileId: 'other' }, { executorId: 'main', profileId: 'other' }]) {
+      const attempt = { ...expected, ...delta };
+      assert.equal((await offline.startExclusive(attempt, 'feat/exact', invocation, () => true)).state, 'rejected');
+      assert.equal((await f.client.startExclusive(attempt, 'feat/exact', invocation, () => true)).state, 'rejected');
+    }
+    assert.equal(f.counters.starts, 1);
+    assert.equal((await f.client.startExclusive(expected, 'feat/exact', invocation, () => true)).state, 'started');
+  });
   test('Обычный клиент v3 не начинает работу на прежнем протоколе', async (t) => {
     const f = await fixture(t, { orderedControl: true });
     const client = createTerminalReconciliation({
@@ -396,7 +419,14 @@ if (!process.env.OCW_ORDINARY_DISPOSABLE) {
       send: f.send,
     });
     assert.equal(
-      (await client.startExclusive(await f.queue(), 'feat/old', randomUUID(), () => true)).state,
+      (
+        await client.startExclusive(
+          { ...(await f.queue()), executorId: 'freellmapi', profileId: LOCAL_CODE_PROFILE },
+          'feat/old',
+          randomUUID(),
+          () => true,
+        )
+      ).state,
       'disabled',
     );
     assert.equal(f.counters.starts, 0);

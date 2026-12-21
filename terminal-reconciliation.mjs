@@ -200,10 +200,20 @@ export function createTerminalReconciliation({
   // Чтение квитанции запуска позволяет узнать владельца, но не разрешает исполнение.
   async function startExclusive(expected, branch, invocation, saveAdmission) {
     if (!uuid(invocation) || typeof saveAdmission !== 'function') throw new TypeError('Нет привязки запуска');
-    const accepted = await startExact(expected, branch, invocation);
+    // В квитанции первого шага нет профиля и исполнителя. v3 допускает только этот маршрут.
+    const assignment = Object.freeze({ ...expected });
+    if (
+      assignment.executorId !== 'freellmapi' ||
+      assignment.profileId !== 'ordinary-local-code-v1' ||
+      typeof branch !== 'string' ||
+      !branch.trim() ||
+      branch !== branch.trim()
+    )
+      return result('rejected');
+    const accepted = await startExact(assignment, branch, invocation);
     if (accepted.state !== 'started') return accepted;
     const { receipt } = accepted;
-    if (saveAdmission(receipt) !== true) return result('held');
+    if (saveAdmission(Object.freeze(receipt)) !== true) return result('held');
     const claimIdentity = receipt.claimIdentity;
     try {
       const response = await post(`tasks/${receipt.devId}/reconcile-launch`, { claimIdentity, invocation });
