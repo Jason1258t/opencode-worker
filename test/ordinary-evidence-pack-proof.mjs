@@ -95,7 +95,8 @@ for (const scenario of selected)
       let store = new Store(join(root, 'queue.db'));
 
       t.after(async () => {
-        if (!linux && observer.exitCode === null) observer.kill();
+        if (hosted) observer.disconnect();
+        else if (!linux && observer.exitCode === null) observer.kill();
         store.close();
         if (systemd) await rm(work, { recursive: true, force: true });
         await rm(root, { recursive: true, force: true });

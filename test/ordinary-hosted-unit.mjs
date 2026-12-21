@@ -1,5 +1,4 @@
 import { readlinkSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -51,18 +50,34 @@ class HostedExecutor extends Executor {
   }
   async inspect(unit) {
     assert.match(unit, /^ocw-[a-f0-9]{32}-1\.service$/);
-    const properties =
-      'Id,LoadState,ActiveState,SubState,MainPID,ExecMainPID,ExecMainStartTimestampMonotonic,Result,ExecMainCode,ExecMainStatus,ControlGroup,InvocationID,RemainAfterExit,ExitType,ExecStart,User,Group,PrivateNetwork,NoNewPrivileges';
-    const out = execFileSync('/usr/bin/systemctl', ['show', '--property=' + properties, unit], {
-      encoding: 'utf8',
-      timeout: 5000,
-    });
-    return Object.fromEntries(
-      out
-        .trim()
-        .split('\n')
-        .map((line) => [line.split('=')[0], line.slice(line.indexOf('=') + 1)]),
-    );
+    // Два новых последовательных наблюдения исключают повтор устаревшего снимка.
+    const file = path('monitor', 'state');
+    let first;
+    for (let i = 0; i < 100; i++) {
+      const data = await readFile(file, 'utf8').catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (data) {
+        const state = Object.fromEntries(
+          data
+            .trim()
+            .split('\n')
+            .map((line) => [line.split('=')[0], line.slice(line.indexOf('=') + 1)]),
+        );
+        const seq = Number(state.Sequence);
+        assert.equal(state.Id, unit);
+        assert.ok(Number.isSafeInteger(seq) && seq > 0);
+        first ??= seq;
+        assert.ok(seq >= first);
+        if (seq > first) {
+          assert.ok(seq > (this.lastSequence ?? 0));
+          this.lastSequence = seq;
+          return state;
+        }
+      }
+      await delay(50);
+    }
+    throw Error('Нет свежего состояния службы редактора');
   }
   async stop(unit) {
     const state = await this.inspect(unit);

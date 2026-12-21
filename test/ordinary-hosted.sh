@@ -44,6 +44,7 @@ sudo install -d -o 10481 -g 10482 -m 0755 "$root/input"
 sudo install -d -o 10482 -g 10482 -m 0711 "$root/witness"
 sudo install -d -o 10482 -g 10483 -m 2750 "$root/grant"
 sudo install -d -o 10483 -g 10482 -m 2750 "$root/output"
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 "$root/monitor"
 phase=observer
 base=(--service-type=exec --property=PrivateNetwork=yes --property=PrivateTmp=yes
   --property=ProtectHome=yes --property=ProtectSystem=strict --property=NoNewPrivileges=yes
@@ -83,7 +84,19 @@ sudo systemd-run "${base[@]}" --unit="${name:?}" \
 editor=$name
 phase=execution
 sudo touch "$root/started"
-wait_path "$root/input/stop" 1100
+# Наблюдения только за этой службой. Ни одна роль не выбирает команду или поля.
+properties=Id,LoadState,ActiveState,SubState,MainPID,ExecMainPID,ExecMainStartTimestampMonotonic,Result,ExecMainCode,ExecMainStatus,ControlGroup,InvocationID,RemainAfterExit,ExitType,ExecStart,PrivateNetwork,NoNewPrivileges
+for ((i=1;i<=1100;i++)); do
+  if test -e "$root/input/stop"; then break; fi
+  if [[ ! -d /proc/$pid ]]; then wait "$pid"; exit 1; fi
+  {
+    printf 'Sequence=%s\n' "$i"
+    systemctl show --property="$properties" "$editor"
+  } >"$root/monitor/state.tmp"
+  mv "$root/monitor/state.tmp" "$root/monitor/state"
+  sleep .1
+done
+test -e "$root/input/stop"
 phase=stop
 id=$(cat "$root/input/stop")
 [[ $id =~ ^[0-9a-f]{32}$ ]]
