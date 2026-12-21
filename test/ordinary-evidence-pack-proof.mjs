@@ -1,7 +1,13 @@
 import { modelTiers } from '../model-tiers.mjs';
 import { hosted, hostedChannel } from './ordinary-hosted-channel.mjs';
 import { launchHosted } from './ordinary-hosted-unit.mjs';
-import { criterion, acceptanceScope, expectedDigest } from './ordinary-acceptance.mjs';
+import {
+  criterion as fixedCriterion,
+  variableCriterion,
+  variableEdit,
+  acceptanceScope,
+  expectedDigest,
+} from './ordinary-acceptance.mjs';
 import { launchUnit } from './ordinary-unit-proof.mjs';
 import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
 import { test } from 'node:test';
@@ -34,6 +40,8 @@ const scenarios = [
   'crash-before-send',
   'provider-mismatch',
   'success',
+  'variable',
+  'variable-changed',
   'tamper',
   'wrong-artifact',
   'wrong-check',
@@ -74,6 +82,20 @@ for (const scenario of selected)
       const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
       if (linux) prepareDisposableRole();
       const native = linux && scenario === 'opencode';
+      const variable = variableEdit(scenario);
+      const criterion = variable ? variableCriterion : fixedCriterion;
+      const operator = variable
+        ? fork(new URL('./ordinary-operator.mjs', import.meta.url), [], {
+            ...(linux ? { uid: 10484, gid: 10482 } : {}),
+            env: {},
+            execArgv: [],
+          })
+        : null;
+      const greeting = operator && once(operator, 'message');
+      if (operator)
+        t.after(() => {
+          if (operator.connected) operator.disconnect();
+        });
       const editor = native
         ? fork(new URL('./ordinary-linux-edit.mjs', import.meta.url), [], {
             uid: 10483,
@@ -197,9 +219,26 @@ for (const scenario of selected)
         baseRev: a.baseRev,
         invocation,
         commit: profile.sourceCommit,
-        artifact: expectedDigest(profile.sourceCommit),
+        ...(variable
+          ? { operatorKey: createPublicKey((await greeting)[0]) }
+          : { artifact: expectedDigest(profile.sourceCommit) }),
       };
       f.restart();
+      const reviewedFile = join(shared ?? root, 'ordinary-review.json');
+      if (operator) {
+        const ready = once(operator, 'message');
+        const { operatorKey, ...pin } = evidence.policy;
+        assert.equal(operatorKey.type, 'public');
+        operator.send({
+          ...pin,
+          artifact: reviewedFile,
+          witness: hello.key,
+          linux,
+          packFile,
+          queue: join(root, 'queue.db'),
+        });
+        assert.equal((await ready)[0], 'ready');
+      }
       await writeFile(join(project.repo, 'value.js'), 'uncommitted');
       const snapshot = await ordinaryWorkspace({ project, attempt: { dir: root }, profile });
       const config = { agentName: 'OCWorker', model: 'freellmapi/' + profile.route, freellmapiEnabled: true };
@@ -480,7 +519,7 @@ for (const scenario of selected)
       assert.deepEqual(attempt.startReceipt, receipt);
       await publisher.launch(selectedTask, provider);
       assert.deepEqual(starts, [1]);
-      const artifact = join(shared ?? attempt.dir, 'ordinary-review.json');
+      const artifact = variable ? reviewedFile : join(shared ?? attempt.dir, 'ordinary-review.json');
       if (native || hosted) {
         if (native) assert.deepEqual(await exited, [0, null]);
         observer.send({ receipt });
@@ -600,7 +639,7 @@ for (const scenario of selected)
           assert.equal((await f.send('POST', route + '/checks', { add: ['Другая проверка'] }, 'operator')).status, 200);
         observer.send({ reportId });
         const [approval] = await once(observer, 'message');
-        scope = acceptanceScope(receipt, invocation, reportId, review, profile.sourceCommit);
+        scope = acceptanceScope(receipt, invocation, reportId, review, profile.sourceCommit, variable);
         if (['wrong-check', 'wrong-artifact'].includes(scenario)) {
           assert.deepEqual(approval, { held: true });
           assert.equal(db.prepare('select count(*) n from ordinary_check_receipt').get().n, 0);
@@ -611,6 +650,29 @@ for (const scenario of selected)
         }
         const mark = (ticket = approval, role = 'operator') =>
           f.send('POST', route + '/reconciliation-check', ticket, role);
+        if (operator) {
+          assert.equal((await mark()).status, 409);
+          const signed = once(operator, 'message');
+          const stopped = once(operator, 'exit');
+          if (scenario === 'variable-changed') {
+            const changed = structuredClone(review);
+            changed.changes[0].content = 'export const value = 1001;';
+            await writeFile(artifact, JSON.stringify(changed));
+          }
+          operator.send(approval);
+          approval.operatorSignature = (await signed)[0];
+          assert.deepEqual(await stopped, [0, null]);
+          if (scenario === 'variable-changed') {
+            assert.deepEqual(approval.operatorSignature, { held: true });
+            observer.send({ start: receipt, reportId });
+            assert.deepEqual((await once(observer, 'message'))[0], { held: true });
+            assert.equal(db.prepare('select count(*) n from ordinary_check_receipt').get().n, 0);
+            assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+            assert.equal(f.counters.terminalWrites, 0);
+            return;
+          }
+          assert.equal(typeof approval.operatorSignature, 'string');
+        }
         assert.equal((await mark(approval, 'controller')).status, 403);
         assert.equal((await mark(approval, 'runner')).status, 403);
         assert.equal(

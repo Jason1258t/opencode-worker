@@ -1,6 +1,6 @@
 import { hosted, hostedChannel } from './ordinary-hosted-channel.mjs';
 import { observeHosted } from './ordinary-hosted-unit.mjs';
-import { inspectAcceptance } from './ordinary-acceptance.mjs';
+import { inspectAcceptance, variableEdit, allowedValue } from './ordinary-acceptance.mjs';
 import { observeUnit } from './ordinary-unit-proof.mjs';
 // Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
 import { observedRunnerModel } from './ordinary-linux-model.mjs';
@@ -105,11 +105,13 @@ try {
         '--permission',
         '--allow-fs-write=' + workspace,
         '-e',
-        start.scenario === 'failed'
-          ? "require('node:fs').writeFileSync('value.js','export const value = 0;');process.exitCode=7"
-          : start.scenario === 'partial'
-            ? "require('node:fs').writeFileSync('value.js','export const value = 3;')"
-            : "require('node:fs').writeFileSync('value.js','export const value = 2;')",
+        variableEdit(start.scenario)
+          ? "require('node:fs').writeFileSync('value.js','export const value = '+(2*require('node:crypto').randomInt(500,5000))+';')"
+          : start.scenario === 'failed'
+            ? "require('node:fs').writeFileSync('value.js','export const value = 0;');process.exitCode=7"
+            : start.scenario === 'partial'
+              ? "require('node:fs').writeFileSync('value.js','export const value = 3;')"
+              : "require('node:fs').writeFileSync('value.js','export const value = 2;')",
       ],
       { cwd: workspace, env: {}, timeout: 5000 },
     );
@@ -126,7 +128,7 @@ try {
       ? 'failed'
       : child.status === 0 && content === 'export const value = 3;'
         ? 'partial'
-        : child.status === 0 && content === expected
+        : child.status === 0 && (variableEdit(start.scenario) ? allowedValue(content) : content === expected)
           ? 'success'
           : null;
   assert.ok(outcome);

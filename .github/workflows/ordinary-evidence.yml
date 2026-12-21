@@ -7,6 +7,7 @@ on:
       - ordinary-tracker-admission.mjs
       - test/local-edit-observer.mjs
       - test/ordinary-acceptance.mjs
+      - test/ordinary-operator.mjs
       - test/ordinary-linux-*
       - test/ordinary-hosted*
       - test/ordinary-evidence-pack-proof.mjs
@@ -27,14 +28,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Jason1258t/tfc-server
-          ref: 97226db940fd6ba064172d9e2753edce0ad22f21
+          ref: 03f470250186cce52a74db442dfe9394d14b129d
           path: pack
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: |
-          test "$(git -C pack rev-parse HEAD)" = 97226db940fd6ba064172d9e2753edce0ad22f21
+          test "$(git -C pack rev-parse HEAD)" = 03f470250186cce52a74db442dfe9394d14b129d
           OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/ordinary-evidence-pack-proof.mjs worker/test/ordinary-tracker-admission.test.mjs
       - name: Проверка разделения процессов в Linux
         run: cd worker && bash test/ordinary-linux-pair.sh ../pack

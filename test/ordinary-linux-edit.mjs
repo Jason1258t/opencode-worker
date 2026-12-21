@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { runNative } from './ordinary-linux-runner.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -16,7 +17,13 @@ if (job.scenario === 'opencode') {
   await writeFile('/tmp/ordinary-native.json', JSON.stringify({ result, artifact }), { flag: 'wx', mode: 0o644 });
   process.disconnect();
 } else {
-  const value = job.scenario === 'failed' ? 0 : job.scenario === 'partial' ? 3 : 2;
+  const value = job.scenario.startsWith('variable')
+    ? 2 * randomInt(500, 5000)
+    : job.scenario === 'failed'
+      ? 0
+      : job.scenario === 'partial'
+        ? 3
+        : 2;
   await writeFile(join(job.workspace, 'value.js'), 'export const value = ' + value + ';', { mode: 0o644 });
   process.disconnect();
   if (job.scenario === 'residual') {

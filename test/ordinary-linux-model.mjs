@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { editorProcesses } from './ordinary-linux-role.mjs';
 import { createServer } from 'node:http';
@@ -21,7 +22,16 @@ export async function localEditModel(workspace, key, verifyRunner = null) {
       if (verifyRunner) await verifyRunner();
       assert.ok(++calls <= 3);
       const tool = calls === 1 ? 'read' : 'write';
-      const args = tool === 'read' ? { path: file } : { path: file, content: 'export const value = 2;' };
+      const args =
+        tool === 'read'
+          ? { path: file }
+          : {
+              path: file,
+              content:
+                process.env.OCW_DIRECT_EDITOR === '1'
+                  ? 'export const value = ' + 2 * randomInt(500, 5000) + ';'
+                  : 'export const value = 2;',
+            };
       if (calls === 2) assert.ok(JSON.stringify(payload.messages).includes('export const value = 1;'));
       const first =
         calls === 3

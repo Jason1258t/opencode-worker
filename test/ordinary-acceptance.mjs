@@ -4,11 +4,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFile } from 'node:fs/promises';
 
 export const criterion = 'В value.js изменено только значение экспорта value с 1 на 2';
+export const variableCriterion = 'В value.js изменено только значение экспорта value на четырёхзначное чётное число';
+export const variableEdit = (scenario) => ['variable', 'variable-changed', 'opencode'].includes(scenario);
+export const allowedValue = (content) =>
+  typeof content === 'string' && /^export const value = [1-9][0-9]{2}[02468];$/.test(content);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 // Только для локального контракта с одним известным пунктом. Код из правки не исполняется.
-function expectedEdit(commit) {
-  const content = 'export const value = 2;';
+function expectedEdit(commit, content = 'export const value = 2;') {
   return {
     sourceCommit: commit,
     changes: [{ file: 'value.js', before: digest('export const value = 1;'), after: digest(content), content }],
@@ -19,8 +22,10 @@ export function expectedDigest(commit) {
   return digest(JSON.stringify(expectedEdit(commit)));
 }
 
-export function acceptanceScope(receipt, invocation, reportId, review, commit) {
-  const expected = expectedEdit(commit);
+export function acceptanceScope(receipt, invocation, reportId, review, commit, variable = false) {
+  const content = review?.changes?.[0]?.content;
+  if (variable && !allowedValue(content)) return null;
+  const expected = expectedEdit(commit, variable ? content : undefined);
   if (!isDeepStrictEqual(review, expected)) return null;
   return {
     protocol: 'ordinary-check-fixture-v1',
@@ -30,12 +35,19 @@ export function acceptanceScope(receipt, invocation, reportId, review, commit) {
     commit,
     artifact: digest(JSON.stringify(expected)),
     num: 1,
-    criterion,
+    criterion: variable ? variableCriterion : criterion,
   };
 }
 
 export async function inspectAcceptance(start, invocation, reportId, review, done) {
-  const scope = acceptanceScope(start.receipt, invocation, reportId, review, start.commit);
+  const scope = acceptanceScope(
+    start.receipt,
+    invocation,
+    reportId,
+    review,
+    start.commit,
+    variableEdit(start.scenario),
+  );
   if (!scope || digest(await readFile(start.artifact)) !== scope.artifact) return null;
   const db = new DatabaseSync(start.packFile, { readOnly: true });
   try {
@@ -81,7 +93,7 @@ function currentAcceptance(db, scope, done) {
     rows.length === 1 &&
     isDeepStrictEqual(JSON.parse(row.receipt), r) &&
     row.num === 1 &&
-    row.text === criterion &&
+    row.text === scope.criterion &&
     row.done === Number(done) &&
     row.report === 'ordinary-review.json sha256 ' + scope.artifact
   );
