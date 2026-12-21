@@ -79,7 +79,7 @@ async function interrupted(t, change = {}) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   worker.workspaceHygiene = async () => ({});
-  worker.networkUp = async () => false;
+  worker.networkUp = async () => change.online === true;
   const writes = [];
   worker.tracker = { release: () => writes.push('release'), note: () => writes.push('note') };
   const row = worker.store.add('demo', 'Dev-задача #1058', null, 7);
@@ -204,5 +204,20 @@ test('после резерва разрешён только запуск ис�
       assert.deepEqual(starts, changed ? [] : [saved]);
       assert.deepEqual(releases, changed ? ['quota'] : []);
       assert.equal(read().queueGeneration, changed ? 8 : 7);
+    });
+});
+
+test('при доступной сети потеря записи продолжения не разрешает новый запуск', async (t) => {
+  for (const field of ['note', 'recovery'])
+    await t.test(field, async (t) => {
+      const { worker, id, read, writes } = await interrupted(t, { online: true });
+      assert.equal(read().status, 'pending');
+      assert.equal(read().waitNetwork, false);
+      worker.store.update(id, { recovery: field === 'note' ? { ...read().recovery, note: null } : null });
+      worker.instanceFor = () => assert.fail('свежий старт запрещён');
+      await worker.launch(read());
+      await worker.flushTracker();
+      assert.equal(read().status, 'failed');
+      assert.deepEqual(writes, []);
     });
 });

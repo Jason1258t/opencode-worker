@@ -1718,6 +1718,7 @@ export class Worker {
           queueGeneration: queuedCard.task.queueGeneration,
         }),
         recovery,
+        automaticResumeFrom: null,
         status: 'pending',
         error: null,
         cancelRequested: false,
@@ -3531,13 +3532,15 @@ export class Worker {
     });
   }
 
-  lostNetworkRecovery(task) {
-    if (!task.waitNetwork) return false;
+  lostScheduledRecovery(task) {
     const last = task.attempts.at(-1);
+    const scheduled = task.automaticResumeFrom != null && task.automaticResumeFrom === last?.number;
+    if (!scheduled && !task.waitNetwork) return false;
     const result = last && this.store.attemptResult(task.id, last.number)?.result;
-    if (!result?.resumeable || !this.agentStarted(last, result)) return false;
+    if (!scheduled && (!result?.resumeable || !this.agentStarted(last, result))) return false;
     if (
       ['verified-stream', 'false-blocker'].includes(task.recovery?.note) &&
+      result?.sessionId &&
       task.recovery.sessionId === result.sessionId
     )
       return false;
@@ -3576,7 +3579,7 @@ export class Worker {
     )
       return;
     task = current;
-    if (this.lostNetworkRecovery(task)) return;
+    if (this.lostScheduledRecovery(task)) return;
     const scheduled = ['verified-stream', 'false-blocker'].includes(task.recovery?.note);
     if (scheduled) {
       try {
@@ -4353,6 +4356,7 @@ export class Worker {
       attempts: updated.attempts,
       result: updated.result,
       recovery: resume ? recovery : null,
+      automaticResumeFrom: resume ? attempt.number : null,
       nvidiaFailover,
       error: result.ok
         ? null
@@ -5250,7 +5254,7 @@ export class Worker {
         }
         // Сеть вернулась к задаче, которая ждала её. Если задачу нельзя ни повторить,
         // ни продолжить сессию — возвращаем в «Надо», иначе она застрянет в ожидании сети.
-        if (this.lostNetworkRecovery(next)) return;
+        if (this.lostScheduledRecovery(next)) return;
         if (next.waitNetwork) {
           const lastAttempt = next.attempts.at(-1);
           const lastResult = lastAttempt ? (this.store.attemptResult(next.id, lastAttempt.number)?.result ?? {}) : {};
@@ -5399,7 +5403,7 @@ export class Worker {
         }
         // Сеть вернулась к задаче, которая ждала её. Если задачу нельзя ни повторить,
         // ни продолжить сессию — возвращаем в «Надо», иначе она застрянет в ожидании сети.
-        if (this.lostNetworkRecovery(next.task)) continue;
+        if (this.lostScheduledRecovery(next.task)) continue;
         if (next.task.waitNetwork) {
           const lastAttempt = next.task.attempts.at(-1);
           const lastResult = lastAttempt
