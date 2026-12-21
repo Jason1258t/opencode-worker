@@ -3543,6 +3543,7 @@ export class Worker {
     if (!memory && !previous.memoryIdle && !saved?.memoryIdle) return true;
     const result = record?.result;
     return (
+      this.config.memoryIdleAutoResume === true &&
       memory &&
       record.outcome === 'failed' &&
       previous.memoryIdle?.kind === 'controller-idle' &&
@@ -3919,7 +3920,7 @@ export class Worker {
     const message = 'Сокращённый лимит ожидания при давлении памяти; требуется ручная проверка сессии';
     let result = { ok: false, error: message, retryable: false, resumeable: false, interruption };
     let recovery = null;
-    if (nonce) {
+    if (nonce && this.config.memoryIdleAutoResume === true) {
       try {
         const file = path.join(attempt.dir, 'result.json');
         const stat = fs.lstatSync(file);
@@ -4098,7 +4099,13 @@ export class Worker {
               ? 'Нет прогресса дольше сокращённого лимита при давлении памяти; требуется ручная проверка сессии'
               : 'Нет прогресса дольше разрешённого времени; автоматический повтор не доказан безопасным'
             : 'Превышено время выполнения';
-        if (shortenedIdle && !exhausted && !attempt.pilot && !attempt.ordinaryAdmission) {
+        if (
+          this.config.memoryIdleAutoResume === true &&
+          shortenedIdle &&
+          !exhausted &&
+          !attempt.pilot &&
+          !attempt.ordinaryAdmission
+        ) {
           attempt.memoryIdle = {
             kind: 'controller-idle',
             observedMs: noProgressMs,

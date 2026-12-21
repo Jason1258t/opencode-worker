@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker } from '../worker.mjs';
+import { loadConfig } from '../config.mjs';
 import { run } from '../process.mjs';
 
 async function interrupted(t, change = {}) {
@@ -75,7 +76,7 @@ async function interrupted(t, change = {}) {
   });
   t.after(async () => {
     run.setImplementation(original);
-    await worker.shutdown();
+    if (!worker.stopping) await worker.shutdown();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   worker.workspaceHygiene = async () => ({});
@@ -126,6 +127,7 @@ async function interrupted(t, change = {}) {
     Object.assign(worker.config, {
       idleTimeoutMs: 3600000,
       memoryIdleTimeoutMs: 300000,
+      memoryIdleAutoResume: Object.hasOwn(change, 'memoryOptIn') ? change.memoryOptIn : true,
       timeoutMs: 7200000,
       minAvailableMiB: 3072,
       settleMs: 1000,
@@ -478,6 +480,70 @@ test('потеря привязки memory-idle не превращает про
       assert.notEqual(read().trackerOutcome, 'release');
       await worker.flushTracker();
       assert.deepEqual(writes, []);
+    });
+  }
+});
+
+test('обновление и перезапуск не включают memory-idle без явного boolean opt-in', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-memory-config-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const base = {
+    token: 'fixture-only-1234567890123456789012345',
+    stateDir: dir,
+    agentHome: dir,
+    environmentFile: path.join(dir, 'fixture.env'),
+    projects: { demo: { repo: dir } },
+  };
+  fs.writeFileSync(file, JSON.stringify(base));
+  assert.equal(loadConfig(file).memoryIdleAutoResume, false);
+  assert.equal(loadConfig(file).memoryIdleAutoResume, false);
+  for (const value of [null, 'true', 1, {}, []]) {
+    fs.writeFileSync(file, JSON.stringify({ ...base, memoryIdleAutoResume: value }));
+    assert.throws(() => loadConfig(file), /memoryIdleAutoResume: boolean/);
+  }
+  fs.writeFileSync(file, JSON.stringify({ ...base, memoryIdleAutoResume: true }));
+  assert.equal(loadConfig(file).memoryIdleAutoResume, true);
+  fs.writeFileSync(file, JSON.stringify({ ...base, memoryIdleAutoResumeTypo: true }));
+  assert.equal(loadConfig(file).memoryIdleAutoResume, false);
+});
+
+test('выключенный или недостоверный opt-in сохраняет прежний отказ по idle без запроса продолжения', async (t) => {
+  for (const value of [undefined, false, null, 'true', 1, {}]) {
+    await t.test(String(value), async (t) => {
+      const { worker, read, id, worktree } = await interrupted(t, { memory: true, memoryOptIn: value });
+      assert.equal(read().status, 'failed');
+      assert.equal(read().recovery ?? null, null);
+      assert.equal(read().retryCount ?? 0, 0);
+      assert.equal(worker.store.attemptResult(id, 1).result.interruption.nextAction, 'manual-session-review');
+      assert.equal(read().attempts[0].memoryIdle, undefined);
+      assert.equal(fs.existsSync(path.join(read().attempts[0].dir, 'memory-stop.request')), false);
+      assert.equal(fs.readFileSync(path.join(worktree, 'draft'), 'utf8'), 'unstaged');
+      assert.equal(fs.readFileSync(path.join(worktree, 'new'), 'utf8'), 'untracked');
+    });
+  }
+});
+
+test('выключение opt-in после перезапуска запрещает сохранённое продолжение', async (t) => {
+  for (const value of [undefined, false, 'true']) {
+    await t.test(String(value), async (t) => {
+      const { worker, read } = await interrupted(t, { memory: true });
+      assert.equal(read().status, 'blocked');
+      const id = read().id;
+      worker.store.update(id, { notBefore: 0 });
+      await worker.shutdown();
+      const restarted = new Worker({ ...worker.config, memoryIdleAutoResume: value }, worker.executor);
+      try {
+        restarted.tracker = worker.tracker;
+        restarted.sample = { mode: 'normal' };
+        restarted.normalSince = Date.now() - 2000;
+        restarted.instanceFor = () => assert.fail('выключенный opt-in запрещает запуск');
+        await restarted.launch(restarted.store.get(id));
+        assert.equal(restarted.store.get(id).status, 'failed');
+        assert.equal(restarted.store.get(id).recovery, null);
+      } finally {
+        await restarted.shutdown();
+      }
     });
   }
 });
