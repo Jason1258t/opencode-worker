@@ -12,6 +12,7 @@ suffix=$(printf '%s' "$suffix" | tr '[:upper:]' '[:lower:]')
 controller="ocwdc-$suffix"
 runner="ocwdr-$suffix"
 unit="ocw-isolated-proof-$suffix"
+unit_lifecycle="$unit-lifecycle"
 stage="$(mktemp -d "$RUNNER_TEMP/ocw-isolated-native-units.XXXXXXXX")"
 controller_created=0
 runner_created=0
@@ -19,9 +20,9 @@ trap 'cleanup' EXIT
 cleanup() {
   local status=$?
   trap - EXIT
-  sudo systemctl stop "$unit.path" "$unit.service" >/dev/null 2>&1 || true
+  sudo systemctl stop "$unit.path" "$unit.service" "$unit_lifecycle.path" "$unit_lifecycle.service" >/dev/null 2>&1 || true
   sudo systemctl reset-failed "$unit.service" >/dev/null 2>&1 || true
-  sudo systemctl disable --runtime "$unit.path" "$unit.service" >/dev/null 2>&1 || true
+  sudo systemctl disable --runtime "$unit.path" "$unit.service" "$unit_lifecycle.path" "$unit_lifecycle.service" >/dev/null 2>&1 || true
   sudo systemctl daemon-reload >/dev/null 2>&1 || true
   [[ "$fixture_root" =~ ^/var/lib/ocw-isolated-native\.[a-zA-Z0-9]+$ ]] && sudo rm -rf -- "$fixture_root"
   if test "$runner_created" = 1; then sudo userdel "$runner" >/dev/null 2>&1 || true; fi
@@ -48,7 +49,6 @@ mkdir "$stage/worker-code"
 git archive --format=tar HEAD | tar -xf - -C "$stage/worker-code"
 sudo cp -a --no-preserve=ownership "$stage/worker-code" "$fixture_root/"
 sudo chmod -R a-w "$fixture_root/worker-code"
-sudo install -o root -g root -m 0644 test/isolated-runner-native-fixture.mjs "$fixture_root/fixture.mjs"
 cat >"$stage/$unit.service" <<UNIT
 [Unit]
 Description=OCW fixed-command actual runner UID fixture
@@ -57,7 +57,7 @@ Description=OCW fixed-command actual runner UID fixture
 Type=oneshot
 User=$runner
 Group=$runner
-ExecStart=$node_bin $fixture_root/fixture.mjs runner $fixture_root $controller_uid $runner_uid $host_net_ns
+ExecStart=$node_bin $fixture_root/worker-code/test/isolated-runner-native-fixture.mjs runner $fixture_root $controller_uid $runner_uid $host_net_ns
 UMask=0077
 NoNewPrivileges=yes
 PrivateUsers=yes
@@ -81,13 +81,16 @@ Unit=$unit.service
 TriggerLimitIntervalSec=30s
 TriggerLimitBurst=8
 UNIT
+sed '/^ExecStart=/s/$/ lifecycle/' "$stage/$unit.service" > "$stage/$unit_lifecycle.service"
+sed "s@input/request.json@input/lifecycle.json@; s@Unit=$unit.service@Unit=$unit_lifecycle.service@" "$stage/$unit.path" > "$stage/$unit_lifecycle.path"
+sudo install -o root -g root -m 0644 "$stage/$unit_lifecycle.service" "$stage/$unit_lifecycle.path" "$fixture_root/"
 sudo install -o root -g root -m 0644 "$stage/$unit.service" "$stage/$unit.path" "$fixture_root/"
-sudo systemd-analyze verify "$fixture_root/$unit.path" "$fixture_root/$unit.service"
-sudo systemctl link --runtime "$fixture_root/$unit.path" "$fixture_root/$unit.service"
+sudo systemd-analyze verify "$fixture_root/$unit.path" "$fixture_root/$unit.service" "$fixture_root/$unit_lifecycle.path" "$fixture_root/$unit_lifecycle.service"
+sudo systemctl link --runtime "$fixture_root/$unit.path" "$fixture_root/$unit.service" "$fixture_root/$unit_lifecycle.path" "$fixture_root/$unit_lifecycle.service"
 sudo systemctl daemon-reload
 sudo systemctl start "$unit.path"
 run_controller() {
-  sudo -u "$controller" -- "$node_bin" "$fixture_root/fixture.mjs" "$1" "$fixture_root" "${@:2}"
+  sudo -u "$controller" -- "$node_bin" "$fixture_root/worker-code/test/isolated-runner-native-fixture.mjs" "$1" "$fixture_root" "${@:2}"
 }
 wait_receipt() {
   local id=$1
@@ -137,4 +140,20 @@ test "$(systemctl show -p PrivateUsers --value "$unit.service")" = yes
 test "$(systemctl show -p PrivateNetwork --value "$unit.service")" = yes
 test "$(systemctl show -p ProtectSystem --value "$unit.service")" = strict
 test "$(systemctl show -p TasksMax --value "$unit.service")" = 64
-printf '%s\n' '{"nativeSystemd":true,"distinctHostUid":true,"fixedActualRunner":true,"boundRunnerProof":true,"typedHandoff":true,"rejectedCommand":true,"restartRecovered":true,"controllerAndManagerHealthy":true,"sandbox":true}'
+sudo systemctl start "$unit_lifecycle.path"
+expires_at=$((($(date +%s)+100)*1000))
+run_controller lifecycle-control "$runner_uid" "$expires_at" submit
+for i in {1..300}; do
+  if sudo test -e "$fixture_root/output/$last.result" &&
+     test "$(systemctl show -p ActiveState --value "$unit_lifecycle.service")" = inactive; then break; fi
+  if test "$(systemctl show -p ActiveState --value "$unit_lifecycle.service")" = failed; then
+    sudo journalctl -u "$unit_lifecycle.service" -n 25 --no-pager; exit 1
+  fi
+  sleep .2
+done
+run_controller lifecycle-control "$runner_uid" "$expires_at" receipt
+sudo systemctl restart "$unit_lifecycle.service"
+run_controller lifecycle-control "$runner_uid" "$expires_at" receipt
+test "$(sudo journalctl -u "$unit_lifecycle.service" -o cat --no-pager | grep -c 'verified actual fixture lifecycle dispatch')" = 1
+systemctl is-active --quiet "$unit_lifecycle.path"
+printf '%s\n' '{"nativeSystemd":true,"distinctHostUid":true,"fixedActualRunner":true,"boundRunnerProof":true,"typedHandoff":true,"rejectedCommand":true,"restartRecovered":true,"controllerAndManagerHealthy":true,"sandbox":true,"durableLifecycle":true,"singleDispatchAcrossRestart":true}'
