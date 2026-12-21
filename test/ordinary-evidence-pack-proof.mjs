@@ -1,10 +1,11 @@
+import { dropFixtureRole } from './ordinary-linux-role.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, createPublicKey, sign } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fixture } from './reconciliation-pack-http-fixture.mjs';
@@ -23,20 +24,32 @@ for (const scenario of ['success', 'tamper', 'partial', 'failed', 'cancelled', '
     const failed = scenario === 'failed';
     const partial = scenario === 'partial';
     const status = failed || partial ? 'todo' : 'review';
+    const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
+    if (linux) process.setgroups([]);
+    const observer = fork(new URL('./local-edit-observer.mjs', import.meta.url), [], {
+      env: linux ? { OCW_ORDINARY_DISPOSABLE: '1' } : {},
+      execArgv: [],
+    });
+    const handshake = once(observer, 'message');
+    if (linux) dropFixtureRole(10481);
+    const shared = linux ? '/tmp/ordinary-pack-view' : null;
+    if (linux) await mkdir(shared, { mode: 0o750 });
     const root = await mkdtemp(join(tmpdir(), 'ordinary-http-'));
     let store = new Store(join(root, 'queue.db'));
-    const observer = fork(new URL('./local-edit-observer.mjs', import.meta.url), [], { env: {}, execArgv: [] });
+
     t.after(async () => {
-      if (observer.exitCode === null) observer.kill();
+      if (!linux && observer.exitCode === null) observer.kill();
       store.close();
       await rm(root, { recursive: true, force: true });
     });
-    const [hello] = await once(observer, 'message');
+    const [hello] = await handshake;
+    if (linux) await assert.rejects(readFile(hello.privateMarker), { code: 'EACCES' });
     const { invocation } = hello;
     const controller = generateKeyPairSync('ed25519');
     const keys = { controller: controller.publicKey, witness: createPublicKey(hello.key) };
     let db, ledger, packFile;
     const evidence = {
+      shared,
       open(dir) {
         packFile = join(dir, 'dev.db');
         db = new DatabaseSync(packFile);
@@ -113,8 +126,15 @@ for (const scenario of ['success', 'tamper', 'partial', 'failed', 'cancelled', '
     assert.equal(brief.trim(), 'fixture only');
     Object.assign(attempt, { invocation, startReceipt: receipt });
     store.update(task.id, { attempts: [attempt] });
-    const artifact = join(root, 'ordinary-review.json');
-    observer.send({ scenario, receipt, commit: profile.sourceCommit, artifact, packFile });
+    const artifact = join(shared ?? root, 'ordinary-review.json');
+    observer.send({
+      scenario,
+      receipt,
+      commit: profile.sourceCommit,
+      artifact,
+      packFile,
+      queue: join(root, 'queue.db'),
+    });
     const [{ review }] = await once(observer, 'message');
     await writeFile(artifact, tamper ? '{}' : JSON.stringify(review));
     const worker = Object.assign(Object.create(Worker.prototype), {

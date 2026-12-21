@@ -25,7 +25,7 @@ const identities = {
 
 export async function fixture(t, { enabled = true, orderedControl = false, native = false, evidence, admission } = {}) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'tfc-1048-paired-'));
-  const packPath = path.join(temp, 'pack');
+  const packPath = path.join(evidence?.shared ?? temp, 'pack');
   const dbPath = path.join(temp, 'completion.db');
   const authority = new Map();
   const options = enabled

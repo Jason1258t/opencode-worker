@@ -1,7 +1,8 @@
 // Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
 import { generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { spawnSync } from 'node:child_process';
+import { dropFixtureRole } from './ordinary-linux-role.mjs';
+import { fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { verifyOrdinaryEdits } from '../ordinary-execute.mjs';
 import { mkdtemp, readFile, writeFile, rm, realpath } from 'node:fs/promises';
@@ -9,31 +10,48 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 
+const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
+const runner = linux
+  ? fork(new URL('./ordinary-linux-edit.mjs', import.meta.url), [], { uid: 10483, gid: 10483, env: {}, execArgv: [] })
+  : null;
+if (linux) dropFixtureRole(10482);
+const privateMarker = linux ? '/tmp/observer-only' : undefined;
+if (linux) await writeFile(privateMarker, 'fixture', { mode: 0o600, flag: 'wx' });
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const invocation = randomUUID();
-process.send({ invocation, key: publicKey.export({ format: 'pem', type: 'spki' }) });
+process.send({ privateMarker, invocation, key: publicKey.export({ format: 'pem', type: 'spki' }) });
 const [start] = await once(process, 'message');
-const workspace = await realpath(await mkdtemp(join(tmpdir(), 'edit-observer-')));
+const workspace = linux ? '/tmp/ordinary-result' : await realpath(await mkdtemp(join(tmpdir(), 'edit-observer-')));
 try {
   const before = 'export const value = 1;';
   const file = 'value.js';
   const expected = 'export const value = 2;';
-  await writeFile(join(workspace, file), before);
-  // Фиксированный локальный исполнитель без модели, учётных данных или внешней доставки.
-  const child = spawnSync(
-    process.execPath,
-    [
-      '--permission',
-      '--allow-fs-write=' + workspace,
-      '-e',
-      start.scenario === 'failed'
-        ? "require('node:fs').writeFileSync('value.js','export const value = 0;');process.exitCode=7"
-        : start.scenario === 'partial'
-          ? "require('node:fs').writeFileSync('value.js','export const value = 3;')"
-          : "require('node:fs').writeFileSync('value.js','export const value = 2;')",
-    ],
-    { cwd: workspace, env: {}, timeout: 5000 },
-  );
+  let child;
+  if (linux) {
+    await assert.rejects(readFile(start.queue), { code: 'EACCES' });
+    const exited = once(runner, 'exit');
+    runner.send({ scenario: start.scenario, workspace, queue: start.queue, pack: start.packFile, privateMarker });
+    const [status, signal] = await exited;
+    assert.equal(signal, null);
+    child = { status, stderr: '' };
+  } else {
+    await writeFile(join(workspace, file), before);
+    // Фиксированный локальный исполнитель без модели, учётных данных или внешней доставки.
+    child = spawnSync(
+      process.execPath,
+      [
+        '--permission',
+        '--allow-fs-write=' + workspace,
+        '-e',
+        start.scenario === 'failed'
+          ? "require('node:fs').writeFileSync('value.js','export const value = 0;');process.exitCode=7"
+          : start.scenario === 'partial'
+            ? "require('node:fs').writeFileSync('value.js','export const value = 3;')"
+            : "require('node:fs').writeFileSync('value.js','export const value = 2;')",
+      ],
+      { cwd: workspace, env: {}, timeout: 5000 },
+    );
+  }
   assert.ok([0, 7].includes(child.status), child.stderr.toString());
   const review = await verifyOrdinaryEdits({
     workspace,
@@ -79,6 +97,6 @@ try {
     process.send({ payload, signature: sign(null, Buffer.from(payload), privateKey).toString('base64') });
   }
 } finally {
-  await rm(workspace, { recursive: true, force: true });
+  if (!linux) await rm(workspace, { recursive: true, force: true });
   process.disconnect();
 }

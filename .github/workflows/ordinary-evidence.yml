@@ -5,6 +5,7 @@ on:
       - reconciliation-ordinary.mjs
       - ordinary-tracker-admission.mjs
       - test/local-edit-observer.mjs
+      - test/ordinary-linux-*
       - test/ordinary-evidence-pack-proof.mjs
       - test/reconciliation-pack-http-fixture.mjs
       - .github/workflows/ordinary-evidence.yml
@@ -31,3 +32,5 @@ jobs:
       - run: |
           test "$(git -C pack rev-parse HEAD)" = 3d2bbd10f53b133777ef5e375268df84fb569c73
           OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/ordinary-evidence-pack-proof.mjs worker/test/ordinary-tracker-admission.test.mjs
+      - name: Проверка разделения процессов в Linux
+        run: cd worker && bash test/ordinary-linux-pair.sh ../pack
