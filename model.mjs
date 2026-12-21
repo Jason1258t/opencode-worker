@@ -21,7 +21,6 @@ export const catalogUrl = 'https://integrate.api.nvidia.com/v1/models';
 export const chatUrl = 'https://integrate.api.nvidia.com/v1/chat/completions';
 export const providerBaseUrl = 'https://integrate.api.nvidia.com/v1';
 /** Прокси поднимает туннель не мгновенно: на подключение и рукопожатие — отдельный запас времени. */
-const tunnelTimeoutMs = 45000;
 
 /** Предпочтительные модели агента: порядок — приоритет. Проверяется по каталогу, не по списку. */
 export const preferredModels = [
@@ -316,153 +315,374 @@ export function bypassProxy(host, noProxy = '') {
     });
 }
 
-/** Заголовки CONNECT-ответа прокси до конца. */
-async function readHead(socket, timeoutMs = 20000) {
-  let buffer = '';
+const proxyPools = new Map();
+const maxProxyRequestsPerOrigin = 2;
+const connectHeadLimit = 16 * 1024;
+const maxTunnelStageMs = 45000;
+const retryableProxyErrors = new Set([
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'ENETUNREACH',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+const stageLabel = {
+  'agent-queue': 'ожидание соединения',
+  'proxy-tcp': 'подключение к прокси',
+  'proxy-connect': 'ответ CONNECT прокси',
+  'proxy-tls': 'TLS через прокси',
+  'response-headers': 'заголовки провайдера',
+  'response-body': 'тело ответа провайдера',
+  'retry-delay': 'задержка перед повтором',
+};
+
+class ProviderTransportError extends Error {
+  constructor(stage, code, message = code === 'ETIMEDOUT' ? 'таймаут запроса' : 'обрыв или отказ соединения') {
+    super(`${stageLabel[stage]}: ${message}`);
+    this.code = code;
+    this.stage = stage;
+  }
+}
+
+function transportError(error, stage) {
+  if (error instanceof ProviderTransportError) return error;
+  const code = error?.code ?? error?.cause?.code;
+  // Не переносим тексты прокси, URL, заголовки или значения учётных данных в диагностику.
+  return new ProviderTransportError(
+    stage,
+    typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'ERR_PROVIDER_TRANSPORT',
+  );
+}
+
+function providerDeadline(timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647)
+    throw new TypeError('Недопустимый срок запроса провайдера');
+  const end = performance.now() + timeoutMs;
+  const controller = new AbortController();
+  const context = {
+    stage: 'agent-queue',
+    sawResponse: false,
+    signal: controller.signal,
+    remaining: () => end - performance.now(),
+    mark(stage = context.stage) {
+      if (!controller.signal.aborted) {
+        context.stage = stage;
+        if (context.remaining() <= 0) expire();
+      }
+      controller.signal.throwIfAborted();
+    },
+  };
+  const expire = () => controller.abort(new ProviderTransportError(context.stage, 'ETIMEDOUT'));
+  // Срок включает очередь keep-alive и всё тело, даже если сеть присылает байты без пауз.
+  const timer = setTimeout(expire, Math.ceil(timeoutMs));
+  context.close = () => clearTimeout(timer);
+  return context;
+}
+
+function waitSocket(socket, event, context, readChunk) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      socket.destroy();
-      reject(new Error('таймаут ответа прокси'));
-    }, timeoutMs);
-    const onData = (chunk) => {
-      buffer += chunk.toString('latin1');
-      const end = buffer.indexOf('\r\n\r\n');
-      if (end < 0) return;
-      cleanup();
-      const rest = Buffer.from(buffer.slice(end + 4), 'latin1');
-      if (rest.length) socket.unshift(rest);
-      resolve(buffer.slice(0, end));
-    };
-    const onError = (error) => {
-      cleanup();
-      reject(error);
-    };
+    const signal = context.signal;
+    if (signal.aborted) return reject(signal.reason);
     const cleanup = () => {
       clearTimeout(timer);
-      socket.off('data', onData);
+      socket.off(event, onEvent);
       socket.off('error', onError);
+      socket.off('end', onClose);
+      socket.off('close', onClose);
+      signal.removeEventListener('abort', onAbort);
     };
-    socket.on('data', onData);
+    const finish = (error, value) => {
+      cleanup();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onError = (error) => finish(transportError(error, context.stage));
+    const onClose = () => finish(new ProviderTransportError(context.stage, 'ECONNRESET'));
+    const onAbort = () => finish(signal.reason);
+    const onEvent = (chunk) => {
+      try {
+        context.mark();
+        if (!readChunk) return finish(null);
+        const value = readChunk(chunk);
+        if (value !== undefined) finish(null, value);
+      } catch (error) {
+        finish(error);
+      }
+    };
+    const timer = setTimeout(
+      () => finish(new ProviderTransportError(context.stage, 'ETIMEDOUT')),
+      Math.max(1, Math.min(maxTunnelStageMs, Math.ceil(context.remaining()))),
+    );
+    socket.on(event, onEvent);
     socket.once('error', onError);
+    socket.once('end', onClose);
+    socket.once('close', onClose);
+    signal.addEventListener('abort', onAbort, { once: true });
   });
 }
 
-/** Туннель до провайдера через HTTP CONNECT proxy: тот же путь, что и у дочерних процессов OpenCode. */
-async function connectThroughProxy(proxyUrl, host, port, timeoutMs = tunnelTimeoutMs) {
+/** TCP, CONNECT и TLS расходуют один срок запроса; маршрут и проверка сертификата прежние. */
+async function connectThroughProxy(proxyUrl, host, port, context) {
+  context.mark('proxy-tcp');
   const proxy = new URL(proxyUrl);
   const socket = net.connect({ host: proxy.hostname, port: Number(proxy.port || 80) });
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      socket.destroy();
-      reject(new Error('таймаут подключения к прокси'));
-    }, timeoutMs);
-    const done = (error) => {
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    socket.once('connect', () => done());
-    socket.once('error', done);
-  });
-  const lines = [`CONNECT ${host}:${port} HTTP/1.1`, `Host: ${host}:${port}`];
-  if (proxy.username) {
-    const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
-    lines.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
-  }
-  socket.write(`${lines.join('\r\n')}\r\n\r\n`);
-  const head = await readHead(socket, timeoutMs);
-  const status = /^HTTP\/1\.[01] (\d+)/.exec(head);
-  if (!status || status[1] !== '200') {
+  // Сокет ещё не у агента: ошибка между этапами не должна становиться unhandled.
+  socket.on('error', () => {});
+  let secure;
+  try {
+    await waitSocket(socket, 'connect', context);
+    context.mark('proxy-connect');
+    const lines = [`CONNECT ${host}:${port} HTTP/1.1`, `Host: ${host}:${port}`];
+    if (proxy.username) {
+      const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+      lines.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
+    }
+    let head = Buffer.alloc(0);
+    const proxyHead = waitSocket(socket, 'data', context, (chunk) => {
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf('\r\n\r\n');
+      if ((end < 0 && head.length > connectHeadLimit) || end > connectHeadLimit)
+        throw new ProviderTransportError(context.stage, 'ERR_PROXY_HEADERS_LIMIT', 'слишком длинный ответ прокси');
+      if (end < 0) return undefined;
+      const rest = head.subarray(end + 4);
+      if (rest.length) socket.unshift(rest);
+      return head.subarray(0, end).toString('latin1');
+    });
+    socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+    const status = /^HTTP\/1\.[01] (\d{3})(?: |\r|$)/.exec(await proxyHead);
+    if (!status || status[1] !== '200')
+      throw new ProviderTransportError(
+        'proxy-connect',
+        'ERR_PROXY_CONNECT',
+        status ? `прокси отклонил CONNECT (HTTP ${status[1]})` : 'некорректный CONNECT-ответ прокси',
+      );
+    context.mark('proxy-tls');
+    secure = tls.connect({ socket, servername: host });
+    secure.on('error', () => {});
+    await waitSocket(secure, 'secureConnect', context);
+    context.mark();
+    return secure;
+  } catch (error) {
+    secure?.destroy();
     socket.destroy();
-    throw new Error(`прокси ${proxy.hostname}:${proxy.port || 80} ответил «${head.split('\r\n')[0] || 'пусто'}»`);
+    throw transportError(error, context.stage);
   }
-  const secure = tls.connect({ socket, servername: host });
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      secure.destroy();
-      reject(new Error('таймаут TLS-рукопожатия'));
-    }, timeoutMs);
-    const done = (error) => {
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    secure.once('secureConnect', () => done());
-    secure.once('error', done);
-  });
-  return secure;
 }
 
-/** Агент https, который открывает соединение через CONNECT proxy. Соединение переиспользуется. */
-const proxyAgents = new Map();
-function proxyAgent(proxyUrl) {
-  const cached = proxyAgents.get(proxyUrl);
+function proxyPool(proxyUrl) {
+  const cached = proxyPools.get(proxyUrl);
   if (cached) return cached;
-  const agent = new https.Agent({ keepAlive: true, maxSockets: 2, keepAliveMsecs: 30000 });
+  // Своя очередь контролирует слоты. У Agent нет очереди запросов, которая может подставить
+  // параметры закрытого сокета при создании следующего; свободные туннели сохраняем.
+  const agent = new https.Agent({
+    keepAlive: true,
+    maxSockets: Infinity,
+    maxFreeSockets: maxProxyRequestsPerOrigin,
+    keepAliveMsecs: 30000,
+  });
   agent.createConnection = (options, callback) => {
+    const context = options.ocwProviderDeadline;
     const host = options.host ?? options.hostname;
     const port = Number(options.port ?? 443);
-    connectThroughProxy(proxyUrl, host, port).then(
-      (socket) => callback(null, socket),
+    connectThroughProxy(proxyUrl, host, port, context).then(
+      (socket) => {
+        if (context.signal.aborted) {
+          socket.destroy();
+          callback(context.signal.reason);
+        } else {
+          callback(null, socket);
+        }
+      },
       (error) => callback(error),
     );
   };
-  proxyAgents.set(proxyUrl, agent);
-  return agent;
+  const pool = { agent, origins: new Map() };
+  proxyPools.set(proxyUrl, pool);
+  return pool;
 }
 
-/**
- * Запрос к провайдеру: напрямую или через CONNECT proxy из worker.env.
- * Собственная реализация нужна потому, что переменные прокси читаются Node при старте процесса,
- * а очередь запускается без них намеренно.
- */
+function reserveProxyRequest(pool, origin, context) {
+  context.mark('agent-queue');
+  let group = pool.origins.get(origin);
+  if (!group) {
+    group = { active: 0, queue: [] };
+    pool.origins.set(origin, group);
+  }
+  const lease = () => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = group.queue.shift();
+      if (next) next();
+      else if (--group.active === 0) pool.origins.delete(origin);
+    };
+  };
+  if (group.active < maxProxyRequestsPerOrigin) {
+    group.active++;
+    return Promise.resolve(lease());
+  }
+  const signal = context.signal;
+  return new Promise((resolve, reject) => {
+    const admit = () => {
+      signal.removeEventListener('abort', cancel);
+      resolve(lease());
+    };
+    const cancel = () => {
+      const index = group.queue.indexOf(admit);
+      if (index >= 0) group.queue.splice(index, 1);
+      reject(signal.reason);
+    };
+    group.queue.push(admit);
+    signal.addEventListener('abort', cancel, { once: true });
+    if (signal.aborted) cancel();
+  });
+}
+
+function waitBeforeRetry(context, delayMs) {
+  context.mark('retry-delay');
+  const signal = context.signal;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Последовательный повтор только для безопасного чтения без полученного ответа. */
 export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000 } = {}) {
   const target = new URL(url);
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
-  if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
-    const response = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
-    return { status: response.status, body: await response.text(), headers: response.headers };
-  }
-  const port = Number(target.port || 443);
-  // Прокси изредка не поднимает туннель с первого раза: одна попытка повтора без ответа провайдера.
-  let lastError = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      return await proxyRequest({ target, port, method, headers, body, timeoutMs });
-    } catch (e) {
-      lastError = e;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+  const context = providerDeadline(timeoutMs);
+  try {
+    if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
+      context.mark('response-headers');
+      // Редирект — ответ текущего адреса, не разрешение переслать заголовки или повторить POST.
+      const response = await fetch(url, { method, headers, body, signal: context.signal, redirect: 'manual' });
+      context.mark('response-body');
+      const text = await response.text();
+      context.mark();
+      return { status: response.status, body: text, headers: response.headers };
     }
+    const port = Number(target.port || 443);
+    const pool = proxyPool(proxyUrl);
+    const origin = `${target.hostname}:${port}`;
+    const safeRead = ['GET', 'HEAD'].includes(String(method).toUpperCase()) && body == null;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const release = await reserveProxyRequest(pool, origin, context);
+        try {
+          return await proxyRequest({ target, agent: pool.agent, port, method, headers, body, context });
+        } finally {
+          release();
+        }
+      } catch (error) {
+        const failure = transportError(error, context.stage);
+        if (
+          attempt > 0 ||
+          !safeRead ||
+          context.sawResponse ||
+          context.signal.aborted ||
+          !retryableProxyErrors.has(failure.code) ||
+          context.remaining() <= 1000
+        )
+          throw failure;
+        await waitBeforeRetry(context, 1000);
+      }
+    }
+  } catch (error) {
+    throw context.signal.reason ?? transportError(error, context.stage);
+  } finally {
+    context.close();
   }
-  throw lastError;
 }
 
-/** Один запрос через туннель прокси. */
-function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
-  const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
+function proxyRequest({ target, agent, port, method, headers, body, context }) {
+  context.mark('agent-queue');
   return new Promise((resolve, reject) => {
+    const signal = context.signal;
+    let settled = false;
+    let res;
+    let providerSocket;
+    const markResponseBytes = () => {
+      context.sawResponse = true;
+    };
     const request = https.request({
       host: target.hostname,
       port,
       path: `${target.pathname}${target.search}`,
       method,
       headers,
-      agent: proxyAgent(proxyUrl),
+      agent,
+      ocwProviderDeadline: context,
     });
-    request.setTimeout(timeoutMs, () => request.destroy(new Error('таймаут запроса провайдера')));
-    request.on('response', (res) => {
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      providerSocket?.off('data', markResponseBytes);
+      signal.removeEventListener('abort', abort);
+      if (error) {
+        res?.destroy();
+        request.destroy();
+        reject(transportError(error, context.stage));
+      } else {
+        resolve(value);
+      }
+    };
+    const abort = () => finish(signal.reason);
+    const close = () => finish(new ProviderTransportError(context.stage, 'ECONNRESET'));
+    request.once('socket', (socket) => {
+      if (settled) return;
+      providerSocket = socket;
+      socket.once('data', markResponseBytes);
+      try {
+        context.mark('response-headers');
+      } catch (error) {
+        finish(error);
+      }
+    });
+    request.once('information', markResponseBytes);
+    request.once('response', (incoming) => {
+      res = incoming;
+      context.sawResponse = true;
       const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
-      res.on('end', () => {
-        request.setTimeout(0);
-        resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), headers: res.headers });
+      res.on('error', finish);
+      res.once('aborted', close);
+      res.once('close', () => {
+        if (!res.complete) close();
       });
-      res.on('error', reject);
+      try {
+        context.mark('response-body');
+      } catch (error) {
+        finish(error);
+        return;
+      }
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.once('end', () => {
+        try {
+          context.mark();
+          finish(null, { status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), headers: res.headers });
+        } catch (error) {
+          finish(error);
+        }
+      });
     });
-    request.on('error', reject);
-    if (body) request.write(body);
-    request.end();
+    // Агент может сообщить ошибку поздно, уже после уничтожения ожидающего запроса.
+    request.on('error', finish);
+    request.once('close', close);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    else request.end(body ?? undefined);
   });
 }
 
