@@ -291,7 +291,11 @@ if (cmd === 'serve') {
     const runTimer = setTimeout(() => processFixture.kill('SIGKILL'), 15000);
     const code = await new Promise((ok) => processFixture.once('close', ok));
     clearTimeout(runTimer);
-    const result = JSON.parse(await fs.readFile(path.join(dir, 'result.json'), 'utf8'));
+    const result = JSON.parse(
+      await fs.readFile(path.join(dir, 'result.json'), 'utf8').catch((error) => {
+        throw new Error(`Fixture ${mode} did not write result (exit=${code}, ${error.code}): ${err.slice(-2000)}`);
+      }),
+    );
     assert.equal(result.provenance.queueId, fixtureQueueId);
     assert.equal(result.provenance.queueGeneration, 2);
     assert.equal(result.provenance.attemptNumber, 1);

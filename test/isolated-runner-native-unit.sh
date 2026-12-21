@@ -95,6 +95,7 @@ wait_receipt() {
     if run_controller receipt "$id" "$runner_uid" >/dev/null 2>&1 &&
        test "$(systemctl show -p ActiveState --value "$unit.service")" = inactive &&
        test "$(systemctl show -p Result --value "$unit.service")" = success; then return; fi
+    if test "$(systemctl show -p ActiveState --value "$unit.service")" = failed; then break; fi
     sleep .2
   done
   systemctl show "$unit.service" -p ActiveState -p Result -p ExecMainCode -p ExecMainStatus
