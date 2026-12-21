@@ -7,11 +7,11 @@ import test from 'node:test';
 import { openReconciliationController } from '../reconciliation-controller.mjs';
 import { openTerminalReconciliationOutbox } from '../terminal-reconciliation.mjs';
 
-const boot = 'a0a5fa10-47d2-447e-acdd-23ea61c101c4';
+const boot = '00000000-0000-4000-8000-000000000001';
 const cgroup = '/system.slice/ocw-isolated-proof-fixture-lifecycle.service';
 const scope = Object.freeze({
   admissionId: '4'.repeat(32),
-  queueId: '84d42868-fb2f-4aad-b467-e3864c244cae',
+  queueId: '00000000-0000-4000-8000-000000000002',
   devId: 71002,
   project: 'fixture-site',
   generation: 2,
