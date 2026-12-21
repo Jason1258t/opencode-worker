@@ -1,3 +1,4 @@
+import { qualitySummary, readQualityRun } from './quality-cases.mjs';
 import { passiveStats } from './passive-stats.mjs';
 import http from 'node:http';
 import path from 'node:path';
@@ -90,6 +91,11 @@ export function createApi(worker, scheduler = null) {
           const job = worker.modelCheckState(parts[2]);
           if (!job) return reply(404, { error: 'Проверка моделей не найдена' });
           return reply(200, job);
+        }
+        if (url.pathname === '/stats/quality') return reply(200, qualitySummary(store.db));
+        if (parts[0] === 'stats' && parts[1] === 'quality' && parts.length === 3) {
+          const run = readQualityRun(store.db, decodeURIComponent(parts[2]));
+          return reply(run ? 200 : 404, run ?? { error: 'Прогон не найден' });
         }
         if (url.pathname === '/stats/passive') return reply(200, passiveStats(store.db));
         if (url.pathname === '/stats') return reply(200, worker.store.generationAggregates());

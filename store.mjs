@@ -1,3 +1,4 @@
+import { prepareQualityStorage } from './quality-cases.mjs';
 import { prepareProbeStorage, insertProbeSample, readProbeSamples } from './probe-samples.mjs';
 import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -46,6 +47,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS attempt_release_intent (task_id TEXT NOT NULL, number INTEGER NOT NULL,
         intent TEXT NOT NULL, PRIMARY KEY (task_id, number));`);
     prepareProbeStorage(this.db);
+    prepareQualityStorage(this.db);
     // Агрегированная статистика по моделям: собрана обёрткой воркера (не агентскими инструкциями).
     // Одна запись на завершённую попытку; ключ агрегации — модель.
     if (
