@@ -7,12 +7,20 @@ export const criterion = 'В value.js изменено только значен
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 // Только для локального контракта с одним известным пунктом. Код из правки не исполняется.
-export function acceptanceScope(receipt, invocation, reportId, review, commit) {
+function expectedEdit(commit) {
   const content = 'export const value = 2;';
-  const expected = {
+  return {
     sourceCommit: commit,
     changes: [{ file: 'value.js', before: digest('export const value = 1;'), after: digest(content), content }],
   };
+}
+
+export function expectedDigest(commit) {
+  return digest(JSON.stringify(expectedEdit(commit)));
+}
+
+export function acceptanceScope(receipt, invocation, reportId, review, commit) {
+  const expected = expectedEdit(commit);
   if (!isDeepStrictEqual(review, expected)) return null;
   return {
     protocol: 'ordinary-check-fixture-v1',

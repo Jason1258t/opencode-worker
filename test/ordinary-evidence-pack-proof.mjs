@@ -1,7 +1,7 @@
 import { modelTiers } from '../model-tiers.mjs';
 import { hosted, hostedChannel } from './ordinary-hosted-channel.mjs';
 import { launchHosted } from './ordinary-hosted-unit.mjs';
-import { criterion, acceptanceScope } from './ordinary-acceptance.mjs';
+import { criterion, acceptanceScope, expectedDigest } from './ordinary-acceptance.mjs';
 import { launchUnit } from './ordinary-unit-proof.mjs';
 import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
 import { test } from 'node:test';
@@ -27,9 +27,6 @@ import { createTerminalReconciliation, terminalIntent } from '../terminal-reconc
 
 const { openOrdinaryEvidence } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-evidence-ledger.mjs')
-);
-const { openOrdinaryCheck } = await import(
-  join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-check-approval.mjs')
 );
 const scenarios = [
   'cancel-during-evidence',
@@ -124,25 +121,15 @@ for (const scenario of selected)
       const controller = generateKeyPairSync('ed25519');
       const keys = { controller: controller.publicKey, witness: createPublicKey(hello.key) };
       let db, ledger, packFile;
-      let scope, applyCheck;
+      let scope;
       const evidence = {
         keys,
-        accept(who, approval) {
-          return applyCheck(who, scope, approval);
-        },
         criterion,
         shared,
         open(dir) {
           packFile = join(dir, 'dev.db');
           db = new DatabaseSync(packFile);
           ledger = openOrdinaryEvidence(db, keys);
-          applyCheck = openOrdinaryCheck(db, {
-            ...keys,
-            operatorId: 'operator-fixture',
-            principal: 'controller-uid-fixture',
-            branch: 'feat/fixture',
-            criterion,
-          });
         },
         close() {
           db.close();
@@ -197,6 +184,22 @@ for (const scenario of selected)
         'Подготовить контрольный файл',
       );
       profile.sourceCommit = (await git(project.repo, 'rev-parse', 'HEAD')).stdout.trim();
+      evidence.policy = {
+        operatorId: 'operator-fixture',
+        principal: 'controller-uid-fixture',
+        branch: 'feat/fixture',
+        criterion,
+        devId: a.devId,
+        project: a.project,
+        queueId: a.queueId,
+        generation: a.generation,
+        attempt: a.attempt,
+        baseRev: a.baseRev,
+        invocation,
+        commit: profile.sourceCommit,
+        artifact: expectedDigest(profile.sourceCommit),
+      };
+      f.restart();
       await writeFile(join(project.repo, 'value.js'), 'uncommitted');
       const snapshot = await ordinaryWorkspace({ project, attempt: { dir: root }, profile });
       const config = { agentName: 'OCWorker', model: 'freellmapi/' + profile.route, freellmapiEnabled: true };
@@ -606,7 +609,8 @@ for (const scenario of selected)
           assert.equal(f.counters.terminalWrites, 0);
           return;
         }
-        const mark = (ticket = approval, role = 'operator') => f.send('POST', 'fixture-approval', ticket, role);
+        const mark = (ticket = approval, role = 'operator') =>
+          f.send('POST', route + '/reconciliation-check', ticket, role);
         assert.equal((await mark(approval, 'controller')).status, 403);
         assert.equal((await mark(approval, 'runner')).status, 403);
         assert.equal(

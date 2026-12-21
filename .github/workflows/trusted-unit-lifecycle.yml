@@ -30,7 +30,7 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           repository: Jason1258t/tfc-server
-          ref: 6d9f857afa955925a78ec2ffb8b132c119f58c2b
+          ref: a5d6eb6ad3eed6120587275d7c9427d9df984279
           path: paired-pack
           persist-credentials: false
       - name: Обычная попытка с проверкой службы и квитанции Pack
@@ -39,7 +39,7 @@ jobs:
           OCW_ORDINARY_SYSTEMD: '1'
           OCW_RUNNER_KIND: ${{ runner.environment }}
         run: |
-          test "$(git -C paired-pack rev-parse HEAD)" = 6d9f857afa955925a78ec2ffb8b132c119f58c2b
+          test "$(git -C paired-pack rev-parse HEAD)" = a5d6eb6ad3eed6120587275d7c9427d9df984279
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           OCW_PACK_DEV_MODULE="$PWD/paired-pack/pack-server/lib/dev.mjs" node --test test/ordinary-evidence-pack-proof.mjs

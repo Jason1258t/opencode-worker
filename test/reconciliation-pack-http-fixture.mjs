@@ -123,17 +123,12 @@ export async function fixture(
       }
       if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
       const body = content && JSON.parse(content);
-      // Только изолированная обвязка. Оператор определяется по временной учётной записи.
-      if (evidence?.accept && req.method === 'POST' && parts.length === 1 && parts[0] === 'fixture-approval') {
-        const result = evidence.accept(who, body);
-        if (faults.checkReply) {
-          faults.checkReply = false;
-          res.destroy();
-          return;
-        }
-        return finish(200, result);
-      }
       const [status, payload] = await pack.route(req.method, parts, url.searchParams, body, who);
+      if (status === 200 && parts[2] === 'reconciliation-check' && faults.checkReply) {
+        faults.checkReply = false;
+        res.destroy();
+        return;
+      }
       if (status === 200 && parts[2] === 'reconciliation-evidence' && faults.statementReply) {
         faults.statementReply = false;
         res.destroy();
@@ -320,7 +315,7 @@ export async function fixture(
       pack.close();
       outbox.close();
       evidence?.close();
-      pack = openDev(packPath, options);
+      pack = openDev(packPath, { ...options, ordinaryCheckPolicy: evidence?.policy });
       evidence?.open(packPath);
       outbox = openTerminalReconciliationOutbox(dbPath);
     },
