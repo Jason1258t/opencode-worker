@@ -214,3 +214,44 @@ gateway, cache, judgeFn: judge, datasetVersion })`. Ожидаемый итог�
 (`manifest.json` + адаптер `bench/adapters/demo.mjs`, `id: demo`),
 зарегистрирован в реестре и проходит `runPipeline` с вердиктом `passed`
 (см. `bench/connect-bench.mjs`).
+
+## Объективная HTTP-фикстура в штатном pipeline
+
+`ocw quality pipeline-fixture --file scenario.json --db acceptance.db --run-id ID`
+использует `runPipeline` с фиксированным манифестом одного suite-теста:
+все три кейса `quality catalog` выполняет существующий `runQualityFixture`.
+Сценарий и ограничения — README, «Журнал изолированного benchmark runner».
+Адреса, credentials, adapter path, manifest, gateway и функции из JSON не принимаются.
+Максимум — шесть локальных HTTP-попыток (по две на кейс), таймаут каждой до 1000 мс;
+запрошенный лимит — по 128 токенов. Эти параметры не являются измерением usage.
+
+Адаптер `bench/quality-fixture.mjs` реализует существующие gateway.run/status/result
+внутри доверенного родителя. Он не запускает дочерний adapter и не создаёт новый
+сетевой transport: используется только собственная HTTP-фикстура прежнего runner.
+Судья читает сохранённый SQLite verdict по runId/journalHash/inputHash, проверяет
+dataset/evaluator hashes и fixture provenance; `score/output/independentVerification`
+из результата adapter не определяют оценку. Pipeline binding также содержит hash
+фиксированного манифеста и текущего bridge-кода. Эти два hash относятся к текущему
+представлению pipeline, не к историческому контексту HTTP-отправки: они не записаны
+в capture journal. При replay исходный runner record связывается с текущим bridge;
+это не утверждение, что первоначальная отправка уже шла через pipeline.
+Сами ответы повторно не оцениваются и не сохраняются.
+
+`runPipeline` принимает доверенную code-only функцию `smokeFn`; по умолчанию это
+прежний `runSmoke`. В fixture-пути smoke явно skipped: evaluator уже проверил тот же
+ответ, дополнительный gateway и повторные запросы не запускаются. Legacy pipeline
+и demo-adapters продолжают использовать прежний путь; независимое качество для них
+этим подключением не подтверждается (остаётся в #1013).
+
+Replay ссылается на прежний journal и возвращает fixtureRequests=0; pipeline.cached
+относится к legacy cache, который этот адаптер не использует. Незавершённый ID сначала
+восстанавливается штатной `quality recover`, без отправки. Отмена прерывает runner,
+а обёртка дожидается его остановки до закрытия SQLite. Сбои транспорта дают unverified
+качество; неверный полный ответ — failed. `pipeline.score` — только результат синтетической
+фикстуры. Верхний уровень сохраняет sourceKind=synthetic, qualityMeasured=false и
+modelQualityScore=null. Никаких живых оценок, рейтинга или подключения к routing нет.
+
+Этот путь отделён от bounded speed probe: admission, opt-in, per-executor budgets и
+настройки `speed-probe` не используются и не изменяются. Подключение provider transport
+отслеживается в #1013 и требует той же доверенной границы на каждую физическую отправку;
+JSON score/output из `gateway-runner` такой границей не является.
