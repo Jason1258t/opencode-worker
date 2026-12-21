@@ -1,0 +1,266 @@
+// Run only against a paired isolated checkout, never a deployment:
+// OCW_PACK_DEV_MODULE=/absolute/server/pack-server/lib/dev.mjs node --test this-file
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import {
+  createTerminalReconciliation,
+  openTerminalReconciliationOutbox,
+  terminalIntent,
+} from '../terminal-reconciliation.mjs';
+
+const modulePath = process.env.OCW_PACK_DEV_MODULE;
+if (!modulePath || !path.isAbsolute(modulePath)) throw new Error('Provide an absolute disposable Pack dev.mjs');
+const { openDev } = await import(pathToFileURL(modulePath));
+const identities = {
+  controller: { via: 'key', role: 'worker', name: 'ocworker', id: 'controller-uid-fixture' },
+  runner: { via: 'key', role: 'worker', name: 'ocworker', id: 'runner-uid-fixture' },
+  operator: { via: 'key', role: 'admin', name: 'operator', id: 'operator-fixture' },
+};
+
+export async function fixture(t, { enabled = true, orderedControl = false, native = false } = {}) {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'tfc-1048-paired-'));
+  const packPath = path.join(temp, 'pack');
+  const dbPath = path.join(temp, 'completion.db');
+  const authority = new Map();
+  const options = enabled
+    ? {
+        authorizeReconciliationController: (who) => who.id === identities.controller.id,
+        ...(orderedControl && { authorizeReconciliationControl: (who) => who.id === identities.controller.id }),
+        verifyReconciliationAuthority: ({ principal, start, completionId, fence, reportId }) => {
+          const expected = authority.get(completionId);
+          if (
+            principal !== identities.controller.id ||
+            expected?.devId !== start.devId ||
+            expected?.claimIdentity !== start.claimIdentity ||
+            expected?.queueId !== start.queueId ||
+            expected?.generation !== start.generation ||
+            expected?.attempt !== start.attempt ||
+            expected?.baseRev !== start.committedRev ||
+            expected?.fence !== fence ||
+            expected?.reportId !== reportId
+          )
+            return null;
+          return expected.proof;
+        },
+      }
+    : {};
+  let pack = openDev(packPath, options);
+  if (native) {
+    // Match the existing fixed native runner admission. This is a new disposable database.
+    const seed = new DatabaseSync(path.join(packPath, 'dev.db'));
+    try {
+      seed.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES('tasks',71000)").run();
+    } finally {
+      seed.close();
+    }
+  }
+  let outbox = openTerminalReconciliationOutbox(dbPath);
+  const counters = { starts: 0, terminalWrites: 0 };
+  const faults = {
+    startReply: false,
+    terminalReply: false,
+    receiptOffline: false,
+    versionedStartGone: false,
+    revokeReply: false,
+    terminalBarrier: null,
+  };
+  function pauseTerminal() {
+    let entered, release;
+    const arrived = new Promise((resolve) => {
+      entered = resolve;
+    });
+    const pause = new Promise((resolve) => {
+      release = resolve;
+    });
+    faults.terminalBarrier = { entered, pause };
+    return { arrived, release };
+  }
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    const role = req.headers.authorization?.replace(/^Bearer /, '');
+    const who = Object.hasOwn(identities, role) ? identities[role] : null;
+    const parts = url.pathname.split('/').slice(2);
+    function finish(status, data) {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(data));
+    }
+    try {
+      if (!who) return finish(401, {});
+      let content = '';
+      for await (const chunk of req) content += chunk;
+      if (req.method === 'POST' && ['reconcile-start-ordered', 'reconcile-start', 'start'].includes(parts[2]))
+        counters.starts++;
+      if (faults.versionedStartGone && parts[2]?.startsWith('reconcile-start')) return finish(404, {});
+      if (req.method === 'POST' && parts[2]?.startsWith('reconcile-attempt')) {
+        counters.terminalWrites++;
+        const barrier = faults.terminalBarrier;
+        if (barrier) {
+          faults.terminalBarrier = null;
+          barrier.entered();
+          await barrier.pause;
+        }
+      }
+      if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
+      const [status, payload] = await pack.route(
+        req.method,
+        parts,
+        url.searchParams,
+        content && JSON.parse(content),
+        who,
+      );
+      if (status === 200 && parts[2]?.startsWith('reconcile-start') && faults.startReply) {
+        faults.startReply = false;
+        res.destroy();
+        return;
+      }
+      if (status === 200 && parts[2]?.startsWith('reconcile-attempt') && faults.terminalReply) {
+        faults.terminalReply = false;
+        res.destroy();
+        return;
+      }
+      if (status === 200 && parts[2] === 'reconciliation-revoke' && faults.revokeReply) {
+        faults.revokeReply = false;
+        res.destroy();
+        return;
+      }
+      finish(status, payload);
+    } catch (e) {
+      finish(e.status ?? 500, { error: e.message });
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    outbox.close();
+    pack.close();
+    await rm(temp, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${server.address().port}/dev/`;
+  const send = async (method, endpoint, body, who = 'controller') => {
+    const r = await fetch(base + endpoint, {
+      method,
+      redirect: 'error',
+      signal: AbortSignal.timeout(2500),
+      headers: { Authorization: `Bearer ${who}`, 'Content-Type': 'application/json' },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    return { status: r.status, body: await r.json() };
+  };
+  const client = createTerminalReconciliation({ enabled: true, orderedControl, send });
+  const idle = () => send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
+  async function queue(previous = null) {
+    const t = previous
+      ? await send('POST', `tasks/${previous.devId}/requeue`, {}, 'operator')
+      : await send(
+          'POST',
+          'tasks',
+          {
+            title: 'fixture only',
+            project: native ? 'fixture-site' : 'isolated-testing',
+            status: 'queued',
+            checklist: ['Verify checkout evidence'],
+          },
+          'operator',
+        );
+    assert.equal(t.status, previous ? 200 : 201);
+    let { task } = t.body;
+    if (native && task.id === 71002) {
+      // The pinned fixture is generation 2; simulate one return to todo, then requeue via the public fixture route.
+      assert.equal((await send('PATCH', `tasks/${task.id}`, { status: 'todo' }, 'operator')).status, 200);
+      const again = await send('POST', `tasks/${task.id}/requeue`, {}, 'operator');
+      assert.equal(again.status, 200);
+      task = again.body.task;
+    }
+    const start = {
+      devId: task.id,
+      queueId: randomUUID(),
+      generation: task.queueGeneration,
+      attempt: 1,
+      project: task.project,
+      claimIdentity: randomUUID(),
+      holder: 'ocworker',
+      baseRev: task.rev,
+      executorId: 'main',
+      profileId: 'ordinary-fixture',
+    };
+    const published = await send('PUT', 'worker', {
+      currentByExecutor: {
+        main: {
+          devId: task.id,
+          queueId: start.queueId,
+          queueGeneration: start.generation,
+          project: start.project,
+          trackerRev: start.baseRev,
+          executorId: start.executorId,
+          executionProfileId: start.profileId,
+        },
+        freellmapi: null,
+      },
+      waiting: [],
+    });
+    assert.equal(published.status, 200);
+    return start;
+  }
+  async function complete(startReceipt, { effectVerified = !native } = {}) {
+    assert.equal(effectVerified, true);
+    const id = startReceipt.devId;
+    assert.equal((await send('POST', `tasks/${id}/checks`, { done: [1] }, 'operator')).status, 200);
+    const reported = await send('POST', `tasks/${id}/notes`, { text: 'synthetic accepted report', kind: 'report' });
+    assert.equal(reported.status, 201);
+    const reportId = reported.body.notes.find((n) => n.kind === 'report').id;
+    const fence = await client.readFence(startReceipt);
+    const intent = terminalIntent(startReceipt, fence);
+    authority.set(intent.completionId, {
+      ...intent,
+      reportId,
+      proof: { kind: 'accepted', safeTerminal: true, noCompetingClaim: true, deliverySatisfied: true, reportId },
+    });
+    assert.equal((await idle()).status, 200);
+    return { intent, reportId };
+  }
+  return {
+    send,
+    client,
+    queue,
+    complete: async (...args) => (await complete(...args)).intent,
+    completeWithEffect: complete,
+    bindCompletion(old, next) {
+      assert.equal(native, true);
+      assert.ok(authority.has(old));
+      assert.equal(authority.has(next), false);
+      authority.set(next, authority.get(old));
+      authority.delete(old);
+    },
+    counters,
+    faults,
+    pauseTerminal,
+    expireAuthority() {
+      const fixtureDb = new DatabaseSync(path.join(packPath, 'dev.db'));
+      try {
+        fixtureDb.prepare('update worker_reconcile_control set expires_at=1').run();
+      } finally {
+        fixtureDb.close();
+      }
+    },
+    get outbox() {
+      return outbox;
+    },
+    downgrade() {
+      pack.close();
+      pack = openDev(packPath, { ...options, authorizeReconciliationControl: undefined });
+    },
+    restart() {
+      pack.close();
+      outbox.close();
+      pack = openDev(packPath, options);
+      outbox = openTerminalReconciliationOutbox(dbPath);
+    },
+  };
+}
