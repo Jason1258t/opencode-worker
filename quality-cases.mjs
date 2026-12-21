@@ -301,13 +301,20 @@ function persistQualityRecord(db, record, calls) {
 }
 
 /** Журнал принадлежит приложению; импорт JSON не имеет пути записи событий runner. */
-export function openQualityFixtureJournal(db, { runId, configHash, runnerHash }) {
-  if (!text(runId) || !text(configHash) || !text(runnerHash)) fail();
+export function openQualityFixtureJournal(db, { runId, configHash, runnerHash, wireFormat = 'openai-json' }) {
+  if (
+    !text(runId) ||
+    !text(configHash) ||
+    !text(runnerHash) ||
+    !QUALITY_HTTP_OBSERVATION.wireFormats.includes(wireFormat)
+  )
+    fail();
   const old = db.prepare('SELECT context_json,status FROM objective_quality_capture_runs WHERE run_id=?').get(runId);
   if (old) {
     const context = JSON.parse(old.context_json);
     if (
       context.configHash !== configHash ||
+      context.wireFormat !== wireFormat ||
       context.datasetHash !== QUALITY_DATASET_HASH ||
       context.runnerHash !== runnerHash ||
       context.observationContract?.decoderHash !== QUALITY_HTTP_OBSERVATION.decoderHash
@@ -327,6 +334,7 @@ export function openQualityFixtureJournal(db, { runId, configHash, runnerHash })
     configHash,
     runnerHash,
     observationContract: QUALITY_HTTP_OBSERVATION,
+    wireFormat,
     ownerPid: process.pid,
     startedAt: Date.now(),
   };
@@ -403,12 +411,13 @@ export function openQualityFixtureJournal(db, { runId, configHash, runnerHash })
         httpStatus,
         actualModel,
         actualModelSource,
+        modelAttributionConflict,
         wireBody,
         output,
         reasonCode,
         bodyComplete,
         termination,
-      } = decodeQualityHttpObservation(observation);
+      } = decodeQualityHttpObservation(observation, { wireFormat: context.wireFormat });
       if (httpStatus !== null && !state.dispatched)
         throw new Error('HTTP-ответ требует наблюдённой передачи transport');
       const artifact =
@@ -425,6 +434,8 @@ export function openQualityFixtureJournal(db, { runId, configHash, runnerHash })
         httpStatus,
         actualModel,
         actualModelSource,
+        modelAttributionConflict,
+        wireFormat: context.wireFormat,
         termination,
         observationContractVersion: QUALITY_HTTP_OBSERVATION.version,
         observationDecoderHash: QUALITY_HTTP_OBSERVATION.decoderHash,
@@ -497,6 +508,8 @@ export function finalizeQualityJournal(db, runId, { recover = false } = {}) {
         termination: 'interrupted',
         actualModel: null,
         actualModelSource: 'unknown',
+        modelAttributionConflict: null,
+        wireFormat: context.wireFormat ?? null,
         observationContractVersion: context.observationContract?.version ?? null,
         observationDecoderHash: context.observationContract?.decoderHash ?? null,
         dispatchBoundary: context.observationContract?.dispatchBoundary ?? null,
@@ -535,6 +548,7 @@ export function finalizeQualityJournal(db, runId, { recover = false } = {}) {
     inputHash: digest({ context, events }),
     runnerHash: context.runnerHash,
     observationContract: context.observationContract ?? null,
+    wireFormat: context.wireFormat ?? null,
     physicalCallCountBasis: 'observed-transport-handoff',
     sourceKind: 'synthetic',
     provenanceStatus: 'runner-observed-fixture',

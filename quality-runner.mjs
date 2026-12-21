@@ -15,12 +15,14 @@ function validateScenario(input) {
     !input ||
     input.schemaVersion !== 1 ||
     !input.cases ||
-    Object.keys(input).some((k) => !['schemaVersion', 'cases', 'timeoutMs', 'maxRetries'].includes(k))
+    Object.keys(input).some((k) => !['schemaVersion', 'cases', 'timeoutMs', 'maxRetries', 'responseFormat'].includes(k))
   )
     throw new TypeError('Неверный сценарий изолированного runner');
+  const responseFormat = input.responseFormat ?? 'openai-json';
   const timeoutMs = input.timeoutMs ?? 100,
     maxRetries = input.maxRetries ?? 1;
   if (
+    !['openai-json', 'openai-sse'].includes(responseFormat) ||
     !Number.isInteger(timeoutMs) ||
     timeoutMs < 20 ||
     timeoutMs > 1000 ||
@@ -37,7 +39,18 @@ function validateScenario(input) {
     for (const s of steps) {
       if (
         !s ||
-        !['response', 'timeout', 'partial-timeout', 'disconnect', 'oversize'].includes(s.kind) ||
+        (s.kind?.startsWith('sse-') && responseFormat !== 'openai-sse') ||
+        ![
+          'response',
+          'timeout',
+          'partial-timeout',
+          'disconnect',
+          'oversize',
+          'sse-missing-done',
+          'sse-model-conflict',
+          'sse-malformed',
+          'sse-length',
+        ].includes(s.kind) ||
         Object.keys(s).some((k) => !['kind', 'status', 'model', 'content'].includes(k)) ||
         (s.status !== undefined && (!Number.isInteger(s.status) || s.status < 200 || s.status > 599)) ||
         (s.content !== undefined && (typeof s.content !== 'string' || Buffer.byteLength(s.content) > 16384)) ||
@@ -47,7 +60,13 @@ function validateScenario(input) {
         throw new TypeError('Неверный ответ HTTP-фикстуры');
     }
   }
-  return { schemaVersion: 1, cases: Object.fromEntries(ids.map((id) => [id, input.cases[id]])), timeoutMs, maxRetries };
+  return {
+    schemaVersion: 1,
+    cases: Object.fromEntries(ids.map((id) => [id, input.cases[id]])),
+    timeoutMs,
+    maxRetries,
+    responseFormat,
+  };
 }
 function observeRequest(endpoint, payload, { timeoutMs, signal, onDispatch }) {
   return new Promise((resolve, reject) => {
@@ -113,7 +132,12 @@ function observeRequest(endpoint, payload, { timeoutMs, signal, onDispatch }) {
 
 export async function runQualityFixture(db, { scenario, runId = randomUUID(), signal } = {}) {
   const config = validateScenario(scenario);
-  const journal = openQualityFixtureJournal(db, { runId, configHash: hash(config), runnerHash });
+  const journal = openQualityFixtureJournal(db, {
+    runId,
+    configHash: hash(config),
+    runnerHash,
+    wireFormat: config.responseFormat,
+  });
   if (journal.duplicate) return { ...journal, fixtureRequests: 0 };
   let requests = 0;
   const offsets = new Map();
@@ -148,12 +172,41 @@ export async function runQualityFixture(db, { scenario, runId = randomUUID(), si
       if (step.kind === 'timeout') return;
       if (step.kind === 'partial-timeout') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.write('{"choices":[');
+        res.write(
+          config.responseFormat === 'openai-sse'
+            ? 'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+            : '{"choices":[',
+        );
         return;
       }
       if (step.kind === 'oversize') {
         res.writeHead(200);
         res.end('x'.repeat(40000));
+        return;
+      }
+      if (config.responseFormat === 'openai-sse') {
+        res.writeHead(step.status ?? 200, { 'Content-Type': 'text/event-stream' });
+        const frame = (value) => 'data: ' + JSON.stringify(value) + '\n\n';
+        const model = step.model ?? 'fixture/actual-model';
+        const content = step.content;
+        let body = frame({
+          model,
+          choices: [{ index: 0, delta: typeof content === 'string' ? { content: content.slice(0, 3) } : {} }],
+        });
+        if (typeof content === 'string')
+          body += frame({
+            model: step.kind === 'sse-model-conflict' ? 'fixture/conflicting' : model,
+            choices: [{ index: 0, delta: { content: content.slice(3) } }],
+          });
+        body += frame({
+          choices: [{ index: 0, delta: {}, finish_reason: step.kind === 'sse-length' ? 'length' : 'stop' }],
+        });
+        if (step.kind !== 'sse-missing-done') body += 'data: [DONE]\n\n';
+        if (step.kind === 'sse-malformed') body = 'data: {bad}\n\n' + body;
+        res.write(body.slice(0, 7));
+        setImmediate(() => {
+          if (!res.destroyed) res.end(body.slice(7));
+        });
         return;
       }
       res.writeHead(step.status ?? 200, { 'Content-Type': 'application/json' });
@@ -180,7 +233,7 @@ export async function runQualityFixture(db, { scenario, runId = randomUUID(), si
             model: 'fixture/requested-model',
             messages: [{ role: 'user', content: c.prompt }],
             max_tokens: c.maxOutputTokens,
-            stream: false,
+            stream: config.responseFormat === 'openai-sse',
             metadata: { caseId: c.id },
           },
           { timeoutMs: config.timeoutMs, signal, onDispatch: () => journal.dispatch(handle) },

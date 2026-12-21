@@ -1803,9 +1803,26 @@ Replay с другим decoder hash отклоняется. Recovery истор�
 Payload по-прежнему не сохраняется: только hashes, метаданные и вердикт. JSON-импорт
 recorded остаётся недоверенной записью и не получает observer provenance.
 
-Реализация ограничена non-stream OpenAI-подобным ответом собственной HTTP-фикстуры.
+Реализация ограничена OpenAI-подобными JSON и SSE собственной HTTP-фикстуры.
 Adapter seam проверяет форму и соответствие производных полей bytes, но не способен
 доказать физическое происхождение bytes, предоставленных произвольным кодом.
 Наблюдатель должен принадлежать доверенному родителю; данные дочернего adapter таким
-правом не обладают. Stream/SSE, provider transport и его разрешённая живая приёмка
+правом не обладают. Provider transport и его разрешённая живая приёмка
 остаются в #1013; admission и лимиты bounded speed probe не меняются.
+
+Сценарий фикстуры может выбрать responseFormat=openai-json|openai-sse (JSON по умолчанию).
+Формат фиксируется до send в capture context; raw observation не может переключить его.
+SSE ограничен одним choice index=0, текстовым content, необязательным reasoning_content
+(не участвует в objective output), терминальным finish_reason=stop и событием [DONE].
+Поддерживаются UTF-8, LF/CRLF, comments и многострочный data. Максимум1024 frame-boundaries
+и32768 bytes, формат не выбирает endpoint или credentials. Missing DONE/stop, length,
+malformed frames, tool_calls и несколько choices оставляют качество unverified.
+Даже полный корректный текст в частичном потоке не становится passed. Конфликт model
+между frames даёт actualModel=null/modelAttributionConflict=true, а не первый/последний
+model. Reasoning не смешивается с content и не повышает оценку. Decoder hash включает
+исходник SSE-разбора. Fixture kinds sse-missing-done|sse-model-conflict|sse-malformed|sse-length
+доступны только с responseFormat=openai-sse. Живой transport должен отдельно проверять
+identity/status/headers и общий бюджет; SSE decoder такого допуска не выдаёт (#1013).
+
+JSON-ответ с явно указанным finish_reason, отличным от stop, также не получает
+objective оценку (truncated-response), даже если content случайно содержит валидный JSON.
