@@ -121,6 +121,13 @@ function localControllerRecord(store, binding, invocation) {
 
 // Устанавливается только при явном открытии изолированного хранилища.
 // Ограничения видны и соединениям, открытым до резервирования.
+const inconsistentIdentity = (row) => `
+ json_type(${row}.data,'$.devId') is not 'integer' or
+ exists(select 1 from json_each(${row}.data) group by key having count(*)>1) or
+ json_extract(${row}.data,'$.devId') is not ${row}.dev_id or
+ json_extract(${row}.data,'$.id') is not ${row}.id or
+ json_extract(${row}.data,'$.project') is not ${row}.project or
+ json_extract(${row}.data,'$.status') is not ${row}.status`;
 const schema = `
 create table if not exists ordinary_terminal_lock(
  dev_id integer not null, queue_id text not null, claim text primary key,
@@ -128,10 +135,10 @@ create table if not exists ordinary_terminal_lock(
 );
 create unique index if not exists ordinary_terminal_active on ordinary_terminal_lock(dev_id) where decision is null;
 create trigger if not exists ordinary_terminal_insert before insert on tasks
-when exists(select 1 from ordinary_terminal_lock where decision is null and (dev_id=new.dev_id or queue_id=new.id))
+when ${inconsistentIdentity('new')} or exists(select 1 from ordinary_terminal_lock where decision is null and (dev_id=new.dev_id or queue_id=new.id))
 begin select raise(abort,'Ожидается решение Pack'); end;
 create trigger if not exists ordinary_terminal_update before update on tasks
-when exists(select 1 from ordinary_terminal_lock where decision is null and
+when ${inconsistentIdentity('new')} or exists(select 1 from ordinary_terminal_lock where decision is null and
  (dev_id in (old.dev_id,new.dev_id) or queue_id in (old.id,new.id)))
 begin select raise(abort,'Ожидается решение Pack'); end;
 create trigger if not exists ordinary_terminal_delete before delete on tasks
@@ -169,6 +176,8 @@ export function openOrdinaryReservations(store, client) {
           )
             throw new Error('Попытка уже связана с другим решением');
         } else {
+          if (db.prepare(`select 1 from tasks where ${inconsistentIdentity('tasks')} limit 1`).get())
+            throw new Error('Несогласованные данные очереди');
           record = localControllerRecord(store, binding, invocation);
           if (record) insert.run(start.devId, start.queueId, start.claimIdentity, completionId, JSON.stringify(record));
         }

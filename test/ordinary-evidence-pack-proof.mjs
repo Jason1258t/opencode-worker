@@ -182,7 +182,11 @@ for (const scenario of ['success', 'tamper', 'partial', 'failed', 'cancelled', '
     assert.equal((await other.deliver({ ...intent, attempt: 2 })).state, 'conflict');
     assert.throws(() => peer.update(task.id, { status: 'running' }), /решение Pack/);
     assert.throws(() => peer.db.prepare('delete from tasks where id=?').run(task.id), /решение Pack/);
-    assert.ok(peer.add(task.project, 'Dev-задача #90123: unrelated'));
+    const unrelated = peer.add(task.project, 'Dev-задача #90123: unrelated');
+    assert.throws(() => peer.update(unrelated.id, { devId: task.devId, status: 'running' }), /решение Pack/);
+    assert.throws(() => peer.update(unrelated.id, { id: task.id, status: 'running' }), /решение Pack/);
+    assert.equal(peer.update(unrelated.id, { status: 'running' }).devId, 90123);
+    assert.equal(peer.list().filter((row) => row.devId === task.devId).length, 1);
     assert.equal((await other.resolve(receipt.claimIdentity)).state, 'unknown');
     assert.throws(retry);
     assert.ok(record);
