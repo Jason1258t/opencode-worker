@@ -1641,6 +1641,10 @@ MCP, закрытых данных, инфраструктуры или публ
 Новый запуск по новой постановке допустим только после доказанного сбоя до
 модели; завершённый или уже начатый прошлый пилот не переигрывается.
 
+Чистый [контракт общего bounded admission](docs/bounded-executor-admission.md)
+позволяет отдельно проверить scope и точные допуски двух синтетических исполнителей.
+Он не подключён к рабочему запуску и не заменяет `ordinaryContract`, резерв или CAS.
+
 ### Закреплённый Tailnet-маршрут трекера
 
 Необязательный защищённый параметр `trackerPrivateRoute` содержит ровно
@@ -1783,3 +1787,51 @@ provenanceStatus=runner-observed-fixture подтверждает наблюде
 подключает тот же изолированный runner к штатному benchmark pipeline. Вердикт pipeline
 читает сохранённый журнал; дополнительный smoke не отправляет запросов. Контракт,
 fixture-only происхождение и граница с provider transport — [bench/CONTRACT.md](bench/CONTRACT.md#объективная-http-фикстура-в-штатном-pipeline).
+
+### Шов наблюдения HTTP-ответа (#1013)
+
+`quality-http-observation.mjs` задаёт `ocw-http-observation-v1`: доверенный transport
+передаёт в журнал только `{ termination, httpStatus, wireBody }`. termination —
+eof|timeout|cancelled|network|oversize; тело — Buffer до 32768 байт. При отсутствии
+HTTP-статуса bytes отсутствуют, eof требует статуса. Входные output/score/model,
+provenance и иные производные поля отклоняются. Разбор ограниченного UTF-8/JSON,
+извлечение output/actualModel, классификация и оценка принадлежат приложению.
+Сам модуль не открывает сеть, не принимает URL/ключи и не запускает код ответа.
+
+Контекст capture journal фиксирует версию и hash decoder до отправки. Завершение
+с HTTP-статусом требует предшествующего dispatch; каждая физическая попытка всё так
+же получает отдельный ID, а retries используют классификацию записанного исхода.
+`physicalCallCountBasis=observed-transport-handoff` означает наблюдение
+ClientRequest.finish, не подтверждение обработки провайдером. actualModelSource —
+response-body-reported либо unknown: строка model из ответа не является проверенной
+атрибуцией провайдера. Новые поля не превращают фикстуру в живое качество.
+
+Replay с другим decoder hash отклоняется. Recovery исторического контекста без
+нового контракта оставляет его version/hash/boundary неизвестными, а не присваивает
+текущую версию задним числом. Отсутствующий end остаётся unknown/interrupted.
+Payload по-прежнему не сохраняется: только hashes, метаданные и вердикт. JSON-импорт
+recorded остаётся недоверенной записью и не получает observer provenance.
+
+Реализация ограничена OpenAI-подобными JSON и SSE собственной HTTP-фикстуры.
+Adapter seam проверяет форму и соответствие производных полей bytes, но не способен
+доказать физическое происхождение bytes, предоставленных произвольным кодом.
+Наблюдатель должен принадлежать доверенному родителю; данные дочернего adapter таким
+правом не обладают. Provider transport и его разрешённая живая приёмка
+остаются в #1013; admission и лимиты bounded speed probe не меняются.
+
+Сценарий фикстуры может выбрать responseFormat=openai-json|openai-sse (JSON по умолчанию).
+Формат фиксируется до send в capture context; raw observation не может переключить его.
+SSE ограничен одним choice index=0, текстовым content, необязательным reasoning_content
+(не участвует в objective output), терминальным finish_reason=stop и событием [DONE].
+Поддерживаются UTF-8, LF/CRLF, comments и многострочный data. Максимум1024 frame-boundaries
+и32768 bytes, формат не выбирает endpoint или credentials. Missing DONE/stop, length,
+malformed frames, tool_calls и несколько choices оставляют качество unverified.
+Даже полный корректный текст в частичном потоке не становится passed. Конфликт model
+между frames даёт actualModel=null/modelAttributionConflict=true, а не первый/последний
+model. Reasoning не смешивается с content и не повышает оценку. Decoder hash включает
+исходник SSE-разбора. Fixture kinds sse-missing-done|sse-model-conflict|sse-malformed|sse-length
+доступны только с responseFormat=openai-sse. Живой transport должен отдельно проверять
+identity/status/headers и общий бюджет; SSE decoder такого допуска не выдаёт (#1013).
+
+JSON-ответ с явно указанным finish_reason, отличным от stop, также не получает
+objective оценку (truncated-response), даже если content случайно содержит валидный JSON.
