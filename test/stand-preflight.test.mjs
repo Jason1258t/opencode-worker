@@ -91,3 +91,27 @@ test('две неудачи чтения не мешают второму инс
   assert.equal(result.ok, false);
   assert.match(standFactsText(result), /не повторяй stand_submit/i);
 });
+
+test('самостоятельный стенд и checkout сверяются с JSON второй строки очереди', async (t) => {
+  const queue = (status) => 'стенд свободен\nRuntime очереди: актуален — ' + JSON.stringify(status) + '\nзаданий нет';
+  const sha256 = 'a'.repeat(64);
+  const runtime = 'Самостоятельный стенд 0.13.0: готов.\nSHA256 выпуска: ' + sha256 + '.';
+  const standalone = { ok: true, standalone: true, identity: { version: '0.13.0', sha256 } };
+  assert.equal((await probe(t, runtime, queue(standalone))).result.ok, true);
+  assert.equal(
+    (await probe(t, runtime, queue({ ...standalone, identity: { version: '0.13.0', sha256: 'b'.repeat(64) } }))).result
+      .ok,
+    false,
+  );
+  const head = 'a'.repeat(40);
+  const checkout = { ok: true, head, upstream: head, branch: 'main', dirty: false, ahead: 0, behind: 0 };
+  const text =
+    'Runtime очереди: актуален — HEAD aaaaaaaa, origin/main aaaaaaaa, ветка main, впереди 0, позади 0, изменения нет';
+  assert.equal((await probe(t, text, queue(checkout))).result.ok, true);
+  assert.equal(
+    (await probe(t, text, queue({ ...checkout, head: 'b'.repeat(40), upstream: 'b'.repeat(40) }))).result.ok,
+    false,
+  );
+  assert.equal((await probe(t, text, queue(standalone))).result.ok, false);
+  assert.equal((await probe(t, text, queue(checkout).replace('{', '!'))).result.ok, false);
+});

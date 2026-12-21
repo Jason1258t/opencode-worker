@@ -9,7 +9,7 @@
  * собирает сам воркер (детерминированно, до старта агента), а заявление о недоступности без
  * выполненного инструмента — не итог попытки, а ошибка, которую попытка обязана исправить.
  *
- * Модуль не поднимает стенд и не правит его: только read-only проверки через MCP (`stand_runtime`,
+ * Модуль не поднимает стенд и не правит его: только проверки состояния через MCP (`stand_runtime`,
  * `stand_jobs`) тем же путём, что и агент, — `scripts/mcp-call.mjs tfc-pack …`.
  */
 import fs from 'node:fs';
@@ -73,19 +73,56 @@ function runtimeEvidence([line = '', hash = '', sdk = '']) {
     if (!sha || sdk !== 'Пакет SDK отправителя: ' + bridge[1] + ' (' + sha.slice(0, 8) + ').') return null;
     return line + ' ' + sha;
   }
-  if (/^Самостоятельный стенд [A-Za-z0-9._+-]+: готов\.$/.test(line)) return line;
-  if (line.startsWith('Runtime очереди: актуален — ')) return 'checkout';
+  const standalone = /^Самостоятельный стенд ([A-Za-z0-9._+-]+): готов\.$/.exec(line);
+  const digest = /^SHA256 выпуска: ([a-f0-9]{64})\.$/.exec(hash)?.[1];
+  if (standalone && digest) return 'standalone ' + standalone[1] + ' ' + digest;
+  const checkout =
+    /^Runtime очереди: актуален — HEAD ([a-f0-9]{8}), origin\/main \1, ветка main, впереди 0, позади 0, изменения нет$/.exec(
+      line,
+    );
+  if (checkout) return 'checkout ' + checkout[1];
   return null;
 }
 
 function queueEvidence(lines) {
   if (!/^(?:стенд свободен$|стенд занят заданием |идёт задание |идёт фоновая проверка печати схем )/.test(lines[0]))
     return null;
-  return runtimeEvidence(lines.slice(1));
+  const line = lines[1] ?? '';
+  if (line.startsWith('Стенд через мост отправителя: ')) return runtimeEvidence(lines.slice(1));
+  const prefix = 'Runtime очереди: актуален — ';
+  if (!line.startsWith(prefix)) return null;
+  try {
+    const status = JSON.parse(line.slice(prefix.length));
+    if (status?.ok !== true || status.bridge) return null;
+    if (status.standalone === true) {
+      const identity = status.identity;
+      if (
+        typeof identity?.version !== 'string' ||
+        typeof identity.sha256 !== 'string' ||
+        !/^([a-f0-9]{64})$/.test(identity.sha256)
+      )
+        return null;
+      return 'standalone ' + identity.version + ' ' + identity.sha256;
+    }
+    if (
+      typeof status.head === 'string' &&
+      /^[a-f0-9]{40}$/.test(status.head) &&
+      status.head === status.upstream &&
+      status.branch === 'main' &&
+      status.dirty === false &&
+      !status.indexLock &&
+      status.ahead === 0 &&
+      status.behind === 0
+    )
+      return 'checkout ' + status.head.slice(0, 8);
+  } catch {
+    // Неизвестный формат очереди не доказывает готовность.
+  }
+  return null;
 }
 
 /**
- * Read-only самопроверка стенда: `stand_runtime` и `stand_jobs` через мост отправителя.
+ * Самопроверка стенда: `stand_runtime` и `stand_jobs` через мост отправителя.
  *
  * Возвращает { skipped } без TFC_STAND_TARGET (стенд этому воркеру не настроен) либо
  * { ok, text, checkedAt, failures }. Один повтор при сбое вызова или пустом выводе. Разовый таймаут моста не
