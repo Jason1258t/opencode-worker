@@ -47,6 +47,7 @@ function read(path, uid, mode, parse = true) {
 function persist(path, value, mode) {
   const dir = dirname(path);
   const stage = join(dir, '.stage-' + randomUUID());
+  let staged = true;
   try {
     const fd = fs.openSync(stage, 'wx', 0o600);
     try {
@@ -62,6 +63,8 @@ function persist(path, value, mode) {
       if (e.code === 'EEXIST') return false;
       throw e;
     }
+    fs.unlinkSync(stage);
+    staged = false;
     const d = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
     try {
       fs.fsyncSync(d);
@@ -71,7 +74,7 @@ function persist(path, value, mode) {
     return true;
   } finally {
     try {
-      fs.unlinkSync(stage);
+      if (staged) fs.unlinkSync(stage);
     } catch (e) {
       if (e.code !== 'ENOENT') throw e;
     }
@@ -90,7 +93,7 @@ function enroll(name, mode) {
   if (
     !exact(
       c,
-      'admission,baseRev,claimIdentity,controllerUid,executorId,expiresAt,pack,profileId,queueId,runnerUid,verifierUid',
+      'admission,baseRev,claimIdentity,controllerUid,executorId,expiresAt,pack,profileId,queueId,runnerGid,runnerUid,verifierUid',
     ) ||
     !exact(a, 'attempt,devId,expiresAt,generation,id,project,version') ||
     a.id !== name ||
@@ -105,6 +108,7 @@ function enroll(name, mode) {
       c.controllerUid,
       c.verifierUid,
       c.runnerUid,
+      c.runnerGid,
     ].every(positive) ||
     new Set([c.controllerUid, c.verifierUid, c.runnerUid]).size !== 3 ||
     c.expiresAt <= now ||
@@ -177,7 +181,7 @@ function intentMatches(x, c) {
 async function verify({ c, a, path, send }) {
   const mail = join(path, 'witness');
   const launch = read(join(mail, 'launch.json'), c.verifierUid, 0o444);
-  const current = inspectFixedFailure(a, c.runnerUid, launch);
+  const current = inspectFixedFailure(a, c.runnerUid, c.runnerGid, launch);
   if (!current) return { state: 'held-unverified-fixed-unit' };
   if (!launch) {
     if (a.expiresAt <= Date.now()) return { state: 'held-expired-launch' };
@@ -292,7 +296,7 @@ async function control({ c, a, path, store, send }) {
       if (
         !receipt &&
         !evidence() &&
-        equal(inspectFixedFailure(a, c.runnerUid, null), launch) &&
+        equal(inspectFixedFailure(a, c.runnerUid, c.runnerGid, null), launch) &&
         persist(join(store, 'start-reserved.json'), expected, 0o600)
       )
         receipt = (await tracker.startExact(expected, branch)).receipt;
@@ -324,8 +328,8 @@ export async function oneCard(args) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const args = process.argv.slice(2);
   try {
-    if (args.length === 2 && args[0] === 'describe-fixed-unit' && /^\d{1,10}$/.test(args[1]))
-      process.stdout.write(fixedFailureUnit(Number(args[1])));
+    if (args.length === 3 && args[0] === 'describe-fixed-unit' && args.slice(1).every((v) => /^\d{1,10}$/.test(v)))
+      process.stdout.write(fixedFailureUnit(Number(args[1]), Number(args[2])));
     else console.log(JSON.stringify(await oneCard(args)));
   } catch {
     // Никогда не выводим токены, ответ Pack или пути из внешних данных.

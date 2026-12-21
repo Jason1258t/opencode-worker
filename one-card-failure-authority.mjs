@@ -27,15 +27,16 @@ const systemFields = [
   'NeedDaemonReload',
 ];
 
-export function fixedFailureUnit(runnerUid) {
-  if (!Number.isSafeInteger(runnerUid) || runnerUid < 1) throw new Error('Invalid fixed failure UID');
+export function fixedFailureUnit(runnerUid, runnerGid) {
+  if (![runnerUid, runnerGid].every((v) => Number.isSafeInteger(v) && v > 0))
+    throw new Error('Invalid fixed failure identity');
   return `[Unit]
 Description=OCW isolated one-card failure before effects
 
 [Service]
 Type=exec
 User=${runnerUid}
-Group=${runnerUid}
+Group=${runnerGid}
 ExecStart=/bin/sh -c '/usr/bin/sleep 15; exit ${fixedFailure}'
 Restart=no
 StandardInput=null
@@ -51,6 +52,7 @@ InaccessiblePaths=/run /tmp /var
 SystemCallFilter=~@network-io
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
+UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH ENV BASH_ENV
 `;
 }
 
@@ -94,12 +96,12 @@ function readBoundedRootUnit(path) {
   }
 }
 
-export function inspectFixedFailure(admission, runnerUid, previous) {
+export function inspectFixedFailure(admission, runnerUid, runnerGid, previous) {
   const name = unitFor(admission.id);
   const cgroup = cgroupFor(admission.id);
   const fragment = join(unitDir, name);
   try {
-    if (readBoundedRootUnit(fragment) !== fixedFailureUnit(runnerUid)) return null;
+    if (readBoundedRootUnit(fragment) !== fixedFailureUnit(runnerUid, runnerGid)) return null;
     const state = properties(name);
     if (
       state.Id !== name ||

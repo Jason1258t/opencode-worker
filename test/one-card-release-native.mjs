@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -58,7 +59,11 @@ test(
       const name = 'ocwc-' + id.slice(0, 9) + suffix;
       sudo('useradd', '--system', '--user-group', '--no-create-home', '--shell', '/usr/sbin/nologin', name);
       users.push(name);
-      return { name, uid: Number(execFileSync('/usr/bin/id', ['-u', name], { encoding: 'utf8' }).trim()) };
+      return {
+        name,
+        uid: Number(execFileSync('/usr/bin/id', ['-u', name], { encoding: 'utf8' }).trim()),
+        gid: Number(execFileSync('/usr/bin/id', ['-g', name], { encoding: 'utf8' }).trim()),
+      };
     }
     const controller = user('c');
     const verifier = user('v');
@@ -211,6 +216,7 @@ test(
         controllerUid: controller.uid,
         verifierUid: verifier.uid,
         runnerUid: runner.uid,
+        runnerGid: runner.gid,
         pack: `http://127.0.0.1:${front.address().port}`,
         expiresAt: now + 180_000,
       }),
@@ -218,11 +224,29 @@ test(
     sudo('install', '-o', 'root', '-g', 'root', '-m', '0444', fixedScope, join(dir, 'scope.json'));
     const entry = join(runtime, 'reconcile-one-card.mjs');
     const unitSource = join(tmp, 'unit');
-    await writeFile(unitSource, execFileSync(process.execPath, [entry, 'describe-fixed-unit', String(runner.uid)]));
+    await writeFile(
+      unitSource,
+      execFileSync(process.execPath, [entry, 'describe-fixed-unit', String(runner.uid), String(runner.gid)]),
+    );
     sudo('install', '-o', 'root', '-g', 'root', '-m', '0644', unitSource, unitPath);
     sudo('systemctl', 'daemon-reload');
-    const run = (role, actor) =>
-      JSON.parse(sudo('-u', actor.name, '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', process.execPath, entry, role, id));
+    const run = async (role, actor) =>
+      JSON.parse(
+        (
+          await promisify(execFile)('/usr/bin/sudo', [
+            '-n',
+            '-u',
+            actor.name,
+            '/usr/bin/env',
+            '-i',
+            'PATH=/usr/bin:/bin',
+            process.execPath,
+            entry,
+            role,
+            id,
+          ])
+        ).stdout,
+      );
     const call = (path, method, who, body) =>
       fetch(base + '/dev/' + path, {
         method,
@@ -232,32 +256,32 @@ test(
     const publish = () =>
       call('worker', 'PUT', ordinary, { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
     assert.equal((await publish()).status, 200);
-    assert.equal(run('controller', controller).state, 'held-no-current-launch');
-    assert.equal(run('verifier', verifier).state, 'held-unverified-fixed-unit');
+    assert.equal((await run('controller', controller)).state, 'held-no-current-launch');
+    assert.equal((await run('verifier', verifier)).state, 'held-unverified-fixed-unit');
     sudo('systemctl', 'start', unit);
     await until(
-      () => run('verifier', verifier).state === 'witnessed-launch',
+      async () => (await run('verifier', verifier)).state === 'witnessed-launch',
       'protected native launch not captured',
       30,
     );
-    assert.equal(run('controller', controller).state, 'admitted');
+    assert.equal((await run('controller', controller)).state, 'admitted');
     assert.equal(starts, 1);
-    assert.equal(run('controller', controller).state, 'admitted');
+    assert.equal((await run('controller', controller)).state, 'admitted');
     assert.equal((await publish()).status, 200);
     await until(
-      () => run('verifier', verifier).state === 'held-no-exact-intent',
+      async () => (await run('verifier', verifier)).state === 'held-no-exact-intent',
       'no definitive native fixed failure/empty cgroup',
       180,
     );
-    assert.equal(run('controller', controller).state, 'sealed');
+    assert.equal((await run('controller', controller)).state, 'sealed');
     assert.equal(committed, 0);
-    assert.equal(run('verifier', verifier).state, 'proof-acknowledged');
-    assert.equal(run('controller', controller).state, 'sealed');
+    assert.equal((await run('verifier', verifier)).state, 'proof-acknowledged');
+    assert.equal((await run('controller', controller)).state, 'sealed');
     assert.equal(committed, 1);
     fault = false;
     await sleep(5200);
-    assert.equal(run('controller', controller).state, 'committed');
-    assert.equal(run('controller', controller).state, 'committed');
+    assert.equal((await run('controller', controller)).state, 'committed');
+    assert.equal((await run('controller', controller)).state, 'committed');
     assert.equal(starts, 1);
     assert.equal(committed, 1);
     const view = await (await call('tasks/' + task.id + '?notes=1', 'GET', admin)).json();
