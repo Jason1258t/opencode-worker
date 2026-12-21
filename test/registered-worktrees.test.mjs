@@ -525,3 +525,50 @@ test('уже влитый предок не заменяет точный рез
   await assert.rejects(api.plan(id));
   assert.deepEqual(fs.readdirSync(vault), []);
 });
+
+import { withMainCloneLock } from '../workspaces.mjs';
+
+test('при ENOSPC в начале захвата освобождается только собственный замок', async (t) => {
+  for (const phase of ['open', 'partial', 'replaced']) {
+    await t.test(phase, async (t) => {
+      const { project } = registry(t);
+      const repo = project('locked');
+      const lock = path.join(repo, '.git', 'ocw-main.lock');
+      const owner = path.join(lock, 'owner');
+      let ownerFd;
+      const open = fs.openSync,
+        write = fs.writeFileSync;
+      const full = () => {
+        throw Object.assign(new Error('нет места'), { code: 'ENOSPC' });
+      };
+      const h1 = t.mock.method(fs, 'openSync', (file, flags, ...rest) => {
+        if (file !== owner || flags !== 'wx') return open(file, flags, ...rest);
+        if (phase === 'open') full();
+        ownerFd = open(file, flags, ...rest);
+        return ownerFd;
+      });
+      const h2 = t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+        if (typeof file !== 'number' || file !== ownerFd) return write(file, ...args);
+        write(file, 'pid');
+        if (phase === 'replaced') {
+          fs.renameSync(owner, owner + '.old');
+          write(owner, 'other');
+        }
+        full();
+      });
+      const options = { exactMain: true, timeoutMs: 0 };
+      await assert.rejects(
+        withMainCloneLock(repo, () => assert.fail('замок не получен'), options),
+        { code: 'ENOSPC' },
+      );
+      h2.mock.restore();
+      h1.mock.restore();
+      if (phase === 'replaced') assert.equal(fs.readFileSync(owner, 'utf8'), 'other');
+      else {
+        assert.equal(fs.existsSync(lock), false);
+        await withMainCloneLock(repo, (held) => held(), options);
+        assert.equal(fs.existsSync(lock), false);
+      }
+    });
+  }
+});

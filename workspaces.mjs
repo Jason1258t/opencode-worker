@@ -354,26 +354,38 @@ export async function withMainCloneLock(
   if (exactMain) {
     const owner = path.join(lock, 'owner');
     const before = fs.lstatSync(lock, { bigint: true });
-    const stamp = 'pid ' + process.pid + ' ' + randomBytes(16).toString('hex') + '\n';
-    fs.writeFileSync(owner, stamp, { mode: 0o600, flag: 'wx' });
+    const same = (file, expected) => {
+      const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      return current && expected && current.dev === expected.dev && current.ino === expected.ino;
+    };
+    const ownDir = () => same(lock, before) && fs.realpathSync(lock) === lock;
+    let fd,
+      identity,
+      stamp,
+      written = false;
     const assertHeld = () => {
-      const current = fs.lstatSync(lock, { bigint: true });
-      if (
-        !current.isDirectory() ||
-        before.ino !== current.ino ||
-        before.dev !== current.dev ||
-        fs.realpathSync(lock) !== lock ||
-        !fs.lstatSync(owner).isFile() ||
-        fs.readFileSync(owner, 'utf8') !== stamp
-      )
+      if (!ownDir() || !same(owner, identity) || fs.readFileSync(owner, 'utf8') !== stamp)
         throw new Error('Замок основной копии изменён');
     };
     try {
+      stamp = 'pid ' + process.pid + ' ' + randomBytes(16).toString('hex') + '\n';
+      fd = fs.openSync(owner, 'wx', 0o600);
+      identity = fs.fstatSync(fd, { bigint: true });
+      fs.writeFileSync(fd, stamp);
+      written = true;
+      assertHeld();
       return await fn(assertHeld);
     } finally {
-      assertHeld();
-      fs.unlinkSync(owner);
-      fs.rmdirSync(lock);
+      try {
+        if (written) assertHeld();
+        // При ENOSPC запись может быть частичной. Не трогаем чужой файл даже с тем же именем.
+        if (ownDir()) {
+          if (same(owner, identity)) fs.unlinkSync(owner);
+          if (ownDir() && !fs.readdirSync(lock).length) fs.rmdirSync(lock);
+        }
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
     }
   }
   try {
