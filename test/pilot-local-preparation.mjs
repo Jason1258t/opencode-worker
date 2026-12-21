@@ -15,6 +15,9 @@ const attemptDir = path.join(root, 'attempt');
 const doc = 'docs/approved.md';
 const committed = 'Committed synthetic text only\n';
 const devId = 71002;
+const nativeId = process.env.OCW_NATIVE_FIXTURE_PILOT_ID;
+if (nativeId !== undefined) assert.match(nativeId, /^([1-4])\1{31}$/);
+const fixtureQueueId = nativeId ?? 'fixture-queue-id';
 const requests = [];
 const tracker = http.createServer(async (req, res) => {
   const raw = await Array.fromAsync(req);
@@ -74,7 +77,7 @@ try {
   );
   const input = {
     task: {
-      id: 'fixture-queue-id',
+      id: fixtureQueueId,
       devId,
       project: 'fixture-site',
       queueGeneration: 2,
@@ -148,7 +151,7 @@ try {
   assert.doesNotMatch(prompt, /SYNTHETIC PRIVATE TRACKER BODY/);
   assert.equal(requests.filter((x) => x.method === 'POST').length, 1);
   const claim = requests.find((x) => x.method === 'POST');
-  assert.deepEqual(claim.input.queueClaim, { id: 'fixture-queue-id', generation: 2 });
+  assert.deepEqual(claim.input.queueClaim, { id: fixtureQueueId, generation: 2 });
   assert.equal(Object.hasOwn(claim.input, 'branch'), false);
   await assert.rejects(fs.stat(remoteMarker), { code: 'ENOENT' });
   await assert.rejects(fs.stat(path.join(review, '.env.local')), { code: 'ENOENT' });
@@ -222,17 +225,10 @@ try {
   }
   await assert.rejects(checkConfig({ ...v2, freellmapiModelAllowlist: ['auto:unused'] }), /ocworker-free/);
 
-  for (const mode of [
-    'stdout',
-    'write',
-    'symlink',
-    'extra',
-    'blank',
-    'bad-utf8',
-    'too-many-lines',
-    'oversize',
-    'modified-input',
-  ]) {
+  const modes = nativeId
+    ? ['stdout', 'write']
+    : ['stdout', 'write', 'symlink', 'extra', 'blank', 'bad-utf8', 'too-many-lines', 'oversize', 'modified-input'];
+  for (const mode of modes) {
     const dir = path.join(root, `case-${mode}`);
     await fs.mkdir(dir);
     const binary = path.join(dir, 'fake-opencode');
@@ -295,7 +291,14 @@ if (cmd === 'serve') {
     const runTimer = setTimeout(() => processFixture.kill('SIGKILL'), 15000);
     const code = await new Promise((ok) => processFixture.once('close', ok));
     clearTimeout(runTimer);
-    const result = JSON.parse(await fs.readFile(path.join(dir, 'result.json'), 'utf8'));
+    const result = JSON.parse(
+      await fs.readFile(path.join(dir, 'result.json'), 'utf8').catch((error) => {
+        throw new Error(`Fixture ${mode} did not write result (exit=${code}, ${error.code}): ${err.slice(-2000)}`);
+      }),
+    );
+    assert.equal(result.provenance.queueId, fixtureQueueId);
+    assert.equal(result.provenance.queueGeneration, 2);
+    assert.equal(result.provenance.attemptNumber, 1);
     assert.equal(result.agentStarted, true, JSON.stringify({ mode, result, err }));
     if (mode === 'write') {
       assert.equal(code, 0);
@@ -314,8 +317,14 @@ if (cmd === 'serve') {
   }
   assert.deepEqual(await snapshots(), before);
   console.log(
-    'PASS actual runner accepted one valid Markdown file; rejected stdout-only, invalid files and input mutation without retry; pinned source unchanged',
+    nativeId
+      ? 'PASS actual runner accepted one valid Markdown file and rejected stdout-only without retry; pinned source unchanged'
+      : 'PASS actual runner accepted one valid Markdown file; rejected stdout-only, invalid files and input mutation without retry; pinned source unchanged',
   );
+  if (nativeId)
+    console.log(
+      JSON.stringify({ id: nativeId, actualRunner: true, success: 'verified-artifact', failure: 'no-retry' }),
+    );
 } finally {
   await new Promise((ok) => tracker.close(ok));
   await fs.rm(root, { recursive: true, force: true });
