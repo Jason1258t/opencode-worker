@@ -67,3 +67,9 @@ The controller saves the real launch identity through TrustedUnitLifecycle. The 
 The witness verifies the runner command, parentage, UID and kernel start time on each of the three OpenCode model requests. It checks service exit, absence of editor processes, session provenance, workspace and artifact. The controller checks the service output against the witness observation before copying its result into the private attempt directory for Worker.reconcile. The same signed statement must retain both the service identity and isolation evidence. The Pack transaction, reservation restart and response-loss checks use that same attempt.
 
 The hosted harness replaces service start, inspection and stop transport only for the test. It is not a production launcher. A fixed change, a simulated provider, a disposable operator and a single private controller remain assumptions.
+
+## Recovery on the scheduler tick
+
+Only the isolated OrdinaryRecoveryWorker subclass binds a controller to a Store and tracker. Worker.tick runs its recovery inside the serialized delivery recovery phase, after local reconciliation and before dispatch. One eligible claim can be prepared per tick. The next tick publishes the saved statement and requires the independent proof before consuming the send permit. A paused queue, stopping worker or ambiguous selection holds recovery. A pause observed during publication prevents permit consumption. An already dispatched request still needs receipt resolution. On restart a pending reservation needs no signing key. An absent receipt after permit consumption never authorizes another write.
+
+The paired test drives the inherited tick with disposable host probes and dispatch disabled after the attempt. The standard daemon does not instantiate this subclass. The witness, operator approval and report still arrive outside the scheduler.

@@ -16,6 +16,7 @@ import { fixture } from './reconciliation-pack-http-fixture.mjs';
 import { git } from '../process.mjs';
 import { ordinaryWorkspace } from '../ordinary-execute.mjs';
 import { Store } from '../store.mjs';
+import { OrdinaryRecoveryWorker } from '../ordinary-recovery-worker.mjs';
 import { Worker } from '../worker.mjs';
 import { runnerAdmission } from './ordinary-linux-admission.mjs';
 import { Instance } from '../instance.mjs';
@@ -709,7 +710,41 @@ for (const scenario of selected)
         assert.deepEqual(unsigned.pending(), []);
         assert.deepEqual(reservations.candidates(), [claim]);
       }
-      const [record, second] = await Promise.all([reservations.prepare(discovered[0]), other.prepare(claim)]);
+      const restartScheduler = (options, client = f.client) => {
+        const scheduler = Object.assign(Object.create(OrdinaryRecoveryWorker.prototype), {
+          store,
+          tracker,
+          mutating: Promise.resolve(),
+          config: { projects: {}, queueOrderTtlMs: Infinity },
+          sample: {},
+          sensor: () => ({}),
+          pollApprovedAnalytics() {},
+          async checkOpencodeVersion() {},
+          async flushTracker() {},
+          async ensureAvailability() {},
+          trustedUnits: { async cleanup() {} },
+          executorPaused: () => false,
+          async nextReady() {
+            return null;
+          },
+        });
+        scheduler.bindOrdinaryRecovery(client, options);
+        return async () => {
+          await scheduler.tick();
+          return scheduler.ordinaryRecovery;
+        };
+      };
+      let tick = restartScheduler(scopeOptions);
+      store.pause(true);
+      assert.equal((await tick()).state, 'held');
+      assert.deepEqual(reservations.pending(), []);
+      store.pause(false);
+      const [prepared, second] =
+        scenario === 'success'
+          ? await Promise.all([tick(), other.prepare(claim)])
+          : [await tick(), await other.prepare(claim)];
+      const [record] = reservations.pending();
+      assert.equal(prepared.state, 'prepared');
       assert.ok(record);
       assert.deepEqual(second, record);
       assert.deepEqual(reservations.candidates(), []);
@@ -737,6 +772,7 @@ for (const scenario of selected)
       assert.throws(() => peer.update(unrelated.id, { devId: task.devId, status: 'running' }), /решение Pack/);
       assert.throws(() => peer.update(unrelated.id, { id: task.id, status: 'running' }), /решение Pack/);
       assert.equal(peer.update(unrelated.id, { status: 'running' }).devId, 90123);
+      peer.update(unrelated.id, { status: 'pending' });
       assert.equal(peer.list().filter((row) => row.devId === task.devId).length, 1);
       assert.equal((await other.resolve(receipt.claimIdentity)).state, 'unknown');
       assert.throws(retry);
@@ -758,7 +794,7 @@ for (const scenario of selected)
         403,
       );
       f.faults.statementReply = true;
-      assert.equal((await reservations.resume(claim)).state, 'unknown');
+      assert.equal((await tick()).state, 'unknown');
       const savedStatement = db
         .prepare("select payload,signature from ordinary_evidence where role='controller' and completion=?")
         .get(intent.completionId);
@@ -768,9 +804,10 @@ for (const scenario of selected)
       f.restart();
       store.close();
       store = new Store(join(root, 'queue.db'));
+      tick = restartScheduler({ principal: scopeOptions.principal });
       reservations = openOrdinaryReservations(store, f.client, { ...scopeOptions, signingKey: undefined });
       assert.deepEqual(reservations.pending(), [record]);
-      assert.equal((await reservations.resume(claim)).state, 'held');
+      assert.equal((await tick()).state, 'held');
       assert.equal(f.counters.terminalWrites, 0);
       assert.throws(retry);
       observer.send(binding);
@@ -950,21 +987,41 @@ for (const scenario of selected)
       }
       assert.deepEqual(terminalIntent(receipt, intent.fence, intent.completionId), intent);
       f.restart();
+      if (scenario === 'success') {
+        const pauseDuringPublish = restartScheduler(
+          { principal: scopeOptions.principal },
+          {
+            ...f.client,
+            async publishEvidence(...args) {
+              const reply = await f.client.publishEvidence(...args);
+              peer.pause(true);
+              return reply;
+            },
+          },
+        );
+        assert.equal((await pauseDuringPublish()).state, 'held');
+        assert.equal(store.paused(), true);
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.deepEqual(reservations.pending(), [record]);
+        peer.pause(false);
+      }
       f.faults.terminalReply = true;
       f.faults.receiptOffline = true;
-      assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'unknown');
+      assert.equal((await tick()).state, 'unknown');
       f.restart();
       store.close();
       store = new Store(join(root, 'queue.db'));
       assert.equal(store.attemptResult(task.id, 1).outcome, failed ? 'failed' : 'completed');
       reservations = openOrdinaryReservations(store, f.client, { principal: scopeOptions.principal });
       assert.deepEqual(reservations.pending(), [record]);
-      assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'unknown');
+      tick = restartScheduler({ principal: scopeOptions.principal });
+      assert.equal((await tick()).state, 'unknown');
       assert.equal(f.counters.terminalWrites, 1);
       assert.throws(retry);
       f.faults.receiptOffline = false;
+      const final = await tick();
       assert.equal((await f.client.revoke(receipt)).state, 'committed');
-      const final = await reservations.resume(receipt.claimIdentity);
+      assert.equal((await tick()).state, 'idle');
       assert.equal(final.state, 'committed');
       assert.equal(final.receipt.status, status);
       assert.deepEqual(await reservations.resolve(receipt.claimIdentity), final);

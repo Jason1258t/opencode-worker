@@ -285,7 +285,7 @@ function confirmsPair(record, reply) {
   return ['failed', 'partial'].includes(record.outcome) && proof.kind === 'releasable' && proof.safeToReturn === true;
 }
 
-export function openOrdinaryReservations(store, client, { tracker, principal, signingKey } = {}) {
+export function openOrdinaryReservations(store, client, { tracker, principal, signingKey, active = () => true } = {}) {
   if (typeof client?.revoke !== 'function' || typeof client.readReceipt !== 'function')
     throw new Error('Нужен упорядоченный протокол Pack');
   const { db } = store;
@@ -304,7 +304,8 @@ export function openOrdinaryReservations(store, client, { tracker, principal, si
   const statement = db.prepare(`select payload,signature from ordinary_terminal_statement
     join ordinary_terminal_send using(claim) where claim=?`);
   const seal = db.prepare('insert into ordinary_terminal_statement values(?,?,?)');
-  const consume = db.prepare(`delete from ordinary_terminal_send where claim=? and exists(
+  const consume = db.prepare(`delete from ordinary_terminal_send where claim=?
+    and not exists(select 1 from settings where key='paused' and value='true') and exists(
     select 1 from ordinary_terminal_lock where claim=ordinary_terminal_send.claim
     and record=? and stopping=0 and decision is null
     and exists(select 1 from ordinary_start_scope s where s.claim=ordinary_terminal_lock.claim and s.principal=?))`);
@@ -321,7 +322,7 @@ export function openOrdinaryReservations(store, client, { tracker, principal, si
     const { start, fence } = fields;
     db.exec('BEGIN IMMEDIATE');
     try {
-      if (!isDeepStrictEqual(row, source.get(principal, start.claimIdentity))) {
+      if (!active() || store.paused() || !isDeepStrictEqual(row, source.get(principal, start.claimIdentity))) {
         db.exec('ROLLBACK');
         return null;
       }
@@ -439,7 +440,8 @@ export function openOrdinaryReservations(store, client, { tracker, principal, si
         return { state: 'unknown' };
       }
       requireAutocommit(db);
-      if (!confirmsPair(record, reply) || !(record.validUntil > Date.now())) return { state: 'held' };
+      if (!active() || store.paused() || !confirmsPair(record, reply) || !(record.validUntil > Date.now()))
+        return { state: 'held' };
       if (!consume.run(start.claimIdentity, row.record, principal).changes)
         return controller.resolve(start.claimIdentity);
       const result = await client.deliver(sealed);

@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - reconciliation-ordinary.mjs
+      - ordinary-recovery-worker.mjs
       - ordinary-tracker-admission.mjs
       - test/local-edit-observer.mjs
       - test/ordinary-acceptance.mjs
