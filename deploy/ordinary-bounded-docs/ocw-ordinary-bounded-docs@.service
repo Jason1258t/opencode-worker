@@ -27,6 +27,10 @@ PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX AF_INET
 RestrictNamespaces=yes
 InaccessiblePaths=-/run/user -/run/dbus -/run/docker.sock -/run/ocw-updater -/run/ocw-screenshot -/var/lib/ocworker -/var/lib/ocw-daily-inbox -/etc/ocw-daily-publisher
+# Hide every sibling enrollment despite use of a dedicated service UID.
+TemporaryFileSystem=/var/lib/ocw-ordinary-enrollment:ro,mode=0755
+BindReadOnlyPaths=/var/lib/ocw-ordinary-enrollment/%i/operator
+BindPaths=/var/lib/ocw-ordinary-enrollment/%i/runner
 ReadWritePaths=/var/lib/ocw-ordinary-enrollment/%i/runner
 UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH TFC_PACK_URL TFC_PACK_TOKEN OCW_TOKEN SSH_AUTH_SOCK HTTP_PROXY HTTPS_PROXY ALL_PROXY
 TasksMax=64

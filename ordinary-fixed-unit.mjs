@@ -237,6 +237,8 @@ async function run(root) {
   )
     reject();
   const work = join(root, 'runner');
+  const visible = await fs.readdir(dirname(root));
+  if (visible.length !== 1 || visible[0] !== a.scope.id) reject();
   await dir(work, a.runnerUid, [0o700]);
   // One fixed root-enrolled broker socket, no host address, environment-file
   // loading or arbitrary endpoint in the runner protocol.

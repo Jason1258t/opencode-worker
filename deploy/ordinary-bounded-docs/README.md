@@ -21,7 +21,7 @@ tracker status, accept/publish an artifact, grant permissions or send a report.
   ID and boot ID, not to an ID from the runner.
 - Only a dedicated, non-login OS UID executes OpenCode. It reads reviewed
   source in a single working directory (no repository/Git access), its one
-  allocated model credential, and one operator-owned Unix model socket. A
+  allocated model credential, and one operator-owned Unix model socket. The service mount hides sibling enrollments. A
   private network namespace gives it only loopback; the code bridges its
   internal loopback port to that fixed socket. It does not import the tracker
   module or read the worker environment. The Unix server has to be a vetted

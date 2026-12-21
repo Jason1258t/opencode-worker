@@ -34,6 +34,10 @@ useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ocw-ord
 install -d -m 0755 "$root/operator" "$base/bin"
 install -d -m 0700 "$cfg"
 install -d -o ocw-bounded-docs -g ocw-bounded-docs -m 0700 "$root/runner"
+sibling=/var/lib/ocw-ordinary-enrollment/00000000000000000000000000000000
+install -d -m 0755 "$sibling"
+install -d -o ocw-bounded-docs -g ocw-bounded-docs -m 0700 "$sibling/runner"
+sudo -u ocw-bounded-docs sh -c 'umask 077; printf "%s\n" sibling-private > "$1/marker"' sh "$sibling/runner"
 install -d -o ocw-ordinary-request -g ocw-bounded-docs -m 2750 "$root/request"
 install -m 0755 "$f" "$base/bin/opencode"
 install -m 0755 "$node" "$base/bin/node"
