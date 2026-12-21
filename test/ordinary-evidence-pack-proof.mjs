@@ -30,6 +30,7 @@ const { openOrdinaryCheck } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-check-approval.mjs')
 );
 const scenarios = [
+  'lost-quota-link',
   'crash-before-send',
   'provider-mismatch',
   'success',
@@ -240,7 +241,7 @@ for (const scenario of selected)
         speedProbeStatus: () => null,
         opencodeUpdateState: () => null,
       });
-      publisher.quotaPoolForProvider(provider);
+      const pool = publisher.quotaPoolForProvider(provider);
       const quotas = publisher.providerQuotas();
       assert.equal(quotas.freellmapi.estimatedRemainingTokens, 1000000);
       const pick = () => publisher.nextReady({ provider, providers, quotas, dispatchOnly: true });
@@ -543,8 +544,13 @@ for (const scenario of selected)
         );
         assert.equal(unit.trustedUnits.success(task, attempt, state, true), false);
       }
+      if (scenario === 'lost-quota-link') {
+        const { attempts } = store.get(task.id);
+        delete attempts.at(-1).quotaReservationId;
+        store.update(task.id, { attempts });
+      }
       await worker.reconcile(store.get(task.id));
-      assert.equal(quotaRow().status, 'released');
+      assert.equal(quotaRow().status, scenario === 'lost-quota-link' ? 'active' : 'released');
       if (unit) assert.equal(unit.trustedUnits.row(task, attempt).cleaned, 1);
       assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
       const scopeOptions = { tracker, principal: 'controller-uid-fixture' };
@@ -640,6 +646,15 @@ for (const scenario of selected)
       );
       let reservations = openOrdinaryReservations(store, f.client, scopeOptions);
       assert.deepEqual(reservations.candidates(), [claim]);
+      if (scenario === 'lost-quota-link') {
+        assert.equal(await reservations.prepare(claim), null);
+        store.releaseQuota(quotaRow().id);
+        assert.equal(await reservations.prepare(claim), null);
+        assert.deepEqual(reservations.pending(), []);
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+        return;
+      }
       assert.equal(await reservations.prepare(randomUUID()), null);
       const foreign = openOrdinaryReservations(peer, f.client, { tracker, principal: 'other-controller' });
       assert.deepEqual(foreign.candidates(), []);
@@ -694,6 +709,10 @@ for (const scenario of selected)
       assert.equal(binding.reportId, reportId);
       assert.equal(binding.principal, scopeOptions.principal);
       assert.equal(record.invocation, invocation);
+      assert.throws(
+        () => store.reserveQuota({ poolId: pool.id, taskId: task.id, attemptId: '1', tokens: 1 }),
+        /решение Pack/,
+      );
       assert.deepEqual(foreign.pending(), []);
       assert.equal((await foreign.resume(claim)).state, 'held');
       await assert.rejects(foreign.resolve(claim, { cancel: true }), /Нет резервирования/);

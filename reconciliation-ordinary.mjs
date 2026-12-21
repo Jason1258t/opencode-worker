@@ -5,12 +5,18 @@ import { terminalIntent, validateTerminalReconciliationReceipt } from './termina
 import { isDeepStrictEqual } from 'node:util';
 
 const startSchema = `create table if not exists ordinary_start_scope(
-    claim text primary key not null, principal text not null, branch text not null
+    claim text primary key not null, principal text not null, branch text not null, quota_id integer
   );
   create table if not exists ordinary_start_intent(
     queue_id text not null, attempt integer not null, claim text unique not null,
     invocation text unique not null, admission text not null, receipt text, granted integer not null default 0,
     primary key(queue_id,attempt))`;
+
+function attemptQuotas(db, id, number) {
+  return db
+    .prepare('select id,status from quota_reservations where task_id=? and attempt_id=?')
+    .all(id, String(number));
+}
 
 // Изолированный вход контроллера. Планировщик его не включает.
 export async function startOrdinaryReconciliation({
@@ -50,6 +56,10 @@ export async function startOrdinaryReconciliation({
     invocation,
     JSON.stringify(admission),
   );
+  // Worker.launch записывает ссылку в попытку только после возврата исполнителя.
+  const quotas = attemptQuotas(db, task.id, attempt.number);
+  if (quotas.length > 1 || (quotas.length === 1 && quotas[0].status !== 'active'))
+    throw Error('Неоднозначный резерв попытки');
   const started = await client.startExclusive(
     {
       devId: task.devId,
@@ -80,6 +90,7 @@ export async function startOrdinaryReconciliation({
   try {
     if (
       !isDeepStrictEqual(task, store.get(task.id)) ||
+      !isDeepStrictEqual(quotas, attemptQuotas(db, task.id, attempt.number)) ||
       db
         .prepare(
           'update ordinary_start_intent set granted=1 where claim=? and receipt=? and invocation=? and granted=0',
@@ -87,7 +98,12 @@ export async function startOrdinaryReconciliation({
         .run(claimIdentity, JSON.stringify(started.receipt), invocation).changes !== 1
     )
       throw new Error('Право запуска не подтверждено');
-    db.prepare('insert into ordinary_start_scope values(?,?,?)').run(claimIdentity, principal, branch);
+    db.prepare('insert into ordinary_start_scope values(?,?,?,?)').run(
+      claimIdentity,
+      principal,
+      branch,
+      quotas[0]?.id ?? null,
+    );
     const attempts = task.attempts.slice();
     attempts[attempts.length - 1] = { ...attempt, invocation, startReceipt: started.receipt };
     store.update(task.id, { attempts });
@@ -155,17 +171,16 @@ function localControllerRecord(store, binding, invocation) {
     store.list().some((other) => other.devId === start.devId && other.id !== task.id)
   )
     return null;
-  if (attempt.quotaReservationId != null) {
-    const quota = store.db
-      .prepare('select task_id,attempt_id,status from quota_reservations where id=?')
-      .get(attempt.quotaReservationId);
-    if (
-      quota?.task_id !== task.id ||
-      quota.attempt_id !== String(start.attempt) ||
-      !['released', 'settled'].includes(quota.status)
-    )
-      return null;
-  }
+  const scope = store.db.prepare('select quota_id from ordinary_start_scope where claim=?').get(start.claimIdentity);
+  const quotas = attemptQuotas(store.db, task.id, start.attempt);
+  if (
+    !scope ||
+    (attempt.quotaReservationId ?? null) !== scope.quota_id ||
+    (scope.quota_id === null
+      ? quotas.length !== 0
+      : quotas.length !== 1 || quotas[0].id !== scope.quota_id || !['released', 'settled'].includes(quotas[0].status))
+  )
+    return null;
   let outcome;
   if (task.status === 'failed') {
     if (
@@ -221,6 +236,15 @@ create table if not exists ordinary_terminal_send(
  claim text primary key not null references ordinary_terminal_lock(claim)
 );
 create unique index if not exists ordinary_terminal_active on ordinary_terminal_lock(dev_id) where decision is null;
+create trigger if not exists ordinary_terminal_quota_insert before insert on quota_reservations
+when exists(select 1 from ordinary_terminal_lock where decision is null and queue_id=new.task_id)
+begin select raise(abort,'Ожидается решение Pack'); end;
+create trigger if not exists ordinary_terminal_quota_update before update on quota_reservations
+when exists(select 1 from ordinary_terminal_lock where decision is null and queue_id in (old.task_id,new.task_id))
+begin select raise(abort,'Ожидается решение Pack'); end;
+create trigger if not exists ordinary_terminal_quota_delete before delete on quota_reservations
+when exists(select 1 from ordinary_terminal_lock where decision is null and queue_id=old.task_id)
+begin select raise(abort,'Ожидается решение Pack'); end;
 create trigger if not exists ordinary_terminal_insert_v2 before insert on tasks
 when ${inconsistentIdentity('new')} or exists(select 1 from ordinary_terminal_lock where decision is null and (dev_id=new.dev_id or queue_id=new.id))
 begin select raise(abort,'Ожидается решение Pack'); end;
