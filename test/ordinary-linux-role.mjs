@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import assert from 'node:assert/strict';
 
@@ -16,4 +16,22 @@ export function dropFixtureRole(uid) {
   process.umask(0o027);
   assert.equal(process.getuid(), uid);
   assert.match(readFileSync('/proc/self/status', 'utf8'), /^CapEff:\s+0+$/m);
+}
+
+// Видимость проверяем до работы на известном процессе. Пропущенное наблюдение не считается выходом.
+export function editorProcesses() {
+  const found = [];
+  for (const name of readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    const status = readFileSync('/proc/' + name + '/status', 'utf8');
+    const ids = status.match(/^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$/m);
+    assert.ok(ids);
+    if (ids.slice(1).includes('10483')) {
+      assert.ok(ids.slice(1).every((uid) => uid === '10483'));
+      assert.match(status, /^CapEff:\s+0+$/m);
+      assert.match(status, /^NoNewPrivs:\s+1$/m);
+      found.push(Number(name));
+    }
+  }
+  return found;
 }

@@ -1,4 +1,5 @@
 import { executeOrdinaryBrief } from '../ordinary-execute.mjs';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -12,7 +13,8 @@ for (const file of [job.queue, job.pack, job.privateMarker]) {
 }
 await mkdir(job.workspace, { mode: 0o755 });
 if (job.scenario === 'opencode') {
-  const before = 'export const value = 1;';
+  const before = job.input;
+  assert.equal(createHash('sha256').update(before).digest('hex'), job.digest);
   await writeFile(join(job.workspace, 'value.js'), before, { mode: 0o644 });
   const dir = '/tmp/editor-private';
   await mkdir(dir, { mode: 0o700 });
@@ -48,5 +50,10 @@ if (job.scenario === 'opencode') {
   const value = job.scenario === 'failed' ? 0 : job.scenario === 'partial' ? 3 : 2;
   await writeFile(join(job.workspace, 'value.js'), 'export const value = ' + value + ';', { mode: 0o644 });
   process.disconnect();
+  if (job.scenario === 'residual') {
+    const extra = spawn(process.execPath, ['-e', 'setTimeout(()=>{},5000)'], { stdio: 'ignore', env: {} });
+    await once(extra, 'spawn');
+    extra.unref();
+  }
   process.exitCode = value === 0 ? 7 : 0;
 }

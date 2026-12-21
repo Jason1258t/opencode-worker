@@ -2,7 +2,7 @@
 import { localEditModel } from './ordinary-linux-model.mjs';
 import { generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
+import { prepareDisposableRole, dropFixtureRole, editorProcesses } from './ordinary-linux-role.mjs';
 import { fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { verifyOrdinaryEdits } from '../ordinary-execute.mjs';
@@ -32,8 +32,9 @@ try {
   if (linux) {
     await assert.rejects(readFile(start.queue), { code: 'EACCES' });
     await assert.rejects(open(start.packFile, 'r+'), { code: 'EACCES' });
+    assert.deepEqual(editorProcesses(), [runner.pid]);
     const exited = once(runner, 'exit');
-    const model = start.scenario === 'opencode' ? await localEditModel(workspace) : null;
+    const model = start.scenario === 'opencode' ? await localEditModel(workspace, start.key) : null;
     runner.on('message', (msg) => {
       assert.equal(native, undefined);
       native = msg;
@@ -44,11 +45,25 @@ try {
       queue: start.queue,
       pack: start.packFile,
       privateMarker,
-      ...(model ? { key: model.key, url: model.url, profile: start.profile, brief: start.brief } : {}),
+      ...(model
+        ? {
+            input: start.input,
+            digest: start.digest,
+            key: model.key,
+            url: model.url,
+            profile: start.profile,
+            brief: start.brief,
+          }
+        : {}),
     });
     const [status, signal] = await exited;
     calls = model?.finish();
     assert.equal(signal, null);
+    if (editorProcesses().length) {
+      process.send({ held: true, reason: 'editor-active' });
+      process.disconnect();
+      process.exit(0);
+    }
     child = { status, stderr: '' };
   } else {
     await writeFile(join(workspace, file), before);
@@ -84,7 +99,10 @@ try {
           ? 'success'
           : null;
   assert.ok(outcome);
-  if (calls) {
+  if (start.scenario === 'opencode') {
+    assert.equal(calls, 3);
+    assert.equal(createHash('sha256').update(before).digest('hex'), start.digest);
+    assert.equal(start.input, before);
     assert.deepEqual(native?.artifact, review);
     assert.deepEqual(native.result, {
       ordinaryReview: 'ordinary-review.json',
@@ -102,7 +120,12 @@ try {
   db.close();
   const bytes = JSON.stringify(review);
   const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(bytes).digest('hex');
-  if (report?.text !== text || (await readFile(start.artifact, 'utf8')) !== bytes) process.send({ held: true });
+  if (
+    (linux && editorProcesses().length !== 0) ||
+    report?.text !== text ||
+    (await readFile(start.artifact, 'utf8')) !== bytes
+  )
+    process.send({ held: true });
   else {
     const issuedAt = Date.now();
     const record = {
@@ -112,6 +135,7 @@ try {
       validUntil: issuedAt + 30000,
       outcome,
       artifact: review,
+      isolation: linux ? { editorUid: 10483, remaining: 0, externalNetwork: false, modelCalls: calls ?? 0 } : undefined,
       noIrreversibleEffect: true,
       acceptance: outcome === 'success' ? 'verified' : 'incomplete',
       requiredDelivery: outcome === 'success' ? 'verified' : 'none-pending',

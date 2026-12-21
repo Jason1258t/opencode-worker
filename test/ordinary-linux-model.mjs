@@ -1,11 +1,9 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 
 // Независимый локальный ответ модели. Не отправляет запросов провайдеру.
-export async function localEditModel(workspace) {
-  const key = randomUUID();
+export async function localEditModel(workspace, key) {
   const file = workspace + '/value.js';
   let calls = 0,
     invalid = false;

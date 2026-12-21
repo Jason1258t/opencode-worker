@@ -34,3 +34,5 @@ jobs:
           OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/ordinary-evidence-pack-proof.mjs worker/test/ordinary-tracker-admission.test.mjs
       - name: Проверка разделения процессов в Linux
         run: cd worker && bash test/ordinary-linux-pair.sh ../pack
+      - name: Штатный OpenCode с локальной моделью в одноразовом контейнере
+        run: cd worker && bash test/ordinary-linux-native.sh ../pack

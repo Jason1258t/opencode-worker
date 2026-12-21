@@ -9,6 +9,8 @@ import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fixture } from './reconciliation-pack-http-fixture.mjs';
+import { git } from '../process.mjs';
+import { ordinaryWorkspace } from '../ordinary-execute.mjs';
 import { Store } from '../store.mjs';
 import { Worker } from '../worker.mjs';
 import { ordinaryScopeDigest, ordinaryRouteFingerprint, LOCAL_CODE_PROFILE } from '../ordinary-execution.mjs';
@@ -20,7 +22,7 @@ const { openOrdinaryEvidence } = await import(
 );
 const scenarios = ['success', 'tamper', 'partial', 'failed', 'cancelled', 'cancel-in-flight', 'new-claim'];
 const selected = process.env.OCW_ORDINARY_DISPOSABLE === '1' ? [process.env.OCW_ORDINARY_CASE] : scenarios;
-assert.ok(selected.every((name) => scenarios.includes(name) || name === 'opencode'));
+assert.ok(selected.every((name) => scenarios.includes(name) || ['opencode', 'residual'].includes(name)));
 for (const scenario of selected)
   test(
     'Обычная попытка с раздельными свидетельствами — ' + scenario,
@@ -89,7 +91,7 @@ for (const scenario of selected)
         }),
       });
       const a = await f.queue();
-      const key = 'synthetic-inference-only';
+      const key = randomUUID();
       const profile = {
         profile: LOCAL_CODE_PROFILE,
         route: 'auto:ocworker-free',
@@ -99,6 +101,29 @@ for (const scenario of selected)
         sourceCommit: 'a'.repeat(40),
       };
       const project = { profile: 'preparation', ordinaryFree: profile };
+      let snapshot;
+      if (scenario === 'opencode') {
+        project.repo = join(root, 'local-source');
+        await mkdir(project.repo);
+        await git(project.repo, 'init', '-q', '-b', 'main');
+        await writeFile(join(project.repo, 'value.js'), 'export const value = 1;');
+        await git(project.repo, 'add', 'value.js');
+        await git(
+          project.repo,
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@example.invalid',
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-qm',
+          'Подготовить контрольный файл',
+        );
+        profile.sourceCommit = (await git(project.repo, 'rev-parse', 'HEAD')).stdout.trim();
+        await writeFile(join(project.repo, 'value.js'), 'uncommitted');
+        snapshot = await ordinaryWorkspace({ project, attempt: { dir: root }, profile });
+      }
       const config = { agentName: 'OCWorker', model: 'freellmapi/' + profile.route, freellmapiEnabled: true };
       const attempt = {
         number: 1,
@@ -138,6 +163,13 @@ for (const scenario of selected)
       const artifact = join(shared ?? root, 'ordinary-review.json');
       observer.send({
         scenario,
+        ...(snapshot
+          ? {
+              key,
+              input: await readFile(join(snapshot.workspace, 'value.js'), 'utf8'),
+              digest: snapshot.inputs.get('value.js'),
+            }
+          : {}),
         profile,
         brief,
         receipt,
@@ -150,6 +182,13 @@ for (const scenario of selected)
         observer.once('message', resolve);
         observer.once('exit', (code) => reject(new Error('Наблюдатель завершился до проверки: ' + code)));
       });
+      if (scenario === 'residual') {
+        assert.deepEqual(message, { held: true, reason: 'editor-active' });
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal((await f.send('GET', 'tasks/' + task.devId)).body.task.status, 'doing');
+        assert.equal(db.prepare('select count(*) as n from ordinary_evidence').get().n, 0);
+        return;
+      }
       const { review, execution, calls } = message;
       if (scenario === 'opencode') {
         assert.equal(calls, 3);
@@ -252,6 +291,15 @@ for (const scenario of selected)
         .prepare("select payload from ordinary_evidence where role='witness' and completion=?")
         .get(intent.completionId);
       assert.deepEqual(JSON.parse(saved.payload).record.artifact, review);
+      if (scenario === 'opencode') {
+        assert.deepEqual(JSON.parse(saved.payload).record.isolation, {
+          editorUid: 10483,
+          remaining: 0,
+          externalNetwork: false,
+          modelCalls: 3,
+        });
+        assert.equal(await readFile(join(project.repo, 'value.js'), 'utf8'), 'uncommitted');
+      }
       if (scenario === 'new-claim') {
         const gate = f.pauseTerminal();
         const pending = reservations.deliver(intent);
