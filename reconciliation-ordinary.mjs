@@ -25,7 +25,7 @@ export async function startOrdinaryReconciliation({
     !isDeepStrictEqual(task.attempts.at(-1), attempt)
   )
     throw new Error('Нет текущей обычной попытки');
-  const brief = await readOrdinaryBrief({ tracker, task, attempt, profile });
+  const { brief, rev } = await readOrdinaryBrief({ tracker, task, attempt, profile });
   const { db } = store;
   db.exec(`create table if not exists ordinary_start_intent(
     queue_id text not null, attempt integer not null, claim text unique not null,
@@ -47,7 +47,7 @@ export async function startOrdinaryReconciliation({
       project: task.project,
       attempt: attempt.number,
       claimIdentity,
-      baseRev: admission.trackerRev,
+      baseRev: rev,
       holder: 'ocworker',
       executorId: admission.executorId,
       profileId: admission.profileId,

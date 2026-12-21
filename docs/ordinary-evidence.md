@@ -1,6 +1,6 @@
 # Ordinary attempt evidence in the isolated local review profile
 
-Run the signed-pair workflow against its pinned Pack source. The controller checks the ordinary contract and bounded brief, then uses ordered exact admission. Only a local code review is eligible. The compatibility runner, scheduler and production tracker retain their existing behavior.
+Run the signed-pair workflow against its pinned Pack source. The controller checks the ordinary contract and bounded brief, then uses ordered exact admission. Both claim paths use the exact revision read with the bounded brief. Only a local code review is eligible. The compatibility runner, scheduler and production tracker retain their existing behavior.
 
 The fixture uses Store, Worker.reconcile and an isolated Pack HTTP server. The default fixture supplies a terminal unit observation, result file and checklist. Worker records its own ordinary release hold on completed runs. The hold stays intact. A controller statement confirms local finalization and absence of competing rows in the single private Store. It cannot certify acceptance. A separate observer creates a short-lived signing key, supervises a fixed local edit without model credentials, verifies the exact change and compares the saved artifact with its report in the disposable Pack database. The signed witness statement retains the small checked artifact, so changing the working copy cannot replace the recorded evidence. The test reopens Store, the evidence ledger and completion outbox before delivery and after a dropped reply.
 

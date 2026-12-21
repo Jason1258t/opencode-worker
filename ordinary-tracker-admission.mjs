@@ -1,7 +1,7 @@
 import { isBoundedDocs, qualifiesBoundedDocs } from './ordinary-execution.mjs';
 
 /**
- * Claim the current tracker revision and return only the bounded public brief.
+ * Read and validate the bounded public brief and its exact revision.
  * The caller owns the tracker capability and must not serialize it into an
  * isolated runner's handoff.
  */
@@ -25,11 +25,11 @@ export async function readOrdinaryBrief({ tracker, task, attempt, profile }) {
   const brief = [latest.title, latest.body].filter((x) => typeof x === 'string').join('\n\n');
   if (!brief.trim() || Buffer.byteLength(brief, 'utf8') > 8 * 1024)
     throw new Error('ordinaryFree: нужен краткий публичный текст задачи');
-  return brief;
+  return { brief, rev: latest.rev };
 }
 
 export async function claimOrdinaryBrief({ tracker, task, attempt, profile }) {
-  const brief = await readOrdinaryBrief({ tracker, task, attempt, profile });
+  const { brief, rev } = await readOrdinaryBrief({ tracker, task, attempt, profile });
   const proof = attempt.ordinaryAdmission;
   // CAS is an explicit, mandatory route version. Old tracker rejects the top-level discriminator.
   const started = await tracker.request('POST', `tasks/${task.devId}/start`, {
@@ -40,7 +40,7 @@ export async function claimOrdinaryBrief({ tracker, task, attempt, profile }) {
       admission: {
         devId: task.devId,
         project: task.project,
-        rev: proof.trackerRev,
+        rev,
         executorId: proof.executorId,
         profileId: proof.profileId,
       },
@@ -55,7 +55,7 @@ export async function claimOrdinaryBrief({ tracker, task, attempt, profile }) {
     receipt.project !== task.project ||
     receipt.queueGeneration !== task.queueGeneration ||
     receipt.status !== 'doing' ||
-    receipt.rev !== latest.rev + 1 ||
+    receipt.rev !== rev + 1 ||
     (isBoundedDocs(profile) && !qualifiesBoundedDocs(receipt))
   )
     throw Object.assign(new Error('ordinaryFree: не подтверждён точный результат захвата'), {
