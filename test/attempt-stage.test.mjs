@@ -118,7 +118,61 @@ async function interrupted(t, change = {}) {
   fs.writeFileSync(path.join(worktree, 'draft'), 'unstaged');
   fs.writeFileSync(path.join(worktree, 'new'), 'untracked');
   const read = () => worker.store.get(id);
-  await worker.reconcile(read());
+  if (change.memory) {
+    Object.assign(worker.config, {
+      idleTimeoutMs: 3600000,
+      memoryIdleTimeoutMs: 300000,
+      timeoutMs: 7200000,
+      minAvailableMiB: 3072,
+      settleMs: 1000,
+      retryBaseMs: 5000,
+      retryMaxMs: 30000,
+    });
+    worker.sample = { mode: 'pressure', availableMiB: 4096, memoryPsi: 15 };
+    fs.writeFileSync(path.join(dir, 'agent-started'), '1');
+    const heartbeat = path.join(dir, 'heartbeat');
+    fs.writeFileSync(heartbeat, '');
+    const old = new Date(Date.now() - 360000);
+    fs.utimesSync(heartbeat, old, old);
+    fs.unlinkSync(path.join(dir, 'result.json'));
+    let active = true;
+    Object.assign(worker.executor, {
+      inspect: async () =>
+        active
+          ? {
+              LoadState: 'loaded',
+              ActiveState: 'active',
+              SubState: 'running',
+              MainPID: '123',
+              MemoryCurrent: '1000000',
+            }
+          : { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', MainPID: '0' },
+      mode: async () => {},
+      stop: async () => {
+        active = false;
+        if (change.vanished) throw new Error('unit уже выгружен');
+      },
+      runnerPresence: async () => change.presence ?? false,
+    });
+    const timer = setInterval(() => {
+      const request = path.join(dir, 'memory-stop.request');
+      if (!fs.existsSync(request)) return;
+      clearInterval(timer);
+      fs.writeFileSync(
+        path.join(dir, 'result.json'),
+        JSON.stringify({
+          ...result,
+          resumeable: false,
+          retryable: false,
+          stageEvidence: { stage: 'model' },
+          memoryStop: change.stale ? 'old' : fs.readFileSync(request, 'utf8'),
+        }),
+      );
+    }, 10);
+    t.after(() => clearInterval(timer));
+    await worker.reconcile(read());
+    assert.equal(active, false);
+  } else await worker.reconcile(read());
   return { worker, git, worktree, read, id, lists, writes };
 }
 
@@ -220,4 +274,106 @@ test('при доступной сети потеря записи продол�
       assert.equal(read().status, 'failed');
       assert.deepEqual(writes, []);
     });
+});
+
+test('сокращённый idle не возвращает неоднозначную попытку в трекер', async (t) => {
+  for (const change of [
+    { stale: true },
+    { result: { toolUsed: true } },
+    { generation: 8 },
+    { result: { completionKind: 'handoff' } },
+  ])
+    await t.test(JSON.stringify(change), async (t) => {
+      const { worker, read, writes, id } = await interrupted(t, { memory: true, ...change });
+      assert.equal(read().status, 'failed');
+      assert.equal(read().recovery, null);
+      assert.equal(worker.store.attemptResult(id, 1).result.interruption.nextAction, 'manual-session-review');
+      await worker.flushTracker();
+      assert.deepEqual(writes, []);
+    });
+});
+
+test('memory-idle допускает только исходное продолжение после backoff и устойчивого восстановления', async (t) => {
+  const { worker, read, writes, id, git, worktree } = await interrupted(t, { memory: true, vanished: true });
+  assert.equal(read().status, 'blocked');
+  assert.equal(read().recovery.sessionId, 'ses_original');
+  assert.equal(read().retryCount, 1);
+  assert.ok(read().notBefore > Date.now());
+  const starts = [];
+  worker.instanceFor = () => ({
+    start: async (task) => {
+      starts.push(task.recovery);
+      return { ok: true };
+    },
+  });
+  worker.reserveTaskQuota = async () => null;
+  await worker.launch(read());
+  worker.sample.mode = 'normal';
+  worker.normalSince = Date.now() - 2000;
+  await worker.launch(read());
+  assert.deepEqual(starts, []);
+  worker.store.update(id, { notBefore: Date.now() - 1 });
+  await worker.launch(read());
+  assert.deepEqual(starts, [read().recovery]);
+  assert.equal(git('-C', worktree, 'show', ':draft'), 'staged');
+  assert.equal(fs.readFileSync(path.join(worktree, 'draft'), 'utf8'), 'unstaged');
+  assert.equal(fs.readFileSync(path.join(worktree, 'new'), 'utf8'), 'untracked');
+  assert.deepEqual(writes, []);
+});
+
+test('после потери контроллера слот остаётся занят до доказанного ухода процессов', async (t) => {
+  const { worker, read, id, writes } = await interrupted(t, { memory: true, presence: true });
+  assert.equal(read().status, 'running');
+  assert.equal(worker.store.attemptResult(id, 1), null);
+  for (const presence of [null, false]) {
+    const attempts = read().attempts;
+    delete attempts[0].systemdObservation;
+    worker.store.update(id, { attempts });
+    worker.executor.runnerPresence = () => presence;
+    worker.requestMemoryStop = () => assert.fail('повтор запроса после перезапуска');
+    await worker.reconcile(read());
+    assert.equal(read().status, presence === null ? 'running' : 'failed');
+  }
+  assert.equal(read().recovery, null);
+  await worker.flushTracker();
+  assert.deepEqual(writes, []);
+});
+
+test('сбой единственного продолжения до запуска модели не даёт начать заново или снять задачу', async (t) => {
+  const { worker, read, id, writes } = await interrupted(t, { memory: true });
+  assert.equal(read().result.reason, 'memory-idle');
+  const first = read().attempts[0];
+  const dir = path.join(first.dir, 'next');
+  fs.mkdirSync(dir);
+  const attempt = {
+    number: 2,
+    dir,
+    unit: 'next',
+    startedAt: Date.now() - 50,
+    activeMs: 50,
+    provider: first.provider,
+    model: first.model,
+    recovery: read().recovery,
+    branch: first.branch,
+    worktree: first.worktree,
+  };
+  fs.writeFileSync(
+    path.join(dir, 'result.json'),
+    JSON.stringify({
+      ok: false,
+      agentStarted: false,
+      toolUsed: false,
+      retryable: true,
+      dependencyBlocked: true,
+      error: 'ответ потерян',
+      finishedAt: Date.now(),
+    }),
+  );
+  worker.store.update(id, { status: 'running', attempts: [first, attempt], recovery: null });
+  await worker.reconcile(read());
+  assert.equal(read().status, 'failed');
+  assert.equal(read().recovery, null);
+  assert.equal(read().retryCount, 1);
+  await worker.flushTracker();
+  assert.deepEqual(writes, []);
 });

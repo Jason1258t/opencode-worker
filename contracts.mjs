@@ -2920,7 +2920,7 @@ export function linkWorkspaces(wt) {
         mode: 'pressure',
         ageMs: 360000,
         expected: 'failed',
-        reason: 'idle',
+        reason: 'memory-idle',
         memoryIdle: true,
       },
       { name: 'normal-limit', signal: true, mode: 'pressure', ageMs: 3600001, expected: 'failed', reason: 'idle' },
@@ -2942,6 +2942,12 @@ export function linkWorkspaces(wt) {
         extra: { idleTimeoutMs: 3600000, memoryIdleTimeoutMs: 300000 },
       });
       try {
+        ex.runnerPresence = () => false;
+        const stop = ex.stop.bind(ex);
+        ex.stop = async (unit) => {
+          await stop(unit);
+          ex.state[unit].MainPID = '0';
+        };
         const task = w.store.add('tfc-plans', 'Dev-задача #95 «Ожидание стенда» — dev_get id=95');
         await w.launch(w.store.get(task.id));
         const running = w.store.get(task.id);
@@ -2959,7 +2965,7 @@ export function linkWorkspaces(wt) {
         const after = w.store.get(task.id);
         assert.equal(after.status, scenario.expected, scenario.name);
         if (scenario.reason) assert.equal(after.result.reason, scenario.reason, scenario.name);
-        if (scenario.reason === 'idle') {
+        if (scenario.reason === 'idle' || scenario.memoryIdle) {
           const outcome = w.store.attemptResult(task.id, attempt.number).result;
           assert.equal(outcome.interruption.kind, 'controller-idle', scenario.name);
           assert.equal(outcome.interruption.shortenedByMemoryPressure, Boolean(scenario.memoryIdle), scenario.name);
