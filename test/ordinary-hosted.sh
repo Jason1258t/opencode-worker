@@ -74,10 +74,10 @@ name=$(cat "$root/input/unit")
 [[ $name =~ ^ocw-[0-9a-f]{32}-1\.service$ ]]
 if systemctl is-active --quiet "$name"; then exit 1; fi
 phase=editor
-observer_pid=$(systemctl show -p MainPID --value "$observer")
-[[ $observer_pid =~ ^[1-9][0-9]*$ ]]
+systemctl is-active --quiet "$observer"
 sudo systemd-run "${base[@]}" --unit="${name:?}" \
-  -p "NetworkNamespacePath=/proc/$observer_pid/ns/net" -p "ReadWritePaths=$root/output" -p "InaccessiblePaths=/run" \
+  -p "JoinsNamespaceOf=$observer" -p "ReadWritePaths=$root/output" \
+  -p "InaccessiblePaths=-/run/dbus -/run/systemd/private -/run/user -/run/docker.sock -/run/containerd" \
   -p RemainAfterExit=yes -p ExitType=cgroup \
   /usr/bin/setpriv --reuid=10483 --regid=10483 --clear-groups "$node_bin" "$root/worker/test/ordinary-hosted-editor.mjs" "$root/input/input.json"
 editor=$name

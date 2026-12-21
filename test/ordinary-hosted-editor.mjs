@@ -1,6 +1,6 @@
 import { readlinkSync } from 'node:fs';
 import { hosted, hostedRole } from './ordinary-hosted-channel.mjs';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { access, constants, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
@@ -14,6 +14,14 @@ const systemd = process.env.INVOCATION_ID;
 assert.match(systemd, /^[a-f0-9]{32}$/);
 for (const path of [input.queue, input.pack, join(hosted, 'witness', 'marker')]) {
   await assert.rejects(readFile(path), { code: 'EACCES' });
+}
+for (const socket of [
+  '/run/dbus/system_bus_socket',
+  '/run/systemd/private',
+  '/run/docker.sock',
+  '/run/containerd/containerd.sock',
+]) {
+  await assert.rejects(access(socket, constants.W_OK), (error) => ['ENOENT', 'EACCES', 'EROFS'].includes(error.code));
 }
 const workspace = join(hosted, 'output', 'edit');
 for (let i = 0; i < 400; i++) {
