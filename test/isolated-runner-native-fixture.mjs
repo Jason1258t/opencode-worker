@@ -68,6 +68,7 @@ if (verb === 'lifecycle-control') {
   } else {
     assert.equal(x.inspect(a).phase, 'verified-fixture');
     assert.equal(x.start(a).phase, 'verified-fixture');
+    assert.deepEqual(x.resume(a), x.inspect(a));
     assert.throws(() => x.start({ ...a, expiresAt: a.expiresAt + 1 }), /Mismatched/);
     assert.equal(x.stop(a).phase, 'verified-fixture');
     assert.equal(x.mode(a, 'normal').phase, 'verified-fixture');

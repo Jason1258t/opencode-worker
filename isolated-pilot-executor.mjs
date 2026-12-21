@@ -135,16 +135,19 @@ export class IsolatedPilotExecutor {
   inspect(data) {
     const a = admission(data, this.id);
     const current = read(join(this.input, 'lifecycle.json'), this.controllerUid);
-    if (!current) return { phase: 'not-submitted' };
-    if (!matchesId(admission(current, this.id), a)) throw new Error('Mismatched pilot admission');
-    const claim = read(join(this.output, this.id + '.claim'), this.runnerUid);
     const result = read(join(this.output, this.id + '.result'), this.runnerUid);
+    const claim = read(join(this.output, this.id + '.claim'), this.runnerUid);
+    const cancel = read(join(this.input, 'lifecycle.cancel'), this.controllerUid);
+    if (!current) {
+      if (claim || result || cancel) throw new Error('Missing admission for existing pilot evidence');
+      return { phase: 'not-submitted' };
+    }
+    if (!matchesId(admission(current, this.id), a)) throw new Error('Mismatched pilot admission');
     if (claim) verifyFrame(claim, a, ['claimed']);
     if (result) {
       if (!claim) throw new Error('Pilot result without durable claim');
       return verifyFrame(result, a, ['verified-fixture', 'fixture-failed', 'cancelled', 'expired']);
     }
-    const cancel = read(join(this.input, 'lifecycle.cancel'), this.controllerUid);
     if (cancel) verifyFrame(cancel, a, ['cancel-requested']);
     return { phase: cancel ? 'cancel-pending' : claim ? 'claimed-unconfirmed' : 'submitted' };
   }
@@ -180,6 +183,11 @@ export class IsolatedPilotExecutor {
     verifyFrame(read(join(this.input, 'lifecycle.finalized'), this.controllerUid), data, [result.phase]);
     // Keep source, claim and result tombstones; no other slot or workspace is touched.
     return result;
+  }
+
+  resume(data) {
+    // No rerun or fallback; exact readback is the entire recovery contract.
+    return this.inspect(data);
   }
 
   mode(data, value) {

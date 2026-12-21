@@ -54,19 +54,19 @@ changes, account, environment or endpoint. The fixture uses a root-provisioned
 fixed service with a hard time/resource bound; starting a job does not confer
 OS service-control authority.
 
-* Start enqueues once by fsync and atomic no-replace publication; the fixed
+- Start enqueues once by fsync and atomic no-replace publication; the fixed
   service claims before invoking the runner. Identical replay reads state and
   differing frames are rejected. The claim is not deleted on forgotten or
   interrupted invocation: restart without a terminal receipt holds rather than
   redispatches or falls back to the shared UID.
-* Inspect/finalize require exact identity and a result owned by the enrolled
+- Inspect/finalize require exact identity and a result owned by the enrolled
   runner, paired with a durable claim. Finalization writes one exact
   acknowledgement and retains all replay tombstones. Journal is typed evidence
   only; fixed normal mode is supported, other modes are rejected. Cancellation
   records a bound intent, checked before dispatch and after bounded execution;
   pending or uncertain termination is never represented as cancelled. The
   operation does not accept a unit name or send signals under controller UID.
-* Result provenance is bounded to the fixed trusted fixture command. UID and
+- Result provenance is bounded to the fixed trusted fixture command. UID and
   file ownership are **not** evidence against arbitrary child code with the
   same UID and write access. The production path needs a result authority
   inaccessible to arbitrary script/model subprocesses, cgroup reaping proof,
