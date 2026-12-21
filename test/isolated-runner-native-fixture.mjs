@@ -57,7 +57,7 @@ if (verb === 'lifecycle-control') {
   assert.throws(() => new IsolatedPilotExecutor(cfg), /disabled/);
   const x = new IsolatedPilotExecutor({ ...cfg, enabled: true });
   const a = { version: 1, id: lifecycleId, ...pin, expiresAt: Number(expiresAt) };
-  if (action === 'submit') {
+  if (action === 'submit' || action === 'submit-cancel') {
     assert.throws(() => x.start({ ...a, command: 'invalid' }), /Invalid/);
     assert.throws(() => x.start({ ...a, expiresAt: Date.now() - 1 }), /expired/);
     assert.throws(() => x.start({ ...a, expiresAt: Date.now() + 500_000 }), /oversized/);
@@ -65,16 +65,23 @@ if (verb === 'lifecycle-control') {
     assert.equal(x.inspect(a).phase, 'not-submitted');
     assert.equal(x.finalize(a).phase, 'held-unconfirmed');
     assert.equal(x.start(a).phase, 'submitted');
-  } else {
-    assert.equal(x.inspect(a).phase, 'verified-fixture');
-    assert.equal(x.start(a).phase, 'verified-fixture');
+    if (action === 'submit-cancel') {
+      assert.equal(x.stop(a).phase, 'cancel-pending');
+      assert.equal(x.finalize(a).phase, 'held-unconfirmed');
+    }
+  } else if (['receipt', 'receipt-cancel'].includes(action)) {
+    const expected = action === 'receipt' ? 'verified-fixture' : 'cancelled';
+    assert.equal(x.inspect(a).phase, expected);
+    assert.equal(x.start(a).phase, expected);
     assert.deepEqual(x.resume(a), x.inspect(a));
     assert.throws(() => x.start({ ...a, expiresAt: a.expiresAt + 1 }), /Mismatched/);
-    assert.equal(x.stop(a).phase, 'verified-fixture');
-    assert.equal(x.mode(a, 'normal').phase, 'verified-fixture');
+    assert.equal(x.stop(a).phase, expected);
+    assert.equal(x.mode(a, 'normal').phase, expected);
     assert.throws(() => x.mode(a, 'critical'), /Unsupported/);
-    assert.deepEqual(x.journal(a), [{ id: a.id, phase: 'verified-fixture' }]);
+    assert.deepEqual(x.journal(a), [{ id: a.id, phase: expected }]);
     assert.deepEqual(x.finalize(a), x.inspect(a));
+  } else {
+    throw new Error('Unsupported lifecycle fixture action');
   }
 } else if (verb === 'submit') {
   const [id, scenario] = args;

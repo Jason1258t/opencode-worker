@@ -4,6 +4,8 @@ set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "$(uname -s)" = Linux
+scenario="${1:-dispatch}"
+case "$scenario" in dispatch|pre-cancel) ;; *) exit 64 ;; esac
 test "$(ps -o comm= 1 | tr -d '[:space:]')" = systemd
 node_bin="$(command -v node)"
 fixture_root="$(sudo mktemp -d /var/lib/ocw-isolated-native.XXXXXXXX)"
@@ -140,9 +142,19 @@ test "$(systemctl show -p PrivateUsers --value "$unit.service")" = yes
 test "$(systemctl show -p PrivateNetwork --value "$unit.service")" = yes
 test "$(systemctl show -p ProtectSystem --value "$unit.service")" = strict
 test "$(systemctl show -p TasksMax --value "$unit.service")" = 64
-sudo systemctl start "$unit_lifecycle.path"
 expires_at=$((($(date +%s)+100)*1000))
-run_controller lifecycle-control "$runner_uid" "$expires_at" submit
+if test "$scenario" = pre-cancel; then
+  # First admission and cancellation are committed before the independent actor wakes.
+  run_controller lifecycle-control "$runner_uid" "$expires_at" submit-cancel
+  sudo systemctl start "$unit_lifecycle.service"
+  receipt=receipt-cancel
+  expected_dispatches=0
+else
+  sudo systemctl start "$unit_lifecycle.path"
+  run_controller lifecycle-control "$runner_uid" "$expires_at" submit
+  receipt=receipt
+  expected_dispatches=1
+fi
 for i in {1..300}; do
   if sudo test -e "$fixture_root/output/$last.result" &&
      test "$(systemctl show -p ActiveState --value "$unit_lifecycle.service")" = inactive; then break; fi
@@ -151,9 +163,10 @@ for i in {1..300}; do
   fi
   sleep .2
 done
-run_controller lifecycle-control "$runner_uid" "$expires_at" receipt
+run_controller lifecycle-control "$runner_uid" "$expires_at" "$receipt"
 sudo systemctl restart "$unit_lifecycle.service"
-run_controller lifecycle-control "$runner_uid" "$expires_at" receipt
-test "$(sudo journalctl -u "$unit_lifecycle.service" -o cat --no-pager | grep -c 'verified actual fixture lifecycle dispatch')" = 1
-systemctl is-active --quiet "$unit_lifecycle.path"
-printf '%s\n' '{"nativeSystemd":true,"distinctHostUid":true,"fixedActualRunner":true,"boundRunnerProof":true,"typedHandoff":true,"rejectedCommand":true,"restartRecovered":true,"controllerAndManagerHealthy":true,"sandbox":true,"durableLifecycle":true,"singleDispatchAcrossRestart":true}'
+run_controller lifecycle-control "$runner_uid" "$expires_at" "$receipt"
+journal="$(sudo journalctl -u "$unit_lifecycle.service" -o cat --no-pager)"
+test "$(printf '%s\n' "$journal" | grep -c 'verified actual fixture lifecycle dispatch' || true)" = "$expected_dispatches"
+if test "$scenario" = dispatch; then systemctl is-active --quiet "$unit_lifecycle.path"; fi
+printf '{"nativeSystemd":true,"distinctHostUid":true,"fixedActualRunner":true,"boundRunnerProof":true,"typedHandoff":true,"rejectedCommand":true,"restartRecovered":true,"controllerAndManagerHealthy":true,"sandbox":true,"durableLifecycle":true,"lifecycleScenario":"%s","exactDispatchesAcrossRestart":%s}\n' "$scenario" "$expected_dispatches"
