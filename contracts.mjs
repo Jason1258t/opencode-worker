@@ -3489,7 +3489,10 @@ export function linkWorkspaces(wt) {
           assert.equal(git(bare, 'rev-parse', 'main'), base);
           continue;
         }
-        assert.equal(release.checks, ['mismatch', 'site-hold', 'push-hold'].includes(mode) ? 'not-run' : 'passed');
+        assert.equal(
+          release.checks,
+          ['no-push', 'mismatch', 'site-hold', 'push-hold'].includes(mode) ? 'not-run' : 'passed',
+        );
         assert.equal(release.delivery, expected);
         const deliveredOrNotNeeded = mode === 'push' || mode === 'no-push';
         assert.equal(release.ready, deliveredOrNotNeeded);

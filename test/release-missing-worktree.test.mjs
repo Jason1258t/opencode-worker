@@ -35,7 +35,7 @@ function fixture(t, projectName = 'example') {
   const task = { id: 'fixture', project: projectName };
   const attempt = { number: 5, worktree, branch: 'attempt' };
   const release = () => ctx.releaseStage({ task, attempt, result: { ok: true, commits } });
-  return { repo, bare, worktree, commits, release, base, project, ctx };
+  return { repo, bare, worktree, commits, release, base, project, ctx, task, attempt };
 }
 
 test('removed worktree: independently confirms both exact ancestor commits without claiming checks or deploy', async (t) => {
@@ -143,4 +143,154 @@ test('unsaved changes block release even when the model claims success', async (
   assert.equal(receipt.ready, false);
   assert.equal(receipt.delivery, 'blocked');
   assert.match(receipt.reason, /несохранённые/);
+});
+
+test('Без коммитов: чистое дерево пропускает выпуск без заявления о приёмке', async (t) => {
+  const { repo, bare, worktree, base, ctx, task, attempt, project } = fixture(t);
+  git(worktree, 'reset', '--hard', base);
+  project.profile = 'worker';
+  fs.writeFileSync(
+    path.join(worktree, 'package.json'),
+    JSON.stringify({ scripts: { contracts: 'node -e "process.exit(97)"' } }),
+  );
+  fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), '\npackage.json\n');
+  const receipt = await ctx.releaseStage({ task, attempt, result: { ok: true, commits: [] } });
+  assert.equal(receipt.checks, 'not-run');
+  assert.equal(receipt.delivery, 'not-requested');
+  assert.equal(receipt.ready, true);
+  assert.equal(receipt.accepted, undefined);
+  assert.equal(git(bare, 'rev-parse', 'HEAD'), base);
+  fs.writeFileSync(path.join(worktree, 'untracked.md'), 'чужая правка');
+  const dirty = await ctx.releaseStage({ task, attempt, result: { ok: true, commits: [] } });
+  assert.equal(dirty.delivery, 'blocked');
+  fs.unlinkSync(path.join(worktree, 'untracked.md'));
+  git(worktree, 'commit', '--allow-empty', '-m', 'hidden');
+  const hidden = await ctx.releaseStage({ task, attempt, result: { ok: true, commits: [] } });
+  assert.equal(hidden.delivery, 'blocked');
+});
+
+test('Ошибка выпуска сохраняет этап и код без вывода подпроцесса', async (t) => {
+  const { repo, bare, worktree, base, project, release } = fixture(t);
+  project.profile = 'worker';
+  project.autoPushMain = true;
+  fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), '\npackage.json\ncheck-distribution.mjs\n');
+  const secret = 'fixture-secret-never-in-receipt';
+  for (const stage of ['contracts', 'smoke', 'distribution']) {
+    const fail = `node -e "console.error('${secret}');process.exit(7)"`;
+    const pass = 'node -e "process.exit(0)"';
+    fs.writeFileSync(
+      path.join(worktree, 'package.json'),
+      JSON.stringify({
+        scripts: {
+          contracts: stage === 'contracts' ? fail : pass,
+          smoke: stage === 'smoke' ? fail : pass,
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(worktree, 'check-distribution.mjs'), `console.error('${secret}');process.exit(7);`);
+    const receipt = await release();
+    assert.equal(receipt.delivery, 'blocked');
+    assert.equal(receipt.checks, 'failed');
+    assert.deepEqual(receipt.failure, { stage, class: 'exit', code: 7 });
+    assert.ok(!JSON.stringify(receipt).includes(secret));
+    assert.ok(!JSON.stringify(receipt).includes(worktree));
+    assert.equal(git(bare, 'rev-parse', 'HEAD'), base);
+  }
+});
+
+test('Классификатор ограничивает этапы и не раскрывает вывод при таймауте', async () => {
+  const { runReleaseChecks, releaseCheckStage } = await import('../release-checks.mjs');
+  assert.equal(releaseCheckStage('npm', ['run', 'secret-name']), 'project-check');
+  const receipt = await runReleaseChecks([['node', ['-e', 'setTimeout(()=>{},5000)'], 10]], os.tmpdir());
+  assert.deepEqual(receipt, { stage: 'project-check', class: 'timeout', code: null });
+  const { runScoped } = await import('../process.mjs');
+  const probe = await runScoped(process.execPath, ['-e', ''], { cwd: os.tmpdir() });
+  const missing = await runReleaseChecks([['/definitely-missing-secret-command', [], 10000]], os.tmpdir());
+  assert.deepEqual(
+    missing,
+    probe.scoped
+      ? { stage: 'project-check', class: 'exit', code: 1 }
+      : { stage: 'project-check', class: 'missing-tool', code: 'ENOENT' },
+  );
+});
+
+test('Безопасный сбой сохраняется через reconcile, журнал, diagnose и публичную историю', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-observation-'));
+  const worker = new Worker(
+    { stateDir: dir, projects: {}, agentName: 'fixture', maxAttempts: 1, pollMs: 25 },
+    {
+      async inspect() {
+        return { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', MainPID: 0, Result: 'success' };
+      },
+    },
+  );
+  t.after(async () => {
+    await worker.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const { safeReleaseFailure, releaseFailureReason } = await import('../release-checks.mjs');
+  const failure = { stage: 'contracts', class: 'exit', code: 7 };
+  const secret = 'fixture-secret-not-for-projection';
+  for (const bad of [
+    { ...failure, stage: secret },
+    { ...failure, class: secret },
+    { ...failure, code: secret },
+    { ...failure, stderr: secret },
+  ])
+    assert.equal(safeReleaseFailure(bad), null);
+  worker.releaseStage = async () => ({
+    ready: false,
+    checks: 'failed',
+    delivery: 'blocked',
+    reason: releaseFailureReason(failure),
+    failure,
+  });
+  const row = worker.store.add('fixture', 'Dev-задача #1051');
+  const attempt = {
+    number: 1,
+    unit: 'fixture-unit',
+    dir,
+    startedAt: Date.now() - 100,
+    provider: 'nvidia',
+    model: 'fixture',
+    activeMs: 50,
+  };
+  worker.store.update(row.id, { status: 'running', attempts: [attempt] });
+  fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({ ok: true, commits: [], finishedAt: Date.now() }));
+  await worker.reconcile(worker.store.get(row.id));
+  assert.deepEqual(worker.store.attemptRelease(row.id, 1).failure, failure);
+  const journal = fs.readFileSync(path.join(dir, 'journal.jsonl'), 'utf8');
+  assert.match(journal, /класс exit, код 7/);
+  const snapshot = await worker.snapshot();
+  assert.deepEqual(snapshot.history[0].release.failure, failure);
+  assert.match(snapshot.history[0].release.warning, /код 7/);
+  const diagnosis = await worker.diagnose(row.id);
+  assert.deepEqual(diagnosis.attempts[0].release.failure, failure);
+  assert.ok(!JSON.stringify(snapshot).includes(secret));
+  // Историческая/повреждённая квитанция не протаскивает произвольный failure в публичный снимок.
+  worker.store.attemptRelease = () => ({
+    ready: false,
+    checks: 'failed',
+    delivery: 'blocked',
+    failure: { ...failure, code: secret },
+    reason: secret,
+  });
+  const malformed = await worker.snapshot();
+  assert.equal(malformed.history[0].release.failure, undefined);
+  assert.ok(!JSON.stringify(malformed).includes(secret));
+});
+
+test('Пустой список без worktree остаётся отсутствием выпуска, а не приёмкой', async () => {
+  const ctx = Object.assign(Object.create(Worker.prototype), {
+    config: { projects: { fixture: { repo: os.tmpdir() } } },
+  });
+  const receipt = await ctx.releaseStage({
+    task: { project: 'fixture' },
+    attempt: { number: 1 },
+    result: { ok: true, commits: [] },
+  });
+  assert.equal(receipt.ready, true);
+  assert.equal(receipt.checks, 'not-run');
+  assert.equal(receipt.delivery, 'not-requested');
+  assert.equal(receipt.accepted, undefined);
 });
