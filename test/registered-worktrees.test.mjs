@@ -259,3 +259,42 @@ test('подмодуль с собственным фильтром защищё
   assert.equal(fs.existsSync(path.join(sub, 'FILTER_CALLED')), false);
   assert.deepEqual(job.lastResult.audit.projects[0].counts, { protected: 1 });
 });
+
+test('скрытые изменения и игнорируемые данные не входят в чистые влитые деревья', async (t) => {
+  const { config, tasks, git, project, tree } = registry(t);
+  const repo = project('hidden');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'scratch/\n');
+  fs.writeFileSync(path.join(repo, 'tracked'), 'original');
+  git(repo, 'add', '.gitignore', 'tracked');
+  git(repo, 'commit', '-m', 'base files');
+  const ignored = tree('hidden'),
+    skipped = tree('hidden'),
+    assumed = tree('hidden');
+  fs.mkdirSync(path.join(ignored, 'scratch'));
+  const hidden = path.join(ignored, 'scratch', 'local-only');
+  fs.writeFileSync(hidden, 'keep');
+  for (const [dir, flag] of [
+    [skipped, '--skip-worktree'],
+    [assumed, '--assume-unchanged'],
+  ]) {
+    git(dir, 'update-index', flag, 'tracked');
+    fs.writeFileSync(path.join(dir, 'tracked'), 'changed');
+  }
+  const clean = tree('hidden');
+  const roots = [ignored, skipped, assumed, clean];
+  const snapshot = () =>
+    roots.map((dir) => fs.readFileSync(git(dir, 'rev-parse', '--path-format=absolute', '--git-path', 'index').trim()));
+  for (const dir of roots) assert.equal(git(dir, '--no-optional-locks', 'status', '--porcelain=v1'), '');
+  const before = snapshot();
+  const scheduler = new Scheduler(config, () => tasks);
+  const job = scheduler.add({ ...weekly, cwd: repo });
+  config.weeklyWorkspaceAuditJobId = job.id;
+  await scheduler.runDue();
+  const { audit } = scheduler.get(job.id).lastResult;
+  assert.equal(audit.complete, true);
+  assert.deepEqual(audit.projects, [{ project: 'hidden', counts: { cleanMerged: 1, protected: 2, dirty: 1 } }]);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(fs.readFileSync(hidden, 'utf8'), 'keep');
+  for (const dir of [skipped, assumed]) assert.equal(fs.readFileSync(path.join(dir, 'tracked'), 'utf8'), 'changed');
+  assert.ok(!JSON.stringify(audit).includes('local-only'));
+});

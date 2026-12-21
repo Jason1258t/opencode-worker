@@ -102,9 +102,20 @@ async function inspectTree(repo, fields, owners, known, base, deadline) {
   // Локальные clean/process-фильтры могут запускать команды даже из git status.
   if (/^filter\..+\.(clean|process)$/m.test(await read('config', '--name-only', '--list'))) return 'protected';
   // У подмодуля собственная конфигурация фильтров. Не входить в него даже при смене индекса.
-  const index = await read('ls-files', '--stage', '-z');
-  if (/(?:^|\0)160000 /.test(index)) return 'protected';
-  if (await read('status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=all'))
+  // Только обычные записи индекса. S и строчные метки скрывают изменения от status.
+  const index = await read('ls-files', '-v', '--stage', '-z');
+  if (index.split('\0').some((entry) => entry && (!entry.startsWith('H ') || entry.startsWith('H 160000 '))))
+    return 'protected';
+  if (
+    await read(
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=normal',
+      '--ignored=matching',
+      '--ignore-submodules=all',
+    )
+  )
     return 'dirty';
   try {
     await git(repo, deadline, 'merge-base', '--is-ancestor', sha, base);
