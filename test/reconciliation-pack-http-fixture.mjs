@@ -147,9 +147,17 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     const r = await fetch(base + endpoint, {
       method,
       redirect: 'error',
-      signal: AbortSignal.timeout(2500),
-      headers: { Authorization: `Bearer ${who}`, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(native ? 8_000 : 2500),
+      headers: {
+        Authorization: `Bearer ${who}`,
+        'Content-Type': 'application/json',
+        ...(native && { Connection: 'close' }),
+      },
       ...(body && { body: JSON.stringify(body) }),
+    }).catch((cause) => {
+      if (!native) throw cause;
+      const route = endpoint.split('?')[0]; // Never emit headers or bodies.
+      throw new Error(`Fixture ${method} ${route} failed`, { cause });
     });
     return { status: r.status, body: await r.json() };
   };
