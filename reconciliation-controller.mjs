@@ -192,6 +192,7 @@ export function openReconciliationController({
   outbox,
   tracker,
   orderedControl = false,
+  prepareDelivery,
   now = Date.now,
   timeoutMs = 20 * 60_000,
   leaseMs = 120_000,
@@ -208,6 +209,7 @@ export function openReconciliationController({
     !['enqueue', 'settle', 'hold'].every((k) => typeof outbox?.[k] === 'function') ||
     !['deliver', 'readReceipt'].every((k) => typeof tracker?.[k] === 'function') ||
     (orderedControl && typeof tracker.revoke !== 'function') ||
+    (prepareDelivery !== undefined && typeof prepareDelivery !== 'function') ||
     !positive(timeoutMs) ||
     timeoutMs > 30 * 60_000 ||
     !positive(leaseMs) ||
@@ -345,6 +347,14 @@ export function openReconciliationController({
     // Only the lease owner may save a result. A crash consumes its send reservation; exact same
     // pending intent survives, no subsequent fresh start/re-fencing is possible.
     const readOnly = row.attempts >= maxAttempts || current >= row.deadline;
+    if (!readOnly && prepareDelivery) {
+      // Не тратим сетевую попытку и не вооружаем Pack до приёма независимого доказательства.
+      try {
+        if ((await prepareDelivery(intentFor(row))) !== true) return summary(get());
+      } catch {
+        return summary(get());
+      }
+    }
     const lease = randomUUID();
     if (!take.run(readOnly ? 0 : 1, lease, current + leaseMs, row.attempts, current, current).changes)
       return summary(get());
