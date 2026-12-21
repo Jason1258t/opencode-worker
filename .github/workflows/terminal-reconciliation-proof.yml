@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - terminal-reconciliation.mjs
+      - reconciliation-controller.mjs
+      - test/reconciliation-controller.test.mjs
+      - docs/reconciliation-controller-canary.md
       - test/terminal-reconciliation-pack-proof.mjs
       - .github/workflows/terminal-reconciliation-proof.yml
 
@@ -32,4 +35,4 @@ jobs:
         shell: bash
         run: |
           test "$(git -C pack rev-parse HEAD)" = b70f9e55fa538e22df68048f0a145db54b24ebd9
-          OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/terminal-reconciliation-pack-proof.mjs
+          OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/terminal-reconciliation-pack-proof.mjs worker/test/reconciliation-controller.test.mjs

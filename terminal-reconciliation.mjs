@@ -66,6 +66,10 @@ function terminalReceipt(body, expected) {
   };
 }
 
+export function validateTerminalReconciliationReceipt(receipt, intent) {
+  return validIntent(intent) ? terminalReceipt({ receipt }, intent) : null;
+}
+
 export function createTerminalReconciliation({ enabled = false, send }) {
   // send is dedicated controller-only transport, must return raw HTTP {status,body} and never append "by".
   // It owns credential custody, timeout validation, target origin, TLS and redirect rejection.
@@ -179,7 +183,7 @@ export function createTerminalReconciliation({ enabled = false, send }) {
             : 'unknown',
     );
   }
-  return { negotiate, startExact, readStart, readFence, deliver };
+  return { negotiate, startExact, readStart, readFence, readReceipt: readCommitted, deliver };
 }
 
 const INTENT_KEYS = 'attempt,baseRev,claimIdentity,completionId,devId,fence,generation,queueId';
