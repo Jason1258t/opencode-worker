@@ -30,6 +30,7 @@ const { openOrdinaryCheck } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-check-approval.mjs')
 );
 const scenarios = [
+  'cancel-during-evidence',
   'lost-quota-link',
   'crash-before-send',
   'provider-mismatch',
@@ -123,6 +124,22 @@ for (const scenario of selected)
       let db, ledger, packFile;
       let scope, applyCheck;
       const evidence = {
+        publish(who, { payload, signature }) {
+          const {
+            record: { binding },
+          } = JSON.parse(payload);
+          assert.equal(binding.principal, who.id);
+          ledger.append('controller', payload, Buffer.from(signature, 'base64'));
+          const proof = ledger.verify(binding);
+          const validUntil =
+            proof &&
+            db
+              .prepare(
+                "select min(json_extract(payload,'$.record.validUntil')) as deadline from ordinary_evidence where completion=?",
+              )
+              .get(binding.completionId).deadline;
+          return { binding, proof, validUntil };
+        },
         accept(who, approval) {
           return applyCheck(who, scope, approval);
         },
@@ -553,7 +570,16 @@ for (const scenario of selected)
       assert.equal(quotaRow().status, scenario === 'lost-quota-link' ? 'active' : 'released');
       if (unit) assert.equal(unit.trustedUnits.row(task, attempt).cleaned, 1);
       assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
-      const scopeOptions = { tracker, principal: 'controller-uid-fixture' };
+      const scopeOptions = {
+        tracker,
+        principal: 'controller-uid-fixture',
+        signingKey: controller.privateKey,
+        async publishController(envelope) {
+          const result = await f.send('POST', 'fixture-controller', envelope);
+          assert.equal(result.status, 200);
+          return result.body;
+        },
+      };
       const claim = receipt.claimIdentity;
       const unreported = openOrdinaryReservations(peer, f.client, scopeOptions);
       assert.equal(await unreported.prepare(claim), null);
@@ -700,6 +726,12 @@ for (const scenario of selected)
       const other = openOrdinaryReservations(peer, f.client, scopeOptions);
       const discovered = reservations.candidates();
       assert.deepEqual(discovered, [claim]);
+      if (scenario === 'success') {
+        const unsigned = openOrdinaryReservations(peer, f.client, { ...scopeOptions, signingKey: undefined });
+        await assert.rejects(unsigned.prepare(claim), /подписи контроллера/);
+        assert.deepEqual(unsigned.pending(), []);
+        assert.deepEqual(reservations.candidates(), [claim]);
+      }
       const [record, second] = await Promise.all([reservations.prepare(discovered[0]), other.prepare(claim)]);
       assert.ok(record);
       assert.deepEqual(second, record);
@@ -735,15 +767,32 @@ for (const scenario of selected)
       const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'controller', record });
       const signature = sign(null, Buffer.from(payload), controller.privateKey);
       assert.throws(() => ledger.append('witness', payload, signature));
-      ledger.append('controller', payload, signature);
+      const envelope = { payload, signature: signature.toString('base64') };
+      assert.equal((await f.send('POST', 'fixture-controller', envelope, 'runner')).status, 403);
+      f.faults.statementReply = true;
+      assert.equal((await reservations.resume(claim)).state, 'unknown');
+      const savedStatement = db
+        .prepare("select payload,signature from ordinary_evidence where role='controller' and completion=?")
+        .get(intent.completionId);
+      assert.equal(savedStatement.payload, payload);
+      assert.deepEqual(Buffer.from(savedStatement.signature), signature);
       assert.equal(ledger.verify(binding), null);
       f.restart();
+      store.close();
+      store = new Store(join(root, 'queue.db'));
+      reservations = openOrdinaryReservations(store, f.client, { ...scopeOptions, signingKey: undefined });
+      assert.deepEqual(reservations.pending(), [record]);
+      assert.equal((await reservations.resume(claim)).state, 'held');
+      assert.equal(f.counters.terminalWrites, 0);
+      assert.throws(retry);
       observer.send(binding);
       const [proof] = await once(observer, 'message');
       if (tamper) {
         assert.deepEqual(proof, { held: true });
         assert.equal(ledger.verify(binding), null);
-        assert.equal((await reservations.deliver(intent)).state, 'conflict');
+        assert.equal((await reservations.deliver(intent)).state, 'held');
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal((await f.client.deliver(intent)).state, 'conflict');
         assert.equal((await f.send('GET', route)).body.task.status, 'doing');
         return;
       }
@@ -765,6 +814,47 @@ for (const scenario of selected)
         });
         assert.equal(await readFile(join(project.repo, 'value.js'), 'utf8'), 'uncommitted');
       }
+      if (scenario === 'success') {
+        for (const corrupt of [
+          (reply) => {
+            reply.binding.completionId = randomUUID();
+          },
+          (reply) => {
+            reply.proof.invocation = randomUUID();
+          },
+          (reply) => {
+            reply.validUntil = Date.now() - 1;
+          },
+          (reply) => {
+            reply.proof.reportId++;
+          },
+        ]) {
+          const mismatched = openOrdinaryReservations(peer, f.client, {
+            ...scopeOptions,
+            async publishController(data) {
+              const reply = await scopeOptions.publishController(data);
+              corrupt(reply);
+              return reply;
+            },
+          });
+          assert.equal((await mismatched.resume(claim)).state, 'held');
+          assert.equal(f.counters.terminalWrites, 0);
+        }
+      }
+      if (scenario === 'cancel-during-evidence') {
+        const race = openOrdinaryReservations(peer, f.client, {
+          ...scopeOptions,
+          async publishController(data) {
+            const reply = await scopeOptions.publishController(data);
+            assert.equal((await reservations.resolve(claim, { cancel: true })).state, 'revoked');
+            return reply;
+          },
+        });
+        assert.equal((await race.resume(claim)).state, 'revoked');
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+        return;
+      }
       if (scenario === 'crash-before-send') {
         peer.db.exec('BEGIN IMMEDIATE');
         try {
@@ -779,7 +869,11 @@ for (const scenario of selected)
           [join(root, 'queue.db'), receipt.claimIdentity],
           { env: {} },
         );
-        assert.deepEqual(await once(child, 'exit'), [73, null]);
+        const finished = once(child, 'exit');
+        const [request] = await once(child, 'message');
+        assert.deepEqual(request, envelope);
+        child.send(await scopeOptions.publishController(request));
+        assert.deepEqual(await finished, [73, null]);
         assert.equal((await other.resume(receipt.claimIdentity)).state, 'unknown');
         assert.equal(f.counters.terminalWrites, 0);
         assert.throws(retry);
@@ -863,7 +957,7 @@ for (const scenario of selected)
       store.close();
       store = new Store(join(root, 'queue.db'));
       assert.equal(store.attemptResult(task.id, 1).outcome, failed ? 'failed' : 'completed');
-      reservations = openOrdinaryReservations(store, f.client, scopeOptions);
+      reservations = openOrdinaryReservations(store, f.client, { principal: scopeOptions.principal });
       assert.deepEqual(reservations.pending(), [record]);
       assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'unknown');
       assert.equal(f.counters.terminalWrites, 1);

@@ -123,6 +123,16 @@ export async function fixture(
       if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
       const body = content && JSON.parse(content);
       // Только изолированная обвязка. Оператор определяется по временной учётной записи.
+      if (evidence?.publish && req.method === 'POST' && parts.length === 1 && parts[0] === 'fixture-controller') {
+        if (role !== 'controller') return finish(403, {});
+        const result = evidence.publish(who, body);
+        if (faults.statementReply) {
+          faults.statementReply = false;
+          res.destroy();
+          return;
+        }
+        return finish(200, result);
+      }
       if (evidence?.accept && req.method === 'POST' && parts.length === 1 && parts[0] === 'fixture-approval') {
         const result = evidence.accept(who, body);
         if (faults.checkReply) {
