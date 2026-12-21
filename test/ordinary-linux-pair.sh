@@ -4,11 +4,11 @@ set -euo pipefail
 image='docker.io/library/node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
 pack="${1:?Укажите путь к изолированному Pack}"
 test "$(git -C "$pack" rev-parse HEAD)" = 3d2bbd10f53b133777ef5e375268df84fb569c73
-for scenario in success partial failed tamper; do
+for scenario in success partial failed tamper cancelled cancel-in-flight new-claim; do
   { git archive --prefix=worker/ HEAD; git -C "$pack" archive --prefix=pack/ HEAD; } |
     docker run --rm -i --network none --read-only --cap-drop ALL --cap-add SETUID --cap-add SETGID \
       --security-opt no-new-privileges --pids-limit 64 --memory 512m \
       --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 \
-      -e OCW_PACK_DEV_MODULE=/tmp/pack/pack-server/lib/dev.mjs -e OCW_ORDINARY_DISPOSABLE=1 \
-      "$image" sh -ec 'cd /tmp; tar --ignore-zeros --no-same-owner -xf -; node --test --test-name-pattern="— $1$" worker/test/ordinary-evidence-pack-proof.mjs' sh "$scenario"
+      -e OCW_PACK_DEV_MODULE=/tmp/pack/pack-server/lib/dev.mjs -e OCW_ORDINARY_DISPOSABLE=1 -e OCW_ORDINARY_CASE="$scenario" \
+      "$image" sh -ec 'cd /tmp; tar --ignore-zeros --no-same-owner -xf -; node --test worker/test/ordinary-evidence-pack-proof.mjs'
 done

@@ -1,4 +1,4 @@
-import { dropFixtureRole } from './ordinary-linux-role.mjs';
+import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, createPublicKey, sign } from 'node:crypto';
@@ -18,14 +18,17 @@ import { terminalIntent } from '../terminal-reconciliation.mjs';
 const { openOrdinaryEvidence } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-evidence-ledger.mjs')
 );
-for (const scenario of ['success', 'tamper', 'partial', 'failed', 'cancelled', 'cancel-in-flight', 'new-claim'])
+const scenarios = ['success', 'tamper', 'partial', 'failed', 'cancelled', 'cancel-in-flight', 'new-claim'];
+const selected = process.env.OCW_ORDINARY_DISPOSABLE === '1' ? [process.env.OCW_ORDINARY_CASE] : scenarios;
+assert.ok(selected.every((name) => scenarios.includes(name)));
+for (const scenario of selected)
   test('Обычная попытка с раздельными свидетельствами — ' + scenario, { timeout: 20000 }, async (t) => {
     const tamper = scenario === 'tamper';
     const failed = scenario === 'failed';
     const partial = scenario === 'partial';
     const status = failed || partial ? 'todo' : 'review';
     const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
-    if (linux) process.setgroups([]);
+    if (linux) prepareDisposableRole();
     const observer = fork(new URL('./local-edit-observer.mjs', import.meta.url), [], {
       env: linux ? { OCW_ORDINARY_DISPOSABLE: '1' } : {},
       execArgv: [],

@@ -134,10 +134,10 @@ create table if not exists ordinary_terminal_lock(
  completion text unique not null, record text not null, stopping integer not null default 0, decision text
 );
 create unique index if not exists ordinary_terminal_active on ordinary_terminal_lock(dev_id) where decision is null;
-create trigger if not exists ordinary_terminal_insert before insert on tasks
+create trigger if not exists ordinary_terminal_insert_v2 before insert on tasks
 when ${inconsistentIdentity('new')} or exists(select 1 from ordinary_terminal_lock where decision is null and (dev_id=new.dev_id or queue_id=new.id))
 begin select raise(abort,'Ожидается решение Pack'); end;
-create trigger if not exists ordinary_terminal_update before update on tasks
+create trigger if not exists ordinary_terminal_update_v2 before update on tasks
 when ${inconsistentIdentity('new')} or exists(select 1 from ordinary_terminal_lock where decision is null and
  (dev_id in (old.dev_id,new.dev_id) or queue_id in (old.id,new.id)))
 begin select raise(abort,'Ожидается решение Pack'); end;

@@ -1,16 +1,17 @@
 // Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
 import { generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { dropFixtureRole } from './ordinary-linux-role.mjs';
+import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
 import { fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { verifyOrdinaryEdits } from '../ordinary-execute.mjs';
-import { mkdtemp, readFile, writeFile, rm, realpath } from 'node:fs/promises';
+import { open, mkdtemp, readFile, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 
 const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
+if (linux) prepareDisposableRole();
 const runner = linux
   ? fork(new URL('./ordinary-linux-edit.mjs', import.meta.url), [], { uid: 10483, gid: 10483, env: {}, execArgv: [] })
   : null;
@@ -29,6 +30,7 @@ try {
   let child;
   if (linux) {
     await assert.rejects(readFile(start.queue), { code: 'EACCES' });
+    await assert.rejects(open(start.packFile, 'r+'), { code: 'EACCES' });
     const exited = once(runner, 'exit');
     runner.send({ scenario: start.scenario, workspace, queue: start.queue, pack: start.packFile, privateMarker });
     const [status, signal] = await exited;
