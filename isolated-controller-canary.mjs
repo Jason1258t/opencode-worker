@@ -1,6 +1,7 @@
 // Fixed experimental lane, constructable only by the disposable native test, never config/serve.
 import * as fs from 'node:fs';
 import { join } from 'node:path';
+import { request } from 'node:http';
 import { IsolatedPilotExecutor } from './isolated-pilot-executor.mjs';
 
 export const canaryRoute = '/fixture/isolated-effect';
@@ -64,33 +65,61 @@ function receiptMatches(receipt, obs) {
     uuid.test(receipt.receipt)
   );
 }
-async function smallJson(res) {
-  const rd = res.body?.getReader();
-  if (!rd) throw new Error('Missing fixture receiver body');
-  let size = 0;
-  let bytes = '';
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  try {
-    while (true) {
-      const { done, value } = await rd.read();
-      if (done) return JSON.parse(bytes + decoder.decode());
-      size += value.byteLength;
-      if (size > 1024) throw new Error('Oversized fixture receiver frame');
-      bytes += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    await rd.cancel().catch(() => {});
-  }
+function smallRequest(socketPath, method, data) {
+  return new Promise((resolve, reject) => {
+    const body = data === undefined ? undefined : JSON.stringify(data);
+    const req = request(
+      {
+        socketPath,
+        path: canaryRoute,
+        method,
+        signal: AbortSignal.timeout(1000),
+        headers: body && { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+        maxHeaderSize: 1024,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        let size = 0;
+        res.on('data', (chunk) => {
+          size += chunk.length;
+          if (size > 1024) req.destroy(new Error('Oversized fixture receiver frame'));
+          else chunks.push(chunk);
+        });
+        res.on('error', reject);
+        res.on('end', () => {
+          try {
+            const code = res.statusCode;
+            const json = [200, 201].includes(code)
+              ? JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)))
+              : null;
+            resolve({ code, json });
+          } catch (e) {
+            reject(e);
+          }
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
 }
 export class IsolatedControllerCanary {
-  constructor({ root, controllerUid, runnerUid, port }) {
-    if (process.platform !== 'linux' || !Number.isSafeInteger(port) || port < 1024 || port > 65535)
-      throw new Error('Invalid loopback fixture receiver');
+  constructor({ root, controllerUid, runnerUid, receiverUid }) {
+    if (
+      process.platform !== 'linux' ||
+      !rootPattern.test(root) ||
+      ![controllerUid, runnerUid, receiverUid].every((u) => Number.isSafeInteger(u) && u > 0) ||
+      new Set([controllerUid, runnerUid, receiverUid]).size !== 3
+    )
+      throw new Error('Invalid fixed fixture receiver');
     this.root = root;
     this.a = Object.freeze(readOperatorCanary(root, 'admission.json') ?? {});
     this.executor = new IsolatedPilotExecutor({ enabled: true, root, controllerUid, runnerUid, id: '4'.repeat(32) });
     this.executor.inspect(this.a); // Validate exact pinned admission without submitting.
-    this.url = 'http://127.0.0.1:' + port + canaryRoute;
+    this.receiverDir = join(root, 'receiver');
+    this.socketPath = join(this.receiverDir, 'effect.sock');
+    this.receiverUid = receiverUid;
     Object.freeze(this);
   }
 
@@ -105,32 +134,28 @@ export class IsolatedControllerCanary {
     if (observation.phase !== 'verified-synthetic-effect') return { phase: 'held-witnessed-failure' };
     try {
       // Readback comes first after every restart/unknown POST. No alternate receiver exists.
-      const res = await fetch(this.url, { redirect: 'error', signal: AbortSignal.timeout(1000) });
-      if (res.status === 200) {
-        const receipt = await smallJson(res);
-        return receiptMatches(receipt, observation)
-          ? { phase: 'verified-canary', receipt }
+      const dir = fs.lstatSync(this.receiverDir);
+      const socket = fs.lstatSync(this.socketPath);
+      if (
+        !dir.isDirectory() ||
+        dir.uid !== this.receiverUid ||
+        (dir.mode & 0o7777) !== 0o2750 ||
+        !socket.isSocket() ||
+        socket.uid !== this.receiverUid ||
+        socket.gid !== dir.gid ||
+        (socket.mode & 0o7777) !== 0o660
+      )
+        return { phase: 'held-invalid-receiver' };
+      const res = await smallRequest(this.socketPath, 'GET');
+      if (res.code === 200)
+        return receiptMatches(res.json, observation)
+          ? { phase: 'verified-canary', receipt: res.json }
           : { phase: 'held-invalid-receipt' };
-      }
-      if (res.status !== 404) {
-        await res.body?.cancel();
-        return { phase: 'held-receiver-denied' };
-      }
-      await res.body?.cancel();
-      const committed = await fetch(this.url, {
-        method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.timeout(1000),
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(observation),
-      });
-      if (committed.status !== 201 && committed.status !== 200) {
-        await committed.body?.cancel();
-        return { phase: 'held-receiver-denied' };
-      }
-      const receipt = await smallJson(committed);
-      return receiptMatches(receipt, observation)
-        ? { phase: 'verified-canary', receipt }
+      if (res.code !== 404) return { phase: 'held-receiver-denied' };
+      const committed = await smallRequest(this.socketPath, 'POST', observation);
+      if (![200, 201].includes(committed.code)) return { phase: 'held-receiver-denied' };
+      return receiptMatches(committed.json, observation)
+        ? { phase: 'verified-canary', receipt: committed.json }
         : { phase: 'held-invalid-receipt' };
     } catch {
       return { phase: 'held-receiver-unknown' };

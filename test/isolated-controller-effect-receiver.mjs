@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { chmodSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { IsolatedTerminalWitness } from '../isolated-terminal-witness.mjs';
 import { canaryObservation, canaryRoute, sameCanary, readOperatorCanary } from '../isolated-controller-canary.mjs';
@@ -33,8 +34,7 @@ if (verb === 'inspect') {
     });
   });
   async function dispatch(req, res) {
-    if (req.url !== canaryRoute || !['GET', 'POST'].includes(req.method) || req.socket.remoteAddress !== '127.0.0.1')
-      return res.writeHead(404).end();
+    if (req.url !== canaryRoute || !['GET', 'POST'].includes(req.method)) return res.writeHead(404).end();
     const seen = witness.readback();
     if (!canaryObservation(seen, a, root) || seen.phase !== 'verified-synthetic-effect')
       return res.writeHead(409).end();
@@ -69,7 +69,11 @@ if (verb === 'inspect') {
     server.close();
     server.closeAllConnections();
   }
-  server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+  const socket = join(root, 'receiver/effect.sock');
+  server.listen(socket, () => {
+    chmodSync(socket, 0o660);
+    console.log('ready');
+  });
   server.on('close', () => {
     clearTimeout(limit);
     db.close();

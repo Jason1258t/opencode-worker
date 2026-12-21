@@ -12,11 +12,11 @@ publishes it only once through the #58 lifecycle; the #59 trusted witness
 checks exact supervisor invocation and verified effect. A tiny separate
 receiver under the witness account reads that protected evidence. A success
 needs matching root projection and separate receiver receipt, not a Success
-message by the runner. No redirect, credentials, proxy, arbitrary URL path,
+message by the runner. The mailbox only permits the witness identity to replace the socket. No redirect, credentials, proxy, arbitrary URL path,
 command or model/API traffic exists in this fixture.
 
 The native canary exercises the actual controller tick, actual isolated runner,
-independent witness and disposable local SQLite HTTP receiver. It loses the
+independent witness and disposable SQLite HTTP receiver over an ownership-checked Unix socket. It loses the
 first reply after SQLite commit, then restarts both controller and receiver.
 The next tick reads the same receipt without another start or commit, and
 never falls back to the regular Executor. Duration and HTTP body caps apply.

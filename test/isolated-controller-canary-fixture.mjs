@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { Worker } from '../worker.mjs';
 import { IsolatedControllerCanary } from '../isolated-controller-canary.mjs';
-const [root, runnerUid, port, phase] = process.argv.slice(2);
+const [root, runnerUid, receiverUid, phase] = process.argv.slice(2);
 const canary = new IsolatedControllerCanary({
   root,
   controllerUid: process.getuid(),
   runnerUid: Number(runnerUid),
-  port: Number(port),
+  receiverUid: Number(receiverUid),
 });
 const noFallback = new Proxy({}, { get: () => assert.fail('Unexpected legacy Executor use') });
 const worker = new Worker(

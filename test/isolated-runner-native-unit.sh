@@ -47,6 +47,8 @@ if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
   witness_created=1
   sudo install -d -o "$witness" -g "$witness" -m 0700 "$fixture_root/witness"
   sudo install -d -o root -g root -m 0755 "$fixture_root/operator"
+  sudo install -d -o "$witness" -g "$controller" -m 2750 "$fixture_root/receiver"
+  witness_uid="$(id -u "$witness")"
 fi
 host_net_ns="$(stat -Lc '%i' /proc/self/ns/net)"
 sudo chmod 0755 "$fixture_root"
@@ -165,7 +167,7 @@ if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
     jq -nc --arg id "$last" --argjson expiresAt "$expires_at" '{version:1,id:$id,project:"fixture-site",devId:71002,generation:2,attempt:1,expiresAt:$expiresAt}' >"$stage/admission.json"
     sudo install -o root -g root -m 0644 "$stage/admission.json" "$fixture_root/operator/admission.json"
     run_canary() {
-      sudo -u "$controller" -- "$node_bin" "$fixture_root/worker-code/test/isolated-controller-canary-fixture.mjs"         "$fixture_root" "$runner_uid" "$port" "$1"
+      sudo -u "$controller" -- "$node_bin" "$fixture_root/worker-code/test/isolated-controller-canary-fixture.mjs"         "$fixture_root" "$runner_uid" "$witness_uid" "$1"
     }
     run_effect() {
       sudo -u "$witness" -- "$node_bin" "$fixture_root/worker-code/test/isolated-controller-effect-receiver.mjs"         "$1" "$fixture_root" "$controller_uid" "$runner_uid"
@@ -175,8 +177,7 @@ if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
       run_effect serve >"$stage/receiver.log" &
       receiver_pid=$!
       for i in {1..30}; do
-        port="$(head -1 "$stage/receiver.log")"
-        if [[ "$port" =~ ^[0-9]+$ ]]; then return; fi
+        if test "$(head -1 "$stage/receiver.log")" = ready; then return; fi
         sleep .2
       done
       cat "$stage/receiver.log"
