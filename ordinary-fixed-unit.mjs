@@ -10,8 +10,9 @@ import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { BOUNDED_DOCS_PROFILE } from './ordinary-execution.mjs';
 import { executeOrdinaryBrief } from './ordinary-execute.mjs';
 
-const rootPattern = /^\/var\/lib\/ocw-ordinary-enrollment\/[0-9a-f]{32}$/;
+const rootPattern = /^\/var\/lib\/ocw-ordinary-enrollment\/[0-9a-f]{16}$/;
 const hex = /^[0-9a-f]{64}$/;
+const enrollmentPattern = /^[0-9a-f]{16}$/;
 const invocationPattern = /^[0-9a-f]{32}$/;
 const bootPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const queuePattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
@@ -23,6 +24,7 @@ const enrollmentKeys = [
   'scope',
   'controllerUid',
   'runnerUid',
+  'runnerGid',
   'expiresAt',
   'sourceCommit',
   'expectedFile',
@@ -57,13 +59,14 @@ export function validateEnrollment(value, id) {
     !exact(value, enrollmentKeys) ||
     value.schema !== 1 ||
     !exact(value.scope, scopeKeys) ||
-    !invocationPattern.test(id) ||
+    !enrollmentPattern.test(id) ||
     value.scope.id !== id ||
     !projectPattern.test(value.scope.project ?? '') ||
     !queuePattern.test(value.scope.queueId ?? '') ||
     !['devId', 'generation', 'attempt', 'trackerRev'].every((k) => pos(value.scope[k])) ||
     !pos(value.controllerUid) ||
     !pos(value.runnerUid) ||
+    !pos(value.runnerGid) ||
     value.controllerUid === value.runnerUid ||
     !pos(value.expiresAt) ||
     !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.sourceCommit ?? '') ||
@@ -137,9 +140,10 @@ async function state(root) {
   await dir(dirname(root), 0, [0o755]);
   await dir(root, 0, [0o755]);
   const operator = join(root, 'operator');
-  await dir(operator, 0, [0o755]);
-  const data = await boundedFile(join(operator, 'enrollment.json'), 0, [0o644], MAX);
+  const custody = await dir(operator, 0, [0o2750]);
+  const data = await boundedFile(join(operator, 'enrollment.json'), 0, [0o640], MAX);
   const a = validateEnrollment(json(data), basename(root));
+  if (custody.gid !== a.runnerGid) reject();
   return { a, digest: hash(data), operator };
 }
 export async function assertRequest(root, a, digest) {
@@ -171,10 +175,10 @@ async function claim(root) {
   const frame = { schema: 1, enrollmentSha256: digest, ...(await invocation()) };
   // No unlink/retry on partial write, interruption or an existing claim. Any prior
   // claim in root custody, including one with no runner result, consumes this enrollment.
-  const fp = await fs.open(join(operator, 'claimed.json'), 'wx', 0o644);
+  const fp = await fs.open(join(operator, 'claimed.json'), 'wx', 0o640);
   try {
     await fp.writeFile(JSON.stringify(frame));
-    await fp.chmod(0o644);
+    await fp.chmod(0o640);
     await fp.sync();
   } finally {
     await fp.close();
@@ -225,8 +229,8 @@ async function modelBridge(socketPath) {
 async function run(root) {
   process.umask(0o077);
   const { a, digest, operator } = await state(root);
-  if (process.getuid() !== a.runnerUid || a.expiresAt <= Date.now()) reject();
-  const evidence = json(await boundedFile(join(operator, 'claimed.json'), 0, [0o644], 1024));
+  if (process.getuid() !== a.runnerUid || process.getgid() !== a.runnerGid || a.expiresAt <= Date.now()) reject();
+  const evidence = json(await boundedFile(join(operator, 'claimed.json'), 0, [0o640], 1024));
   const current = await invocation();
   if (
     !exact(evidence, ['schema', 'enrollmentSha256', 'invocation', 'boot']) ||
@@ -237,17 +241,15 @@ async function run(root) {
   )
     reject();
   const work = join(root, 'runner');
-  const visible = await fs.readdir(dirname(root));
-  if (visible.length !== 1 || visible[0] !== a.scope.id) reject();
   await dir(work, a.runnerUid, [0o700]);
   // One fixed root-enrolled broker socket, no host address, environment-file
   // loading or arbitrary endpoint in the runner protocol.
   const socketPath = join(operator, 'model.sock');
   const socket = await fs.lstat(socketPath);
-  if (!socket.isSocket() || socket.uid !== 0 || mode(socket) !== 0o660) reject();
+  if (!socket.isSocket() || socket.uid !== 0 || socket.gid !== a.runnerGid || mode(socket) !== 0o660) reject();
   const credentials = process.env.CREDENTIALS_DIRECTORY;
   if (
-    !/^\/run\/credentials\/ocw-ordinary-bounded-docs@[0-9a-f]{32}\.service$/.test(credentials ?? '') ||
+    !/^\/run\/credentials\/ocw-ordinary-bounded-docs@[0-9a-f]{16}\.service$/.test(credentials ?? '') ||
     basename(credentials) !== 'ocw-ordinary-bounded-docs@' + a.scope.id + '.service'
   )
     reject();

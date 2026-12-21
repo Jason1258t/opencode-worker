@@ -6,7 +6,7 @@ configures or enables it. There is no operation to claim a card, change a
 tracker status, accept/publish an artifact, grant permissions or send a report.
 
 - A separate owner prepares exactly one root-owned enrollment under
-  `/var/lib/ocw-ordinary-enrollment/<32 lowercase hex>/operator`. It includes a
+  `/var/lib/ocw-ordinary-enrollment/<16 lowercase hex>/operator`. It includes a
   public brief, reviewed Markdown bytes/digests, canonical source commit and
   exact scope (queue identity, project, card, generation, attempt, tracker rev).
   The only controller action shown by the fixture is publishing
@@ -19,9 +19,9 @@ tracker status, accept/publish an artifact, grant permissions or send a report.
   stop, crash, incomplete claim or service restart. Exit 0 is **candidate
   generation only**. The receipt is bound to the manager-issued invocation
   ID and boot ID, not to an ID from the runner.
-- Only a dedicated, non-login OS UID executes OpenCode. It reads reviewed
+- Only a dedicated non-login OS UID, unique to this enrollment, executes OpenCode. It reads reviewed
   source in a single working directory (no repository/Git access), its one
-  allocated model credential, and one operator-owned Unix model socket. The service mount hides sibling enrollments. A
+  allocated model credential, and one operator-owned Unix model socket. The unique UID and group cannot access siblings’ working and operator directories. A
   private network namespace gives it only loopback; the code bridges its
   internal loopback port to that fixed socket. It does not import the tracker
   module or read the worker environment. The Unix server has to be a vetted

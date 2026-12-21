@@ -4,8 +4,8 @@ Description=Operator-enrolled single-use OCW bounded documentation candidate %i
 
 [Service]
 Type=oneshot
-User=ocw-bounded-docs
-Group=ocw-bounded-docs
+User=ocw-bdoc-%i
+Group=ocw-bdoc-%i
 ExecStartPre=+/usr/bin/env -i INVOCATION_ID=${INVOCATION_ID} /usr/bin/node /opt/ocw-bounded-docs/ordinary-fixed-unit.mjs claim /var/lib/ocw-ordinary-enrollment/%i
 ExecStart=/usr/bin/env -i INVOCATION_ID=${INVOCATION_ID} CREDENTIALS_DIRECTORY=${CREDENTIALS_DIRECTORY} /usr/bin/node /opt/ocw-bounded-docs/ordinary-fixed-unit.mjs run /var/lib/ocw-ordinary-enrollment/%i
 RemainAfterExit=yes
@@ -27,10 +27,6 @@ PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX AF_INET
 RestrictNamespaces=yes
 InaccessiblePaths=-/run/user -/run/dbus -/run/docker.sock -/run/ocw-updater -/run/ocw-screenshot -/var/lib/ocworker -/var/lib/ocw-daily-inbox -/etc/ocw-daily-publisher
-# Hide every sibling enrollment despite use of a dedicated service UID.
-TemporaryFileSystem=/var/lib/ocw-ordinary-enrollment:ro,mode=0755
-BindReadOnlyPaths=/var/lib/ocw-ordinary-enrollment/%i/operator
-BindPaths=/var/lib/ocw-ordinary-enrollment/%i/runner
 ReadWritePaths=/var/lib/ocw-ordinary-enrollment/%i/runner
 UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH TFC_PACK_URL TFC_PACK_TOKEN OCW_TOKEN SSH_AUTH_SOCK HTTP_PROXY HTTPS_PROXY ALL_PROXY
 TasksMax=64

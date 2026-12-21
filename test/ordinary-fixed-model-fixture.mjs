@@ -31,6 +31,7 @@ const data = Buffer.from(
     scope,
     controllerUid,
     runnerUid,
+    runnerGid: Number(gidText),
     expiresAt: Date.now() + 180000,
     sourceCommit: 'a'.repeat(40),
     expectedFile: 'review.md',
@@ -39,9 +40,9 @@ const data = Buffer.from(
     brief: 'Write the Markdown candidate for manual review.',
   }),
 );
-await fs.writeFile(path.join(root, 'operator/enrollment.json'), data, { mode: 0o644 });
+await fs.writeFile(path.join(root, 'operator/enrollment.json'), data, { mode: 0o640 });
 const request = JSON.stringify({ schema: 1, scope, enrollmentSha256: createHash('sha256').update(data).digest('hex') });
-await fs.writeFile(path.join(root, 'operator/request-fixture'), request, { mode: 0o644 });
+await fs.writeFile(path.join(root, 'request/request-fixture'), request, { mode: 0o644 });
 
 let calls = 0;
 const server = http.createServer(async (req, res) => {

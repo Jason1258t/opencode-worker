@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { validateEnrollment } from '../ordinary-fixed-unit.mjs';
 
-const id = '1'.repeat(32);
+const id = '1'.repeat(16);
 const text = 'Approved public Markdown\n';
 const base = {
   schema: 1,
   scope: { id, queueId: 'exact-queue-31', project: 'fixture', devId: 31, generation: 1, attempt: 1, trackerRev: 4 },
   controllerUid: 1001,
   runnerUid: 1002,
+  runnerGid: 1002,
   expiresAt: 1800000000000,
   sourceCommit: 'a'.repeat(40),
   expectedFile: 'review.md',
@@ -32,5 +33,5 @@ test('fixed enrollment admits only reviewed public docs, scope and model id', ()
     { ...base, brief: 'ж'.repeat(4097) },
   ])
     assert.throws(() => validateEnrollment(change, id), /Rejected/);
-  assert.throws(() => validateEnrollment(base, '2'.repeat(32)), /Rejected/);
+  assert.throws(() => validateEnrollment(base, '2'.repeat(16)), /Rejected/);
 });
