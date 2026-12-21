@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Synthetic, ephemeral GitHub-hosted CI only. No installation on desktop or worker hosts.
+set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
+test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+test "$(uname -s)" = Linux
+test "$(ps -o comm= 1 | tr -d '[:space:]')" = systemd
+node_bin="$(command -v node)"
+fixture_root="$(sudo mktemp -d /var/lib/ocw-daily-native.XXXXXXXX)"
+suffix=${fixture_root##*.}
+suffix=$(printf '%s' "$suffix" | tr '[:upper:]' '[:lower:]')
+controller="ocwdc-$suffix"
+runner="ocwdr-$suffix"
+unit="ocw-daily-proof-$suffix"
+stage="$(mktemp -d "$RUNNER_TEMP/ocw-daily-native-units.XXXXXXXX")"
+controller_created=0
+runner_created=0
+trap 'cleanup' EXIT
+cleanup() {
+  local status=$?
+  trap - EXIT
+  sudo systemctl stop "$unit.path" "$unit.service" >/dev/null 2>&1 || true
+  sudo systemctl reset-failed "$unit.service" >/dev/null 2>&1 || true
+  sudo rm -f -- "/etc/systemd/system/$unit.path" "/etc/systemd/system/$unit.service"
+  sudo systemctl daemon-reload >/dev/null 2>&1 || true
+  [[ "$fixture_root" =~ ^/var/lib/ocw-daily-native\.[a-zA-Z0-9]+$ ]] && sudo rm -rf -- "$fixture_root"
+  if test "$runner_created" = 1; then sudo userdel "$runner" >/dev/null 2>&1 || true; fi
+  if test "$controller_created" = 1; then sudo userdel "$controller" >/dev/null 2>&1 || true; fi
+  rm -rf -- "$stage"
+  exit "$status"
+}
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$controller"
+controller_created=1
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$runner"
+runner_created=1
+controller_uid="$(id -u "$controller")"
+runner_uid="$(id -u "$runner")"
+test "$controller_uid" != "$runner_uid"
+host_net_ns="$(stat -Lc '%i' /proc/self/ns/net)"
+sudo chmod 0755 "$fixture_root"
+sudo install -d -o "$controller" -g "$runner" -m 2750 "$fixture_root/input"
+sudo install -d -o "$runner" -g "$controller" -m 2750 "$fixture_root/output"
+sudo install -d -o "$controller" -g "$controller" -m 0700 "$fixture_root/control"
+printf '%s' controller-ok >"$stage/health"
+sudo install -o "$controller" -g "$controller" -m 0600 "$stage/health" "$fixture_root/control/health"
+sudo install -o root -g root -m 0644 test/daily-report-native-fixture.mjs "$fixture_root/fixture.mjs"
+cat >"$stage/$unit.service" <<UNIT
+[Unit]
+Description=OCW fixed-command separate UID fixture
+
+[Service]
+Type=oneshot
+User=$runner
+Group=$runner
+ExecStart=$node_bin $fixture_root/fixture.mjs runner $fixture_root $controller_uid $runner_uid $host_net_ns
+UMask=0077
+NoNewPrivileges=yes
+PrivateUsers=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=$fixture_root/control
+ReadWritePaths=$fixture_root/output
+MemoryMax=128M
+TasksMax=32
+TimeoutStartSec=10s
+UNIT
+cat >"$stage/$unit.path" <<UNIT
+[Unit]
+Description=OCW request handoff fixture
+
+[Path]
+PathChanged=$fixture_root/input/request.json
+Unit=$unit.service
+TriggerLimitIntervalSec=30s
+TriggerLimitBurst=8
+UNIT
+sudo install -o root -g root -m 0644 "$stage/$unit.service" "$stage/$unit.path" /etc/systemd/system/
+sudo systemd-analyze verify "/etc/systemd/system/$unit.path" "/etc/systemd/system/$unit.service"
+sudo systemctl daemon-reload
+sudo systemctl start "$unit.path"
+run_controller() {
+  sudo -u "$controller" -- "$node_bin" "$fixture_root/fixture.mjs" "$1" "$fixture_root" "${@:2}"
+}
+wait_receipt() {
+  local id=$1
+  for i in {1..40}; do
+    if run_controller receipt "$id" "$runner_uid" >/dev/null 2>&1 &&
+       test "$(systemctl show -p ActiveState --value "$unit.service")" = inactive &&
+       test "$(systemctl show -p Result --value "$unit.service")" = success; then return; fi
+    sleep .2
+  done
+  systemctl show "$unit.service" -p ActiveState -p Result -p ExecMainCode -p ExecMainStatus
+  sudo journalctl -u "$unit.service" -n 25 --no-pager
+  return 1
+}
+ok=11111111111111111111111111111111
+rejected=22222222222222222222222222222222
+recovered=33333333333333333333333333333333
+last=44444444444444444444444444444444
+run_controller submit "$ok" ordinary
+test "$(sudo stat -c %u "$fixture_root/input/request.json")" = "$controller_uid"
+wait_receipt "$ok"
+run_controller submit "$rejected" reject
+found=0
+for i in {1..40}; do
+  if test "$(systemctl show -p ActiveState --value "$unit.service")" = failed &&
+     test "$(systemctl show -p ExecMainStatus --value "$unit.service")" = 65; then found=1; break; fi
+  sleep .2
+done
+if test "$found" != 1; then
+  sudo journalctl -u "$unit.service" -n 25 --no-pager; exit 1
+fi
+# The previous result belongs to its own request and survives the invalid request.
+run_controller receipt "$ok" "$runner_uid"
+! run_controller receipt "$rejected" "$runner_uid" >/dev/null 2>&1
+sudo systemctl stop "$unit.path"
+sudo systemctl reset-failed "$unit.service"
+run_controller submit "$recovered" ordinary
+sudo systemctl restart "$unit.service"
+wait_receipt "$recovered"
+sudo systemctl start "$unit.path"
+run_controller submit "$last" ordinary
+wait_receipt "$last"
+systemctl is-active --quiet "$unit.path"
+systemctl show --property=Version --value >/dev/null
+test "$(systemctl show -p PrivateUsers --value "$unit.service")" = yes
+test "$(systemctl show -p PrivateNetwork --value "$unit.service")" = yes
+test "$(systemctl show -p ProtectSystem --value "$unit.service")" = strict
+printf '%s\n' '{"nativeSystemd":true,"distinctHostUid":true,"fixedRunner":true,"typedHandoff":true,"rejectedCommand":true,"restartRecovered":true,"controllerAndManagerHealthy":true,"sandbox":true}'

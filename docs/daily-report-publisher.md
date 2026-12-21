@@ -128,3 +128,31 @@ entrypoint with a dummy credential and durable outbox. It does not install a
 system unit or change the runner host, and it does not prove the actual
 `systemd` credential copy mount, production UIDs/groups, TLS ingress, or live
 timer/portal.
+
+### Native fixed-command staging gate (not an Executor backend)
+
+`daily-report-native-boundary` uses only disposable GitHub-hosted Linux with a
+real systemd system manager. It proves one controller-owned typed inbox can
+trigger a root-provisioned **fixed** unit without the controller executing
+sudo or selecting an executable, command, argument vector, unit name, or
+destination. The unit runs as a second host UID, keeps a private user/network
+namespace and standard sandbox properties, writes only its bounded result,
+and is observed by the controller. An unexpected command-shaped input is
+rejected with no result for that ID; a supervised fixture restart and a later
+normal filesystem-triggered request succeed. An independent controller health
+sentinel and the manager still respond. The earlier OCI proof separately covers
+the third publisher UID and production publisher entrypoint.
+
+This is the smallest viable primitive, **not** a wired production runner. Do
+not install these CI units on a worker host. Existing `Executor.start`,
+`inspect/stop/journal/mode`, `SandboxBackend` and resume all use the user
+manager's dynamic units and currently do not speak this narrow handoff.
+A real pilot may reuse only a fixed system-unit entrypoint with short typed
+attempt IDs, exact allowlisted project/task admission, no root shell and a
+controller-observed terminal result bound to the same admitted attempt. It
+needs a durable per-attempt record before launch, duplicate/foreign result
+rejection, independent liveness/fencing, controlled workspace and credential
+handoff, and coverage of all enabled execution/fallback/resume routes. The
+fixture's result is runner output, not proof of terminal acceptance. An
+operator must provision or approve the exact production unit/accounts and
+drain the old shared-UID cohort before the first full trusted day.
