@@ -1,0 +1,16 @@
+name: Isolated actual runner pilot proof
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  isolated-runner-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bash test/isolated-runner-native-unit.sh
