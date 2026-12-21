@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { qualitySummary } from './quality-cases.mjs';
+import { TrustedQuota } from './trusted-quota.mjs';
 import { runReleaseChecks, safeReleaseFailure, releaseFailureReason } from './release-checks.mjs';
 import { IsolatedControllerCanary } from './isolated-controller-canary.mjs';
 import { TrustedUnitLifecycle } from './trusted-unit-lifecycle.mjs';
@@ -191,6 +192,7 @@ export class Worker {
     this.sensor = sensor;
     this.tracker = tracker;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
+    this.trustedQuota = new TrustedQuota(this.store.db, config.trustedQuotaSources);
     this.workspaceHygiene = createWorkspaceHygiene();
     this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot, {
       access: config.trustedScreenshotAccess,
@@ -452,6 +454,7 @@ export class Worker {
       // общий пул, расход, резервы). Данные для маршрутизации не дублируются: providerQuotas()
       // читает тот же снимок и подаёт его в существующий taskPairs → eligiblePairs.
       quotaSnapshot: this.quotaSnapshot(),
+      trustedQuota: this.trustedQuota?.snapshot() ?? { routingEnabled: false, slots: {} },
       opencode: this.opencodeUpdateState(),
       speedProbe: this.speedProbeStatus(),
     };

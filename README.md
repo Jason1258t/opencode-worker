@@ -1617,6 +1617,10 @@ peer credentials контроллера и точный cgroup, защищает
 
 ### Общий пул: ограниченный профиль обычной работы FreeLLMAPI
 
+Операторский [канал доверенных наблюдений квоты](docs/trusted-quota.md) доступен через
+`ocw quota show` и `ocw quota refresh SOURCE`. По умолчанию источников нет;
+получение наблюдения не меняет legacy routing и не разрешает запуск.
+
 Без защищённой настройки поведение очереди не меняется. Для проекта из общего
 пула владелец может явно задать `projects.<slug>.ordinaryFree` с полями
 `profile: "ordinary-local-code-v1"`, `dataPolicy: "public-source-and-card"`,
