@@ -70,7 +70,8 @@ export class TfcPlansTracker extends TrackerClient {
   }
 
   async queued() {
-    return (await this.request('GET', 'tasks?status=queued&order=queue')).tasks;
+    // Старый Pack игнорирует параметр. Новый отличает этот вызов от списка в панели и сверяет ключ публикатора.
+    return (await this.request('GET', 'tasks?status=queued&order=queue&ocwQueuePoll=1')).tasks;
   }
 
   /** Атомарно добавляет разрешённую цепочку в начало очереди. Ничего не запускает. */
