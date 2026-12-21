@@ -317,9 +317,12 @@ export async function prepareWorkspaces(repo, worktree, { workspacesHelperPath }
 export async function withMainCloneLock(
   repo,
   fn,
-  { timeoutMs = 1200000, staleMs = 1800000, heartbeatMs = 60000, onWait } = {},
+  { timeoutMs = 1200000, staleMs = 1800000, heartbeatMs = 60000, onWait, exactMain = false } = {},
 ) {
-  const lock = path.join(await commonGitDir(repo), 'ocw-main.lock');
+  const common = exactMain ? path.join(repo, '.git') : await commonGitDir(repo);
+  if (exactMain && (fs.realpathSync(common) !== common || !fs.lstatSync(common).isDirectory()))
+    throw new Error('Не подтверждён основной клон');
+  const lock = path.join(common, 'ocw-main.lock');
   const deadline = Date.now() + timeoutMs;
   let waited = false;
   for (;;) {
@@ -335,7 +338,7 @@ export async function withMainCloneLock(
       } catch {
         age = 0;
       }
-      if (age > staleMs) {
+      if (!exactMain && age > staleMs) {
         fs.rmSync(lock, { recursive: true, force: true });
         continue;
       }
@@ -345,6 +348,44 @@ export async function withMainCloneLock(
         onWait?.();
       }
       await delay(1000);
+    }
+  }
+  // Короткое обслуживание не отбирает чужой замок и не снимает заменённый каталог.
+  if (exactMain) {
+    const owner = path.join(lock, 'owner');
+    const before = fs.lstatSync(lock, { bigint: true });
+    const same = (file, expected) => {
+      const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      return current && expected && current.dev === expected.dev && current.ino === expected.ino;
+    };
+    const ownDir = () => same(lock, before) && fs.realpathSync(lock) === lock;
+    let fd,
+      identity,
+      stamp,
+      written = false;
+    const assertHeld = () => {
+      if (!ownDir() || !same(owner, identity) || fs.readFileSync(owner, 'utf8') !== stamp)
+        throw new Error('Замок основной копии изменён');
+    };
+    try {
+      stamp = 'pid ' + process.pid + ' ' + randomBytes(16).toString('hex') + '\n';
+      fd = fs.openSync(owner, 'wx', 0o600);
+      identity = fs.fstatSync(fd, { bigint: true });
+      fs.writeFileSync(fd, stamp);
+      written = true;
+      assertHeld();
+      return await fn(assertHeld);
+    } finally {
+      try {
+        if (written) assertHeld();
+        // При ENOSPC запись может быть частичной. Не трогаем чужой файл даже с тем же именем.
+        if (ownDir()) {
+          if (same(owner, identity)) fs.unlinkSync(owner);
+          if (ownDir() && !fs.readdirSync(lock).length) fs.rmdirSync(lock);
+        }
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
     }
   }
   try {
