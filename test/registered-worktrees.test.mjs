@@ -192,3 +192,70 @@ test('аудит не исполняет фильтр Git и сохраняет 
   await scheduler.runDue();
   assert.deepEqual(job.lastResult.audit.projects[0].counts, { protected: 2 });
 });
+
+test('отключение и смена ID до первого запуска, после отчёта и после ошибки не возвращают --apply', async (t) => {
+  const { config, project } = registry(t);
+  const repo = project('one');
+  fs.mkdirSync(path.join(repo, 'scripts'));
+  fs.writeFileSync(
+    path.join(repo, 'scripts/workspaces.mjs'),
+    "import fs from 'node:fs'; fs.writeFileSync('called','marker');",
+  );
+  const setup = new Scheduler(config, () => []);
+  const job = setup.add({ ...weekly, cwd: repo, args: ['scripts/workspaces.mjs', '--apply', '--remote', '--json'] });
+  const file = path.join(config.stateDir, 'schedule.json');
+  const schedule = fs.readFileSync(file);
+  config.weeklyWorkspaceAuditJobId = job.id;
+  new Scheduler(config, () => []);
+  assert.deepEqual(fs.readFileSync(file), schedule);
+  for (const id of [undefined, job.id, 'wrong-id', null, job.id, '']) {
+    config.weeklyWorkspaceAuditJobId = id;
+    const restarted = new Scheduler(config, () => []);
+    const current = restarted.get(job.id);
+    current.runAt = Date.now();
+    await restarted.runDue();
+    assert.equal(fs.existsSync(path.join(repo, 'called')), false);
+    if (id === job.id) assert.equal(current.lastResult.audit.complete, true);
+    else assert.match(current.lastError, /задани/);
+    assert.deepEqual(current.args, job.args);
+  }
+});
+
+test('альтернативный путь и другой исполняемый файл Node не обходят проверку дубликатов', async (t) => {
+  const { config, project } = registry(t);
+  const repo = project('one');
+  const scheduler = new Scheduler(config, () => []);
+  const job = scheduler.add({ ...weekly, cwd: repo });
+  config.weeklyWorkspaceAuditJobId = job.id;
+  const alias = scheduler.add({
+    ...weekly,
+    command: '/usr/bin/nodejs',
+    args: ['./scripts//workspaces.mjs', '--apply', '--remote', '--json'],
+    cwd: repo,
+  });
+  await scheduler.runDue();
+  for (const entry of [job, alias]) assert.match(entry.lastError, /одно известное/);
+});
+
+test('подмодуль с собственным фильтром защищён без рекурсивного status', async (t) => {
+  const { config, project, tree, git, tasks } = registry(t);
+  const repo = project('one');
+  const source = project('child');
+  fs.writeFileSync(path.join(source, 'data'), 'base');
+  fs.writeFileSync(path.join(source, '.gitattributes'), 'data filter=local\n');
+  git(source, 'add', '.');
+  git(source, 'commit', '-m', 'data');
+  git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', source, 'sub');
+  git(repo, 'commit', '-am', 'sub');
+  const dir = tree('one');
+  git(dir, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init');
+  const sub = path.join(dir, 'sub');
+  git(sub, 'config', 'filter.local.clean', 'touch FILTER_CALLED && cat');
+  fs.writeFileSync(path.join(sub, 'data'), 'modified');
+  const scheduler = new Scheduler(config, () => tasks);
+  const job = scheduler.add({ ...weekly, cwd: repo });
+  config.weeklyWorkspaceAuditJobId = job.id;
+  await scheduler.runDue();
+  assert.equal(fs.existsSync(path.join(sub, 'FILTER_CALLED')), false);
+  assert.deepEqual(job.lastResult.audit.projects[0].counts, { protected: 1 });
+});

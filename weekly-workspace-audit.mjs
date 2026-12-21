@@ -7,30 +7,39 @@ import { recordedProjectWorktrees } from './registered-worktrees.mjs';
 const execute = promisify(execFile);
 const week = 7 * 86400000;
 
+// Распознаём дубликаты шире, чем разрешаем запуск. Варианты пути не должны
+// переводить прежнее задание в обычный запуск внешней команды.
 function isWorkspaceJob(job) {
-  return (
+  return Boolean(
     job.everyMs &&
     typeof job.cwd === 'string' &&
-    ['node', process.execPath].includes(job.command) &&
-    ['scripts/workspaces.mjs', './scripts/workspaces.mjs', path.join(job.cwd, 'scripts/workspaces.mjs')].includes(
-      job.args?.[0],
-    ) &&
-    !job.args.includes('--repair-main')
+    (job.command === process.execPath || ['node', 'nodejs'].includes(path.basename(job.command ?? ''))) &&
+    Array.isArray(job.args) &&
+    !job.args.includes('--repair-main') &&
+    job.args.some(
+      (arg) =>
+        typeof arg === 'string' && path.resolve(job.cwd, arg) === path.resolve(job.cwd, 'scripts/workspaces.mjs'),
+    ),
   );
 }
 
 export function usesWeeklyAudit(job, id) {
-  return Boolean(id && (job.id === id || isWorkspaceJob(job)));
+  // Защита действует и до первого прохода, включая перезапуск с удалённым ID.
+  // Не меняем аргументы и не полагаемся на наличие предыдущего отчёта.
+  return Boolean((id && job.id === id) || (isWorkspaceJob(job) && (id || job.args.includes('--apply'))));
 }
 
 // Только существующее задание. При несовпадении контракта не запускать исходную команду с --apply.
 export function checkWeeklyJob(job, jobs, { projects, weeklyWorkspaceAuditJobId }) {
   const workspaceJobs = jobs.filter((j) => ['scheduled', 'running'].includes(j.status) && isWorkspaceJob(j));
   if (
+    !weeklyWorkspaceAuditJobId ||
     job.id !== weeklyWorkspaceAuditJobId ||
     workspaceJobs.length !== 1 ||
     workspaceJobs[0] !== job ||
     job.everyMs !== week ||
+    !['node', process.execPath].includes(job.command) ||
+    path.resolve(job.cwd, job.args[0]) !== path.resolve(job.cwd, 'scripts/workspaces.mjs') ||
     !(
       isDeepStrictEqual(job.args.slice(1), ['--json']) ||
       isDeepStrictEqual(job.args.slice(1), ['--apply', '--remote', '--json'])
@@ -43,19 +52,23 @@ export function checkWeeklyJob(job, jobs, { projects, weeklyWorkspaceAuditJobId 
 async function git(repo, deadline, ...args) {
   const timeout = Math.min(5000, deadline - Date.now());
   if (timeout <= 0) throw new Error('Время аудита истекло');
-  const { stdout } = await execute('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', repo, ...args], {
-    timeout,
-    killSignal: 'SIGKILL',
-    env: {
-      PATH: process.env.PATH,
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_NO_LAZY_FETCH: '1',
-      GIT_ALLOW_PROTOCOL: '',
-      GIT_TERMINAL_PROMPT: '0',
-      GIT_NO_REPLACE_OBJECTS: '1',
+  const { stdout } = await execute(
+    'git',
+    ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', repo, ...args],
+    {
+      timeout,
+      killSignal: 'SIGKILL',
+      env: {
+        PATH: process.env.PATH,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_NO_LAZY_FETCH: '1',
+        GIT_ALLOW_PROTOCOL: '',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_NO_REPLACE_OBJECTS: '1',
+      },
     },
-  });
+  );
   return stdout;
 }
 
@@ -88,7 +101,10 @@ async function inspectTree(repo, fields, owners, known, base, deadline) {
     return 'protected';
   // Локальные clean/process-фильтры могут запускать команды даже из git status.
   if (/^filter\..+\.(clean|process)$/m.test(await read('config', '--name-only', '--list'))) return 'protected';
-  if (await read('status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=none'))
+  // У подмодуля собственная конфигурация фильтров. Не входить в него даже при смене индекса.
+  const index = await read('ls-files', '--stage', '-z');
+  if (/(?:^|\0)160000 /.test(index)) return 'protected';
+  if (await read('status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=all'))
     return 'dirty';
   try {
     await git(repo, deadline, 'merge-base', '--is-ancestor', sha, base);
