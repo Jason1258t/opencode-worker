@@ -20,310 +20,327 @@ const { openOrdinaryEvidence } = await import(
 );
 const scenarios = ['success', 'tamper', 'partial', 'failed', 'cancelled', 'cancel-in-flight', 'new-claim'];
 const selected = process.env.OCW_ORDINARY_DISPOSABLE === '1' ? [process.env.OCW_ORDINARY_CASE] : scenarios;
-assert.ok(selected.every((name) => scenarios.includes(name)));
+assert.ok(selected.every((name) => scenarios.includes(name) || name === 'opencode'));
 for (const scenario of selected)
-  test('Обычная попытка с раздельными свидетельствами — ' + scenario, { timeout: 20000 }, async (t) => {
-    const tamper = scenario === 'tamper';
-    const failed = scenario === 'failed';
-    const partial = scenario === 'partial';
-    const status = failed || partial ? 'todo' : 'review';
-    const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
-    if (linux) prepareDisposableRole();
-    const observer = fork(new URL('./local-edit-observer.mjs', import.meta.url), [], {
-      env: linux ? { OCW_ORDINARY_DISPOSABLE: '1' } : {},
-      execArgv: [],
-    });
-    const handshake = once(observer, 'message');
-    if (linux) dropFixtureRole(10481);
-    const shared = linux ? '/tmp/ordinary-pack-view' : null;
-    if (linux) await mkdir(shared, { mode: 0o750 });
-    const root = await mkdtemp(join(tmpdir(), 'ordinary-http-'));
-    let store = new Store(join(root, 'queue.db'));
+  test(
+    'Обычная попытка с раздельными свидетельствами — ' + scenario,
+    { timeout: scenario === 'opencode' ? 180000 : 20000 },
+    async (t) => {
+      const tamper = scenario === 'tamper';
+      const failed = scenario === 'failed';
+      const partial = scenario === 'partial';
+      const status = failed || partial ? 'todo' : 'review';
+      const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
+      if (linux) prepareDisposableRole();
+      const observer = fork(new URL('./local-edit-observer.mjs', import.meta.url), [], {
+        env: linux ? { OCW_ORDINARY_DISPOSABLE: '1' } : {},
+        execArgv: [],
+      });
+      const handshake = once(observer, 'message');
+      if (linux) dropFixtureRole(10481);
+      const shared = linux ? '/tmp/ordinary-pack-view' : null;
+      if (linux) await mkdir(shared, { mode: 0o750 });
+      const root = await mkdtemp(join(tmpdir(), 'ordinary-http-'));
+      let store = new Store(join(root, 'queue.db'));
 
-    t.after(async () => {
-      if (!linux && observer.exitCode === null) observer.kill();
-      store.close();
-      await rm(root, { recursive: true, force: true });
-    });
-    const [hello] = await handshake;
-    if (linux) await assert.rejects(readFile(hello.privateMarker), { code: 'EACCES' });
-    const { invocation } = hello;
-    const controller = generateKeyPairSync('ed25519');
-    const keys = { controller: controller.publicKey, witness: createPublicKey(hello.key) };
-    let db, ledger, packFile;
-    const evidence = {
-      shared,
-      open(dir) {
-        packFile = join(dir, 'dev.db');
-        db = new DatabaseSync(packFile);
-        ledger = openOrdinaryEvidence(db, keys);
-      },
-      close() {
-        db.close();
-      },
-      verify(binding) {
-        return ledger.verify(binding);
-      },
-    };
-    const remote = new Store(join(root, 'other-scheduler.db'));
-    const peer = new Store(join(root, 'queue.db'));
-    t.after(() => {
-      peer.close();
-      remote.close();
-    });
-    const f = await fixture(t, {
-      evidence,
-      orderedControl: true,
-      exclusiveLaunch: true,
-      admission: (row) => ({
-        id: (row.queueGeneration === 1 ? store : remote).add(
-          row.project,
-          'Dev-задача #' + row.id + ': isolated',
-          Date.now(),
-          row.queueGeneration,
-        ).id,
-        profileId: LOCAL_CODE_PROFILE,
-      }),
-    });
-    const a = await f.queue();
-    const key = 'synthetic-inference-only';
-    const profile = {
-      profile: LOCAL_CODE_PROFILE,
-      route: 'auto:ocworker-free',
-      files: ['value.js'],
-      dataPolicy: 'public-source-and-card',
-      requiredTools: ['read', 'edit'],
-      sourceCommit: 'a'.repeat(40),
-    };
-    const project = { profile: 'preparation', ordinaryFree: profile };
-    const config = { agentName: 'OCWorker', model: 'freellmapi/' + profile.route, freellmapiEnabled: true };
-    const attempt = {
-      number: 1,
-      dir: root,
-      executorId: a.executorId,
-      ordinaryAdmission: {
-        queueId: a.queueId,
-        devId: a.devId,
-        project: a.project,
-        generation: a.generation,
-        trackerRev: a.baseRev,
-        executorId: a.executorId,
-        profileId: a.profileId,
-        digest: ordinaryScopeDigest(a.project, profile),
-        routeFingerprint: ordinaryRouteFingerprint(profile.route, key),
-      },
-    };
-    const task = store.update(a.queueId, { status: 'running', attempts: [attempt] });
-    const tracker = { request: async (method, url) => (await f.send(method, url)).body };
-    f.faults.startReply = true;
-    const { receipt, brief } = await startOrdinaryReconciliation({
-      config,
-      project,
-      task,
-      attempt,
-      slot: a.executorId,
-      key,
-      client: f.client,
-      tracker,
-      claimIdentity: a.claimIdentity,
-      store,
-      invocation,
-      branch: 'feat/fixture',
-    });
-    assert.equal(brief.trim(), 'fixture only');
-    assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
-    const artifact = join(shared ?? root, 'ordinary-review.json');
-    observer.send({
-      scenario,
-      receipt,
-      commit: profile.sourceCommit,
-      artifact,
-      packFile,
-      queue: join(root, 'queue.db'),
-    });
-    const [{ review }] = await once(observer, 'message');
-    await writeFile(artifact, tamper ? '{}' : JSON.stringify(review));
-    const worker = Object.assign(Object.create(Worker.prototype), {
-      store,
-      config: { ...config, projects: { [a.project]: project }, maxAttempts: 1, retryBaseMs: 1000, retryMaxMs: 5000 },
-      executor: {
-        inspect: async () => ({
-          LoadState: 'loaded',
-          ActiveState: 'inactive',
-          SubState: 'dead',
-          MainPID: 0,
-          Result: failed ? 'exit-code' : 'success',
+      t.after(async () => {
+        if (!linux && observer.exitCode === null) observer.kill();
+        store.close();
+        await rm(root, { recursive: true, force: true });
+      });
+      const [hello] = await handshake;
+      if (linux) await assert.rejects(readFile(hello.privateMarker), { code: 'EACCES' });
+      const { invocation } = hello;
+      const controller = generateKeyPairSync('ed25519');
+      const keys = { controller: controller.publicKey, witness: createPublicKey(hello.key) };
+      let db, ledger, packFile;
+      const evidence = {
+        shared,
+        open(dir) {
+          packFile = join(dir, 'dev.db');
+          db = new DatabaseSync(packFile);
+          ledger = openOrdinaryEvidence(db, keys);
+        },
+        close() {
+          db.close();
+        },
+        verify(binding) {
+          return ledger.verify(binding);
+        },
+      };
+      const remote = new Store(join(root, 'other-scheduler.db'));
+      const peer = new Store(join(root, 'queue.db'));
+      t.after(() => {
+        peer.close();
+        remote.close();
+      });
+      const f = await fixture(t, {
+        evidence,
+        orderedControl: true,
+        exclusiveLaunch: true,
+        admission: (row) => ({
+          id: (row.queueGeneration === 1 ? store : remote).add(
+            row.project,
+            'Dev-задача #' + row.id + ': isolated',
+            Date.now(),
+            row.queueGeneration,
+          ).id,
+          profileId: LOCAL_CODE_PROFILE,
         }),
-      },
-      trustedUnits: { owns: () => false, cleanup: async () => true },
-      collector: { recordNativeGeneration: async () => {}, recordUsageTree: async () => {} },
-      workspaceHygiene: async () => null,
-      ordinaryRouteState: () => null,
-      notice: () => {},
-      trackOutcome: () => {},
-    });
-    const result = failed
-      ? { ok: false, error: 'local-validation-failed', retryable: false, resumeable: false }
-      : {
-          ok: true,
-          ordinaryReview: 'ordinary-review.json',
-          ...(partial ? { completionKind: 'handoff', warning: 'Остаток работы' } : {}),
-        };
-    await writeFile(join(root, 'result.json'), JSON.stringify(result));
-    await worker.reconcile(store.get(task.id));
-    assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
-    const route = 'tasks/' + a.devId;
-    if (status === 'review')
-      assert.equal((await f.send('POST', route + '/checks', { done: [1] }, 'operator')).status, 200);
-    const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(JSON.stringify(review)).digest('hex');
-    const report = await f.send('POST', route + '/notes', { text, kind: 'report' });
-    assert.equal(report.status, 201);
-    const reportId = report.body.notes.find((n) => n.kind === 'report').id;
-    const intent = terminalIntent(receipt, await f.client.readFence(receipt));
-    assert.equal(
-      (await f.send('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: null }, waiting: [] })).status,
-      200,
-    );
-    const binding = {
-      principal: 'controller-uid-fixture',
-      start: receipt,
-      completionId: intent.completionId,
-      fence: intent.fence,
-      reportId,
-    };
-    let reservations = openOrdinaryReservations(store, f.client);
-    store.update(task.id, { cancelRequested: true });
-    assert.equal(reservations.reserve(binding, invocation), null);
-    assert.deepEqual(reservations.pending(), []);
-    store.update(task.id, { cancelRequested: false });
-    store.close();
-    store = new Store(join(root, 'queue.db'));
-    reservations = openOrdinaryReservations(store, f.client);
-    const record = reservations.reserve(binding, invocation);
-    const other = openOrdinaryReservations(peer, f.client);
-    assert.deepEqual(other.reserve(binding, invocation), record);
-    assert.throws(() => other.reserve({ ...binding, reportId: reportId + 1 }, invocation));
-    const retry = () => peer.add(task.project, 'Dev-задача #' + task.devId + ': retry', Date.now(), a.generation + 1);
-    assert.throws(retry);
-    assert.equal((await other.deliver({ ...intent, attempt: 2 })).state, 'conflict');
-    assert.throws(() => peer.update(task.id, { status: 'running' }), /решение Pack/);
-    assert.throws(() => peer.db.prepare('delete from tasks where id=?').run(task.id), /решение Pack/);
-    const unrelated = peer.add(task.project, 'Dev-задача #90123: unrelated');
-    assert.throws(() => peer.update(unrelated.id, { devId: task.devId, status: 'running' }), /решение Pack/);
-    assert.throws(() => peer.update(unrelated.id, { id: task.id, status: 'running' }), /решение Pack/);
-    assert.equal(peer.update(unrelated.id, { status: 'running' }).devId, 90123);
-    assert.equal(peer.list().filter((row) => row.devId === task.devId).length, 1);
-    assert.equal((await other.resolve(receipt.claimIdentity)).state, 'unknown');
-    assert.throws(retry);
-    assert.ok(record);
-    const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'controller', record });
-    const signature = sign(null, Buffer.from(payload), controller.privateKey);
-    assert.throws(() => ledger.append('witness', payload, signature));
-    ledger.append('controller', payload, signature);
-    assert.equal(ledger.verify(binding), null);
-    f.outbox.enqueue(intent);
-    f.restart();
-    observer.send(binding);
-    const [proof] = await once(observer, 'message');
-    if (tamper) {
-      assert.deepEqual(proof, { held: true });
-      assert.equal(ledger.verify(binding), null);
-      assert.equal((await reservations.deliver(intent)).state, 'conflict');
-      assert.equal((await f.send('GET', route)).body.task.status, 'doing');
-      return;
-    }
-    ledger.append('witness', proof.payload, Buffer.from(proof.signature, 'base64'));
-    assert.equal(ledger.verify(binding).kind, status === 'review' ? 'accepted' : 'releasable');
-    await writeFile(artifact, '{}');
-    const saved = db
-      .prepare("select payload from ordinary_evidence where role='witness' and completion=?")
-      .get(intent.completionId);
-    assert.deepEqual(JSON.parse(saved.payload).record.artifact, review);
-    if (scenario === 'new-claim') {
-      const gate = f.pauseTerminal();
-      const pending = reservations.deliver(intent);
-      await gate.arrived;
-      let next;
-      try {
-        next = await f.queue(a);
-        assert.ok(next.generation > a.generation);
-        assert.notEqual((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
-      } finally {
-        gate.release();
+      });
+      const a = await f.queue();
+      const key = 'synthetic-inference-only';
+      const profile = {
+        profile: LOCAL_CODE_PROFILE,
+        route: 'auto:ocworker-free',
+        files: ['value.js'],
+        dataPolicy: 'public-source-and-card',
+        requiredTools: ['read', 'edit'],
+        sourceCommit: 'a'.repeat(40),
+      };
+      const project = { profile: 'preparation', ordinaryFree: profile };
+      const config = { agentName: 'OCWorker', model: 'freellmapi/' + profile.route, freellmapiEnabled: true };
+      const attempt = {
+        number: 1,
+        dir: root,
+        executorId: a.executorId,
+        ordinaryAdmission: {
+          queueId: a.queueId,
+          devId: a.devId,
+          project: a.project,
+          generation: a.generation,
+          trackerRev: a.baseRev,
+          executorId: a.executorId,
+          profileId: a.profileId,
+          digest: ordinaryScopeDigest(a.project, profile),
+          routeFingerprint: ordinaryRouteFingerprint(profile.route, key),
+        },
+      };
+      const task = store.update(a.queueId, { status: 'running', attempts: [attempt] });
+      const tracker = { request: async (method, url) => (await f.send(method, url)).body };
+      f.faults.startReply = true;
+      const { receipt, brief } = await startOrdinaryReconciliation({
+        config,
+        project,
+        task,
+        attempt,
+        slot: a.executorId,
+        key,
+        client: f.client,
+        tracker,
+        claimIdentity: a.claimIdentity,
+        store,
+        invocation,
+        branch: 'feat/fixture',
+      });
+      assert.equal(brief.trim(), 'fixture only');
+      assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
+      const artifact = join(shared ?? root, 'ordinary-review.json');
+      observer.send({
+        scenario,
+        profile,
+        brief,
+        receipt,
+        commit: profile.sourceCommit,
+        artifact,
+        packFile,
+        queue: join(root, 'queue.db'),
+      });
+      const message = await new Promise((resolve, reject) => {
+        observer.once('message', resolve);
+        observer.once('exit', (code) => reject(new Error('Наблюдатель завершился до проверки: ' + code)));
+      });
+      const { review, execution, calls } = message;
+      if (scenario === 'opencode') {
+        assert.equal(calls, 3);
+        assert.equal(execution.ordinaryReview, 'ordinary-review.json');
       }
-      assert.equal((await pending).state, 'held');
-      const current = (await f.send('GET', route)).body.task;
-      assert.equal(current.status, 'queued');
-      assert.throws(() => ledger.confirmStopped(binding));
-      assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
-      assert.notEqual((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
-      ledger.confirmStopped(binding);
-      assert.equal((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
-      return;
-    }
-    if (scenario === 'cancel-in-flight') {
-      const gate = f.pauseTerminal();
-      const pending = reservations.deliver(intent);
-      await gate.arrived;
-      try {
-        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
-        store.update(task.id, { cancelRequested: true });
-      } finally {
-        gate.release();
-      }
-      assert.equal((await pending).state, 'conflict');
-      f.restart();
-      assert.equal((await reservations.deliver(intent)).state, 'held');
-      assert.equal(f.counters.terminalWrites, 1);
-      assert.equal((await f.send('GET', route)).body.task.status, 'doing');
-      return;
-    }
-    if (scenario === 'cancelled') {
-      const disconnected = openOrdinaryReservations(peer, { ...f.client, revoke: async () => ({ state: 'unknown' }) });
-      assert.equal((await disconnected.resolve(receipt.claimIdentity, { cancel: true })).state, 'unknown');
-      assert.throws(retry);
+      await writeFile(artifact, tamper ? '{}' : JSON.stringify(review));
+      const worker = Object.assign(Object.create(Worker.prototype), {
+        store,
+        config: { ...config, projects: { [a.project]: project }, maxAttempts: 1, retryBaseMs: 1000, retryMaxMs: 5000 },
+        executor: {
+          inspect: async () => ({
+            LoadState: 'loaded',
+            ActiveState: 'inactive',
+            SubState: 'dead',
+            MainPID: 0,
+            Result: failed ? 'exit-code' : 'success',
+          }),
+        },
+        trustedUnits: { owns: () => false, cleanup: async () => true },
+        collector: { recordNativeGeneration: async () => {}, recordUsageTree: async () => {} },
+        workspaceHygiene: async () => null,
+        ordinaryRouteState: () => null,
+        notice: () => {},
+        trackOutcome: () => {},
+      });
+      const result = failed
+        ? { ok: false, error: 'local-validation-failed', retryable: false, resumeable: false }
+        : {
+            ok: true,
+            ...(execution ?? { ordinaryReview: 'ordinary-review.json' }),
+            ...(partial ? { completionKind: 'handoff', warning: 'Остаток работы' } : {}),
+          };
+      await writeFile(join(root, 'result.json'), JSON.stringify(result));
+      await worker.reconcile(store.get(task.id));
+      assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
+      const route = 'tasks/' + a.devId;
+      if (status === 'review')
+        assert.equal((await f.send('POST', route + '/checks', { done: [1] }, 'operator')).status, 200);
+      const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(JSON.stringify(review)).digest('hex');
+      const report = await f.send('POST', route + '/notes', { text, kind: 'report' });
+      assert.equal(report.status, 201);
+      const reportId = report.body.notes.find((n) => n.kind === 'report').id;
+      const intent = terminalIntent(receipt, await f.client.readFence(receipt));
+      assert.equal(
+        (await f.send('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: null }, waiting: [] })).status,
+        200,
+      );
+      const binding = {
+        principal: 'controller-uid-fixture',
+        start: receipt,
+        completionId: intent.completionId,
+        fence: intent.fence,
+        reportId,
+      };
+      let reservations = openOrdinaryReservations(store, f.client);
+      store.update(task.id, { cancelRequested: true });
+      assert.equal(reservations.reserve(binding, invocation), null);
+      assert.deepEqual(reservations.pending(), []);
+      store.update(task.id, { cancelRequested: false });
       store.close();
       store = new Store(join(root, 'queue.db'));
       reservations = openOrdinaryReservations(store, f.client);
-      assert.throws(() => reservations.reserve(binding, invocation));
-      assert.equal((await reservations.deliver(intent)).state, 'held');
-      assert.equal(f.counters.terminalWrites, 0);
-      assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
-      store.update(task.id, { cancelRequested: true });
+      const record = reservations.reserve(binding, invocation);
+      const other = openOrdinaryReservations(peer, f.client);
+      assert.deepEqual(other.reserve(binding, invocation), record);
+      assert.throws(() => other.reserve({ ...binding, reportId: reportId + 1 }, invocation));
+      const retry = () => peer.add(task.project, 'Dev-задача #' + task.devId + ': retry', Date.now(), a.generation + 1);
+      assert.throws(retry);
+      assert.equal((await other.deliver({ ...intent, attempt: 2 })).state, 'conflict');
+      assert.throws(() => peer.update(task.id, { status: 'running' }), /решение Pack/);
+      assert.throws(() => peer.db.prepare('delete from tasks where id=?').run(task.id), /решение Pack/);
+      const unrelated = peer.add(task.project, 'Dev-задача #90123: unrelated');
+      assert.throws(() => peer.update(unrelated.id, { devId: task.devId, status: 'running' }), /решение Pack/);
+      assert.throws(() => peer.update(unrelated.id, { id: task.id, status: 'running' }), /решение Pack/);
+      assert.equal(peer.update(unrelated.id, { status: 'running' }).devId, 90123);
+      assert.equal(peer.list().filter((row) => row.devId === task.devId).length, 1);
+      assert.equal((await other.resolve(receipt.claimIdentity)).state, 'unknown');
+      assert.throws(retry);
+      assert.ok(record);
+      const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'controller', record });
+      const signature = sign(null, Buffer.from(payload), controller.privateKey);
+      assert.throws(() => ledger.append('witness', payload, signature));
+      ledger.append('controller', payload, signature);
+      assert.equal(ledger.verify(binding), null);
+      f.outbox.enqueue(intent);
       f.restart();
-      assert.equal((await reservations.deliver(intent)).state, 'held');
-      assert.equal(f.counters.terminalWrites, 0);
-      assert.equal((await f.send('GET', route)).body.task.status, 'doing');
-      return;
-    }
-    assert.deepEqual(terminalIntent(receipt, intent.fence, intent.completionId), intent);
-    f.restart();
-    f.faults.terminalReply = true;
-    f.faults.receiptOffline = true;
-    assert.equal((await reservations.deliver(f.outbox.pending()[0])).state, 'unknown');
-    f.restart();
-    store.close();
-    store = new Store(join(root, 'queue.db'));
-    assert.equal(store.attemptResult(task.id, 1).outcome, failed ? 'failed' : 'completed');
-    reservations = openOrdinaryReservations(store, f.client);
-    assert.deepEqual(reservations.pending(), [record]);
-    assert.equal((await reservations.resolve(receipt.claimIdentity)).state, 'unknown');
-    assert.throws(retry);
-    f.faults.receiptOffline = false;
-    assert.equal((await f.client.revoke(receipt)).state, 'committed');
-    const final = await reservations.deliver(f.outbox.pending()[0]);
-    assert.equal(final.state, 'committed');
-    f.outbox.settle(intent, final.receipt);
-    assert.equal(final.receipt.status, status);
-    assert.deepEqual(await reservations.resolve(receipt.claimIdentity), final);
-    assert.deepEqual(other.pending(), []);
-    assert.throws(() => other.reserve(binding, invocation));
-    assert.ok(retry());
-    assert.equal(f.counters.starts, 1);
-    assert.equal(f.counters.terminalWrites, 1);
-    assert.equal(store.attemptRelease(task.id, 1)?.ready, failed ? undefined : false);
-    assert.equal((await f.send('GET', 'tasks/' + task.devId)).body.task.status, status);
-  });
+      observer.send(binding);
+      const [proof] = await once(observer, 'message');
+      if (tamper) {
+        assert.deepEqual(proof, { held: true });
+        assert.equal(ledger.verify(binding), null);
+        assert.equal((await reservations.deliver(intent)).state, 'conflict');
+        assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+        return;
+      }
+      ledger.append('witness', proof.payload, Buffer.from(proof.signature, 'base64'));
+      assert.equal(ledger.verify(binding).kind, status === 'review' ? 'accepted' : 'releasable');
+      await writeFile(artifact, '{}');
+      const saved = db
+        .prepare("select payload from ordinary_evidence where role='witness' and completion=?")
+        .get(intent.completionId);
+      assert.deepEqual(JSON.parse(saved.payload).record.artifact, review);
+      if (scenario === 'new-claim') {
+        const gate = f.pauseTerminal();
+        const pending = reservations.deliver(intent);
+        await gate.arrived;
+        let next;
+        try {
+          next = await f.queue(a);
+          assert.ok(next.generation > a.generation);
+          assert.notEqual((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
+        } finally {
+          gate.release();
+        }
+        assert.equal((await pending).state, 'held');
+        const current = (await f.send('GET', route)).body.task;
+        assert.equal(current.status, 'queued');
+        assert.throws(() => ledger.confirmStopped(binding));
+        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
+        assert.notEqual((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
+        ledger.confirmStopped(binding);
+        assert.equal((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
+        return;
+      }
+      if (scenario === 'cancel-in-flight') {
+        const gate = f.pauseTerminal();
+        const pending = reservations.deliver(intent);
+        await gate.arrived;
+        try {
+          assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
+          store.update(task.id, { cancelRequested: true });
+        } finally {
+          gate.release();
+        }
+        assert.equal((await pending).state, 'conflict');
+        f.restart();
+        assert.equal((await reservations.deliver(intent)).state, 'held');
+        assert.equal(f.counters.terminalWrites, 1);
+        assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+        return;
+      }
+      if (scenario === 'cancelled') {
+        const disconnected = openOrdinaryReservations(peer, {
+          ...f.client,
+          revoke: async () => ({ state: 'unknown' }),
+        });
+        assert.equal((await disconnected.resolve(receipt.claimIdentity, { cancel: true })).state, 'unknown');
+        assert.throws(retry);
+        store.close();
+        store = new Store(join(root, 'queue.db'));
+        reservations = openOrdinaryReservations(store, f.client);
+        assert.throws(() => reservations.reserve(binding, invocation));
+        assert.equal((await reservations.deliver(intent)).state, 'held');
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
+        store.update(task.id, { cancelRequested: true });
+        f.restart();
+        assert.equal((await reservations.deliver(intent)).state, 'held');
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+        return;
+      }
+      assert.deepEqual(terminalIntent(receipt, intent.fence, intent.completionId), intent);
+      f.restart();
+      f.faults.terminalReply = true;
+      f.faults.receiptOffline = true;
+      assert.equal((await reservations.deliver(f.outbox.pending()[0])).state, 'unknown');
+      f.restart();
+      store.close();
+      store = new Store(join(root, 'queue.db'));
+      assert.equal(store.attemptResult(task.id, 1).outcome, failed ? 'failed' : 'completed');
+      reservations = openOrdinaryReservations(store, f.client);
+      assert.deepEqual(reservations.pending(), [record]);
+      assert.equal((await reservations.resolve(receipt.claimIdentity)).state, 'unknown');
+      assert.throws(retry);
+      f.faults.receiptOffline = false;
+      assert.equal((await f.client.revoke(receipt)).state, 'committed');
+      const final = await reservations.deliver(f.outbox.pending()[0]);
+      assert.equal(final.state, 'committed');
+      f.outbox.settle(intent, final.receipt);
+      assert.equal(final.receipt.status, status);
+      assert.deepEqual(await reservations.resolve(receipt.claimIdentity), final);
+      assert.deepEqual(other.pending(), []);
+      assert.throws(() => other.reserve(binding, invocation));
+      assert.ok(retry());
+      assert.equal(f.counters.starts, 1);
+      assert.equal(f.counters.terminalWrites, 1);
+      assert.equal(store.attemptRelease(task.id, 1)?.ready, failed ? undefined : false);
+      assert.equal((await f.send('GET', 'tasks/' + task.devId)).body.task.status, status);
+    },
+  );
 
 if (!process.env.OCW_ORDINARY_DISPOSABLE) {
   test('Одна квитанция при двух независимых клиентах разрешает ровно один запуск', async (t) => {

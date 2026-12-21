@@ -1,4 +1,5 @@
 // Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
+import { localEditModel } from './ordinary-linux-model.mjs';
 import { generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
@@ -27,13 +28,26 @@ try {
   const before = 'export const value = 1;';
   const file = 'value.js';
   const expected = 'export const value = 2;';
-  let child;
+  let child, native, calls;
   if (linux) {
     await assert.rejects(readFile(start.queue), { code: 'EACCES' });
     await assert.rejects(open(start.packFile, 'r+'), { code: 'EACCES' });
     const exited = once(runner, 'exit');
-    runner.send({ scenario: start.scenario, workspace, queue: start.queue, pack: start.packFile, privateMarker });
+    const model = start.scenario === 'opencode' ? await localEditModel(workspace) : null;
+    runner.on('message', (msg) => {
+      assert.equal(native, undefined);
+      native = msg;
+    });
+    runner.send({
+      scenario: start.scenario,
+      workspace,
+      queue: start.queue,
+      pack: start.packFile,
+      privateMarker,
+      ...(model ? { key: model.key, url: model.url, profile: start.profile, brief: start.brief } : {}),
+    });
     const [status, signal] = await exited;
+    calls = model?.finish();
     assert.equal(signal, null);
     child = { status, stderr: '' };
   } else {
@@ -70,7 +84,15 @@ try {
           ? 'success'
           : null;
   assert.ok(outcome);
-  process.send({ review });
+  if (calls) {
+    assert.deepEqual(native?.artifact, review);
+    assert.deepEqual(native.result, {
+      ordinaryReview: 'ordinary-review.json',
+      sourceRevision: start.commit,
+      changed: ['value.js'],
+    });
+  }
+  process.send({ review, execution: native?.result, calls });
   const [binding] = await once(process, 'message');
   assert.deepEqual(binding.start, start.receipt);
   const db = new DatabaseSync(start.packFile, { readOnly: true });

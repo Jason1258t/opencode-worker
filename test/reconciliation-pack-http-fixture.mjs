@@ -88,9 +88,11 @@ export async function fixture(
     faults.terminalBarrier = { entered, pause };
     return { arrived, release };
   }
+  const credentials = Object.fromEntries(Object.keys(identities).map((role) => [role, randomUUID()]));
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
-    const role = req.headers.authorization?.replace(/^Bearer /, '');
+    const token = req.headers.authorization?.replace(/^Bearer /, '');
+    const role = Object.keys(credentials).find((name) => credentials[name] === token);
     const who = Object.hasOwn(identities, role) ? identities[role] : null;
     const parts = url.pathname.split('/').slice(2);
     function finish(status, data) {
@@ -165,7 +167,7 @@ export async function fixture(
       redirect: 'error',
       signal: AbortSignal.timeout(native ? 8_000 : 2500),
       headers: {
-        Authorization: `Bearer ${who}`,
+        Authorization: `Bearer ${credentials[who]}`,
         'Content-Type': 'application/json',
         ...(native && { Connection: 'close' }),
       },
