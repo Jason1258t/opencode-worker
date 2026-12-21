@@ -32,21 +32,65 @@ db.exec('CREATE TABLE attempt_results (task_id TEXT, number INTEGER, outcome TEX
 const rule = { fixtureId: 'freellmapi-mobile', manifestSha256: 'a'.repeat(64) };
 let life = new TrustedUnitLifecycle(db, () => rule);
 const created = [];
-async function start(code, retainResult, child = false) {
+async function start(code, retainResult, child = false, mode = 'direct') {
   const task = { id: randomUUID(), project: 'fixture', devId: 982, queueGeneration: 1 };
   const attempt = { number: 1, unit: `ocw-${task.id.replaceAll('-', '')}-1.service`, dir: path.join(root, task.id) };
   await fs.mkdir(attempt.dir);
-  await fs.writeFile(path.join(attempt.dir, 'input.json'), JSON.stringify({ code, delay: 0, child }));
+  await fs.writeFile(
+    path.join(attempt.dir, 'input.json'),
+    JSON.stringify({ code, delay: mode === 'lost-reply' ? 1500 : 0, child }),
+  );
   if (retainResult) assert.ok(life.prepare(task, attempt));
   await executor.start(task, attempt, { repo: path.join(root, 'project') }, { retainResult });
   created.push(attempt);
-  if (retainResult) assert.ok(life.bind(task, attempt, await executor.inspect(attempt.unit)));
+  if (retainResult) {
+    if (mode === 'restart-gap') {
+      const restarted = new TrustedUnitLifecycle(db, () => rule);
+      assert.equal(await restarted.confirmStart(task, attempt, executor, true), false);
+      assert.equal(restarted.row(task, attempt).identity, null);
+    } else if (mode === 'first-read' || mode === 'lost-reply') {
+      let first = true;
+      assert.equal(
+        await life.confirmStart(
+          task,
+          attempt,
+          {
+            inspect: async (unit) => {
+              if (first && mode === 'first-read') {
+                first = false;
+                throw Error('temporary');
+              }
+              return executor.inspect(unit);
+            },
+            startEvidence: (...args) => executor.startEvidence(...args),
+          },
+          mode !== 'lost-reply',
+        ),
+        true,
+      );
+    } else assert.ok(life.bind(task, attempt, await executor.inspect(attempt.unit)));
+  }
   return { task, attempt };
 }
 try {
   const ordinary = await start(0, false);
   await new Promise((resolve) => setTimeout(resolve, 1500));
   assert.equal((await executor.inspect(ordinary.attempt.unit)).LoadState, 'not-found', 'Обычный быстрый unit выгружен');
+  for (const mode of ['first-read', 'lost-reply', 'restart-gap']) {
+    const sample = await start(0, true, false, mode);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const observed = await executor.inspect(sample.attempt.unit);
+    assert.equal(
+      life.success(sample.task, sample.attempt, observed, executor.runnerPresence(sample.attempt, observed)),
+      mode !== 'restart-gap',
+    );
+    db.prepare('INSERT INTO attempt_results VALUES (?,?,?)').run(sample.task.id, 1, 'completed');
+    if (mode === 'restart-gap') {
+      assert.equal(await life.cleanup(sample.task, sample.attempt, executor), false);
+      // Только изолированный владелец фикстуры разбирает unresolved unit, не controller recovery.
+      await executor.stop(sample.attempt.unit);
+    } else assert.equal(await life.cleanup(sample.task, sample.attempt, executor), true);
+  }
   const retained = await start(0, true);
   await new Promise((resolve) => setTimeout(resolve, 1500));
   db.close();
@@ -101,6 +145,12 @@ try {
     life.success(failed.task, failed.attempt, failure, executor.runnerPresence(failed.attempt, failure)),
     false,
   );
+  db.prepare('INSERT INTO attempt_results VALUES (?,?,?)').run(failed.task.id, 1, 'failed');
+  assert.equal(await life.cleanup(failed.task, failed.attempt, executor), true);
+  for (const attempt of created) {
+    const observed = await executor.inspect(attempt.unit);
+    assert.notEqual(observed.ActiveState, 'active', 'Откат допустим только после drain удержанных units');
+  }
   console.log(
     JSON.stringify({
       ok: true,
@@ -108,6 +158,10 @@ try {
       retainedAfterRestart: true,
       failureRejected: true,
       cleanupAfterPersist: true,
+      firstReadRecovered: true,
+      knownLiveLostReplyRecovered: true,
+      restartBeforeBindUnresolved: true,
+      drainedBeforeRollback: true,
     }),
   );
 } finally {

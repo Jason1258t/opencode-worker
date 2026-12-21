@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { TrustedUnitLifecycle } from '../trusted-unit-lifecycle.mjs';
+import { Executor } from '../executor.mjs';
 
 const task = { id: '2b7b370c-4bd2-4028-80a3-9101c90b917e', project: 'tfc-plans', devId: 982, queueGeneration: 3 };
 const attempt = { number: 1, unit: 'ocw-2b7b370c4bd2402880a39101c90b917e-1.service' };
@@ -83,8 +84,9 @@ test('Намерение cleanup сохраняется до stop и восст�
   db.exec('CREATE TABLE attempt_results (task_id TEXT, number INTEGER, outcome TEXT)');
   const life = () => new TrustedUnitLifecycle(db, () => rule, { bootId: () => 'cccccccc-cccc-cccc-cccc-cccccccccccc' });
   try {
-    life().prepare(task, attempt);
-    life().bind(task, attempt, state);
+    const original = life();
+    original.prepare(task, attempt);
+    original.bind(task, attempt, state);
     db.prepare('INSERT INTO attempt_results VALUES (?,?,?)').run(task.id, 1, 'completed');
     assert.equal(
       await life().cleanup(task, attempt, {
@@ -135,4 +137,62 @@ test('Намерение cleanup сохраняется до stop и восст�
   } finally {
     db.close();
   }
+});
+
+test('Startup подтверждается ограниченно и не усыновляется новым контроллером', async () => {
+  for (const mode of ['first-read', 'false-bind', 'lost-reply', 'restart-gap']) {
+    const db = new DatabaseSync(':memory:');
+    const make = () =>
+      new TrustedUnitLifecycle(db, () => rule, { bootId: () => 'cccccccc-cccc-cccc-cccc-cccccccccccc' });
+    try {
+      const original = make();
+      original.prepare(task, attempt);
+      let reads = 0;
+      const executor = {
+        inspect: async () => {
+          if (++reads === 1 && mode === 'first-read') throw Error('temporary');
+          return state;
+        },
+        startEvidence: (_a, _s, acknowledged) => (mode === 'lost-reply' ? !acknowledged : acknowledged),
+      };
+      if (mode === 'restart-gap') {
+        const restarted = make();
+        assert.equal(restarted.bind(task, attempt, state), false);
+        assert.equal(await restarted.confirmStart(task, attempt, executor, true), false);
+        assert.equal(restarted.row(task, attempt).identity, null);
+      } else {
+        if (mode === 'false-bind') {
+          const bind = original.bind.bind(original);
+          let first = true;
+          original.bind = (...args) => {
+            if (first) {
+              first = false;
+              return false;
+            }
+            return bind(...args);
+          };
+        }
+        assert.equal(await original.confirmStart(task, attempt, executor, mode !== 'lost-reply'), true);
+        assert.equal(original.success(task, attempt, state, false), true);
+      }
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test('Startup evidence требует точную единственную ExecStart и живое доказательство при потерянном ответе', () => {
+  const executor = new Executor({}, { runnerPath: '/fixture/runner.mjs' });
+  const sample = { dir: '/fixture/attempt' };
+  const command = `{ path=${process.execPath} ; argv[]=${process.execPath} /fixture/runner.mjs /fixture/attempt/input.json ; ignore_errors=no ; }`;
+  const observed = { ExecStart: command, MainPID: '0', ExecMainPID: '123' };
+  assert.equal(executor.startEvidence(sample, observed, true), true);
+  assert.equal(executor.startEvidence(sample, observed, false), false);
+  for (const ExecStart of [
+    '',
+    command.replace(`path=${process.execPath}`, 'path=/foreign/node'),
+    command.replace('/fixture/runner.mjs', '/foreign/runner.mjs'),
+    command + command,
+  ])
+    assert.equal(executor.startEvidence(sample, { ...observed, ExecStart }, true), false);
 });

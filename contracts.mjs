@@ -102,6 +102,9 @@ class FakeExecutor {
     this.stopped.push(unit);
     this.state[unit] = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' };
   }
+  startEvidence() {
+    return true;
+  }
   async mode() {}
 }
 
@@ -2780,6 +2783,10 @@ export function linkWorkspaces(wt) {
   await step('Снимок #971', 'Точный retained lifecycle и запреты проверяются через worker.reconcile', async () => {
     for (const scenario of [
       'success',
+      'first-read-failure',
+      'false-first-bind',
+      'lost-start-reply',
+      'restart-before-bind',
       'missing-binding',
       'stale-boot',
       'wrong-identity',
@@ -2803,6 +2810,31 @@ export function linkWorkspaces(wt) {
           return { receipt: { ...payload, pngSha256: 'b'.repeat(64) }, bytes: Buffer.from('mock transport result') };
         };
         ex.runnerPresence = () => (scenario === 'unknown-presence' ? null : scenario === 'live-child');
+        const originalStart = ex.start.bind(ex),
+          originalInspect = ex.inspect.bind(ex);
+        let reads = 0;
+        ex.inspect = async (...args) => {
+          if (++reads === 1 && ['first-read-failure', 'lost-start-reply'].includes(scenario)) throw Error('temporary');
+          return originalInspect(...args);
+        };
+        ex.start = async (...args) => {
+          await originalStart(...args);
+          if (scenario === 'restart-before-bind') w.trustedUnits.startScopes.clear();
+          if (scenario === 'lost-start-reply') throw Error('known live lost reply');
+        };
+        if (scenario === 'false-first-bind') {
+          const bind = w.trustedUnits.bind.bind(w.trustedUnits);
+          let first = true;
+          w.trustedUnits.bind = (...args) => {
+            if (first) {
+              first = false;
+              return false;
+            }
+            return bind(...args);
+          };
+        }
+        let modes = 0;
+        ex.mode = async () => modes++;
         await w.launch(w.store.get(row.id));
         const running = w.store.get(row.id),
           attempt = running.attempts.at(-1);
@@ -2812,6 +2844,13 @@ export function linkWorkspaces(wt) {
         );
         await w.reconcile(running);
         assert.equal(launches, 0);
+        if (scenario === 'restart-before-bind') {
+          assert.equal(modes, 0);
+          assert.equal(ex.stopped.length, 0);
+          await assert.rejects(w.cancelTask(row.id), /Идентичность/);
+          assert.equal(ex.stopped.length, 0);
+          w.store.update(row.id, { cancelRequested: false });
+        }
         ex.state[attempt.unit] = {
           ...ex.state[attempt.unit],
           ActiveState: 'active',
@@ -2837,7 +2876,11 @@ export function linkWorkspaces(wt) {
         if (scenario === 'unloaded')
           Object.assign(ex.state[attempt.unit], { LoadState: 'not-found', ActiveState: 'inactive', SubState: 'dead' });
         await w.reconcile(w.store.get(row.id));
-        assert.equal(launches, scenario === 'success' ? 1 : 0, scenario);
+        assert.equal(
+          launches,
+          ['success', 'first-read-failure', 'false-first-bind', 'lost-start-reply'].includes(scenario) ? 1 : 0,
+          scenario,
+        );
         if (['live-child', 'unknown-presence'].includes(scenario))
           assert.equal(
             w.store.get(row.id).status,
@@ -2845,12 +2888,16 @@ export function linkWorkspaces(wt) {
             'Неподтверждённое отсутствие процесса не освобождает слот',
           );
         const saved = w.store.attemptResult(row.id, attempt.number);
-        if (scenario === 'success') {
+        if (['success', 'first-read-failure', 'false-first-bind', 'lost-start-reply'].includes(scenario)) {
           assert.equal(saved.result.trustedScreenshot.status, 'captured');
           assert.ok(w.trustedUnits.row(w.store.get(row.id), attempt, true).cleaned);
           await w.reconcile(w.store.get(row.id));
           assert.equal(launches, 1, 'Повтор finalization не повторяет capture');
-        } else if (saved) assert.notEqual(saved.result.trustedScreenshot?.status, 'captured', scenario);
+        } else if (saved) {
+          if (scenario === 'restart-before-bind')
+            assert.equal(saved.result.ok, true, 'Runner outcome не зависит от PNG');
+          assert.notEqual(saved.result.trustedScreenshot?.status, 'captured', scenario);
+        }
       } finally {
         w.store.close();
       }

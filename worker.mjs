@@ -1594,6 +1594,10 @@ export class Worker {
     try {
       if (attempt) {
         const state = await this.executor.inspect(attempt.unit);
+        if (this.trustedUnits.owns(task, attempt) && !this.trustedUnits.matches(task, attempt, state, true)) {
+          this.trustedUnits.unresolved(task, attempt, 'cancel-requires-operator');
+          throw new Error('Идентичность unit не подтверждена; остановка требует оператора');
+        }
         if (state.LoadState !== 'not-found') await this.executor.stop(attempt.unit);
         stopped = true;
         const cleanup =
@@ -3739,6 +3743,14 @@ export class Worker {
     const retainedSuccess = retained && this.trustedUnits.success(task, attempt, state, retainedPresence);
     const active =
       !retained && ['active', 'activating', 'deactivating', 'reloading', 'refreshing'].includes(state?.ActiveState);
+    if (active && this.trustedUnits.owns(task, attempt) && !this.trustedUnits.matches(task, attempt, state, true)) {
+      this.trustedUnits.unresolved(task, attempt, 'active-identity-unconfirmed');
+      observe(
+        'retained-identity-unconfirmed',
+        'Идентичность запуска не подтверждена; автоматическое управление unit запрещено',
+      );
+      return;
+    }
     if (active) {
       if (state.ControlGroup?.startsWith('/')) attempt.unitControlGroup = state.ControlGroup;
       if (previous) {
@@ -3879,15 +3891,6 @@ export class Worker {
     } catch {
       /* Runner мог завершить запись после первой проверки: см. выдержку ниже. */
     }
-    if (result && this.trustedUnits.owns(task, attempt) && !retainedSuccess) {
-      result = {
-        ...result,
-        ok: false,
-        retryable: false,
-        resumeable: false,
-        error: 'Системная идентичность или успешное завершение защищённой попытки не подтверждены',
-      };
-    }
     const crashed = !result;
     if (crashed) {
       const grace = 5000;
@@ -3967,6 +3970,10 @@ export class Worker {
     const unitResult = state.Result ?? '';
     // Only the protected controller can attach actual trusted captures; ignore any runner field.
     delete result.trustedScreenshot;
+    if (this.trustedUnits.owns(task, attempt) && !retainedSuccess) {
+      this.trustedUnits.unresolved(task, attempt, 'capture-systemd-unconfirmed');
+      result.trustedScreenshot = { status: 'unavailable', reason: 'systemd-proof-unconfirmed' };
+    }
     if (
       !alreadyFinalized &&
       terminal &&

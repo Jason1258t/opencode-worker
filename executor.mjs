@@ -16,7 +16,7 @@ export class Executor {
         '--user',
         'show',
         unit,
-        '--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp,InvocationID,ExecMainStartTimestampMonotonic,RemainAfterExit',
+        '--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp,InvocationID,ExecMainStartTimestampMonotonic,RemainAfterExit,ExecStart',
       ],
       { allowFailure: true, timeout: 10000 },
     );
@@ -80,6 +80,30 @@ export class Executor {
     const file = path.join(dir, 'system.log');
     fs.writeFileSync(file, text, { mode: 0o600 });
     return file;
+  }
+  /** Только положительное наблюдение фиксированной команды собственного запуска. */
+  startEvidence(attempt, state, acknowledged) {
+    const expected = [process.execPath, this.runnerPath, path.join(attempt.dir, 'input.json')];
+    if (expected.some((value) => /[\s;{}\\]/.test(value))) return false;
+    if (
+      (state.ExecStart?.match(/\bpath=/g) ?? []).length !== 1 ||
+      (state.ExecStart?.match(/argv\[\]=/g) ?? []).length !== 1
+    )
+      return false;
+    const binary = /\bpath=([^;]+);/.exec(state.ExecStart ?? '')?.[1]?.trim();
+    if (binary !== process.execPath) return false;
+    const argv = /(?:^|;\s*)argv\[\]=([^;]+);/.exec(state.ExecStart ?? '')?.[1]?.trim();
+    if (argv !== expected.join(' ')) return false;
+    if (acknowledged) return true;
+    if (!/^[1-9][0-9]*$/.test(String(state.MainPID ?? '')) || state.MainPID !== state.ExecMainPID) return false;
+    try {
+      return (
+        JSON.stringify(fs.readFileSync(`/proc/${state.MainPID}/cmdline`, 'utf8').split('\0').filter(Boolean)) ===
+        JSON.stringify(expected)
+      );
+    } catch {
+      return false;
+    }
   }
   async start(task, attempt, project, { retainResult = false } = {}) {
     const c = this.config;

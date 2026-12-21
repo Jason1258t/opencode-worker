@@ -344,7 +344,15 @@ export class Instance {
       if (ordinaryAdmission) await beforeStart(task, attempt);
       const retainResult = trustedUnits?.prepare(task, attempt) === true;
       await this.executor.start(task, attempt, project, { retainResult });
-      if (retainResult) trustedUnits.bind(task, attempt, await this.executor.inspect(unit));
+      const identityConfirmed = !retainResult || (await trustedUnits.confirmStart(task, attempt, this.executor, true));
+      if (!identityConfirmed)
+        appendJournal(dir, {
+          stage: 'systemd',
+          event: 'identity-unresolved',
+          status: 'info',
+          detail: 'Runner запущен; доверенная съёмка и автоматическая уборка требуют подтверждённой identity',
+          attempt: n,
+        });
       appendJournal(dir, { stage: 'systemd', event: 'start', status: 'ok', detail: unit, attempt: n });
       this.current = { devId: task.devId, attempt: attempt.number, startedAt: now() };
       emitEvent(this.onEvent, 'started', {
@@ -356,11 +364,27 @@ export class Instance {
         provider: this.provider,
         at: now(),
       });
-      return { ok: true, attempt, unit, dir };
+      return {
+        ok: true,
+        attempt,
+        unit,
+        dir,
+        ...(!identityConfirmed && { warning: 'Системная identity не подтверждена; PNG недоступен' }),
+      };
     } catch (e) {
       // Ответ запуска мог потеряться после создания unit: живую попытку нельзя запускать повторно.
-      const state = await this.executor.inspect(unit);
-      if (['active', 'activating', 'deactivating'].includes(state.ActiveState)) {
+      let state = null;
+      for (let read = 0; read < 3 && !state; read++) {
+        state = await this.executor.inspect(unit).catch(() => null);
+        if (!state && read < 2) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      if (!state && trustedUnits?.owns(task, attempt)) {
+        trustedUnits.unresolved(task, attempt, 'start-outcome-unconfirmed');
+        this.current = { devId: task.devId, attempt: attempt.number, startedAt: now() };
+        return { ok: true, attempt, unit, dir, warning: 'Исход запуска не подтверждён; повтор и остановка запрещены' };
+      }
+      if (['active', 'activating', 'deactivating'].includes(state?.ActiveState)) {
+        if (trustedUnits?.owns(task, attempt)) await trustedUnits.confirmStart(task, attempt, this.executor, false);
         appendJournal(dir, {
           stage: 'systemd',
           event: 'start',
