@@ -1782,3 +1782,8 @@ provenanceStatus=runner-observed-fixture подтверждает наблюде
 не качество модели: sourceKind=synthetic, qualityMeasured=false и modelQualityScore=null.
 Счётчик runnerObservedFixtureRuns публикуется отдельно внутри qualityCases.
 Подключение реального transport с бюджетом и подтверждение живого качества остаются в #1013.
+
+`ocw quality pipeline-fixture --file scenario.json --db acceptance.db --run-id ID`
+подключает тот же изолированный runner к штатному benchmark pipeline. Вердикт pipeline
+читает сохранённый журнал; дополнительный smoke не отправляет запросов. Контракт,
+fixture-only происхождение и граница с provider transport — [bench/CONTRACT.md](bench/CONTRACT.md#объективная-http-фикстура-в-штатном-pipeline).
