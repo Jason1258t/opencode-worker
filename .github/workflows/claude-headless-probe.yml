@@ -3,12 +3,12 @@ name: Isolated Claude CLI transport proof
 on:
   pull_request:
     paths:
-      - claude-headless-probe.mjs
+      - test/claude-headless-probe.mjs
       - test/claude-headless-probe.test.mjs
       - .github/workflows/claude-headless-probe.yml
   push:
     paths:
-      - claude-headless-probe.mjs
+      - test/claude-headless-probe.mjs
       - test/claude-headless-probe.test.mjs
       - .github/workflows/claude-headless-probe.yml
 

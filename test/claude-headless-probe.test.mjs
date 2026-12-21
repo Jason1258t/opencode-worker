@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import test from 'node:test';
-import { runClaudeHeadlessProbe } from '../claude-headless-probe.mjs';
+import { runClaudeHeadlessProbe } from './claude-headless-probe.mjs';
 
 const binary = process.env.OCW_CLAUDE_PROBE_BIN;
 const prompt = 'Write exactly mock-sse-accepted.';
