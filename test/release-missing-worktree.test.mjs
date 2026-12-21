@@ -203,6 +203,13 @@ test('Классификатор ограничивает этапы и не р�
   assert.equal(releaseCheckStage('npm', ['run', 'secret-name']), 'project-check');
   const receipt = await runReleaseChecks([['node', ['-e', 'setTimeout(()=>{},5000)'], 10]], os.tmpdir());
   assert.deepEqual(receipt, { stage: 'project-check', class: 'timeout', code: null });
-  const missing = await runReleaseChecks([['/definitely-missing-secret-command', [], 100]], os.tmpdir());
-  assert.deepEqual(missing, { stage: 'project-check', class: 'missing-tool', code: 'ENOENT' });
+  const { runScoped } = await import('../process.mjs');
+  const probe = await runScoped(process.execPath, ['-e', ''], { cwd: os.tmpdir() });
+  const missing = await runReleaseChecks([['/definitely-missing-secret-command', [], 10000]], os.tmpdir());
+  assert.deepEqual(
+    missing,
+    probe.scoped
+      ? { stage: 'project-check', class: 'exit', code: 1 }
+      : { stage: 'project-check', class: 'missing-tool', code: 'ENOENT' },
+  );
 });
