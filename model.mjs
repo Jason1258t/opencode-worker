@@ -315,7 +315,8 @@ export function bypassProxy(host, noProxy = '') {
     });
 }
 
-const proxyAgents = new Map();
+const proxyPools = new Map();
+const maxProxyRequestsPerOrigin = 2;
 const connectHeadLimit = 16 * 1024;
 const maxTunnelStageMs = 45000;
 const retryableProxyErrors = new Set([
@@ -472,21 +473,74 @@ async function connectThroughProxy(proxyUrl, host, port, context) {
   }
 }
 
-function proxyAgent(proxyUrl) {
-  const cached = proxyAgents.get(proxyUrl);
+function proxyPool(proxyUrl) {
+  const cached = proxyPools.get(proxyUrl);
   if (cached) return cached;
-  const agent = new https.Agent({ keepAlive: true, maxSockets: 2, keepAliveMsecs: 30000 });
+  // Своя очередь контролирует слоты. У Agent нет очереди запросов, которая может подставить
+  // параметры закрытого сокета при создании следующего; свободные туннели сохраняем.
+  const agent = new https.Agent({
+    keepAlive: true,
+    maxSockets: Infinity,
+    maxFreeSockets: maxProxyRequestsPerOrigin,
+    keepAliveMsecs: 30000,
+  });
   agent.createConnection = (options, callback) => {
     const context = options.ocwProviderDeadline;
     const host = options.host ?? options.hostname;
     const port = Number(options.port ?? 443);
     connectThroughProxy(proxyUrl, host, port, context).then(
-      (socket) => callback(null, socket),
+      (socket) => {
+        if (context.signal.aborted) {
+          socket.destroy();
+          callback(context.signal.reason);
+        } else {
+          callback(null, socket);
+        }
+      },
       (error) => callback(error),
     );
   };
-  proxyAgents.set(proxyUrl, agent);
-  return agent;
+  const pool = { agent, origins: new Map() };
+  proxyPools.set(proxyUrl, pool);
+  return pool;
+}
+
+function reserveProxyRequest(pool, origin, context) {
+  context.mark('agent-queue');
+  let group = pool.origins.get(origin);
+  if (!group) {
+    group = { active: 0, queue: [] };
+    pool.origins.set(origin, group);
+  }
+  const lease = () => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = group.queue.shift();
+      if (next) next();
+      else if (--group.active === 0) pool.origins.delete(origin);
+    };
+  };
+  if (group.active < maxProxyRequestsPerOrigin) {
+    group.active++;
+    return Promise.resolve(lease());
+  }
+  const signal = context.signal;
+  return new Promise((resolve, reject) => {
+    const admit = () => {
+      signal.removeEventListener('abort', cancel);
+      resolve(lease());
+    };
+    const cancel = () => {
+      const index = group.queue.indexOf(admit);
+      if (index >= 0) group.queue.splice(index, 1);
+      reject(signal.reason);
+    };
+    group.queue.push(admit);
+    signal.addEventListener('abort', cancel, { once: true });
+    if (signal.aborted) cancel();
+  });
 }
 
 function waitBeforeRetry(context, delayMs) {
@@ -513,17 +567,25 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
   try {
     if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
       context.mark('response-headers');
-      const response = await fetch(url, { method, headers, body, signal: context.signal });
+      // Редирект — ответ текущего адреса, не разрешение переслать заголовки или повторить POST.
+      const response = await fetch(url, { method, headers, body, signal: context.signal, redirect: 'manual' });
       context.mark('response-body');
       const text = await response.text();
       context.mark();
       return { status: response.status, body: text, headers: response.headers };
     }
     const port = Number(target.port || 443);
+    const pool = proxyPool(proxyUrl);
+    const origin = `${target.hostname}:${port}`;
     const safeRead = ['GET', 'HEAD'].includes(String(method).toUpperCase()) && body == null;
     for (let attempt = 0; ; attempt++) {
       try {
-        return await proxyRequest({ target, proxyUrl, port, method, headers, body, context });
+        const release = await reserveProxyRequest(pool, origin, context);
+        try {
+          return await proxyRequest({ target, agent: pool.agent, port, method, headers, body, context });
+        } finally {
+          release();
+        }
       } catch (error) {
         const failure = transportError(error, context.stage);
         if (
@@ -545,7 +607,7 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
   }
 }
 
-function proxyRequest({ target, proxyUrl, port, method, headers, body, context }) {
+function proxyRequest({ target, agent, port, method, headers, body, context }) {
   context.mark('agent-queue');
   return new Promise((resolve, reject) => {
     const signal = context.signal;
@@ -561,7 +623,7 @@ function proxyRequest({ target, proxyUrl, port, method, headers, body, context }
       path: `${target.pathname}${target.search}`,
       method,
       headers,
-      agent: proxyAgent(proxyUrl),
+      agent,
       ocwProviderDeadline: context,
     });
     const finish = (error, value) => {

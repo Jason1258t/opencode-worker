@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import tls from 'node:tls';
 import test from 'node:test';
-import { providerFetch } from '../model.mjs';
+import { controlRequest, fetchCatalog, providerFetch } from '../model.mjs';
 
 const tlsFixture = await mkdtemp(join(tmpdir(), 'ocw-provider-deadline-'));
 const keyFile = join(tlsFixture, 'key.pem');
@@ -254,4 +255,58 @@ test('retry delay and a second hanging CONNECT share the first monotonic deadlin
   assert.ok(performance.now() - start < 1870);
   assert.equal(proxy.arrivals.length, 2);
   await until(() => proxy.sockets.size === 0, 'retry left a live socket');
+});
+
+test('the direct catalog and control request never follow a provider redirect', async (t) => {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    calls.push({ method: req.method, path: req.url });
+    req.resume();
+    if (req.url === '/redirected') return res.end('unexpected replay');
+    res.writeHead(req.method === 'POST' ? 307 : 308, { Location: '/redirected' }).end();
+  });
+  const { port } = await serve(t, server);
+  const old = process.env.NO_PROXY;
+  process.env.NO_PROXY = '127.0.0.1';
+  t.after(() => (old === undefined ? delete process.env.NO_PROXY : (process.env.NO_PROXY = old)));
+  const local = `http://127.0.0.1:${port}`;
+  await assert.rejects(
+    fetchCatalog({ url: local + '/catalog', timeoutMs: 800 }),
+    (error) => error.network.status === 308,
+  );
+  const result = await controlRequest({
+    url: local + '/control',
+    key: 'fixture-only',
+    model: 'fixture',
+    timeoutMs: 800,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.network.status, 307);
+  assert.deepEqual(calls, [
+    { method: 'GET', path: '/catalog' },
+    { method: 'POST', path: '/control' },
+  ]);
+});
+
+test('a live queued request receives a new tunnel when earlier sockets die', async (t) => {
+  let served = 0;
+  const target = await tlsTarget(t, (req, res) => {
+    served++;
+    if (req.url === '/after') res.end('fresh request');
+    // Старые запросы удерживают оба слота до собственного срока.
+  });
+  const proxy = await proxyFixture(t, target.tunnel, { targetPort: target.port });
+  const earlier = Promise.allSettled([
+    providerFetch(proxy.url, { timeoutMs: 300 }),
+    providerFetch(proxy.url, { timeoutMs: 300 }),
+  ]);
+  await until(() => served === 2, 'first two requests did not occupy their slots');
+  const current = await providerFetch(proxy.url.replace(/models$/, 'after'), { timeoutMs: 950 });
+  assert.equal(current.body, 'fresh request');
+  for (const old of await earlier) {
+    assert.equal(old.status, 'rejected');
+    assert.equal(old.reason.stage, 'response-headers');
+  }
+  assert.equal(served, 3);
+  assert.equal(proxy.arrivals.length, 3);
 });
