@@ -76,7 +76,7 @@ if systemctl is-active --quiet "$name"; then exit 1; fi
 phase=editor
 observer_pid=$(systemctl show -p MainPID --value "$observer")
 [[ $observer_pid =~ ^[1-9][0-9]*$ ]]
-sudo systemd-run "${base[@]}" --unit="$editor" \
+sudo systemd-run "${base[@]}" --unit="${name:?}" \
   -p "NetworkNamespacePath=/proc/$observer_pid/ns/net" -p "ReadWritePaths=$root/output" -p "InaccessiblePaths=/run" \
   -p RemainAfterExit=yes -p ExitType=cgroup \
   /usr/bin/setpriv --reuid=10483 --regid=10483 --clear-groups "$node_bin" "$root/worker/test/ordinary-hosted-editor.mjs" "$root/input/input.json"
