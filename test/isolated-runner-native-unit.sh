@@ -68,7 +68,7 @@ ProtectHome=yes
 InaccessiblePaths=$fixture_root/control
 ReadWritePaths=$fixture_root/output
 MemoryMax=384M
-TasksMax=32
+TasksMax=64
 TimeoutStartSec=70s
 UNIT
 cat >"$stage/$unit.path" <<UNIT
@@ -135,4 +135,5 @@ systemctl show --property=Version --value >/dev/null
 test "$(systemctl show -p PrivateUsers --value "$unit.service")" = yes
 test "$(systemctl show -p PrivateNetwork --value "$unit.service")" = yes
 test "$(systemctl show -p ProtectSystem --value "$unit.service")" = strict
+test "$(systemctl show -p TasksMax --value "$unit.service")" = 64
 printf '%s\n' '{"nativeSystemd":true,"distinctHostUid":true,"fixedActualRunner":true,"boundRunnerProof":true,"typedHandoff":true,"rejectedCommand":true,"restartRecovered":true,"controllerAndManagerHealthy":true,"sandbox":true}'

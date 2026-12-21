@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -103,7 +103,20 @@ if (verb === 'submit') {
         maxBuffer: 128 * 1024,
         timeout: 55_000,
       },
-    );
+    ).catch((error) => {
+      const current = /^0::(\/[^\n]*)$/m.exec(readFileSync('/proc/self/cgroup', 'utf8'))?.[1];
+      if (current) {
+        const cgroup = resolve('/sys/fs/cgroup', '.' + current);
+        if (cgroup.startsWith('/sys/fs/cgroup/')) {
+          for (const filename of ['pids.events', 'memory.events']) {
+            try {
+              console.error(filename, readFileSync(join(cgroup, filename), 'utf8').trim());
+            } catch {}
+          }
+        }
+      }
+      throw error;
+    });
     assert.match(child.stdout, /PASS actual runner accepted one valid Markdown file/);
     const lines = child.stdout.trim().split('\n');
     const proof = JSON.parse(lines.at(-1));
