@@ -1,4 +1,4 @@
-import { createHash, verify } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { readFile } from 'node:fs/promises';
@@ -50,7 +50,8 @@ function currentAcceptance(db, scope, done) {
       and t.branch='feat/fixture' and s.principal='controller-uid-fixture'
     join worker_reconcile_control c on c.task_id=t.id and c.start_identity=s.identity and c.principal=s.principal
     join checks k on k.task_id=t.id and k.removed_at is null
-    join notes n on n.task_id=t.id and n.id=? and n.kind='report'
+    join notes n on n.task_id=t.id and n.id=? and n.kind='report' and n.created_at>=l.consumed
+      and n.id=(select max(id) from notes where task_id=t.id and kind='report')
     where t.id=? and s.queue_id=? and s.generation=? and s.attempt=? and s.identity=?
       and s.holder=? and s.committed_rev=? and s.project=? and l.invocation=? and l.consumed>0
       and l.closed is null and c.revoked_at is null and c.completion_id is null`,
@@ -75,13 +76,5 @@ function currentAcceptance(db, scope, done) {
     row.text === criterion &&
     row.done === Number(done) &&
     row.report === 'ordinary-review.json sha256 ' + scope.artifact
-  );
-}
-
-export function acceptsCheck(db, key, scope, approval) {
-  if (!scope || !approval?.signature || !isDeepStrictEqual(scope, approval.scope)) return false;
-  return (
-    verify(null, Buffer.from(JSON.stringify(scope)), key, Buffer.from(approval.signature, 'base64')) &&
-    currentAcceptance(db, scope, false)
   );
 }

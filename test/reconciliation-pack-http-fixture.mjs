@@ -122,14 +122,16 @@ export async function fixture(
       }
       if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
       const body = content && JSON.parse(content);
-      if (
-        evidence?.allowCheck &&
-        req.method === 'POST' &&
-        parts[0] === 'tasks' &&
-        parts[2] === 'checks' &&
-        !evidence.allowCheck(Number(parts[1]), body, role)
-      )
-        return finish(409, {});
+      // Только изолированная обвязка. Оператор определяется по временной учётной записи.
+      if (evidence?.accept && req.method === 'POST' && parts.length === 1 && parts[0] === 'fixture-approval') {
+        const result = evidence.accept(who, body);
+        if (faults.checkReply) {
+          faults.checkReply = false;
+          res.destroy();
+          return;
+        }
+        return finish(200, result);
+      }
       const [status, payload] = await pack.route(req.method, parts, url.searchParams, body, who);
       if (status === 200 && parts[2] === 'reconcile-launch' && faults.launchReply) {
         faults.launchReply = false;

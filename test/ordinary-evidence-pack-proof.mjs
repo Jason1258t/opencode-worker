@@ -1,4 +1,4 @@
-import { criterion, acceptanceScope, acceptsCheck } from './ordinary-acceptance.mjs';
+import { criterion, acceptanceScope } from './ordinary-acceptance.mjs';
 import { launchUnit } from './ordinary-unit-proof.mjs';
 import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
 import { test } from 'node:test';
@@ -22,6 +22,9 @@ import { createTerminalReconciliation, terminalIntent } from '../terminal-reconc
 const { openOrdinaryEvidence } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-evidence-ledger.mjs')
 );
+const { openOrdinaryCheck } = await import(
+  join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-check-approval.mjs')
+);
 const scenarios = [
   'provider-mismatch',
   'success',
@@ -30,6 +33,7 @@ const scenarios = [
   'wrong-check',
   'check-race',
   'lease-race',
+  'report-race',
   'partial',
   'failed',
   'cancelled',
@@ -92,25 +96,10 @@ for (const scenario of selected)
       const controller = generateKeyPairSync('ed25519');
       const keys = { controller: controller.publicKey, witness: createPublicKey(hello.key) };
       let db, ledger, packFile;
-      let pendingCheck;
+      let scope, applyCheck;
       const evidence = {
-        allowCheck(id, body, who) {
-          if (
-            who === 'operator' &&
-            ['wrong-check', 'check-race'].includes(scenario) &&
-            JSON.stringify(body) === JSON.stringify({ add: ['Другая проверка'] })
-          )
-            return true;
-          const request = pendingCheck;
-          pendingCheck = null;
-          return (
-            who === 'operator' &&
-            request &&
-            id === request.scope.receipt.devId &&
-            JSON.stringify(body) === JSON.stringify({ done: [request.scope.num] }) &&
-            Date.now() < request.deadline &&
-            acceptsCheck(db, keys.witness, request.scope, request.approval)
-          );
+        accept(who, approval) {
+          return applyCheck(who, scope, approval);
         },
         criterion,
         shared,
@@ -118,6 +107,13 @@ for (const scenario of selected)
           packFile = join(dir, 'dev.db');
           db = new DatabaseSync(packFile);
           ledger = openOrdinaryEvidence(db, keys);
+          applyCheck = openOrdinaryCheck(db, {
+            ...keys,
+            operatorId: 'operator-fixture',
+            principal: 'controller-uid-fixture',
+            branch: 'feat/fixture',
+            criterion,
+          });
         },
         close() {
           db.close();
@@ -341,30 +337,42 @@ for (const scenario of selected)
       const report = await f.send('POST', route + '/notes', { text, kind: 'report' });
       assert.equal(report.status, 201);
       const reportId = report.body.notes.find((n) => n.kind === 'report').id;
-      let scope;
       if (status === 'review') {
         if (scenario === 'wrong-check')
           assert.equal((await f.send('POST', route + '/checks', { add: ['Другая проверка'] }, 'operator')).status, 200);
-        const deadline = Date.now() + 10000;
         observer.send({ reportId });
         const [approval] = await once(observer, 'message');
         scope = acceptanceScope(receipt, invocation, reportId, review, profile.sourceCommit);
         if (['wrong-check', 'wrong-artifact'].includes(scenario)) {
           assert.deepEqual(approval, { held: true });
-          assert.equal(acceptsCheck(db, keys.witness, scope, approval), false);
+          assert.equal(db.prepare('select count(*) n from ordinary_check_receipt').get().n, 0);
           assert.equal(db.prepare('select count(*) as n from checks where done=1').get().n, 0);
           assert.equal((await f.send('GET', route)).body.task.status, 'doing');
           assert.equal(f.counters.terminalWrites, 0);
           return;
         }
-        assert.equal(acceptsCheck(db, keys.controller, scope, approval), false);
-        assert.equal(acceptsCheck(db, keys.witness, { ...scope, invocation: randomUUID() }, approval), false);
-        assert.equal(acceptsCheck(db, keys.witness, scope, approval), true);
-        const mark = () => f.send('POST', route + '/checks', { done: [scope.num] }, 'operator');
-        assert.equal((await mark()).status, 409);
-        pendingCheck = { scope, approval, deadline };
-        if (scenario === 'lease-race' || scenario === 'check-race') {
-          if (scenario === 'lease-race') {
+        const mark = (ticket = approval, role = 'operator') => f.send('POST', 'fixture-approval', ticket, role);
+        assert.equal((await mark(approval, 'controller')).status, 403);
+        assert.equal((await mark(approval, 'runner')).status, 403);
+        assert.equal(
+          (
+            await mark({
+              ...approval,
+              signature: sign(null, Buffer.from(JSON.stringify(approval.scope)), controller.privateKey).toString(
+                'base64',
+              ),
+            })
+          ).status,
+          409,
+        );
+        assert.equal((await mark({ ...approval, scope: { ...approval.scope, invocation: randomUUID() } })).status, 409);
+        if (['report-race', 'lease-race', 'check-race'].includes(scenario)) {
+          if (scenario === 'report-race')
+            assert.equal(
+              (await f.send('POST', route + '/notes', { kind: 'report', text: 'Новый результат' })).status,
+              201,
+            );
+          else if (scenario === 'lease-race') {
             // Только временная SQLite. Имитируем чужую аренду даже без изменения rev.
             const changed = db
               .prepare('update tasks set claim_id=?,claim_expires_at=?,claim_ttl=60000 where id=? and rev=?')
@@ -383,9 +391,19 @@ for (const scenario of selected)
           assert.deepEqual((await once(observer, 'message'))[0], { held: true });
           return;
         }
-        assert.equal((await mark()).status, 200);
+        if (scenario === 'success') {
+          f.faults.checkReply = true;
+          await assert.rejects(mark(), /fetch failed/);
+          f.restart();
+        } else assert.equal((await mark()).status, 200);
+        const savedCheck = db
+          .prepare('select payload,signature,operator from ordinary_check_receipt where claim=? and invocation=?')
+          .get(receipt.claimIdentity, invocation);
+        assert.equal(savedCheck.operator, 'operator-fixture');
+        assert.equal(savedCheck.payload, JSON.stringify(approval.scope));
+        assert.equal(Buffer.from(savedCheck.signature).toString('base64'), approval.signature);
+        assert.equal(db.prepare('select done from checks where task_id=? and num=1').get(a.devId).done, 1);
         assert.equal((await mark()).status, 409);
-        assert.equal(acceptsCheck(db, keys.witness, scope, approval), false);
         if (tamper) await writeFile(artifact, '{}');
       }
       const intent = terminalIntent(receipt, await f.client.readFence(receipt));

@@ -125,7 +125,7 @@ try {
     });
   }
   process.send({ review, execution: native?.result, calls });
-  let approved;
+  let approved, ticket;
   if (outcome === 'success') {
     const [request] = await once(process, 'message');
     approved = await inspectAcceptance(start, invocation, request.reportId, review, false);
@@ -136,10 +136,10 @@ try {
       process.disconnect();
       process.exit(0);
     }
-    process.send({
-      scope: approved,
-      signature: sign(null, Buffer.from(JSON.stringify(approved)), privateKey).toString('base64'),
-    });
+    const issuedAt = Date.now();
+    const scope = { ...approved, issuedAt, validUntil: issuedAt + 10000 };
+    ticket = { scope, signature: sign(null, Buffer.from(JSON.stringify(scope)), privateKey).toString('base64') };
+    process.send(ticket);
   }
   const [binding] = await once(process, 'message');
   assert.deepEqual(binding.start, start.receipt);
@@ -147,13 +147,24 @@ try {
   const report = db
     .prepare("select text from notes where id=? and task_id=? and kind='report'")
     .get(binding.reportId, start.receipt.devId);
+  const saved =
+    ticket &&
+    db
+      .prepare('select * from ordinary_check_receipt where claim=? and invocation=?')
+      .get(start.receipt.claimIdentity, invocation);
   db.close();
   const bytes = JSON.stringify(review);
   const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(bytes).digest('hex');
   if (
     (linux && editorProcesses().length !== 0) ||
     (approved &&
-      (binding.reportId !== approved.reportId ||
+      (saved?.operator !== 'operator-fixture' ||
+        saved.task_id !== start.receipt.devId ||
+        saved.payload !== JSON.stringify(ticket.scope) ||
+        Buffer.from(saved.signature).toString('base64') !== ticket.signature ||
+        saved.recorded_at < ticket.scope.issuedAt ||
+        saved.recorded_at >= ticket.scope.validUntil ||
+        binding.reportId !== approved.reportId ||
         !(await inspectAcceptance(start, invocation, binding.reportId, review, true)))) ||
     report?.text !== text ||
     (await readFile(start.artifact, 'utf8')) !== bytes
