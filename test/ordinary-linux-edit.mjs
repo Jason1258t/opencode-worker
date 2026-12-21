@@ -19,9 +19,9 @@ if (job.scenario === 'opencode') {
 } else {
   const value = job.scenario.startsWith('variable')
     ? 2 * randomInt(500, 5000)
-    : job.scenario === 'failed'
+    : job.scenario.startsWith('failed')
       ? 0
-      : job.scenario === 'partial'
+      : job.scenario.startsWith('partial')
         ? 3
         : 2;
   await writeFile(join(job.workspace, 'value.js'), 'export const value = ' + value + ';', { mode: 0o644 });

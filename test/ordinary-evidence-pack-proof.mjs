@@ -51,6 +51,10 @@ const scenarios = [
   'report-race',
   'partial',
   'failed',
+  'partial-marked',
+  'failed-report',
+  'partial-variable',
+  'failed-variable',
   'cancelled',
   'cancel-in-flight',
   'new-claim',
@@ -77,8 +81,8 @@ for (const scenario of selected)
     { timeout: hosted || scenario === 'opencode' ? 180000 : 20000 },
     async (t) => {
       const tamper = scenario === 'tamper';
-      const failed = scenario === 'failed';
-      const partial = scenario === 'partial';
+      const failed = scenario.startsWith('failed');
+      const partial = scenario.startsWith('partial');
       const status = failed || partial ? 'todo' : 'review';
       const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
       if (linux) prepareDisposableRole();
@@ -241,6 +245,7 @@ for (const scenario of selected)
           ...pin,
           artifact: reviewedFile,
           witness: hello.key,
+          controller: controller.publicKey.export({ format: 'pem', type: 'spki' }),
           linux,
           packFile,
           queue: join(root, 'queue.db'),
@@ -936,8 +941,33 @@ for (const scenario of selected)
       assert.equal((await tick()).state, 'held');
       assert.equal(f.counters.terminalWrites, 0);
       assert.throws(retry);
+      if (scenario === 'partial-marked')
+        assert.equal((await f.send('POST', route + '/checks', { done: [1] }, 'operator')).status, 200);
+      if (scenario === 'failed-report')
+        assert.equal((await f.send('POST', route + '/notes', { text, kind: 'report' })).status, 201);
       observer.send(binding);
+      if (operator && (failed || partial)) {
+        const [request] = await once(observer, 'message');
+        assert.equal(request.scope.protocol, 'ordinary-remainder-v1');
+        const signed = once(operator, 'message');
+        const stopped = once(operator, 'exit');
+        operator.send(request);
+        const [signature] = await signed;
+        assert.equal(typeof signature, 'string');
+        assert.deepEqual(await stopped, [0, null]);
+        observer.send(signature);
+      }
       const [proof] = await once(observer, 'message');
+      if (scenario === 'partial-marked' || scenario === 'failed-report') {
+        assert.deepEqual(proof, { held: true });
+        assert.equal(ledger.verify(binding), null);
+        assert.equal(db.prepare("select count(*) n from ordinary_evidence where role='witness'").get().n, 0);
+        assert.notEqual((await tick()).state, 'committed');
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+        assert.throws(retry);
+        return;
+      }
       if (tamper) {
         assert.deepEqual(proof, { held: true });
         assert.equal(ledger.verify(binding), null);
@@ -959,6 +989,12 @@ for (const scenario of selected)
         .get(intent.completionId);
       assert.deepEqual(JSON.parse(saved.payload).record.artifact, review);
       assert.deepEqual(JSON.parse(saved.payload).record.acceptedCheck, scope);
+      if (partial || failed)
+        assert.deepEqual(JSON.parse(saved.payload).record.remainder, {
+          num: 1,
+          criterion,
+          reason: failed ? 'local-validation-failed' : 'handoff',
+        });
       if (unit) assert.deepEqual(JSON.parse(saved.payload).record.systemd, unit.unitProof.identity);
       if (hosted || scenario === 'opencode') {
         assert.deepEqual(JSON.parse(saved.payload).record.isolation, {

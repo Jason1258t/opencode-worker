@@ -1,6 +1,6 @@
 import { hosted, hostedChannel } from './ordinary-hosted-channel.mjs';
 import { observeHosted } from './ordinary-hosted-unit.mjs';
-import { inspectAcceptance, variableEdit, allowedValue } from './ordinary-acceptance.mjs';
+import { inspectAcceptance, inspectRemainder, variableEdit, allowedValue } from './ordinary-acceptance.mjs';
 import { observeUnit } from './ordinary-unit-proof.mjs';
 // Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
 import { observedRunnerModel } from './ordinary-linux-model.mjs';
@@ -108,11 +108,11 @@ try {
         '--permission',
         '--allow-fs-write=' + workspace,
         '-e',
-        variableEdit(start.scenario)
+        start.scenario.startsWith('variable')
           ? "require('node:fs').writeFileSync('value.js','export const value = '+(2*require('node:crypto').randomInt(500,5000))+';')"
-          : start.scenario === 'failed'
+          : start.scenario.startsWith('failed')
             ? "require('node:fs').writeFileSync('value.js','export const value = 0;');process.exitCode=7"
-            : start.scenario === 'partial'
+            : start.scenario.startsWith('partial')
               ? "require('node:fs').writeFileSync('value.js','export const value = 3;')"
               : "require('node:fs').writeFileSync('value.js','export const value = 2;')",
       ],
@@ -185,11 +185,14 @@ try {
     db
       .prepare('select * from ordinary_check_receipt where claim=? and invocation=?')
       .get(start.receipt.claimIdentity, invocation);
+  const remainder =
+    outcome === 'success' ? undefined : inspectRemainder(db, start, invocation, binding.reportId, review, outcome);
   db.close();
   const bytes = JSON.stringify(review);
   const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(bytes).digest('hex');
   if (
     (isolated && editorProcesses().length !== 0) ||
+    (outcome !== 'success' && !remainder) ||
     (approved &&
       (saved?.operator !== 'operator-fixture' ||
         saved.task_id !== start.receipt.devId ||
@@ -220,8 +223,29 @@ try {
       noIrreversibleEffect: true,
       acceptance: outcome === 'success' ? 'verified' : 'incomplete',
       requiredDelivery: outcome === 'success' ? 'verified' : 'none-pending',
-      safeRemainder: outcome !== 'success',
+      remainder,
+      safeRemainder: Boolean(remainder),
     };
+    if (remainder && variableEdit(start.scenario)) {
+      const scope = {
+        protocol: 'ordinary-remainder-v1',
+        binding,
+        invocation,
+        commit: start.commit,
+        artifact: createHash('sha256').update(bytes).digest('hex'),
+        outcome,
+        remainder,
+        issuedAt,
+        validUntil: record.validUntil,
+      };
+      const response = once(ipc, 'message');
+      ipc.send({ scope, signature: sign(null, Buffer.from(JSON.stringify(scope)), privateKey).toString('base64') });
+      const [signature] = await response;
+      assert.equal(typeof signature, 'string');
+      assert.equal(await readFile(start.artifact, 'utf8'), bytes);
+      if (isolated) assert.deepEqual(editorProcesses(), []);
+      record.remainderSignature = signature;
+    }
     const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'witness', record });
     ipc.send({ payload, signature: sign(null, Buffer.from(payload), privateKey).toString('base64') });
   }

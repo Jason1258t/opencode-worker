@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 pack="${1:?Укажите отдельную рабочую копию Pack}"
-test "$(git -C "$pack" rev-parse HEAD)" = 03f470250186cce52a74db442dfe9394d14b129d
+test "$(git -C "$pack" rev-parse HEAD)" = c203a46e4bb4c1f8cbcddf2d95806a6f0d2b2138
 image='docker.io/library/node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
 case "$(docker version --format '{{.Server.Arch}}')" in
   amd64) arch=x64; digest=66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e ;;

@@ -35,7 +35,10 @@ const request = once(ipc, 'message');
 ipc.send('ready');
 const [{ scope, signature }] = await request;
 function checkInput() {
-  const { receipt: r } = scope;
+  const incomplete = scope.protocol === 'ordinary-remainder-v1';
+  if (!incomplete) assert.equal(scope.protocol, 'ordinary-check-fixture-v1');
+  const r = incomplete ? scope.binding.start : scope.receipt;
+  const item = incomplete ? scope.remainder : scope;
   assert.equal(r.devId, job.devId);
   assert.equal(r.project, job.project);
   assert.equal(r.queueId, job.queueId);
@@ -44,8 +47,8 @@ function checkInput() {
   assert.equal(r.committedRev, job.baseRev + 1);
   assert.equal(scope.invocation, job.invocation);
   assert.equal(scope.commit, job.commit);
-  assert.equal(scope.num, 1);
-  assert.equal(scope.criterion, 'В value.js изменено только значение экспорта value на четырёхзначное чётное число');
+  assert.equal(item.num, 1);
+  assert.equal(item.criterion, 'В value.js изменено только значение экспорта value на четырёхзначное чётное число');
   assert.ok(
     verify(null, Buffer.from(JSON.stringify(scope)), createPublicKey(job.witness), Buffer.from(signature, 'base64')),
   );
@@ -56,7 +59,24 @@ function checkInput() {
   where l.invocation=? and l.claim=? and l.consumed>0 and l.closed is null and l.principal='controller-uid-fixture'
   and n.kind='report' and n.id=?`,
     )
-    .get(job.invocation, r.claimIdentity, scope.reportId);
+    .get(job.invocation, r.claimIdentity, incomplete ? scope.binding.reportId : scope.reportId);
+  if (incomplete) {
+    assert.ok(['partial', 'failed'].includes(scope.outcome));
+    assert.equal(item.reason, scope.outcome === 'partial' ? 'handoff' : 'local-validation-failed');
+    const saved = db
+      .prepare("select payload,signature from ordinary_evidence where role='controller' and completion=? and claim=?")
+      .get(scope.binding.completionId, r.claimIdentity);
+    assert.ok(verify(null, Buffer.from(saved.payload), createPublicKey(job.controller), saved.signature));
+    const { record } = JSON.parse(saved.payload);
+    assert.deepEqual(record.binding, scope.binding);
+    assert.equal(record.invocation, job.invocation);
+    assert.equal(record.outcome, scope.outcome);
+    assert.equal(record.exclusiveTerminal, true);
+    assert.equal(record.released, true);
+    const checks = db.prepare('select num,text,done from checks where task_id=? and removed_at is null').all(r.devId);
+    assert.equal(checks.length, 1);
+    assert.deepEqual({ ...checks[0] }, { num: 1, text: item.criterion, done: 0 });
+  }
   db.close();
   assert.deepEqual(JSON.parse(row.receipt), r);
   const hash = (data) => createHash('sha256').update(data).digest('hex');
@@ -87,7 +107,8 @@ function checkInput() {
   }
   const content = review.changes[0].content;
   const value = Number(content.slice('export const value = '.length, -1));
-  assert.ok(Number.isInteger(value) && value >= 1000 && value <= 9998 && value % 2 === 0);
+  if (incomplete) assert.equal(value, scope.outcome === 'partial' ? 3 : 0);
+  else assert.ok(Number.isInteger(value) && value >= 1000 && value <= 9998 && value % 2 === 0);
   assert.equal(content, 'export const value = ' + value + ';');
   assert.deepEqual(review, {
     sourceCommit: job.commit,

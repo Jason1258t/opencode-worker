@@ -5,7 +5,8 @@ import { readFile } from 'node:fs/promises';
 
 export const criterion = 'В value.js изменено только значение экспорта value с 1 на 2';
 export const variableCriterion = 'В value.js изменено только значение экспорта value на четырёхзначное чётное число';
-export const variableEdit = (scenario) => ['variable', 'variable-changed', 'opencode', 'hosted'].includes(scenario);
+export const variableEdit = (scenario) =>
+  ['variable', 'variable-changed', 'opencode', 'hosted', 'partial-variable', 'failed-variable'].includes(scenario);
 export const allowedValue = (content) =>
   typeof content === 'string' && /^export const value = [1-9][0-9]{2}[02468];$/.test(content);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -55,6 +56,25 @@ export async function inspectAcceptance(start, invocation, reportId, review, don
   } finally {
     db.close();
   }
+}
+
+// Подписываем только результат, отдельно проверенный после освобождения слота.
+export function inspectRemainder(db, start, invocation, reportId, review, outcome) {
+  const failed = outcome === 'failed';
+  if (!failed && outcome !== 'partial') return null;
+  const expected = expectedEdit(start.commit, failed ? 'export const value = 0;' : 'export const value = 3;');
+  if (!isDeepStrictEqual(review, expected)) return null;
+  const receipt = start.receipt;
+  const item = variableEdit(start.scenario) ? variableCriterion : criterion;
+  const scope = { receipt, invocation, reportId, criterion: item, artifact: digest(JSON.stringify(expected)) };
+  if (
+    !currentAcceptance(db, scope, false) ||
+    db
+      .prepare('select 1 from ordinary_check_receipt where claim=? or invocation=?')
+      .get(receipt.claimIdentity, invocation)
+  )
+    return null;
+  return { num: 1, criterion: item, reason: failed ? 'local-validation-failed' : 'handoff' };
 }
 
 function currentAcceptance(db, scope, done) {
