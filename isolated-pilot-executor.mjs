@@ -59,8 +59,11 @@ function read(file, uid) {
 }
 function writeOnce(dir, name, data) {
   const temp = join(dir, '.stage-' + randomUUID());
+  let failure;
+  let ownTemp = false;
   try {
     const fd = fs.openSync(temp, 'wx', 0o600);
+    ownTemp = true;
     try {
       fs.writeFileSync(fd, JSON.stringify(data));
       fs.fchmodSync(fd, 0o640);
@@ -71,14 +74,12 @@ function writeOnce(dir, name, data) {
     // rename could replace a durable claim. link publishes once.
     fs.linkSync(temp, join(dir, name));
   } catch (error) {
-    if (error.code === 'EEXIST') return false;
-    throw error;
-  } finally {
-    try {
-      fs.unlinkSync(temp);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
+    failure = error;
+  }
+  if (ownTemp) fs.unlinkSync(temp);
+  if (failure) {
+    if (failure.code === 'EEXIST' && ownTemp) return false;
+    throw failure;
   }
   const fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
   try {
@@ -130,6 +131,7 @@ export class IsolatedPilotExecutor {
     this.runnerUid = runnerUid;
     this.input = join(root, 'input');
     this.output = join(root, 'output');
+    Object.freeze(this);
   }
 
   inspect(data) {
