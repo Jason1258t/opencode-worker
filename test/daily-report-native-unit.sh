@@ -168,7 +168,7 @@ cat >>"$stage/$publication" <<UNIT
 PrivateNetwork=yes
 ExecStartPre=/usr/bin/getfacl -cnE %d/pack-daily-reports
 ExecStartPre=/usr/bin/test -r %d/pack-daily-reports
-ExecStartPost=/usr/bin/sleep 8
+ExecStartPre=/usr/bin/sleep 8
 UNIT
 sudo install -m 0644 "$stage/$publication" "$fixture_root/"
 sudo systemctl link --runtime "$fixture_root/$publication"
@@ -201,34 +201,37 @@ sudo -u "$publisher" test -r "$unsafe"
 
 sudo systemctl start "$publication" &
 start_job=$!
+pid=0
 for _ in {1..100}; do
-  if test "$(systemctl show -p SubState --value "$publication")" = start-post; then break; fi
+  candidate="$(systemctl show -p ControlPID --value "$publication")"
+  if test "$candidate" -gt 1 && test "$(sudo readlink "/proc/$candidate/exe" || true)" = /usr/bin/sleep; then
+    pid=$candidate
+    break
+  fi
   sleep 0.1
 done
-pid="$(systemctl show -p ControlPID --value "$publication")"
 if test "$pid" -le 1; then
   sudo journalctl -u "$publication" -o cat --no-pager | grep -E '^(user|mask|group|other):|status=[0-9]+|^daily-report-publisher: unavailable$' || true
   exit 1
 fi
-copy="/proc/$pid/root/run/credentials/$publication/pack-daily-reports"
-# start-post становится виден до завершения монтирования в дочернем процессе.
-for _ in {1..50}; do
-  if sudo test -f "$copy"; then break; fi
-  sleep 0.05
-done
+credential_dir="$(sudo awk -v RS='\0' -F= '$1=="CREDENTIALS_DIRECTORY" {print $2}' "/proc/$pid/environ")"
+test -n "$credential_dir"
+copy="/proc/$pid/root$credential_dir/pack-daily-reports"
 sudo cmp "$source_file" "$copy"
 check_copy() {
-  sudo nsenter --target "$pid" --mount -- setpriv --reuid "$1" --regid "$1" --clear-groups /usr/bin/test "${@:2}" "/run/credentials/$publication/pack-daily-reports"
+  sudo nsenter --target "$pid" --mount -- setpriv --reuid "$1" --regid "$1" --clear-groups /usr/bin/test "${@:2}" "$credential_dir/pack-daily-reports"
 }
 check_copy "$publisher" -r
-sudo test -s "$db"
 for account in "$controller" "$runner"; do
   sudo -u "$account" test ! -r "$source_file"
   check_copy "$account" ! -r
-  sudo -u "$account" test ! -r "$db"
 done
 sudo -u "$runner" test ! -x "$fixture_root/inbox"
 wait "$start_job"
+sudo test -s "$db"
+for account in "$controller" "$runner"; do
+  sudo -u "$account" test ! -r "$db"
+done
 sudo journalctl -u "$publication" -o cat --no-pager >"$stage/log"
 grep -Fq '"state":"build-blocked"' "$stage/log"
 if grep -Fq "$dummy" "$stage/log"; then exit 1; fi
