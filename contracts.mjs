@@ -2939,7 +2939,7 @@ export function linkWorkspaces(wt) {
       const { worker: w, executor: ex } = makeWorker(path.join(temp, `stand-wait-${scenario.name}`), {
         repo,
         timeoutMs: 43200000,
-        extra: { idleTimeoutMs: 3600000, memoryIdleTimeoutMs: 300000 },
+        extra: { idleTimeoutMs: 3600000, memoryIdleTimeoutMs: 300000, memoryIdleAutoResume: true },
       });
       try {
         ex.runnerPresence = () => false;

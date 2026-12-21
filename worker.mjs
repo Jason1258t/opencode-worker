@@ -3576,13 +3576,14 @@ export class Worker {
   lostScheduledRecovery(task) {
     const last = task.attempts.at(-1);
     const scheduled = task.automaticResumeFrom != null && task.automaticResumeFrom === last?.number;
+    const record = last && this.store.attemptResult(task.id, last.number);
     const automatic =
+      record?.reason === REASONS.memoryIdle ||
       scheduled ||
       task.recovery?.note === 'verified-stream' ||
       task.recovery?.memoryIdle ||
       (task.status === 'blocked' && last?.memoryIdle && task.retryCount > 0);
     if (!automatic && !task.waitNetwork) return false;
-    const record = last && this.store.attemptResult(task.id, last.number);
     if (automatic && !this.memoryRecoveryBound(task, last, record)) {
       if (isDeepStrictEqual(task, this.store.get(task.id))) this.stopRecovery(task);
       return true;

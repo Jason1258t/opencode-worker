@@ -525,14 +525,20 @@ test('выключенный или недостоверный opt-in сохра
 });
 
 test('выключение opt-in после перезапуска запрещает сохранённое продолжение', async (t) => {
-  for (const value of [undefined, false, 'true']) {
+  for (const value of [undefined, false, 'true', 'lost-markers-off', 'lost-markers-on']) {
     await t.test(String(value), async (t) => {
       const { worker, read } = await interrupted(t, { memory: true });
       assert.equal(read().status, 'blocked');
       const id = read().id;
       worker.store.update(id, { notBefore: 0 });
+      if (String(value).startsWith('lost-markers-')) {
+        const attempts = read().attempts;
+        delete attempts[0].memoryIdle;
+        worker.store.update(id, { recovery: null, automaticResumeFrom: null, attempts });
+      }
       await worker.shutdown();
-      const restarted = new Worker({ ...worker.config, memoryIdleAutoResume: value }, worker.executor);
+      const memoryIdleAutoResume = value === 'lost-markers-on' ? true : value === 'lost-markers-off' ? false : value;
+      const restarted = new Worker({ ...worker.config, memoryIdleAutoResume }, worker.executor);
       try {
         restarted.tracker = worker.tracker;
         restarted.sample = { mode: 'normal' };
