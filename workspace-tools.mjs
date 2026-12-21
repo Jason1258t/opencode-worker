@@ -255,8 +255,8 @@ export function openWorkspaceTools(
       'signature',
     );
   }
-  function transaction(fn) {
-    db.exec('BEGIN IMMEDIATE');
+  function transaction(fn, readOnly = false) {
+    db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
     try {
       const value = fn();
       db.exec('COMMIT');
@@ -316,13 +316,15 @@ export function openWorkspaceTools(
     done.add(item.name);
   }
   function resolve(name) {
-    check(policyCurrent() === true, 'catalog-changed');
-    const id = pointer(name)?.current_id;
-    check(id, 'missing');
-    const item = installed(id);
-    check(item.name === name);
-    dependencies(item);
-    return verifyFile(id, item);
+    return transaction(() => {
+      check(policyCurrent() === true, 'catalog-changed');
+      const id = pointer(name)?.current_id;
+      check(id, 'missing');
+      const item = installed(id);
+      check(item.name === name);
+      dependencies(item);
+      return verifyFile(id, item);
+    }, true);
   }
   function validate(p) {
     check(policyCurrent() === true, 'catalog-changed');
