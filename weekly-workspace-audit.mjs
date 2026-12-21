@@ -122,7 +122,7 @@ async function inspectTree(repo, fields, owners, known, base, deadline) {
     await git(repo, deadline, 'merge-base', '--is-ancestor', sha, base);
     return 'cleanMerged';
   } catch (error) {
-    if (error.code === 1 && !error.killed) return 'unmerged';
+    if (error.code === 1 && !error.killed && error.stderr?.trim() === '') return 'unmerged';
     throw error;
   }
 }

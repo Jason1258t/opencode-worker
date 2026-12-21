@@ -320,3 +320,39 @@ test('предупреждение Git при нулевом коде не по�
   ]);
   assert.ok(!JSON.stringify(result).includes('ignore-loop'));
 });
+
+test('merge-base с кодом 1 и диагностикой не доказывает невлитую ветку', async (t) => {
+  const { config, tasks, project, tree } = registry(t);
+  const repo = project('ambiguous');
+  tree('ambiguous');
+  project('healthy');
+  tree('healthy');
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-git-'));
+  const saved = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = saved;
+    fs.rmSync(bin, { recursive: true, force: true });
+  });
+  fs.writeFileSync(
+    path.join(bin, 'git'),
+    `#!/bin/sh
+case "$7/$8" in
+  */ambiguous/merge-base) echo "unverified-history" >&2; exit 1 ;;
+esac
+PATH=\${PATH#*:} exec git "$@"
+`,
+    { mode: 0o700 },
+  );
+  process.env.PATH = bin + path.delimiter + saved;
+  const scheduler = new Scheduler(config, () => tasks);
+  const job = scheduler.add({ ...weekly, cwd: repo });
+  config.weeklyWorkspaceAuditJobId = job.id;
+  await scheduler.runDue();
+  const { audit } = scheduler.get(job.id).lastResult;
+  assert.equal(audit.complete, false);
+  assert.deepEqual(audit.projects, [
+    { project: 'ambiguous', counts: { unavailable: 1 } },
+    { project: 'healthy', counts: { cleanMerged: 1 } },
+  ]);
+  assert.ok(!JSON.stringify(audit).includes('unverified-history'));
+});
