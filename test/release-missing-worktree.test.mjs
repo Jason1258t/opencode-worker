@@ -35,7 +35,7 @@ function fixture(t, projectName = 'example') {
   const task = { id: 'fixture', project: projectName };
   const attempt = { number: 5, worktree, branch: 'attempt' };
   const release = () => ctx.releaseStage({ task, attempt, result: { ok: true, commits } });
-  return { repo, bare, worktree, commits, release, base, project, ctx };
+  return { repo, bare, worktree, commits, release, base, project, ctx, task, attempt };
 }
 
 test('removed worktree: independently confirms both exact ancestor commits without claiming checks or deploy', async (t) => {
@@ -143,4 +143,66 @@ test('unsaved changes block release even when the model claims success', async (
   assert.equal(receipt.ready, false);
   assert.equal(receipt.delivery, 'blocked');
   assert.match(receipt.reason, /несохранённые/);
+});
+
+test('Без коммитов: чистое дерево пропускает выпуск без заявления о приёмке', async (t) => {
+  const { repo, bare, worktree, base, ctx, task, attempt, project } = fixture(t);
+  git(worktree, 'reset', '--hard', base);
+  project.profile = 'worker';
+  fs.writeFileSync(
+    path.join(worktree, 'package.json'),
+    JSON.stringify({ scripts: { contracts: 'node -e "process.exit(97)"' } }),
+  );
+  fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), '\npackage.json\n');
+  const receipt = await ctx.releaseStage({ task, attempt, result: { ok: true, commits: [] } });
+  assert.equal(receipt.checks, 'not-run');
+  assert.equal(receipt.delivery, 'not-requested');
+  assert.equal(receipt.ready, true);
+  assert.equal(receipt.accepted, undefined);
+  assert.equal(git(bare, 'rev-parse', 'HEAD'), base);
+  fs.writeFileSync(path.join(worktree, 'untracked.md'), 'чужая правка');
+  const dirty = await ctx.releaseStage({ task, attempt, result: { ok: true, commits: [] } });
+  assert.equal(dirty.delivery, 'blocked');
+  fs.unlinkSync(path.join(worktree, 'untracked.md'));
+  git(worktree, 'commit', '--allow-empty', '-m', 'hidden');
+  const hidden = await ctx.releaseStage({ task, attempt, result: { ok: true, commits: [] } });
+  assert.equal(hidden.delivery, 'blocked');
+});
+
+test('Ошибка выпуска сохраняет этап и код без вывода подпроцесса', async (t) => {
+  const { repo, bare, worktree, base, project, release } = fixture(t);
+  project.profile = 'worker';
+  project.autoPushMain = true;
+  fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), '\npackage.json\ncheck-distribution.mjs\n');
+  const secret = 'fixture-secret-never-in-receipt';
+  for (const stage of ['contracts', 'smoke', 'distribution']) {
+    const fail = `node -e "console.error('${secret}');process.exit(7)"`;
+    const pass = 'node -e "process.exit(0)"';
+    fs.writeFileSync(
+      path.join(worktree, 'package.json'),
+      JSON.stringify({
+        scripts: {
+          contracts: stage === 'contracts' ? fail : pass,
+          smoke: stage === 'smoke' ? fail : pass,
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(worktree, 'check-distribution.mjs'), `console.error('${secret}');process.exit(7);`);
+    const receipt = await release();
+    assert.equal(receipt.delivery, 'blocked');
+    assert.equal(receipt.checks, 'failed');
+    assert.deepEqual(receipt.failure, { stage, class: 'exit', code: 7 });
+    assert.ok(!JSON.stringify(receipt).includes(secret));
+    assert.ok(!JSON.stringify(receipt).includes(worktree));
+    assert.equal(git(bare, 'rev-parse', 'HEAD'), base);
+  }
+});
+
+test('Классификатор ограничивает этапы и не раскрывает вывод при таймауте', async () => {
+  const { runReleaseChecks, releaseCheckStage } = await import('../release-checks.mjs');
+  assert.equal(releaseCheckStage('npm', ['run', 'secret-name']), 'project-check');
+  const receipt = await runReleaseChecks([['node', ['-e', 'setTimeout(()=>{},5000)'], 10]], os.tmpdir());
+  assert.deepEqual(receipt, { stage: 'project-check', class: 'timeout', code: null });
+  const missing = await runReleaseChecks([['/definitely-missing-secret-command', [], 100]], os.tmpdir());
+  assert.deepEqual(missing, { stage: 'project-check', class: 'missing-tool', code: 'ENOENT' });
 });

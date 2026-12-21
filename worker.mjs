@@ -1,3 +1,4 @@
+import { runReleaseChecks } from './release-checks.mjs';
 import { IsolatedControllerCanary } from './isolated-controller-canary.mjs';
 import { TrustedUnitLifecycle } from './trusted-unit-lifecycle.mjs';
 import { safeStreamRecovery } from './interruption-recovery.mjs';
@@ -4657,16 +4658,23 @@ export class Worker {
               'push-hold',
               'Автоматическая отправка main не включена для проекта; Git push не выполнялся.',
             );
-          try {
-            for (const [cmd, args, timeout] of projectChecks(task.project, project, worktree, changed))
-              await runScoped(cmd, args, { cwd: worktree, timeout });
-          } catch {
-            return receipt('failed', 'blocked', 'Проверки выпуска не пройдены; доставки не было.');
-          }
           if (!commits.length)
-            return receipt('passed', 'not-requested', 'Выпуск не требовался: в попытке нет коммитов.', {
+            return receipt('not-run', 'not-requested', 'Выпуск не требовался: в попытке нет коммитов.', {
               base,
               provider,
+            });
+          let checks;
+          try {
+            checks = projectChecks(task.project, project, worktree, changed);
+          } catch {
+            return receipt('failed', 'blocked', 'Не удалось подготовить проверки выпуска; доставки не было.', {
+              failure: { stage: 'check-plan', class: 'invalid-plan', code: null },
+            });
+          }
+          const failure = await runReleaseChecks(checks, worktree);
+          if (failure)
+            return receipt('failed', 'blocked', `Проверка выпуска ${failure.stage} не пройдена; доставки не было.`, {
+              failure,
             });
           if (typeof branch !== 'string' || (await git(worktree, 'branch', '--show-current')).stdout.trim() !== branch)
             return receipt('passed', 'blocked', 'Ветка выпуска не совпадает с зарегистрированным worktree.');
