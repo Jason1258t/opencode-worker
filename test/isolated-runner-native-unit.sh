@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "$(uname -s)" = Linux
 scenario="${1:-dispatch}"
-case "$scenario" in dispatch|pre-cancel) ;; *) exit 64 ;; esac
+case "$scenario" in dispatch|pre-cancel|witness|witness-failure) ;; *) exit 64 ;; esac
 test "$(ps -o comm= 1 | tr -d '[:space:]')" = systemd
 node_bin="$(command -v node)"
 fixture_root="$(sudo mktemp -d /var/lib/ocw-isolated-native.XXXXXXXX)"
@@ -13,11 +13,13 @@ suffix=${fixture_root##*.}
 suffix=$(printf '%s' "$suffix" | tr '[:upper:]' '[:lower:]')
 controller="ocwdc-$suffix"
 runner="ocwdr-$suffix"
+witness="ocwdw-$suffix"
 unit="ocw-isolated-proof-$suffix"
 unit_lifecycle="$unit-lifecycle"
 stage="$(mktemp -d "$RUNNER_TEMP/ocw-isolated-native-units.XXXXXXXX")"
 controller_created=0
 runner_created=0
+witness_created=0
 trap 'cleanup' EXIT
 cleanup() {
   local status=$?
@@ -27,6 +29,7 @@ cleanup() {
   sudo systemctl disable --runtime "$unit.path" "$unit.service" "$unit_lifecycle.path" "$unit_lifecycle.service" >/dev/null 2>&1 || true
   sudo systemctl daemon-reload >/dev/null 2>&1 || true
   [[ "$fixture_root" =~ ^/var/lib/ocw-isolated-native\.[a-zA-Z0-9]+$ ]] && sudo rm -rf -- "$fixture_root"
+  if test "$witness_created" = 1; then sudo userdel "$witness" >/dev/null 2>&1 || true; fi
   if test "$runner_created" = 1; then sudo userdel "$runner" >/dev/null 2>&1 || true; fi
   if test "$controller_created" = 1; then sudo userdel "$controller" >/dev/null 2>&1 || true; fi
   rm -rf -- "$stage"
@@ -39,6 +42,12 @@ runner_created=1
 controller_uid="$(id -u "$controller")"
 runner_uid="$(id -u "$runner")"
 test "$controller_uid" != "$runner_uid"
+if [[ "$scenario" == witness* ]]; then
+  sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin -G "$runner" "$witness"
+  witness_created=1
+  sudo install -d -o "$witness" -g "$witness" -m 0700 "$fixture_root/witness"
+  sudo install -d -o root -g root -m 0755 "$fixture_root/operator"
+fi
 host_net_ns="$(stat -Lc '%i' /proc/self/ns/net)"
 sudo chmod 0755 "$fixture_root"
 sudo install -d -o "$controller" -g "$runner" -m 2750 "$fixture_root/input"
@@ -83,7 +92,12 @@ Unit=$unit.service
 TriggerLimitIntervalSec=30s
 TriggerLimitBurst=8
 UNIT
-sed '/^ExecStart=/s/$/ lifecycle/' "$stage/$unit.service" > "$stage/$unit_lifecycle.service"
+if [[ "$scenario" == witness* ]]; then
+  sed "/^ExecStart=/s/$/ $scenario/" "$stage/$unit.service" > "$stage/$unit_lifecycle.service"
+  printf '%s\n' 'RemainAfterExit=yes' 'ProtectControlGroups=yes' 'KillMode=control-group' >>"$stage/$unit_lifecycle.service"
+else
+  sed '/^ExecStart=/s/$/ lifecycle/' "$stage/$unit.service" > "$stage/$unit_lifecycle.service"
+fi
 sed "s@input/request.json@input/lifecycle.json@; s@Unit=$unit.service@Unit=$unit_lifecycle.service@" "$stage/$unit.path" > "$stage/$unit_lifecycle.path"
 sudo install -o root -g root -m 0644 "$stage/$unit_lifecycle.service" "$stage/$unit_lifecycle.path" "$fixture_root/"
 sudo install -o root -g root -m 0644 "$stage/$unit.service" "$stage/$unit.path" "$fixture_root/"
@@ -142,6 +156,50 @@ test "$(systemctl show -p PrivateUsers --value "$unit.service")" = yes
 test "$(systemctl show -p PrivateNetwork --value "$unit.service")" = yes
 test "$(systemctl show -p ProtectSystem --value "$unit.service")" = strict
 test "$(systemctl show -p TasksMax --value "$unit.service")" = 64
+run_witness() {
+  sudo -u "$witness" -- "$node_bin" "$fixture_root/worker-code/test/isolated-terminal-witness-fixture.mjs"     "$1" "$fixture_root" "$controller_uid" "$runner_uid"
+}
+if [[ "$scenario" == witness* ]]; then
+  expires_at=$((($(date +%s)+100)*1000))
+  run_controller lifecycle-control "$runner_uid" "$expires_at" submit
+  # Only the disposable CI operator starts the exact fixed unit, never the witness or controller.
+  sudo systemctl start --no-block "$unit_lifecycle.service"
+  binding=""
+  for i in {1..30}; do
+    if binding="$(run_witness start 2>/dev/null)"; then break; fi
+    sleep .2
+  done
+  if test -z "$binding"; then
+    run_witness start
+    exit 1
+  fi
+  test "$(run_witness terminal | jq -r .phase)" = held-no-definitive-exit
+  printf '%s' release >"$stage/release"
+  sudo install -o root -g root -m 0644 "$stage/release" "$fixture_root/operator/release"
+  for i in {1..300}; do
+    state="$(systemctl show -p SubState --value "$unit_lifecycle.service")"
+    if [[ "$state" == exited || "$state" == failed ]]; then break; fi
+    sleep .2
+  done
+  expected=definitive-process-failure
+  if test "$scenario" = witness; then
+    test "$state" = exited
+    test "$(run_witness terminal | jq -r .phase)" = held-no-trusted-effect
+    sudo "$node_bin" "$fixture_root/worker-code/test/isolated-terminal-witness-effect.mjs" "$fixture_root" "$runner_uid" "$binding"
+    expected=verified-synthetic-effect
+  else
+    test "$state" = failed
+    test ! -e "$fixture_root/operator/effect.json"
+  fi
+  finalized="$(run_witness terminal)"
+  test "$(jq -r .phase <<<"$finalized")" = "$expected"
+  test "$(run_witness readback)" = "$finalized"
+  sudo systemctl restart "$unit_lifecycle.service" || test "$scenario" = witness-failure
+  test "$(run_witness terminal | jq -r .phase)" = held-invocation
+  test "$(run_witness readback)" = "$finalized"
+  printf '{"independentHostWitness":true,"phase":"%s","activeHeld":true,"newInvocationHeld":true,"readback":true}\n' "$expected"
+  exit 0
+fi
 expires_at=$((($(date +%s)+100)*1000))
 if test "$scenario" = pre-cancel; then
   # First admission and cancellation are committed before the independent actor wakes.

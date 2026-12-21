@@ -306,6 +306,11 @@ if (cmd === 'serve') {
       assert.equal(result.pilotArtifact.file, 'review.md');
       assert.equal(result.pilotArtifact.lines, 1);
       assert.match(result.pilotArtifact.sha256, /^[a-f0-9]{64}$/);
+      if (nativeId && process.env.OCW_NATIVE_WITNESS_FIXTURE === '1') {
+        const dirs = (await fs.readdir(dir)).filter((name) => /^pilot-review-[A-Za-z0-9]+$/.test(name));
+        assert.equal(dirs.length, 1);
+        await fs.copyFile(path.join(dir, dirs[0], 'review.md'), path.join(process.env.HOME, 'candidate.md'), 1);
+      }
     } else {
       assert.equal(code, 1, mode);
       assert.equal(result.ok, false, mode);

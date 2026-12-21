@@ -108,17 +108,35 @@ if (verb === 'lifecycle-control') {
   assert.match(readFileSync('/proc/self/status', 'utf8'), /^NoNewPrivs:\s+1$/m);
   assert.notEqual(statSync('/proc/self/ns/net').ino, Number(hostNetNs));
 
-  if (args[3] === 'lifecycle') {
+  if (['lifecycle', 'witness', 'witness-failure'].includes(args[3])) {
+    if (args[3] !== 'lifecycle') {
+      assert.throws(
+        () => writeFileSync(join(dir, 'operator/unexpected'), ''),
+        (e) => ['EROFS', 'EACCES'].includes(e.code),
+      );
+      assert.throws(() => readFileSync(join(dir, 'witness/launch.json')), { code: 'EACCES' });
+      let open = false;
+      for (let i = 0; i < 100 && !open; ++i) {
+        try {
+          open = readFileSync(join(dir, 'operator/release'), 'utf8') === 'release';
+        } catch (e) {
+          if (e.code !== 'ENOENT') throw e;
+        }
+        if (!open) await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.equal(open, true);
+    }
     await runFixedPilot({
       input: join(dir, 'input'),
       output: join(dir, 'output'),
       id: lifecycleId,
       execute: async (a) => {
-        await runActualFixture(a.id, dir);
+        await runActualFixture(a.id, dir, args[3] === 'witness');
         console.log('verified actual fixture lifecycle dispatch for ' + a.id);
         return true;
       },
     });
+    if (args[3] === 'witness-failure') process.exitCode = 27;
   } else {
     const fd = openSync(request, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let body;
@@ -172,7 +190,7 @@ if (verb === 'lifecycle-control') {
   throw new Error('Unsupported fixture verb');
 }
 
-async function runActualFixture(id, dir) {
+async function runActualFixture(id, dir, witness = false) {
   const child = await promisify(execFile)(
     process.execPath,
     [join(dir, 'worker-code/test/pilot-local-preparation.mjs')],
@@ -182,6 +200,7 @@ async function runActualFixture(id, dir) {
         PATH: '/usr/bin:/bin',
         HOME: join(dir, 'output'),
         OCW_NATIVE_FIXTURE_PILOT_ID: id,
+        ...(witness && { OCW_NATIVE_WITNESS_FIXTURE: '1' }),
       },
       maxBuffer: 128 * 1024,
       timeout: 55_000,
