@@ -33,7 +33,7 @@ export function validateTrackerPrivateRoute(route) {
 }
 
 export function trackerTransport(base, route) {
-  if (route === undefined) return (...args) => fetch(...args);
+  if (route === undefined) return (target, options) => fetch(target, { ...options, redirect: 'manual' });
   const { ipv4, origin, port } = validateTrackerPrivateRoute(route);
   const parent = parseUrl(base);
   if (

@@ -23,7 +23,7 @@ const tracker = http.createServer(async (req, res) => {
   const raw = await Array.fromAsync(req);
   requests.push({ path: req.url, method: req.method, input: raw.length ? JSON.parse(raw.join('')) : null });
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ task: { id: devId, queueGeneration: 2, checklist: [] } }));
+  res.end(JSON.stringify({ task: { id: devId, status: 'doing', queueGeneration: 2, checklist: [] } }));
 });
 await new Promise((ok) => tracker.listen(0, '127.0.0.1', ok));
 try {
