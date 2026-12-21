@@ -64,7 +64,29 @@ try {
       assert.equal(start.scenario, 'opencode');
       assert.ok(!start.gateway && !start.runner);
       assert.deepEqual(editorProcesses(), [start.pid]);
-      const model = await localEditModel('.', start.key);
+      let identity;
+      const model = await localEditModel('.', start.key, async () => {
+        // Проверяем живого потомка редактора на каждом запросе, независимо от result.json.
+        const pids = editorProcesses();
+        assert.ok(pids.includes(start.pid));
+        const children = (await readFile('/proc/' + start.pid + '/task/' + start.pid + '/children', 'utf8'))
+          .trim()
+          .split(/\s+/);
+        assert.equal(children.length, 1);
+        const pid = Number(children[0]);
+        assert.ok(pids.includes(pid));
+        const proc = '/proc/' + pid;
+        const command = await readFile(proc + '/cmdline', 'utf8');
+        assert.equal(
+          command,
+          [process.execPath, '/opt/fixture/worker/runner.mjs', '/tmp/editor-private/input.json', ''].join('\0'),
+        );
+        const stat = await readFile(proc + '/stat', 'utf8');
+        const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+        assert.match(started, /^[1-9][0-9]*$/);
+        identity ??= [pid, started];
+        assert.deepEqual([pid, started], identity);
+      });
       ipc.send({ url: model.url });
       start.receipt = (await once(ipc, 'message'))[0].receipt;
       assert.deepEqual(editorProcesses(), []);
@@ -125,6 +147,7 @@ try {
     assert.equal(calls, 3);
     assert.deepEqual(native?.artifact, review);
     const { ordinaryReview, sourceRevision, changed } = native.result;
+    if (hosted) assert.deepEqual(native.result, { ordinaryReview, sourceRevision, changed });
     if (linux) {
       assert.equal(native.result.ok, true);
       assert.equal(native.result.agentStarted, true);

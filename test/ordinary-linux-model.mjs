@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import assert from 'node:assert/strict';
 
 // Независимый локальный ответ модели. Не отправляет запросов провайдеру.
-export async function localEditModel(workspace, key) {
+export async function localEditModel(workspace, key, verifyRunner = null) {
   const file = workspace + '/value.js';
   let calls = 0,
     invalid = false;
@@ -16,6 +16,7 @@ export async function localEditModel(workspace, key) {
       assert.equal(payload.model, 'auto:ocworker-free');
       const tools = payload.tools.map((t) => t.function.name);
       assert.ok(tools.includes('read') && tools.includes('write') && !tools.includes('bash'));
+      if (verifyRunner) await verifyRunner();
       assert.ok(++calls <= 3);
       const tool = calls === 1 ? 'read' : 'write';
       const args = tool === 'read' ? { path: file } : { path: file, content: 'export const value = 2;' };
