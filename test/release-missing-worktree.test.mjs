@@ -4,8 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { checkpointWorktree } from '../save-worktree.mjs';
-import { Worker } from '../worker.mjs';
+import { run } from '../process.mjs';
+import { recoverAttempt, rootSessionForAttempt } from '../recovery.mjs';
+import { safeStreamRecovery } from '../interruption-recovery.mjs';
+import { completionCaveat, Worker } from '../worker.mjs';
 import { automaticReleaseOwnsDelivery } from '../project-profiles.mjs';
 
 const git = (repo, ...args) =>
@@ -136,8 +140,7 @@ test('autosave refuses main or a different task branch without staging changes',
   assert.equal(git(worktree, 'diff', '--cached', '--name-only'), '');
 });
 
-test('автосохранение после смены ветки с тем же SHA сохраняет индекс и незакоммиченные правки (#398)', async (t) => {
-  const { repo, worktree, attempt, bare } = fixture(t);
+function dirtySnapshot(repo, worktree, bare) {
   const draft = path.join(worktree, 'draft.txt');
   const extra = path.join(worktree, 'extra.txt');
   fs.writeFileSync(draft, 'подготовленная версия\n');
@@ -145,11 +148,8 @@ test('автосохранение после смены ветки с тем ж
   fs.appendFileSync(draft, 'дальнейшие правки\n');
   fs.writeFileSync(extra, 'новый файл\n');
 
-  // Моделируем расхождение, не приписывая конкретной команде смену ветки в реальной попытке.
-  git(worktree, 'switch', '-c', 'feat/unassigned');
-  assert.equal(git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', attempt.branch));
   const index = git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'index');
-  const snapshot = () => ({
+  return () => ({
     refs: git(repo, 'show-ref'),
     remote: git(bare, 'show-ref'),
     trees: git(repo, 'worktree', 'list', '--porcelain'),
@@ -158,11 +158,122 @@ test('автосохранение после смены ветки с тем ж
     draft: fs.readFileSync(draft),
     extra: fs.readFileSync(extra),
   });
+}
+
+test('автосохранение после смены ветки с тем же SHA сохраняет индекс и незакоммиченные правки (#398)', async (t) => {
+  const { repo, worktree, attempt, bare } = fixture(t);
+  const snapshot = dirtySnapshot(repo, worktree, bare);
+  // Моделируем расхождение, не приписывая конкретной команде смену ветки в реальной попытке.
+  git(worktree, 'switch', '-c', 'feat/unassigned');
+  assert.equal(git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', attempt.branch));
   const before = snapshot();
   await assert.rejects(checkpointWorktree(worktree, attempt.branch, 398), /рабочая ветка не совпадает с назначенной/);
   assert.deepEqual(snapshot(), before);
   assert.equal(git(worktree, 'show', ':draft.txt'), 'подготовленная версия');
   assert.equal(git(worktree, 'ls-files', '--others', '--exclude-standard'), 'extra.txt');
+});
+
+test('изолированный контракт checkpoint и продолжения прежней попытки без внешних действий (#1057)', async (t) => {
+  const { repo, worktree, bare, base, project, task, attempt } = fixture(t);
+  const snapshot = dirtySnapshot(repo, worktree, bare);
+  const dir = fs.mkdtempSync(path.join(path.dirname(repo), 'record-'));
+  const sessionId = 'ses_previous';
+  Object.assign(attempt, { dir, provider: 'nvidia', model: 'nvidia/test' });
+  Object.assign(task, { queueGeneration: 7, attempts: [attempt] });
+  const provenance = { queueId: task.id, queueGeneration: 7, attemptNumber: attempt.number, rootSessionId: sessionId };
+  const result = { ok: false, agentStarted: true, resumeable: true, toolUsed: false, sessionId, provenance };
+  fs.writeFileSync(path.join(dir, 'base.txt'), base);
+  fs.writeFileSync(path.join(dir, 'input.json'), JSON.stringify({ provider: attempt.provider }));
+  fs.writeFileSync(path.join(dir, 'progress.json'), JSON.stringify({ rootSessionId: sessionId }));
+
+  const original = run.getImplementation();
+  t.after(() => run.setImplementation(original));
+  let sessionReads = 0;
+  run.setImplementation(async (command, args, options) => {
+    if (command === 'git') {
+      assert.equal(args[0], '-C');
+      assert.ok([repo, worktree, fs.realpathSync(worktree)].includes(args[1]));
+      assert.ok(
+        [
+          ['worktree', 'list', '--porcelain'],
+          ['branch', '--show-current'],
+          ['cat-file', '-e', base + '^{commit}'],
+          ['merge-base', '--is-ancestor', base, 'HEAD'],
+        ].some((read) => isDeepStrictEqual(args.slice(2), read)),
+      );
+      return original(command, args, options);
+    }
+    assert.equal(command, 'fixture-session-list');
+    assert.deepEqual(args, ['session', 'list', '--standalone', '--format', 'json', '--max-count', '1000']);
+    sessionReads++;
+    return { stdout: JSON.stringify([{ id: sessionId, directory: worktree }]) };
+  });
+
+  // Только контракт тестового стенда. Поколение, доставка и передача работы не проверяются
+  // самой recoverAttempt. Успешная сверка не даёт разрешения запускать модель или повторять выпуск.
+  async function inspect(row, receipt) {
+    if (
+      !safeStreamRecovery(task, attempt, row) ||
+      !Number.isSafeInteger(task.queueGeneration) ||
+      task.queueGeneration <= 0 ||
+      row.provenance.queueGeneration !== task.queueGeneration ||
+      row.sessionId !== (await rootSessionForAttempt(attempt)) ||
+      receipt?.delivery !== 'not-requested' ||
+      !isDeepStrictEqual(receipt.provenance, provenance) ||
+      completionCaveat(row).completionKind
+    )
+      return null;
+    return recoverAttempt(project, attempt, { agentHome: dir, opencode: 'fixture-session-list' });
+  }
+  const before = snapshot();
+  const noDelivery = { delivery: 'not-requested', provenance: { ...provenance } };
+  assert.deepEqual(await inspect(result, noDelivery), {
+    sessionId,
+    worktree,
+    branch: attempt.branch,
+    base,
+    from: attempt.number,
+    provider: attempt.provider,
+  });
+  assert.equal(sessionReads, 1);
+  for (const change of [
+    { queueId: 'other' },
+    { attemptNumber: 4 },
+    { queueGeneration: 6 },
+    { queueGeneration: undefined },
+    { rootSessionId: 'ses_other' },
+  ]) {
+    assert.equal(await inspect({ ...result, provenance: { ...provenance, ...change } }, noDelivery), null);
+  }
+  assert.equal(
+    await inspect(
+      { ...result, sessionId: 'ses_other', provenance: { ...provenance, rootSessionId: 'ses_other' } },
+      noDelivery,
+    ),
+    null,
+  );
+  for (const receipt of [
+    null,
+    { ...noDelivery, provenance: { ...provenance, queueGeneration: 6 } },
+    { ...noDelivery, delivery: 'verification-failed' },
+    { ...noDelivery, delivery: 'deploy-unknown' },
+    { ...noDelivery, delivery: 'pushed' },
+  ])
+    assert.equal(await inspect(result, receipt), null);
+  for (const change of [
+    { completionKind: 'handoff' },
+    { result: 'Остаток работы вынесен в задачу #818.' },
+    { toolUsed: true },
+  ])
+    assert.equal(await inspect({ ...result, ...change }, noDelivery), null);
+  assert.deepEqual(snapshot(), before);
+
+  git(worktree, 'switch', '-c', 'feat/unassigned');
+  const changed = snapshot();
+  await assert.rejects(inspect(result, noDelivery), /Ветка сохранённого worktree изменилась/);
+  await assert.rejects(checkpointWorktree(worktree, attempt.branch, 1057), /рабочая ветка не совпадает/);
+  assert.equal(sessionReads, 1);
+  assert.deepEqual(snapshot(), changed);
 });
 
 test('unsaved changes block release even when the model claims success', async (t) => {
