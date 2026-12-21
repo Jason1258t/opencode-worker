@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { checkpointWorktree } from './save-worktree.mjs';
 import { classifyAttemptStage } from './attempt-stage.mjs';
-import { createToolRecoveryEvidence } from './interruption-recovery.mjs';
+import { createToolRecoveryEvidence, watchMemoryStop } from './interruption-recovery.mjs';
 import { observeNvidiaNativeTransient } from './nvidia-failover.mjs';
 import { hasUnknownBaseChanges } from './registered-worktrees.mjs';
 import { runOrdinaryCode } from './ordinary-runtime.mjs';
@@ -1097,10 +1097,15 @@ ${JSON.stringify(detail, null, 2)}
     return new Promise((r) => lines.on('close', r));
   };
   const outputs = [consume(child.stdout, true), consume(child.stderr, false)];
+  const stopWatcher =
+    !attempt.recovery && !attempt.pilot && !attempt.ordinaryAdmission && slot === 'nvidia'
+      ? watchMemoryStop(attempt.dir, nativeSession)
+      : null;
   const exit = await new Promise((resolve, reject) => {
     child.on('error', reject);
     child.on('close', (code, signal) => resolve({ code, signal }));
   });
+  const stopping = stopWatcher?.close();
   await Promise.all(outputs);
   try {
     await nativeSession.finish();
@@ -1110,6 +1115,27 @@ ${JSON.stringify(detail, null, 2)}
       t: Date.now(),
       text: 'Не удалось дочитать поток OpenCode; доступен сырой журнал попытки.',
     });
+  }
+  if (stopping) {
+    const nonce = await stopping;
+    const verified = nonce && (await nativeSession.verifyMemoryStop(executionStartedAt).catch(() => false));
+    if (verified) {
+      // Сначала публикуем итог. Окончание процесса независимо проверит контроллер.
+      save({
+        ok: false,
+        error: 'Остановка при давлении памяти',
+        retryable: false,
+        resumeable: false,
+        stageEvidence: classifyAttemptStage('model'),
+        memoryStop: nonce,
+      });
+      stopPlanRefresh();
+      process.exitCode = 1;
+      await nativeSession.stop();
+      return;
+    }
+    await nativeSession.stop();
+    throw new Error('Остановка при давлении памяти');
   }
   await nativeSession.stop();
   if (pilotBudgetExceeded) throw new Error('FreeLLMAPI pilot: лимит в 12 шагов достигнут, результат не принят');

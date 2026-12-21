@@ -1,3 +1,4 @@
+import { memoryReplay } from './interruption-recovery.mjs';
 /** Приватный сервер OpenCode по штатному stdio lease; CLI сохраняет выполнение и headless permissions. */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -27,8 +28,8 @@ function idleTime(value) {
 }
 
 /** SSE с многострочным data и ограниченным кадром, без накопления сырого provider payload. */
-export async function readSSE(body, accept, overflow = () => {}) {
-  const decoder = new TextDecoder();
+export async function readSSE(body, accept, overflow = () => {}, strict = false) {
+  const decoder = new TextDecoder('utf-8', { fatal: strict });
   let buffer = '',
     dropping = false;
   for await (const chunk of body) {
@@ -51,7 +52,7 @@ export async function readSSE(body, accept, overflow = () => {}) {
         try {
           accept(JSON.parse(data));
         } catch (e) {
-          if (!(e instanceof SyntaxError)) throw e;
+          if (strict || !(e instanceof SyntaxError)) throw e;
         }
       }
     }
@@ -60,6 +61,7 @@ export async function readSSE(body, accept, overflow = () => {}) {
       dropping = true;
     }
   }
+  if (strict && (dropping || (buffer + decoder.decode()).trim())) throw new Error('Оборванный кадр журнала');
 }
 
 // OpenCode 2.1 публикует MCP внутри execute. Состав каталога фиксируется в начале шага.
@@ -398,6 +400,38 @@ export async function startOpenCodeSession({
       /** Итог по сессиям дерева на момент вызова: runner пишет его в usage.json попытки. */
       usage: () => projection?.usageRows() ?? [],
       stop,
+      async interruptForMemory() {
+        const response = await request(`/api/session/${encodeURIComponent(sessionId)}/interrupt`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(1500),
+        });
+        return response?.interrupted === true;
+      },
+      async verifyMemoryStop(startedAt) {
+        const root = terminalEvidence?.root;
+        if (
+          failure ||
+          root?.id !== sessionId ||
+          root.outcome !== 'interrupted' ||
+          !Number.isFinite(root.idleAt) ||
+          root.idleAt < startedAt ||
+          projection.projection.sessions.size !== 1
+        )
+          return false;
+        const proof = memoryReplay(sessionId);
+        const endpoint = `/api/experimental/session/${encodeURIComponent(sessionId)}/log?after=0&follow=false`;
+        const response = await fetch(new URL(endpoint, url), { headers, signal: AbortSignal.timeout(1500) });
+        if (!response.ok) return false;
+        await readSSE(
+          response.body,
+          proof.accept,
+          () => {
+            throw new Error('Неполный журнал прерывания');
+          },
+          true,
+        );
+        return proof.complete();
+      },
       async finish() {
         clearInterval(replayTimer);
         // Дожидаемся текущего replay, затем дочитываем durable границы перед остановкой сервера.
