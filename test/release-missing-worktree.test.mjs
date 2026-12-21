@@ -136,6 +136,35 @@ test('autosave refuses main or a different task branch without staging changes',
   assert.equal(git(worktree, 'diff', '--cached', '--name-only'), '');
 });
 
+test('автосохранение после смены ветки с тем же SHA сохраняет индекс и незакоммиченные правки (#398)', async (t) => {
+  const { repo, worktree, attempt, bare } = fixture(t);
+  const draft = path.join(worktree, 'draft.txt');
+  const extra = path.join(worktree, 'extra.txt');
+  fs.writeFileSync(draft, 'подготовленная версия\n');
+  git(worktree, 'add', 'draft.txt');
+  fs.appendFileSync(draft, 'дальнейшие правки\n');
+  fs.writeFileSync(extra, 'новый файл\n');
+
+  // Моделируем расхождение, не приписывая конкретной команде смену ветки в реальной попытке.
+  git(worktree, 'switch', '-c', 'feat/unassigned');
+  assert.equal(git(worktree, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', attempt.branch));
+  const index = git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'index');
+  const snapshot = () => ({
+    refs: git(repo, 'show-ref'),
+    remote: git(bare, 'show-ref'),
+    trees: git(repo, 'worktree', 'list', '--porcelain'),
+    branch: git(worktree, 'symbolic-ref', 'HEAD'),
+    index: fs.readFileSync(index),
+    draft: fs.readFileSync(draft),
+    extra: fs.readFileSync(extra),
+  });
+  const before = snapshot();
+  await assert.rejects(checkpointWorktree(worktree, attempt.branch, 398), /рабочая ветка не совпадает с назначенной/);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(git(worktree, 'show', ':draft.txt'), 'подготовленная версия');
+  assert.equal(git(worktree, 'ls-files', '--others', '--exclude-standard'), 'extra.txt');
+});
+
 test('unsaved changes block release even when the model claims success', async (t) => {
   const { worktree, release } = fixture(t);
   fs.writeFileSync(path.join(worktree, 'forgotten.md'), 'несохранённый код');
