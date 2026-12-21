@@ -1,6 +1,7 @@
 import { ordinaryContract, LOCAL_CODE_PROFILE } from './ordinary-execution.mjs';
 import { readOrdinaryBrief } from './ordinary-tracker-admission.mjs';
 import { REASONS } from './instance.mjs';
+import { terminalIntent, validateTerminalReconciliationReceipt } from './terminal-reconciliation.mjs';
 import { isDeepStrictEqual } from 'node:util';
 
 // Изолированный вход контроллера. Планировщик его не включает.
@@ -37,7 +38,7 @@ export async function startOrdinaryReconciliation({ client, tracker, claimIdenti
 }
 
 // Только локальный результат без доставки. Читаем полное хранилище закрытого контура.
-export function localControllerRecord(store, binding, invocation) {
+function localControllerRecord(store, binding, invocation) {
   const { start } = binding;
   const task = store.get(start.queueId);
   const attempt = task?.attempts.at(-1);
@@ -115,5 +116,110 @@ export function localControllerRecord(store, binding, invocation) {
     outcome,
     released: true,
     exclusiveTerminal: true,
+  };
+}
+
+// Устанавливается только при явном открытии изолированного хранилища.
+// Ограничения видны и соединениям, открытым до резервирования.
+const schema = `
+create table if not exists ordinary_terminal_lock(
+ dev_id integer not null, queue_id text not null, claim text primary key,
+ completion text unique not null, record text not null, stopping integer not null default 0, decision text
+);
+create unique index if not exists ordinary_terminal_active on ordinary_terminal_lock(dev_id) where decision is null;
+create trigger if not exists ordinary_terminal_insert before insert on tasks
+when exists(select 1 from ordinary_terminal_lock where decision is null and (dev_id=new.dev_id or queue_id=new.id))
+begin select raise(abort,'Ожидается решение Pack'); end;
+create trigger if not exists ordinary_terminal_update before update on tasks
+when exists(select 1 from ordinary_terminal_lock where decision is null and
+ (dev_id in (old.dev_id,new.dev_id) or queue_id in (old.id,new.id)))
+begin select raise(abort,'Ожидается решение Pack'); end;
+create trigger if not exists ordinary_terminal_delete before delete on tasks
+when exists(select 1 from ordinary_terminal_lock where decision is null and (dev_id=old.dev_id or queue_id=old.id))
+begin select raise(abort,'Ожидается решение Pack'); end;
+`;
+
+export function openOrdinaryReservations(store, client) {
+  if (typeof client?.revoke !== 'function' || typeof client.readReceipt !== 'function')
+    throw new Error('Нужен упорядоченный протокол Pack');
+  const { db } = store;
+  db.exec(schema);
+  const find = db.prepare('select record,decision,stopping from ordinary_terminal_lock where claim=?');
+  const insert = db.prepare(
+    'insert into ordinary_terminal_lock(dev_id,queue_id,claim,completion,record) values(?,?,?,?,?)',
+  );
+  const settle = db.prepare(
+    'update ordinary_terminal_lock set decision=? where claim=? and record=? and decision is null',
+  );
+  return {
+    reserve(binding, invocation) {
+      const { start, completionId, fence } = binding;
+      terminalIntent(start, fence, completionId);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = find.get(start.claimIdentity);
+        let record;
+        if (existing) {
+          record = JSON.parse(existing.record);
+          if (
+            existing.stopping ||
+            existing.decision !== null ||
+            record.invocation !== invocation ||
+            !isDeepStrictEqual(record.binding, binding)
+          )
+            throw new Error('Попытка уже связана с другим решением');
+        } else {
+          record = localControllerRecord(store, binding, invocation);
+          if (record) insert.run(start.devId, start.queueId, start.claimIdentity, completionId, JSON.stringify(record));
+        }
+        db.exec('COMMIT');
+        return record;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    pending() {
+      return db
+        .prepare('select record from ordinary_terminal_lock where decision is null')
+        .all()
+        .map((row) => JSON.parse(row.record));
+    },
+    async deliver(intent) {
+      const row = find.get(intent.claimIdentity);
+      if (!row) return { state: 'held' };
+      const {
+        binding: { start, completionId, fence },
+      } = JSON.parse(row.record);
+      const sealed = terminalIntent(start, fence, completionId);
+      if (!isDeepStrictEqual(intent, sealed)) return { state: 'conflict' };
+      if (row.decision !== null) {
+        const decision = JSON.parse(row.decision);
+        return decision.state === 'committed' ? decision : { state: 'held' };
+      }
+      if (row.stopping) return { state: 'held' };
+      return client.deliver(sealed);
+    },
+    async resolve(claim, { cancel = false } = {}) {
+      // Фиксируем остановку до сети. После сбоя можно только подтвердить исход или повторить отзыв.
+      if (cancel)
+        db.prepare('update ordinary_terminal_lock set stopping=1 where claim=? and decision is null').run(claim);
+      const row = find.get(claim);
+      if (!row) throw new Error('Нет резервирования попытки');
+      if (row.decision !== null) return JSON.parse(row.decision);
+      const {
+        binding: { start, completionId, fence },
+      } = JSON.parse(row.record);
+      const intent = terminalIntent(start, fence, completionId);
+      let decision;
+      if (row.stopping && (await client.revoke(start)).state === 'revoked') decision = { state: 'revoked' };
+      else {
+        const receipt = validateTerminalReconciliationReceipt(await client.readReceipt(intent), intent);
+        if (!receipt) return { state: 'unknown' };
+        decision = { state: 'committed', receipt };
+      }
+      settle.run(JSON.stringify(decision), claim, row.record);
+      return JSON.parse(find.get(claim).decision);
+    },
   };
 }
