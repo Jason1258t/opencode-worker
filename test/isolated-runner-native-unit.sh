@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "$(uname -s)" = Linux
 scenario="${1:-dispatch}"
-case "$scenario" in dispatch|pre-cancel|witness|witness-failure) ;; *) exit 64 ;; esac
+case "$scenario" in dispatch|pre-cancel|witness|witness-failure|controller-canary) ;; *) exit 64 ;; esac
 test "$(ps -o comm= 1 | tr -d '[:space:]')" = systemd
 node_bin="$(command -v node)"
 fixture_root="$(sudo mktemp -d /var/lib/ocw-isolated-native.XXXXXXXX)"
@@ -42,7 +42,7 @@ runner_created=1
 controller_uid="$(id -u "$controller")"
 runner_uid="$(id -u "$runner")"
 test "$controller_uid" != "$runner_uid"
-if [[ "$scenario" == witness* ]]; then
+if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin -G "$runner" "$witness"
   witness_created=1
   sudo install -d -o "$witness" -g "$witness" -m 0700 "$fixture_root/witness"
@@ -92,7 +92,7 @@ Unit=$unit.service
 TriggerLimitIntervalSec=30s
 TriggerLimitBurst=8
 UNIT
-if [[ "$scenario" == witness* ]]; then
+if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
   sed "/^ExecStart=/s/$/ $scenario/" "$stage/$unit.service" > "$stage/$unit_lifecycle.service"
   printf '%s\n' 'RemainAfterExit=yes' 'ProtectControlGroups=yes' 'KillMode=control-group' >>"$stage/$unit_lifecycle.service"
 else
@@ -159,9 +159,35 @@ test "$(systemctl show -p TasksMax --value "$unit.service")" = 64
 run_witness() {
   sudo -u "$witness" -- "$node_bin" "$fixture_root/worker-code/test/isolated-terminal-witness-fixture.mjs"     "$1" "$fixture_root" "$controller_uid" "$runner_uid"
 }
-if [[ "$scenario" == witness* ]]; then
+if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
   expires_at=$((($(date +%s)+100)*1000))
-  run_controller lifecycle-control "$runner_uid" "$expires_at" submit
+  if test "$scenario" = controller-canary; then
+    jq -nc --arg id "$last" --argjson expiresAt "$expires_at" '{version:1,id:$id,project:"fixture-site",devId:71002,generation:2,attempt:1,expiresAt:$expiresAt}' >"$stage/admission.json"
+    sudo install -o root -g root -m 0644 "$stage/admission.json" "$fixture_root/operator/admission.json"
+    run_canary() {
+      sudo -u "$controller" -- "$node_bin" "$fixture_root/worker-code/test/isolated-controller-canary-fixture.mjs"         "$fixture_root" "$runner_uid" "$port" "$1"
+    }
+    run_effect() {
+      sudo -u "$witness" -- "$node_bin" "$fixture_root/worker-code/test/isolated-controller-effect-receiver.mjs"         "$1" "$fixture_root" "$controller_uid" "$runner_uid"
+    }
+    start_receiver() {
+      : >"$stage/receiver.log"
+      run_effect serve >"$stage/receiver.log" &
+      receiver_pid=$!
+      for i in {1..30}; do
+        port="$(head -1 "$stage/receiver.log")"
+        if [[ "$port" =~ ^[0-9]+$ ]]; then return; fi
+        sleep .2
+      done
+      cat "$stage/receiver.log"
+      return 1
+    }
+    start_receiver
+    run_canary submitted
+    run_canary held-no-witness
+  else
+    run_controller lifecycle-control "$runner_uid" "$expires_at" submit
+  fi
   # Only the disposable CI operator starts the exact fixed unit, never the witness or controller.
   sudo systemctl start --no-block "$unit_lifecycle.service"
   binding=""
@@ -182,7 +208,7 @@ if [[ "$scenario" == witness* ]]; then
     sleep .2
   done
   expected=definitive-process-failure
-  if test "$scenario" = witness; then
+  if [[ "$scenario" == witness || "$scenario" == controller-canary ]]; then
     test "$state" = exited
     test "$(run_witness terminal | jq -r .phase)" = held-no-trusted-effect
     sudo "$node_bin" "$fixture_root/worker-code/test/isolated-terminal-witness-effect.mjs" "$fixture_root" "$runner_uid" "$binding"
@@ -194,6 +220,24 @@ if [[ "$scenario" == witness* ]]; then
   finalized="$(run_witness terminal)"
   test "$(jq -r .phase <<<"$finalized")" = "$expected"
   test "$(run_witness readback)" = "$finalized"
+  if test "$scenario" = controller-canary; then
+    printf '%s' "$finalized" >"$stage/observation.json"
+    sudo install -o root -g root -m 0644 "$stage/observation.json" "$fixture_root/operator/observation.json"
+    run_canary held-receiver-unknown
+    wait "$receiver_pid"
+    test "$(grep -c committed-once "$stage/receiver.log")" = 1
+    effect="$(run_effect inspect)"
+    test "$(jq -r .count <<<"$effect")" = 1
+    start_receiver
+    # Fresh controller process and fresh receiver, same immutable state.
+    delivered="$(run_canary verified-canary)"
+    wait "$receiver_pid"
+    test "$(jq -c .receipt <<<"$delivered")" = "$(jq -c .receipt <<<"$effect")"
+    test "$(jq -r .count <<<"$(run_effect inspect)")" = 1
+    test "$(sudo journalctl -u "$unit_lifecycle.service" -o cat --no-pager | grep -c 'verified actual fixture lifecycle dispatch')" = 1
+    printf '%s\n' '{"actualWorkerTick":true,"fixedEnrollment":true,"independentWitness":true,"lostReply":true,"freshControllerAndReceiver":true,"stableReceipt":true,"launches":1,"effects":1,"legacyFallback":false}'
+    exit 0
+  fi
   sudo systemctl restart "$unit_lifecycle.service" || test "$scenario" = witness-failure
   test "$(run_witness terminal | jq -r .phase)" = held-invocation
   test "$(run_witness readback)" = "$finalized"

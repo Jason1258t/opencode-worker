@@ -1,3 +1,4 @@
+import { readOperatorCanary, sameCanary } from '../isolated-controller-canary.mjs';
 // Fixed synthetic command: only launched in the disposable native systemd test.
 import assert from 'node:assert/strict';
 import {
@@ -108,7 +109,7 @@ if (verb === 'lifecycle-control') {
   assert.match(readFileSync('/proc/self/status', 'utf8'), /^NoNewPrivs:\s+1$/m);
   assert.notEqual(statSync('/proc/self/ns/net').ino, Number(hostNetNs));
 
-  if (['lifecycle', 'witness', 'witness-failure'].includes(args[3])) {
+  if (['lifecycle', 'witness', 'witness-failure', 'controller-canary'].includes(args[3])) {
     if (args[3] !== 'lifecycle') {
       assert.throws(
         () => writeFileSync(join(dir, 'operator/unexpected'), ''),
@@ -131,7 +132,8 @@ if (verb === 'lifecycle-control') {
       output: join(dir, 'output'),
       id: lifecycleId,
       execute: async (a) => {
-        await runActualFixture(a.id, dir, args[3] === 'witness');
+        if (args[3] === 'controller-canary') assert.ok(sameCanary(a, readOperatorCanary(dir, 'admission.json')));
+        await runActualFixture(a.id, dir, ['witness', 'controller-canary'].includes(args[3]));
         console.log('verified actual fixture lifecycle dispatch for ' + a.id);
         return true;
       },

@@ -1,3 +1,4 @@
+import { IsolatedControllerCanary } from './isolated-controller-canary.mjs';
 import { TrustedUnitLifecycle } from './trusted-unit-lifecycle.mjs';
 import { safeStreamRecovery } from './interruption-recovery.mjs';
 import { createWorkspaceHygiene } from './workspace-hygiene.mjs';
@@ -170,8 +171,18 @@ function isUpdateTarget(value) {
   return target === LATEST_VERSION || VERSION_PATTERN.test(target);
 }
 
+const isolatedCanaries = new WeakMap();
 export class Worker {
-  constructor(config, executor = new Executor(config), sensor = () => readResources(config), tracker = null) {
+  constructor(
+    config,
+    executor = new Executor(config),
+    sensor = () => readResources(config),
+    tracker = null,
+    { isolatedCanary } = {},
+  ) {
+    if (isolatedCanary !== undefined && (!(isolatedCanary instanceof IsolatedControllerCanary) || tracker))
+      throw new Error('The isolated canary requires the dedicated tracker-free fixture');
+    if (isolatedCanary) isolatedCanaries.set(this, isolatedCanary);
     this.config = config;
     this.executor = executor;
     this.sensor = sensor;
@@ -4980,6 +4991,8 @@ export class Worker {
   }
 
   tick() {
+    const isolatedCanary = isolatedCanaries.get(this);
+    if (isolatedCanary) return this.serial(() => (this.stopping ? undefined : isolatedCanary.tick()));
     this.pollApprovedAnalytics(); // Independent of queue pause/dispatch; never waits on the receiver.
     // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
     this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
