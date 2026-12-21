@@ -356,86 +356,102 @@ test('после потери контроллера слот остаётся �
   assert.deepEqual(writes, []);
 });
 
-test('сбой единственного продолжения до запуска модели не даёт начать заново или снять задачу', async (t) => {
-  const { worker, read, id, writes } = await interrupted(t, { memory: true });
-  assert.equal(read().result.reason, 'memory-idle');
-  const first = read().attempts[0];
-  const dir = path.join(first.dir, 'next');
-  fs.mkdirSync(dir);
-  const attempt = {
-    number: 2,
-    dir,
-    unit: 'next',
-    startedAt: Date.now() - 50,
-    activeMs: 50,
-    provider: first.provider,
-    model: first.model,
-    recovery: read().recovery,
-    branch: first.branch,
-    worktree: first.worktree,
-  };
-  fs.writeFileSync(
-    path.join(dir, 'result.json'),
-    JSON.stringify({
-      ok: false,
-      agentStarted: false,
-      toolUsed: false,
-      retryable: true,
-      dependencyBlocked: true,
-      error: 'ответ потерян',
-      finishedAt: Date.now(),
-    }),
+for (const damaged of [false, true]) {
+  test(
+    (damaged ? 'потеря признака: ' : '') +
+      'сбой единственного продолжения до запуска модели не даёт начать заново или снять задачу',
+    async (t) => {
+      const { worker, read, id, writes } = await interrupted(t, { memory: true });
+      assert.equal(read().result.reason, 'memory-idle');
+      const first = read().attempts[0];
+      const dir = path.join(first.dir, 'next');
+      fs.mkdirSync(dir);
+      const attempt = {
+        number: 2,
+        dir,
+        unit: 'next',
+        startedAt: Date.now() - 50,
+        activeMs: 50,
+        provider: first.provider,
+        model: first.model,
+        recovery: read().recovery,
+        branch: first.branch,
+        worktree: first.worktree,
+      };
+      fs.writeFileSync(
+        path.join(dir, 'result.json'),
+        JSON.stringify({
+          ok: false,
+          agentStarted: false,
+          toolUsed: false,
+          retryable: true,
+          dependencyBlocked: true,
+          error: 'ответ потерян',
+          finishedAt: Date.now(),
+        }),
+      );
+      if (damaged) {
+        delete attempt.recovery.memoryIdle;
+        delete first.memoryIdle;
+      }
+      worker.store.update(id, { status: 'running', attempts: [first, attempt], recovery: null });
+      await worker.reconcile(read());
+      assert.equal(read().status, 'failed');
+      assert.equal(read().recovery, null);
+      assert.equal(read().retryCount, 1);
+      assert.notEqual(read().trackerOutcome, 'release');
+      await worker.flushTracker();
+      assert.deepEqual(writes, []);
+    },
   );
-  worker.store.update(id, { status: 'running', attempts: [first, attempt], recovery: null });
-  await worker.reconcile(read());
-  assert.equal(read().status, 'failed');
-  assert.equal(read().recovery, null);
-  assert.equal(read().retryCount, 1);
-  assert.notEqual(read().trackerOutcome, 'release');
-  await worker.flushTracker();
-  assert.deepEqual(writes, []);
-});
 
-test('таймаут активного продолжения по памяти не возвращает задачу в «Надо»', async (t) => {
-  const { worker, read, id, writes } = await interrupted(t, { memory: true });
-  const first = read().attempts[0];
-  const dir = path.join(first.dir, 'next-timeout');
-  fs.mkdirSync(dir);
-  const attempt = {
-    number: 2,
-    dir,
-    unit: 'next',
-    startedAt: Date.now() - 50,
-    activeMs: worker.config.timeoutMs + 1,
-    provider: first.provider,
-    model: first.model,
-    recovery: read().recovery,
-    branch: first.branch,
-    worktree: first.worktree,
-  };
-  worker.store.update(id, { status: 'running', attempts: [first, attempt], recovery: null });
-  worker.sample.mode = 'normal';
-  let stops = 0;
-  worker.executor.inspect = async () => ({
-    LoadState: 'loaded',
-    ActiveState: 'active',
-    SubState: 'running',
-    MainPID: '123',
-    MemoryCurrent: '1000000',
-  });
-  worker.executor.stop = async () => {
-    stops++;
-  };
-  await worker.reconcile(read());
-  assert.equal(stops, 1);
-  assert.equal(read().status, 'failed');
-  assert.equal(read().recovery, null);
-  assert.equal(read().retryCount, 1);
-  assert.notEqual(read().trackerOutcome, 'release');
-  await worker.flushTracker();
-  assert.deepEqual(writes, []);
-});
-
+  test(
+    (damaged ? 'потеря признака: ' : '') + 'таймаут активного продолжения по памяти не возвращает задачу в «Надо»',
+    async (t) => {
+      const { worker, read, id, writes } = await interrupted(t, { memory: true });
+      const first = read().attempts[0];
+      const dir = path.join(first.dir, 'next-timeout');
+      fs.mkdirSync(dir);
+      const attempt = {
+        number: 2,
+        dir,
+        unit: 'next',
+        startedAt: Date.now() - 50,
+        activeMs: worker.config.timeoutMs + 1,
+        provider: first.provider,
+        model: first.model,
+        recovery: read().recovery,
+        branch: first.branch,
+        worktree: first.worktree,
+      };
+      if (damaged) {
+        delete attempt.recovery.memoryIdle;
+        delete first.memoryIdle;
+      }
+      worker.store.update(id, { status: 'running', attempts: [first, attempt], recovery: null });
+      worker.sample.mode = 'normal';
+      let stops = 0;
+      worker.executor.inspect = async () => ({
+        LoadState: 'loaded',
+        ActiveState: 'active',
+        SubState: 'running',
+        MainPID: '123',
+        MemoryCurrent: '1000000',
+      });
+      worker.executor.stop = async () => {
+        stops++;
+      };
+      await worker.reconcile(read());
+      assert.equal(stops, 1);
+      assert.equal(read().status, 'failed');
+      assert.equal(read().recovery, null);
+      assert.equal(read().retryCount, 1);
+      assert.notEqual(read().trackerOutcome, 'release');
+      await worker.flushTracker();
+      assert.deepEqual(writes, []);
+    },
+  );
+}
 test('потеря привязки memory-idle не превращает продолжение в сетевое', async (t) => {
   for (const field of ['recovery', 'attempt', 'both', 'source', 'note', 'evidence', 'binding']) {
     await t.test(field, async (t) => {

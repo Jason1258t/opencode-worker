@@ -3558,6 +3558,17 @@ export class Worker {
     );
   }
 
+  // После запуска recovery переносится в попытку. Потеря её флага не разрешает release.
+  runningMemoryResume(task, attempt) {
+    if (attempt.recovery?.memoryIdle === true) return true;
+    const previous = task.attempts.at(-2);
+    if (!previous || (task.automaticResumeFrom !== previous.number && attempt.recovery?.from !== previous.number))
+      return false;
+    return (
+      Boolean(previous.memoryIdle) || this.store.attemptResult(task.id, previous.number)?.reason === REASONS.memoryIdle
+    );
+  }
+
   lostScheduledRecovery(task) {
     const last = task.attempts.at(-1);
     const scheduled = task.automaticResumeFrom != null && task.automaticResumeFrom === last?.number;
@@ -4161,7 +4172,8 @@ export class Worker {
         });
         this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
         // После единственного продолжения нужна ручная сверка, включая жёсткий таймаут.
-        if (!attempt.recovery?.memoryIdle) this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
+        if (!this.runningMemoryResume(task, attempt))
+          this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
         await this.afterFailure(failed, attempt);
       } else this.store.update(task.id, { attempts: task.attempts });
       return;
@@ -4338,7 +4350,7 @@ export class Worker {
     }
     const routeFault = !crashed && nvidiaRouteFault({ task, attempt, result });
     const safeNetworkRecovery = safeStreamRecovery(task, attempt, result);
-    const failedMemoryResume = !result.ok && attempt.recovery?.memoryIdle === true;
+    const failedMemoryResume = !result.ok && this.runningMemoryResume(task, attempt);
     if (failedMemoryResume) {
       result.retryable = false;
       result.resumeable = false;
@@ -4350,7 +4362,7 @@ export class Worker {
       // A started stream interruption, however, must never fall back to a fresh task.
       result.retryable =
         !routeFault && result.retryable === true && result.toolUsed === false && result.resumeable !== true;
-      result.resumeable = safeNetworkRecovery;
+      result.resumeable = !failedMemoryResume && safeNetworkRecovery;
     }
     // Эксплуатационный контекст исполнителя для оценки #683 (не меняет исход попытки).
     // firstAccepted/regressed/accepted пишутся внешней приёмкой (#696); если их нет —
