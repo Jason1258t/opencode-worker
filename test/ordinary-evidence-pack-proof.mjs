@@ -17,7 +17,8 @@ import { git } from '../process.mjs';
 import { ordinaryWorkspace } from '../ordinary-execute.mjs';
 import { Store } from '../store.mjs';
 import { Worker } from '../worker.mjs';
-import { ordinaryScopeDigest, ordinaryRouteFingerprint, LOCAL_CODE_PROFILE } from '../ordinary-execution.mjs';
+import { Instance } from '../instance.mjs';
+import { LOCAL_CODE_PROFILE, probeOrdinaryToolRoute } from '../ordinary-execution.mjs';
 import { startOrdinaryReconciliation, openOrdinaryReservations } from '../reconciliation-ordinary.mjs';
 import { createTerminalReconciliation, terminalIntent } from '../terminal-reconciliation.mjs';
 
@@ -186,28 +187,13 @@ for (const scenario of selected)
       await writeFile(join(project.repo, 'value.js'), 'uncommitted');
       const snapshot = await ordinaryWorkspace({ project, attempt: { dir: root }, profile });
       const config = { agentName: 'OCWorker', model: 'freellmapi/' + profile.route, freellmapiEnabled: true };
-      const attempt = {
-        number: 1,
-        dir: work,
-        provider: scenario === 'provider-mismatch' ? 'nvidia' : 'freellmapi',
-        model: config.model,
-        startedAt: Date.now(),
-        activeMs: 0,
-        ...(systemd || hosted ? { unit: 'ocw-' + a.queueId.replaceAll('-', '') + '-1.service' } : {}),
-        executorId: a.executorId,
-        ordinaryAdmission: {
-          queueId: a.queueId,
-          devId: a.devId,
-          project: a.project,
-          generation: a.generation,
-          trackerRev: a.baseRev,
-          executorId: a.executorId,
-          profileId: a.profileId,
-          digest: ordinaryScopeDigest(a.project, profile),
-          routeFingerprint: ordinaryRouteFingerprint(profile.route, key),
-        },
-      };
-      const task = store.update(a.queueId, { status: 'running', attempts: [attempt] });
+      const environmentFile = join(root, 'fixture.env');
+      await writeFile(environmentFile, 'FREELLMAPI_API_KEY=' + key + '\n', { mode: 0o600, flag: 'wx' });
+      const provider = a.executorId;
+      const providers = [
+        { name: provider, enabled: true, key: true, ready: true, tier: 'A', slot: 1, catalog: [profile.route] },
+      ];
+
       const tracker = f.tracker();
       // Диагностика модели и хоста отключена. Очередь и слоты строит сам Worker из Store.
       const publisher = Object.assign(Object.create(Worker.prototype), {
@@ -215,11 +201,24 @@ for (const scenario of selected)
         tracker,
         syncError: null,
         snapshotPublishedAt: 0,
-        config: { ...config, projects: { [a.project]: project }, snapshotHeartbeatMs: 60000 },
+        config: {
+          ...config,
+          environmentFile,
+          freellmapiUrl: 'http://127.0.0.1:1',
+          freellmapiQuotaLimit: 1000000,
+          stateDir: work,
+          freellmapiModelTier: 'A',
+          freellmapiModelAllowlist: [profile.route],
+          projects: { [a.project]: project },
+          snapshotHeartbeatMs: 60000,
+        },
         model: {},
         sample: {},
         rememberEvaluation: () => {},
-        evaluateTask: () => null,
+        dispatchProbes: new Map(),
+        freellm: {},
+        providerProfiles: () => providers,
+
         taskPairs: () => [],
         backgroundActivity: () => null,
         workerUpdateState: () => null,
@@ -230,17 +229,63 @@ for (const scenario of selected)
         speedProbeStatus: () => null,
         opencodeUpdateState: () => null,
       });
-      assert.equal(await publisher.publishSnapshot(), true);
-      assert.equal(f.counters.snapshots, 1);
-      assert.equal(await publisher.publishSnapshot(), true);
-      assert.equal(f.counters.snapshots, 1);
-      const before = (await f.send('GET', 'worker')).body.worker;
-      assert.equal(before.currentByExecutor.freellmapi.queueId, a.queueId);
-      assert.equal(before.currentByExecutor.freellmapi.attempt.number, a.attempt);
-      assert.equal(before.activeByProvider[attempt.provider].queueId, a.queueId);
-      f.faults.startReply = scenario !== 'provider-mismatch';
-      const begin = () =>
-        startOrdinaryReconciliation({
+      publisher.quotaPoolForProvider(provider);
+      const quotas = publisher.providerQuotas();
+      assert.equal(quotas.freellmapi.estimatedRemainingTokens, 1000000);
+      const pick = () => publisher.nextReady({ provider, providers, quotas, dispatchOnly: true });
+      assert.equal(await pick(), null);
+      const routeState = publisher.ordinaryRouteState(profile);
+      publisher.dispatchProbe(routeState.cacheKey, 30000, () =>
+        probeOrdinaryToolRoute({
+          url: publisher.config.freellmapiUrl,
+          route: profile.route,
+          key: routeState.key,
+          fetchImpl: async (_url, request) => {
+            assert.equal(request.headers.Authorization, 'Bearer ' + key);
+            assert.equal(JSON.parse(request.body).tool_choice.function.name, 'local_probe');
+            return Response.json({
+              choices: [
+                { message: { tool_calls: [{ function: { name: 'local_probe', arguments: '{"ready":true}' } }] } },
+              ],
+            });
+          },
+        }),
+      );
+      await publisher.dispatchProbes.get(routeState.cacheKey).pending;
+      assert.equal(publisher.ordinaryRouteReady(profile), true);
+      const selectedTask = (await pick())?.task;
+      assert.equal(selectedTask?.id, a.queueId);
+      const quotaRow = () =>
+        store.db
+          .prepare('select id,status from quota_reservations where task_id=? and attempt_id=?')
+          .get(a.queueId, '1');
+      let launched, launchError;
+      async function execute(task, attempt) {
+        assert.equal(task.status, 'running');
+        assert.equal(quotaRow()?.status, 'active');
+        assert.equal(f.counters.snapshots, 1);
+        assert.equal(attempt.provider, provider);
+        assert.equal(attempt.model, config.model);
+        const bytes = await readFile(join(attempt.dir, 'input.json'), 'utf8');
+        assert.ok(!bytes.includes(key));
+        assert.deepEqual(JSON.parse(bytes).attempt.ordinaryAdmission, attempt.ordinaryAdmission);
+        assert.equal(attempt.ordinaryAdmission.trackerRev, a.baseRev);
+        assert.equal(attempt.ordinaryAdmission.routeFingerprint, routeState.fingerprint);
+        if (scenario === 'provider-mismatch') {
+          attempt.provider = 'nvidia';
+          task = store.update(task.id, { attempts: [attempt] });
+          assert.equal(await publisher.publishSnapshot(), true);
+        }
+        const snapshots = scenario === 'provider-mismatch' ? 2 : 1;
+        assert.equal(f.counters.snapshots, snapshots);
+        assert.equal(await publisher.publishSnapshot(), true);
+        assert.equal(f.counters.snapshots, snapshots);
+        const before = (await f.send('GET', 'worker')).body.worker;
+        assert.equal(before.currentByExecutor.freellmapi.queueId, a.queueId);
+        assert.equal(before.currentByExecutor.freellmapi.attempt.number, a.attempt);
+        assert.equal(before.activeByProvider[attempt.provider].queueId, a.queueId);
+        f.faults.startReply = scenario !== 'provider-mismatch';
+        const { receipt, brief } = await startOrdinaryReconciliation({
           config,
           project,
           task,
@@ -254,34 +299,70 @@ for (const scenario of selected)
           invocation,
           branch: 'feat/fixture',
         });
+        assert.equal(brief.trim(), 'fixture only');
+        assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
+        const input = await readFile(join(snapshot.workspace, 'value.js'), 'utf8');
+        const digest = snapshot.inputs.get('value.js');
+        const unit = hosted
+          ? await launchHosted(store, task, attempt, {
+              receipt,
+              invocation,
+              queue: join(root, 'queue.db'),
+              pack: packFile,
+              brief,
+              profile,
+              digest,
+              input,
+            })
+          : systemd
+            ? await launchUnit(t, store, task, attempt, receipt, invocation, root)
+            : null;
+        return { receipt, brief, input, digest, unit };
+      }
+      const starts = [];
+      const instance = new Instance({
+        id: provider,
+        provider,
+        store,
+        config: publisher.config,
+        executor: {
+          async start(task, attempt) {
+            starts.push(attempt.number);
+            try {
+              launched = await execute(task, attempt);
+            } catch (error) {
+              launchError = error;
+              throw error;
+            }
+          },
+          inspect: async () => ({ ActiveState: 'inactive' }),
+        },
+      });
+      publisher.instanceFor = (slot) => {
+        assert.equal(slot, provider);
+        return instance;
+      };
+      publisher.trackOutcome = () => {};
+      await publisher.launch(selectedTask, provider);
+      assert.deepEqual(starts, [1]);
       if (scenario === 'provider-mismatch') {
-        await assert.rejects(begin(), /Нет точной квитанции запуска/);
+        assert.match(launchError?.message, /Нет точной квитанции запуска/);
+        assert.equal(quotaRow().status, 'released');
         assert.equal((await f.send('GET', 'tasks/' + a.devId)).body.task.status, 'queued');
         assert.equal(f.counters.starts, 1);
         assert.equal(f.counters.terminalWrites, 0);
         assert.equal(db.prepare('select count(*) as n from ordinary_launch').get().n, 0);
         return;
       }
-      const { receipt, brief } = await begin();
-      assert.equal(brief.trim(), 'fixture only');
-      assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
-      const input = await readFile(join(snapshot.workspace, 'value.js'), 'utf8');
-      const digest = snapshot.inputs.get('value.js');
-      const unit = hosted
-        ? await launchHosted(store, task, attempt, {
-            receipt,
-            invocation,
-            queue: join(root, 'queue.db'),
-            pack: packFile,
-            brief,
-            profile,
-            digest,
-            input,
-          })
-        : systemd
-          ? await launchUnit(t, store, task, attempt, receipt, invocation, root)
-          : null;
-      const artifact = join(shared ?? work, 'ordinary-review.json');
+      if (launchError) throw launchError;
+      const task = store.get(a.queueId);
+      const attempt = task.attempts.at(-1);
+      const { receipt, brief, input, digest, unit } = launched;
+      assert.equal(attempt.quotaReservationId, quotaRow().id);
+      assert.deepEqual(attempt.startReceipt, receipt);
+      await publisher.launch(selectedTask, provider);
+      assert.deepEqual(starts, [1]);
+      const artifact = join(shared ?? attempt.dir, 'ordinary-review.json');
       observer.send({
         scenario,
         unitProof: unit?.unitProof,
@@ -349,9 +430,11 @@ for (const scenario of selected)
       if (hosted) {
         const output = JSON.parse(await readFile(join(hosted, 'output', 'execution.json'), 'utf8'));
         assert.deepEqual(output, { result: execution, artifact: review, systemd: unit.unitProof.identity[1] });
-        await writeFile(join(root, 'result.json'), JSON.stringify({ ok: true, ...output.result }), { flag: 'wx' });
+        await writeFile(join(attempt.dir, 'result.json'), JSON.stringify({ ok: true, ...output.result }), {
+          flag: 'wx',
+        });
       }
-      if (!unit) await writeFile(join(root, 'result.json'), JSON.stringify(result));
+      if (!unit) await writeFile(join(attempt.dir, 'result.json'), JSON.stringify(result));
       else {
         const state = await unit.executor.inspect(attempt.unit);
         assert.ok(unit.trustedUnits.success(task, attempt, state, unit.executor.runnerPresence(attempt, state)));
@@ -362,6 +445,7 @@ for (const scenario of selected)
         assert.equal(unit.trustedUnits.success(task, attempt, state, true), false);
       }
       await worker.reconcile(store.get(task.id));
+      assert.equal(quotaRow().status, 'released');
       if (unit) assert.equal(unit.trustedUnits.row(task, attempt).cleaned, 1);
       assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
       const route = 'tasks/' + a.devId;
