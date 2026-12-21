@@ -2,6 +2,7 @@
 // Задания хранятся в <stateDir>/schedule.json (атомарная запись, 0600),
 // выполняются циклом serve.mjs от имени пользователя воркера. Каждое задание
 // перед запуском проходит проверку protected-paths (как и `ocw run`).
+import { auditProjects, checkWeeklyJob, usesWeeklyAudit } from './weekly-workspace-audit.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,7 +21,8 @@ export const OPENCODE_UPDATE_KIND = 'opencode-update';
 export const OPENCODE_UPDATE_STATUSES = { queued: 'queued-owner', applied: 'applied' };
 
 export class Scheduler {
-  constructor(config) {
+  constructor(config, listTasks) {
+    this.listTasks = listTasks;
     this.config = config;
     this.file = path.join(config.stateDir, 'schedule.json');
     this.running = false;
@@ -257,6 +259,26 @@ export class Scheduler {
       return;
     }
     try {
+      if (usesWeeklyAudit(job, this.config.weeklyWorkspaceAuditJobId)) {
+        checkWeeklyJob(job, this.jobs, this.config);
+        let tasks;
+        try {
+          tasks = this.listTasks();
+        } catch {
+          throw new Error('Состояние попыток недоступно');
+        }
+        const report = await auditProjects(this.config.projects, tasks, job.lastRunAt + job.timeoutMs);
+        job.lastResult = {
+          startedAt: job.lastRunAt,
+          finishedAt: Date.now(),
+          code: report.complete ? 0 : 1,
+          audit: report,
+        };
+        job.lastError = report.complete ? null : 'Не все рабочие деревья удалось проверить';
+        job.status = report.complete ? 'done' : 'failed';
+        this.afterRun(job);
+        return;
+      }
       // Задание — во временном scope: потомки не остаются в cgroup API (dev #751).
       const result = await runScoped(job.command, job.args, {
         timeout: job.timeoutMs,
