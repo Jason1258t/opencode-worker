@@ -165,7 +165,7 @@ export class TrustedScreenshot {
     return this.db.prepare('SELECT * FROM trusted_ui_capture WHERE queue_id = ? AND attempt = ?').get(queueId, attempt);
   }
 
-  async attach(task, attempt) {
+  approvalFor(task, attempt) {
     if (
       typeof task.id !== 'string' ||
       !queueUuid.test(task.id) ||
@@ -186,6 +186,14 @@ export class TrustedScreenshot {
       ? oneShot
       : this.access.find((rule) => rule.project === task.project && rule.devId === task.devId);
     if (!approval) return null;
+    if (legacy && (approval.expiresAt <= this.now() || approval.expiresAt - this.now() > 86400000)) return null;
+    return approval;
+  }
+
+  async attach(task, attempt) {
+    const approval = this.approvalFor(task, attempt);
+    if (!approval) return null;
+    const legacy = approval === this.approval;
     const binding = JSON.stringify([
       approval.project,
       approval.devId,

@@ -5,8 +5,9 @@ import { run, git } from './process.mjs';
 
 const runner = fileURLToPath(new URL('./runner.mjs', import.meta.url));
 export class Executor {
-  constructor(config) {
+  constructor(config, { runnerPath = runner } = {}) {
     this.config = config;
+    this.runnerPath = runnerPath;
   }
   async inspect(unit) {
     const { stdout, code, signal, timedOut } = await run(
@@ -15,7 +16,7 @@ export class Executor {
         '--user',
         'show',
         unit,
-        '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp',
+        '--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp,InvocationID,ExecMainStartTimestampMonotonic,RemainAfterExit',
       ],
       { allowFailure: true, timeout: 10000 },
     );
@@ -80,11 +81,12 @@ export class Executor {
     fs.writeFileSync(file, text, { mode: 0o600 });
     return file;
   }
-  async start(task, attempt, project) {
+  async start(task, attempt, project, { retainResult = false } = {}) {
     const c = this.config;
     const isolatedLocal = attempt.pilot || attempt.ordinaryAdmission;
     const properties = {
       Slice: 'ocw.slice',
+      ...(retainResult && { RemainAfterExit: 'yes' }),
       CPUWeight: 20,
       CPUQuota: c.cpuQuota,
       MemoryHigh: 'infinity',
@@ -135,7 +137,7 @@ export class Executor {
       `--working-directory=${isolatedLocal ? attempt.dir : project.repo}`,
       ...Object.entries(properties).map(([k, v]) => `--property=${k}=${v}`),
       process.execPath,
-      runner,
+      this.runnerPath,
       path.join(attempt.dir, 'input.json'),
     ];
     await run('systemd-run', args, { timeout: 15000 });

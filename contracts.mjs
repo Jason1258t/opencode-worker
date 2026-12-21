@@ -81,9 +81,22 @@ class FakeExecutor {
       ...(this.state[unit] ?? { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' }),
     };
   }
-  async start(task, attempt) {
+  async start(task, attempt, project, { retainResult = false } = {}) {
     this.started.push(attempt.unit);
-    this.state[attempt.unit] = { LoadState: 'loaded', ActiveState: 'active', SubState: 'running', Result: 'success' };
+    this.state[attempt.unit] = {
+      LoadState: 'loaded',
+      ActiveState: 'active',
+      SubState: 'running',
+      Result: 'success',
+      ...(retainResult && {
+        Id: attempt.unit,
+        RemainAfterExit: 'yes',
+        InvocationID: 'a'.repeat(32),
+        ExecMainPID: '12345',
+        ExecMainStartTimestampMonotonic: '456',
+        MainPID: '12345',
+      }),
+    };
   }
   async stop(unit) {
     this.stopped.push(unit);
@@ -2764,54 +2777,85 @@ export function linkWorkspaces(wt) {
     },
   );
 
-  await step('Снимок #971', 'Только завершённая согласованная попытка получает доверенный артефакт', async () => {
-    const { worker: w, executor: ex } = makeWorker(path.join(temp, 'trusted-screenshot'), { repo });
-    try {
-      const row = w.store.add('tfc-plans', 'Dev-задача #971 «Synthetic screenshot» — dev_get id=971');
-      w.store.update(row.id, { queueGeneration: 4 });
-      await w.launch(w.store.get(row.id));
-      const running = w.store.get(row.id);
-      const attempt = running.attempts.at(-1);
-      const fixtureId = 'worker-dashboard';
-      const manifestSha256 = 'a'.repeat(64);
-      w.trustedScreenshot.approval = {
-        queueId: row.id,
-        project: row.project,
-        devId: row.devId,
-        generation: 4,
-        attempt: attempt.number,
-        fixtureId,
-        manifestSha256,
-        expiresAt: Date.now() + 60_000,
-      };
-      let launches = 0;
-      w.trustedScreenshot.capture = async (payload) => {
-        launches++;
-        assert.equal(payload.fixtureId, fixtureId);
-        assert.equal(payload.manifestSha256, manifestSha256);
-        return { receipt: { ...payload, pngSha256: 'b'.repeat(64) }, bytes: Buffer.from('mock transport result') };
-      };
-      fs.writeFileSync(
-        path.join(attempt.dir, 'result.json'),
-        JSON.stringify({
-          ok: true,
-          trustedScreenshot: { fixtureId: 'runner-forged' },
-        }),
-      );
-      await w.reconcile(running);
-      assert.equal(launches, 0, 'active runner must not capture');
-      ex.state[attempt.unit] = { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', Result: 'success' };
-      await w.reconcile(w.store.get(row.id));
-      assert.equal(launches, 1);
-      const result = w.store.attemptResult(row.id, attempt.number).result;
-      assert.equal(result.trustedScreenshot.status, 'captured');
-      assert.equal(result.trustedScreenshot.fixtureId, fixtureId);
-      assert.equal(w.store.get(row.id).status, 'completed');
-      assert.equal(w.trustedScreenshot.get(row.id, attempt.number).status, 'captured');
-      return 'active unit не делает запрос, результат runner не подменяет доверенные метаданные';
-    } finally {
-      w.store.close();
+  await step('Снимок #971', 'Точный retained lifecycle и запреты проверяются через worker.reconcile', async () => {
+    for (const scenario of [
+      'success',
+      'missing-binding',
+      'stale-boot',
+      'wrong-identity',
+      'cancel',
+      'failure',
+      'live-child',
+      'unknown-presence',
+      'unloaded',
+    ]) {
+      const { worker: w, executor: ex } = makeWorker(path.join(temp, 'trusted-' + scenario), { repo });
+      try {
+        w.trustedUnits.bootId = () => 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+        const row = w.store.add('tfc-plans', 'Dev-задача #971 «Synthetic screenshot» — dev_get id=971');
+        w.store.update(row.id, { queueGeneration: 4 });
+        w.trustedScreenshot.access = [
+          { project: row.project, devId: row.devId, fixtureId: 'worker-dashboard', manifestSha256: 'a'.repeat(64) },
+        ];
+        let launches = 0;
+        w.trustedScreenshot.capture = async (payload) => {
+          launches++;
+          return { receipt: { ...payload, pngSha256: 'b'.repeat(64) }, bytes: Buffer.from('mock transport result') };
+        };
+        ex.runnerPresence = () => (scenario === 'unknown-presence' ? null : scenario === 'live-child');
+        await w.launch(w.store.get(row.id));
+        const running = w.store.get(row.id),
+          attempt = running.attempts.at(-1);
+        fs.writeFileSync(
+          path.join(attempt.dir, 'result.json'),
+          JSON.stringify({ ok: true, trustedScreenshot: { fixtureId: 'runner-forged' } }),
+        );
+        await w.reconcile(running);
+        assert.equal(launches, 0);
+        ex.state[attempt.unit] = {
+          ...ex.state[attempt.unit],
+          ActiveState: 'active',
+          SubState: 'exited',
+          MainPID: '0',
+          ExecMainCode: '1',
+          ExecMainStatus: '0',
+        };
+        if (scenario === 'missing-binding') {
+          w.store.db.prepare('DELETE FROM trusted_unit_lifecycle').run();
+          Object.assign(ex.state[attempt.unit], { ActiveState: 'inactive', SubState: 'dead' });
+        }
+        if (scenario === 'stale-boot') w.trustedUnits.bootId = () => 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+        if (scenario === 'wrong-identity') ex.state[attempt.unit].InvocationID = 'd'.repeat(32);
+        if (scenario === 'cancel') w.store.update(row.id, { cancelRequested: true });
+        if (scenario === 'failure')
+          Object.assign(ex.state[attempt.unit], {
+            ActiveState: 'failed',
+            SubState: 'failed',
+            Result: 'exit-code',
+            ExecMainStatus: '7',
+          });
+        if (scenario === 'unloaded')
+          Object.assign(ex.state[attempt.unit], { LoadState: 'not-found', ActiveState: 'inactive', SubState: 'dead' });
+        await w.reconcile(w.store.get(row.id));
+        assert.equal(launches, scenario === 'success' ? 1 : 0, scenario);
+        if (['live-child', 'unknown-presence'].includes(scenario))
+          assert.equal(
+            w.store.get(row.id).status,
+            'running',
+            'Неподтверждённое отсутствие процесса не освобождает слот',
+          );
+        const saved = w.store.attemptResult(row.id, attempt.number);
+        if (scenario === 'success') {
+          assert.equal(saved.result.trustedScreenshot.status, 'captured');
+          assert.ok(w.trustedUnits.row(w.store.get(row.id), attempt, true).cleaned);
+          await w.reconcile(w.store.get(row.id));
+          assert.equal(launches, 1, 'Повтор finalization не повторяет capture');
+        } else if (saved) assert.notEqual(saved.result.trustedScreenshot?.status, 'captured', scenario);
+      } finally {
+        w.store.close();
+      }
     }
+    return 'Быстрый retained success, запрет forged runner PNG, stale/missing/cancel/failure/live/unloaded и повтор';
   });
 
   await step('Ожидание стенда', 'Давление памяти не сокращает ожидание стенда, общие пределы сохраняются', async () => {

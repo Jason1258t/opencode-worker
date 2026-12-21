@@ -154,6 +154,7 @@ export class Instance {
       ordinaryAdmission = null,
       nvidiaAdmission = null,
       beforeStart = null,
+      trustedUnits = null,
     } = {},
   ) {
     if (!this.store || !this.executor) {
@@ -341,7 +342,9 @@ export class Instance {
         }
       }
       if (ordinaryAdmission) await beforeStart(task, attempt);
-      await this.executor.start(task, attempt, project);
+      const retainResult = trustedUnits?.prepare(task, attempt) === true;
+      await this.executor.start(task, attempt, project, { retainResult });
+      if (retainResult) trustedUnits.bind(task, attempt, await this.executor.inspect(unit));
       appendJournal(dir, { stage: 'systemd', event: 'start', status: 'ok', detail: unit, attempt: n });
       this.current = { devId: task.devId, attempt: attempt.number, startedAt: now() };
       emitEvent(this.onEvent, 'started', {
