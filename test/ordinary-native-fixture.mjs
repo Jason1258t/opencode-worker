@@ -58,7 +58,7 @@ const tracker = http.createServer(async (req, res) => {
         project: 'synthetic',
         rev: 9,
         queueGeneration: 7,
-        status: 'queued',
+        status: req.method === 'POST' && status === 200 ? 'doing' : 'queued',
         workerMayTake: true,
         ...(docs && { kind: 'docs', area: PUBLIC_DOCS_AREA }),
         title: 'Public synthetic update',

@@ -16,7 +16,9 @@ test('private tracker uses pinned address for JSON and SSE, checks original TLS 
     calls.push(opts);
     const req = new EventEmitter();
     req.end = () => {
-      const res = Readable.from([Buffer.from(opts.headers.Accept ? 'data: {"ok":true}\n\n' : '{"ok":true}')]);
+      const res = Readable.from([
+        Buffer.from(opts.headers.Accept ? 'data: {"ok":true}\n\n' : '{"task":{"id":1,"status":"doing"}}'),
+      ]);
       res.statusCode = status;
       res.headers = { location: 'https://outside.example/' };
       callback(res);
@@ -24,7 +26,9 @@ test('private tracker uses pinned address for JSON and SSE, checks original TLS 
     return req;
   });
   const tracker = createTfcPlansTracker({ url: origin, token: 'fixture-only', privateRoute: route });
-  assert.deepEqual(await tracker.request('POST', 'tasks/1/start', { fixture: true }), { ok: true });
+  assert.deepEqual(await tracker.request('POST', 'tasks/1/start', { fixture: true }), {
+    task: { id: 1, status: 'doing' },
+  });
   const seen = [];
   await tracker.stream('events', (...args) => seen.push(args));
   assert.deepEqual(seen, [['message', { ok: true }]]);
@@ -128,4 +132,102 @@ test('only ordinary worker queue polling sends the backwards-compatible marker',
     { target: origin + '/dev/tasks?status=queued&order=queue', method: 'GET', sentBody: false },
     { target: origin + '/dev/tasks/1', method: 'GET', sentBody: false },
   ]);
+});
+
+test('после POST потерянный ответ, неверная карточка и перенаправление не подтверждают старт', async (t) => {
+  const { createServer } = await import('node:http');
+  const good = { task: { id: 42, status: 'doing', queueGeneration: 7 } };
+  let reply;
+  const paths = [];
+  const server = createServer(async (req, res) => {
+    paths.push(req.url);
+    await Array.fromAsync(req);
+    if (reply === 'lost') return req.socket.destroy();
+    if (reply === 'redirect') return res.writeHead(307, { Location: '/dev/other' }).end();
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(reply);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const client = createTfcPlansTracker({ url: 'http://127.0.0.1:' + server.address().port, token: 'fixture-only' });
+  const send = () => client.request('POST', 'tasks/42/start', { queueClaim: { id: 'local', generation: 7 } });
+  const cases = [
+    ['lost', 'tcp'],
+    ['redirect', 'redirect'],
+    ['{"secret":"fixture-only",', 'invalid-response'],
+    ...[
+      null,
+      [],
+      {},
+      { ok: false, ...good },
+      { error: 'rejected', ...good },
+      ...[{ id: 43 }, { status: 'queued' }, { queueGeneration: 8 }, { queueGeneration: null }].map((change) => ({
+        task: { ...good.task, ...change },
+      })),
+    ].map((value) => [JSON.stringify(value), 'invalid-response']),
+  ];
+  for (const [text, kind] of cases) {
+    reply = text;
+    await assert.rejects(send(), (error) => {
+      assert.equal(error.delivery, 'unknown');
+      assert.equal(error.network.kind, kind);
+      assert.doesNotMatch(JSON.stringify(error) + error.message, /fixture-only/);
+      return true;
+    });
+  }
+  reply = JSON.stringify(good);
+  assert.deepEqual(await send(), good);
+  assert.deepEqual(paths, Array(cases.length + 1).fill('/dev/tasks/42/start'));
+});
+
+test('код сбоя, HTTP и Retry-After сохраняются без внутреннего повтора и query', async () => {
+  const client = createTfcPlansTracker({ url: origin, token: 'fixture-only' });
+  const cases = [
+    ['EAI_AGAIN', 'dns'],
+    ['ENOTFOUND', 'dns'],
+    ['UND_ERR_CONNECT_TIMEOUT', 'connect-timeout'],
+    ['ECONNREFUSED', 'tcp'],
+    ['ERR_TLS_CERT_ALTNAME_INVALID', 'tls'],
+    [401, 'authentication'],
+    [403, 'authorization'],
+    [407, 'proxy'],
+    [429, 'rate-limit'],
+    [503, 'server'],
+  ];
+  let calls = 0;
+  for (const [code, kind] of cases) {
+    client.transport = async (_url, { signal }) => {
+      calls++;
+      assert.ok(signal instanceof AbortSignal);
+      if (typeof code === 'string') throw new TypeError('fetch failed', { cause: { code } });
+      return new Response('null', { status: code, headers: { 'retry-after': '17' } });
+    };
+    await assert.rejects(client.request('GET', 'tasks?query=fixture-only'), (error) => {
+      assert.equal(error.network.kind, kind);
+      assert.equal(error.delivery, undefined);
+      assert.equal(error.network.endpoint, origin + '/dev/tasks');
+      if (typeof code === 'number') assert.equal(error.retryAfterMs, 17000);
+      return true;
+    });
+  }
+  assert.equal(calls, cases.length);
+});
+
+test('поколение сверяется с отправленным запросом, а признак блокировки сохраняется без тела ошибки', async () => {
+  const client = createTfcPlansTracker({ url: origin, token: 'fixture-only' });
+  const body = { queueClaim: { id: 'local', generation: 7 } };
+  client.transport = async (_url, options) => {
+    assert.equal(JSON.parse(options.body).queueClaim.generation, 7);
+    body.queueClaim.generation = 8;
+    return Response.json({ task: { id: 42, status: 'doing', queueGeneration: 8 } });
+  };
+  await assert.rejects(
+    client.request('post', 'tasks/42/start?notes=20', body),
+    (error) => error.delivery === 'unknown' && error.network.kind === 'invalid-response',
+  );
+  client.transport = async () => Response.json({ error: 'Задача заблокирована fixture-only' }, { status: 409 });
+  await assert.rejects(client.request('POST', 'tasks/42/start', body), (error) => {
+    assert.match(error.message, /HTTP 409.*заблокирована/);
+    assert.doesNotMatch(error.message, /fixture-only/);
+    return true;
+  });
 });

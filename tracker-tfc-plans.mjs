@@ -8,6 +8,7 @@ import { trackerTransport } from './tracker-private-route.mjs';
  * Сетевые ошибки обрабатываются через ./retry.mjs и ./net.mjs.
  * SSE-поток через fetch с Accept: text/event-stream.
  */
+import { trackerFailureKind, validTrackerResponse } from './tracker-response.mjs';
 import { TrackerClient } from './tracker-client.mjs';
 import { retryAfter } from './retry.mjs';
 import { networkFailure } from './net.mjs';
@@ -28,44 +29,67 @@ export class TfcPlansTracker extends TrackerClient {
   }
 
   async request(method, endpoint, body) {
+    method = method.toUpperCase();
     const target = this.url + '/dev/' + endpoint;
     const started = Date.now();
+    const signal = AbortSignal.timeout(20000);
     let response;
+    let out;
     try {
+      const payload = body ? JSON.stringify({ ...body, by: this.agentName }) : undefined;
+      const sent = method === 'POST' && payload ? JSON.parse(payload) : undefined;
       response = await this.transport(target, {
         method,
         headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
-        body: body ? JSON.stringify({ ...body, by: this.agentName }) : undefined,
-        signal: AbortSignal.timeout(20000),
+        body: payload,
+        signal,
       });
-    } catch (e) {
-      const failure = networkFailure({
+      if (response.ok) {
+        try {
+          out = await response.json();
+        } catch (error) {
+          if (signal.aborted) throw signal.reason;
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+        if (!validTrackerResponse(method, endpoint, sent, out))
+          throw Object.assign(new Error('Некорректный ответ трекера'), { code: 'TRACKER_INVALID_RESPONSE' });
+      } else {
+        out = await response.json().catch(() => null);
+      }
+    } catch (error) {
+      const network = networkFailure({
         operation: `tracker ${method}`,
         url: target,
-        error: e,
+        error: signal.aborted ? signal.reason : error,
+        status: response?.status,
         durationMs: Date.now() - started,
       });
+      network.kind = trackerFailureKind(network);
       throw Object.assign(
         new Error(
-          `Dev tracker недоступен: ${failure.operation} · ${failure.endpoint} · ${failure.cause.code ?? failure.cause.message}`,
+          `Dev tracker недоступен: ${network.operation} · ${network.endpoint} · ${network.cause.code ?? network.kind}`,
         ),
-        { network: failure },
+        { network, ...(method !== 'GET' && { delivery: 'unknown' }) },
       );
     }
-    const out = await response.json().catch((error) => {
-      if (this.privateRoute && response.ok) throw error;
-      return {};
-    });
-    if (!response.ok)
-      throw Object.assign(new Error(`Dev tracker HTTP ${response.status}: ${out.error ?? 'ошибка'}`), {
-        retryAfterMs: retryAfter(response.headers.get('retry-after')),
-        network: networkFailure({
-          operation: `tracker ${method}`,
-          url: target,
-          status: response.status,
-          durationMs: Date.now() - started,
-        }),
+    if (!response.ok) {
+      const network = networkFailure({
+        operation: `tracker ${method}`,
+        url: target,
+        status: response.status,
+        durationMs: Date.now() - started,
       });
+      network.kind = trackerFailureKind(network);
+      const detail =
+        response.status === 409 && typeof out?.error === 'string' && out.error.includes('заблокирована')
+          ? 'задача заблокирована'
+          : network.kind;
+      throw Object.assign(new Error(`Dev tracker HTTP ${response.status}: ${detail}`), {
+        retryAfterMs: retryAfter(response.headers.get('retry-after')),
+        network,
+        ...(method !== 'GET' && { delivery: 'unknown' }),
+      });
+    }
     return out;
   }
 
