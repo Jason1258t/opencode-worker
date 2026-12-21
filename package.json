@@ -18,7 +18,7 @@
     "contracts": "node contracts.mjs && node --test test/trusted-unit-lifecycle.test.mjs test/tracker-private-route.test.mjs test/provider-key-isolation.test.mjs test/release-missing-worktree.test.mjs test/main-clone-cleanup.test.mjs test/attempt-stage.test.mjs test/registered-worktrees.test.mjs test/interruption-recovery.test.mjs test/workspace-hygiene.test.mjs test/workspace-remediation-policy.test.mjs test/trusted-screenshot.test.mjs test/generation-telemetry.test.mjs test/native-generation.test.mjs test/passive-stats.test.mjs test/speed-probe.test.mjs test/analytics-approval.test.mjs test/nvidia-failover.test.mjs test/v1-diagnostic.test.mjs",
     "distribution:check": "node check-distribution.mjs .",
     "test:diagnostic-e2e": "node test/v1-diagnostic-e2e.mjs",
-    "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run test:diagnostic-e2e && npm run test:daily-report && npm run test:daily-outbox && npm run test:pilot && node test/queue-assignment.mjs && node test/dynamic-dispatch.mjs && node test/ordinary-execution.mjs && npm run distribution:check",
+    "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run test:diagnostic-e2e && npm run test:daily-report && npm run test:daily-outbox && npm run test:pilot && node test/queue-assignment.mjs && node test/dynamic-dispatch.mjs && node test/ordinary-execution.mjs && node --test test/ordinary-tracker-admission.test.mjs && npm run distribution:check",
     "test:pilot": "node test/pilot-fixture.mjs && node test/pilot-local-preparation.mjs",
     "test:daily-report": "node --test test/daily-report.test.mjs",
     "test:daily-outbox": "node --test test/daily-report-publisher.test.mjs test/daily-report-service.test.mjs"
