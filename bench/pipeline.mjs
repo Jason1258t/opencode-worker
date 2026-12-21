@@ -75,6 +75,7 @@ async function runTestThroughPipeline({
   datasetVersion,
   judgeFn,
   smokeOpts,
+  smokeFn,
   signal,
 }) {
   throwIfAborted(signal);
@@ -115,7 +116,7 @@ async function runTestThroughPipeline({
       : { verdict: 'skipped', score: 0, reason: 'судья не задан', judgeVersion };
     let smokeVerdict = { verdict: 'skipped', score: 0, reason: 'smoke не запущен' };
     try {
-      smokeVerdict = await runSmoke({ ...smokeOpts, test, judge: judgeFn });
+      smokeVerdict = await smokeFn({ ...smokeOpts, test, judge: judgeFn });
     } catch (error) {
       smokeVerdict = { verdict: 'failed', score: 0, reason: `smoke ошибка: ${error.message}` };
     }
@@ -239,7 +240,7 @@ async function runTestThroughPipeline({
   // 6. Проверить smoke.
   let smokeVerdict = { verdict: 'skipped', score: 0, reason: 'smoke не запущен' };
   try {
-    smokeVerdict = await runSmoke({ ...smokeOpts, test, judge: judgeFn });
+    smokeVerdict = await smokeFn({ ...smokeOpts, test, judge: judgeFn });
   } catch (error) {
     smokeVerdict = { verdict: 'failed', score: 0, reason: `smoke ошибка: ${error.message}` };
   }
@@ -304,6 +305,7 @@ function aggregateVerdicts(testResults, cancelled = false) {
  *  - gateway — шлюз выполнения (createGateway);
  *  - cache — кеш (createCache), опционален;
  *  - judgeFn — функция судьи (judge из bench/judge.mjs), опциональна;
+ *  - smokeFn — доверенная функция smoke, по умолчанию runSmoke; JSON не задаёт функции;
  *  - environment — { network, files, worktree };
  *  - signal — AbortSignal для отмены прогона.
  *
@@ -322,6 +324,7 @@ export async function runPipeline({
   seed = '',
   datasetVersion = '',
   judgeFn,
+  smokeFn = runSmoke,
   cache,
   environment,
   signal,
@@ -428,6 +431,7 @@ export async function runPipeline({
         datasetVersion,
         judgeFn,
         smokeOpts,
+        smokeFn,
         signal,
       });
     } catch (error) {
