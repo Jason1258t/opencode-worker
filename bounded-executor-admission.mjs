@@ -1,0 +1,140 @@
+import {
+  isBoundedDocs,
+  ordinaryProfileAssessment,
+  ordinaryScopeDigest,
+  qualifiesBoundedDocs,
+  validatedOrdinaryProfile,
+} from './ordinary-execution.mjs';
+import { FREE_LLM_QUOTA_RESERVE } from './assessment.mjs';
+import { queueAssignmentState } from './queue-assignment.mjs';
+
+const positive = (n) => Number.isSafeInteger(n) && n > 0;
+const identifier = (s) => typeof s === 'string' && /^[a-z][a-z0-9-]{0,62}$/.test(s);
+const modelId = (s) => typeof s === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_:./-]{0,127}$/.test(s);
+const exact = (value, keys) =>
+  value &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  Object.keys(value).length === keys.length &&
+  keys.every((key) => Object.hasOwn(value, key));
+const grantKeys = [
+  'version',
+  'executorId',
+  'model',
+  'transport',
+  'scopeDigest',
+  'queueId',
+  'devId',
+  'project',
+  'generation',
+  'trackerRev',
+  'expiresAt',
+];
+const quotaKeys = [
+  'executorId',
+  'model',
+  'transport',
+  'trust',
+  'unknown',
+  'remainingTokens',
+  'observedAt',
+  'expiresAt',
+];
+const reject = (reason) => ({ ok: false, reason });
+
+/**
+ * Чистая проверка согласованности доверенных входов, без подключения к запуску.
+ * Не подтверждает происхождение grant/quota, не резервирует бюджет и не выполняет CAS.
+ * Transport — непрозрачный идентификатор: здесь нет URL, ключей или сетевого адаптера.
+ */
+export function checkBoundedExecutorAdmission({ config, project, task, row, executor, grant, quota, now } = {}) {
+  let profile;
+  try {
+    profile = validatedOrdinaryProfile(task?.project, project, config);
+  } catch {
+    return reject('scope');
+  }
+  if (!isBoundedDocs(profile)) return reject('scope');
+  if (
+    !positive(now) ||
+    typeof task?.id !== 'string' ||
+    !task.id ||
+    !identifier(task.project) ||
+    !positive(task.devId) ||
+    !positive(task.queueGeneration) ||
+    task.status !== 'pending' ||
+    !Array.isArray(task.attempts) ||
+    task.attempts.length !== 0 ||
+    task.recovery ||
+    task.blockedReason ||
+    task.trackerQueueHold ||
+    task.cancelRequested ||
+    task.waitNetwork ||
+    (task.notBefore !== undefined && (!Number.isSafeInteger(task.notBefore) || task.notBefore > now)) ||
+    row?.id !== task.devId ||
+    row.project !== task.project ||
+    row.queueGeneration !== task.queueGeneration ||
+    !positive(row.rev) ||
+    row.status !== 'queued' ||
+    row.blockedReason ||
+    row.workerMayTake !== true ||
+    !qualifiesBoundedDocs(row)
+  )
+    return reject('task');
+  if (
+    !exact(executor, ['id', 'model', 'transport', 'enabled', 'ready', 'busy']) ||
+    !identifier(executor.id) ||
+    !['main', 'freellmapi'].includes(executor.id) ||
+    !modelId(executor.model) ||
+    !identifier(executor.transport) ||
+    executor.enabled !== true ||
+    executor.ready !== true ||
+    executor.busy !== false
+  )
+    return reject('executor');
+  const assignment = queueAssignmentState(task);
+  if (assignment.requiresPilot || !['shared', executor.id].includes(assignment.executorId)) return reject('assignment');
+  const scopeDigest = ordinaryScopeDigest(task.project, profile);
+  if (
+    !exact(grant, grantKeys) ||
+    grant.version !== 1 ||
+    grant.executorId !== executor.id ||
+    grant.model !== executor.model ||
+    grant.transport !== executor.transport ||
+    grant.scopeDigest !== scopeDigest ||
+    grant.queueId !== task.id ||
+    grant.devId !== task.devId ||
+    grant.project !== task.project ||
+    grant.generation !== task.queueGeneration ||
+    grant.trackerRev !== row.rev ||
+    !positive(grant.expiresAt) ||
+    grant.expiresAt <= now
+  )
+    return reject('grant');
+  const reserveTokens = ordinaryProfileAssessment(profile, {}).budget.tokens[0] * FREE_LLM_QUOTA_RESERVE;
+  if (
+    !exact(quota, quotaKeys) ||
+    quota.executorId !== executor.id ||
+    quota.model !== executor.model ||
+    quota.transport !== executor.transport ||
+    quota.trust !== 'known' ||
+    quota.unknown !== false ||
+    !Number.isSafeInteger(quota.remainingTokens) ||
+    quota.remainingTokens < reserveTokens ||
+    !positive(quota.observedAt) ||
+    quota.observedAt > now ||
+    !positive(quota.expiresAt) ||
+    quota.expiresAt <= now ||
+    quota.expiresAt - quota.observedAt > 30000
+  )
+    return reject('quota');
+  return {
+    ok: true,
+    executorId: executor.id,
+    model: executor.model,
+    transport: executor.transport,
+    scopeDigest,
+    reserveTokens,
+    expiresAt: Math.min(grant.expiresAt, quota.expiresAt),
+  };
+}
