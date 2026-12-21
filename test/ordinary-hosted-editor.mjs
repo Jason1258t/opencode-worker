@@ -1,3 +1,4 @@
+import { readlinkSync } from 'node:fs';
 import { hosted, hostedRole } from './ordinary-hosted-channel.mjs';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -20,7 +21,8 @@ for (let i = 0; i < 400; i++) {
     if (error.code !== 'ENOENT') throw error;
   });
   if (bytes) {
-    const { url, key, ...grant } = JSON.parse(bytes);
+    const { url, key, network, ...grant } = JSON.parse(bytes);
+    assert.equal(network, readlinkSync('/proc/self/ns/net'));
     assert.deepEqual(grant, { ...input, systemd });
     assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/);
     await mkdir(workspace, { mode: 0o755 });

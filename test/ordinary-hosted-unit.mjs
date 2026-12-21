@@ -1,3 +1,4 @@
+import { readlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -153,7 +154,13 @@ export async function observeHosted(start, invocation) {
   const model = await localEditModel(path('output', 'edit'), start.key);
   await writeFile(
     path('grant', 'release.tmp'),
-    JSON.stringify({ ...input, systemd: state.InvocationID, url: model.url, key: model.key }),
+    JSON.stringify({
+      ...input,
+      systemd: state.InvocationID,
+      url: model.url,
+      key: model.key,
+      network: readlinkSync('/proc/self/ns/net'),
+    }),
     { mode: 0o644, flag: 'wx' },
   );
   await rename(path('grant', 'release.tmp'), path('grant', 'release.json'));
