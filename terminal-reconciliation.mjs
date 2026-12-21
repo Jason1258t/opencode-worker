@@ -1,0 +1,270 @@
+// #1048 isolated controller adapter. Not invoked by either ordinary runner or production scheduler.
+import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const HEX = /^[0-9a-f]{64}$/;
+const positive = (v) => Number.isSafeInteger(v) && v > 0;
+const uuid = (v) => typeof v === 'string' && UUID.test(v);
+const result = (state, fields = {}) => ({ state, ...fields });
+const RECONCILE_KEYS = ['attempt', 'baseRev', 'claimIdentity', 'completionId', 'fence', 'generation', 'queueId'];
+const intentDigest = (x) =>
+  createHash('sha256')
+    .update(JSON.stringify([x.devId, ...RECONCILE_KEYS.map((k) => x[k])]))
+    .digest('hex');
+
+function startReceipt(body, expected) {
+  const x = body?.startReceipt;
+  if (
+    x?.schema !== 1 ||
+    x.state !== 'current' ||
+    x.devId !== expected.devId ||
+    x.queueId !== expected.queueId ||
+    x.generation !== expected.generation ||
+    x.attempt !== expected.attempt ||
+    (expected.branch !== undefined && body.task?.branch !== expected.branch) ||
+    x.project !== expected.project ||
+    x.claimIdentity !== expected.claimIdentity ||
+    x.holder !== expected.holder ||
+    !positive(x.committedRev) ||
+    (expected.baseRev !== undefined && x.committedRev !== expected.baseRev + 1)
+  )
+    return null;
+  return {
+    schema: 1,
+    state: 'current',
+    devId: x.devId,
+    queueId: x.queueId,
+    generation: x.generation,
+    attempt: x.attempt,
+    project: x.project,
+    claimIdentity: x.claimIdentity,
+    holder: x.holder,
+    committedRev: x.committedRev,
+  };
+}
+function terminalReceipt(body, expected) {
+  const x = body?.receipt;
+  if (
+    x?.schema !== 1 ||
+    x.devId !== expected.devId ||
+    x.completionId !== expected.completionId ||
+    x.intentDigest !== intentDigest(expected) ||
+    x.committedRev !== expected.baseRev + 1 ||
+    !['review', 'todo'].includes(x.status) ||
+    !positive(x.recordedAt)
+  )
+    return null;
+  return {
+    schema: 1,
+    devId: x.devId,
+    completionId: x.completionId,
+    intentDigest: x.intentDigest,
+    committedRev: x.committedRev,
+    status: x.status,
+    recordedAt: x.recordedAt,
+  };
+}
+
+export function createTerminalReconciliation({ enabled = false, send }) {
+  // send is dedicated controller-only transport, must return raw HTTP {status,body} and never append "by".
+  // It owns credential custody, timeout validation, target origin, TLS and redirect rejection.
+  if (!enabled) return null;
+  if (typeof send !== 'function') throw new TypeError('Dedicated reconciliation transport required');
+  const get = (path) => send('GET', path);
+  const post = (path, body) => send('POST', path, body);
+
+  async function negotiate() {
+    try {
+      const r = await get('worker/reconciliation-capability');
+      const c = r.body?.reconciliation;
+      if (r.status === 200 && c?.version === 1 && c.exactStartReceipt === true && c.terminalReceipt === true)
+        return 'v1';
+      return r.status === 403 || r.status === 404 ? 'unsupported' : 'unavailable';
+    } catch {
+      return 'unavailable';
+    }
+  }
+  async function readStart(expected) {
+    try {
+      const r = await get(`tasks/${expected.devId}/start-receipt?claimIdentity=${expected.claimIdentity}`);
+      return r.status === 200 ? startReceipt(r.body, expected) : null;
+    } catch {
+      return null;
+    }
+  }
+  async function startExact(expected, branch) {
+    if (
+      !positive(expected?.devId) ||
+      !uuid(expected.queueId) ||
+      !positive(expected.generation) ||
+      !positive(expected.attempt) ||
+      !uuid(expected.claimIdentity) ||
+      typeof expected.project !== 'string' ||
+      expected.project.length === 0 ||
+      expected.holder !== 'ocworker' ||
+      !positive(expected.baseRev) ||
+      !['main', 'freellmapi'].includes(expected.executorId) ||
+      typeof expected.profileId !== 'string' ||
+      !/^[a-z][a-z0-9-]{0,47}$/.test(expected.profileId)
+    )
+      throw new TypeError('Invalid exact ordinary start');
+    if ((await negotiate()) !== 'v1') return result('disabled');
+    // Call once. Never infer a new start from a lost reply or from a new ordinary read.
+    let response;
+    try {
+      response = await post(`tasks/${expected.devId}/reconcile-start`, {
+        branch,
+        baseRev: expected.baseRev,
+        executorId: expected.executorId,
+        profileId: expected.profileId,
+        queueClaim: {
+          id: expected.queueId,
+          generation: expected.generation,
+          attempt: expected.attempt,
+          claimIdentity: expected.claimIdentity,
+        },
+      });
+    } catch {
+      /* Probe exact receipt after lost reply. */
+    }
+    if (response && [400, 401, 403, 404].includes(response.status)) return result('rejected');
+    const receipt = await readStart({ ...expected, branch });
+    if (receipt) return result('started', { receipt });
+    return result(response?.status === 409 ? 'conflict' : 'unknown');
+  }
+  async function readFence(receipt) {
+    if (!startReceipt({ startReceipt: receipt }, receipt)) throw new TypeError('Invalid exact start receipt');
+    try {
+      const r = await get(`tasks/${receipt.devId}/reconciliation-fence?claimIdentity=${receipt.claimIdentity}`);
+      return r.status === 200 && typeof r.body?.fence === 'string' && HEX.test(r.body.fence) ? r.body.fence : null;
+    } catch {
+      return null;
+    }
+  }
+  async function readCommitted(intent) {
+    try {
+      const r = await get(`tasks/${intent.devId}/reconcile-receipt?completionId=${intent.completionId}`);
+      return r.status === 200 ? terminalReceipt(r.body, intent) : null;
+    } catch {
+      return null;
+    }
+  }
+  async function deliver(intent) {
+    if (!validIntent(intent)) throw new TypeError('Invalid reconciliation intent');
+    // Read first on resume, including after server state and the card itself have changed.
+    const committed = await readCommitted(intent);
+    if (committed) return result('committed', { receipt: committed });
+    if ((await negotiate()) !== 'v1') return result('unknown');
+    const { devId, ...body } = intent;
+    let r;
+    try {
+      r = await post(`tasks/${devId}/reconcile-attempt`, body);
+    } catch {
+      /* Uncertain write. Check durable receipt, never retry blindly inside this call. */
+    }
+    if (r?.status === 200) {
+      const receipt = terminalReceipt(r.body, intent);
+      if (receipt) return result('committed', { receipt });
+    }
+    const receipt = await readCommitted(intent);
+    if (receipt) return result('committed', { receipt });
+    return result(
+      r?.status === 409
+        ? 'conflict'
+        : r?.status === 404
+          ? 'held'
+          : [400, 401, 403].includes(r?.status)
+            ? 'rejected'
+            : 'unknown',
+    );
+  }
+  return { negotiate, startExact, readStart, readFence, deliver };
+}
+
+const INTENT_KEYS = 'attempt,baseRev,claimIdentity,completionId,devId,fence,generation,queueId';
+function validIntent(x) {
+  return (
+    x &&
+    Object.keys(x).sort().join(',') === INTENT_KEYS &&
+    positive(x.devId) &&
+    positive(x.generation) &&
+    positive(x.attempt) &&
+    positive(x.baseRev) &&
+    uuid(x.queueId) &&
+    uuid(x.claimIdentity) &&
+    uuid(x.completionId) &&
+    typeof x.fence === 'string' &&
+    HEX.test(x.fence)
+  );
+}
+export function terminalIntent(receipt, fence, completionId = randomUUID()) {
+  const intent = {
+    devId: receipt.devId,
+    queueId: receipt.queueId,
+    generation: receipt.generation,
+    attempt: receipt.attempt,
+    claimIdentity: receipt.claimIdentity,
+    baseRev: receipt.committedRev,
+    fence,
+    completionId,
+  };
+  if (!validIntent(intent)) throw new TypeError('Invalid reconciliation intent');
+  return intent;
+}
+
+// The owner must open a dedicated private on-disk database in controller-only storage.
+// Nothing here accesses the legacy controller/runner shared DB or installs a job.
+export function openTerminalReconciliationOutbox(filename) {
+  const db = new DatabaseSync(filename);
+  db.exec(`pragma journal_mode=wal;
+    create table if not exists completion_intents (
+      claim_identity text primary key, completion_id text not null unique, payload text not null, settled text)`);
+  const select = db.prepare('select * from completion_intents where claim_identity=?');
+  const append = db.prepare(
+    'insert into completion_intents values (?,?,?,NULL) on conflict(claim_identity) do nothing',
+  );
+  const settle = db.prepare(
+    'update completion_intents set settled=? where claim_identity=? and completion_id=? and settled is null',
+  );
+  function closeIntent(intent, bytes) {
+    if (!validIntent(intent)) throw new TypeError('Invalid reconciliation intent');
+    const current = select.get(intent.claimIdentity);
+    if (
+      current?.completion_id !== intent.completionId ||
+      !INTENT_KEYS.split(',').every((key) => JSON.parse(current.payload)[key] === intent[key])
+    )
+      throw new Error('Result is not for the sealed intent');
+    settle.run(bytes, intent.claimIdentity, intent.completionId);
+    if (select.get(intent.claimIdentity)?.settled !== bytes)
+      throw new Error('Intent already settled with another result');
+  }
+  return {
+    enqueue(intent) {
+      if (!validIntent(intent)) throw new TypeError('Invalid reconciliation intent');
+      const bytes = JSON.stringify(Object.fromEntries(INTENT_KEYS.split(',').map((key) => [key, intent[key]])));
+      append.run(intent.claimIdentity, intent.completionId, bytes);
+      if (select.get(intent.claimIdentity)?.payload !== bytes)
+        throw new Error('Already sealed with another exact intent');
+    },
+    pending() {
+      return db
+        .prepare('select payload from completion_intents where settled is null order by rowid')
+        .all()
+        .map(({ payload }) => JSON.parse(payload));
+    },
+    settle(intent, receipt) {
+      if (!validIntent(intent) || !terminalReceipt({ receipt }, intent))
+        throw new TypeError('Invalid terminal receipt');
+      closeIntent(intent, JSON.stringify(terminalReceipt({ receipt }, intent)));
+    },
+    hold(intent, reason) {
+      if (!['conflict', 'held', 'rejected', 'attempt-budget-exhausted'].includes(reason))
+        throw new TypeError('Invalid reconciliation hold reason');
+      closeIntent(intent, JSON.stringify({ state: 'held', reason }));
+    },
+    close() {
+      db.close();
+    },
+  };
+}
