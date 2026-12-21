@@ -1,3 +1,4 @@
+import { modelTiers } from '../model-tiers.mjs';
 import { hosted, hostedChannel } from './ordinary-hosted-channel.mjs';
 import { launchHosted } from './ordinary-hosted-unit.mjs';
 import { criterion, acceptanceScope } from './ordinary-acceptance.mjs';
@@ -15,9 +16,9 @@ import { join, dirname } from 'node:path';
 import { fixture } from './reconciliation-pack-http-fixture.mjs';
 import { git } from '../process.mjs';
 import { ordinaryWorkspace } from '../ordinary-execute.mjs';
-import { Store } from '../store.mjs';
+import { Store, SLOT_NVIDIA } from '../store.mjs';
 import { OrdinaryRecoveryWorker } from '../ordinary-recovery-worker.mjs';
-import { Worker } from '../worker.mjs';
+
 import { runnerAdmission } from './ordinary-linux-admission.mjs';
 import { Instance } from '../instance.mjs';
 import { LOCAL_CODE_PROFILE, probeOrdinaryToolRoute } from '../ordinary-execution.mjs';
@@ -208,14 +209,34 @@ for (const scenario of selected)
 
       const tracker = f.tracker();
       // Диагностика модели и хоста отключена. Очередь и слоты строит сам Worker из Store.
-      const publisher = Object.assign(Object.create(Worker.prototype), {
-        store,
+      class IsolatedWorker extends OrdinaryRecoveryWorker {
+        environment() {
+          return { FREELLMAPI_API_KEY: key };
+        }
+        pollApprovedAnalytics() {}
+        async checkOpencodeVersion() {}
+        async flushTracker() {}
+        async ensureAvailability() {}
+      }
+      const publisher = new IsolatedWorker(
+        { ...config, stateDir: root, projects: { [a.project]: project } },
+        {},
+        () => ({ availableMiB: 4096, memoryPsi: 0 }),
         tracker,
+      );
+      publisher.collector.unsubscribe();
+      t.after(() => {
+        if (publisher.store.db.isOpen) publisher.store.close();
+      });
+      Object.assign(publisher, {
+        sessions: null,
+        freellmapiReady: async () => false,
         syncError: null,
         snapshotPublishedAt: 0,
         config: {
           ...config,
           environmentFile,
+          settleMs: 0,
           freellmapiUrl: 'http://127.0.0.1:1',
           freellmapiQuotaLimit: 1000000,
           stateDir: work,
@@ -430,7 +451,14 @@ for (const scenario of selected)
         return instance;
       };
       publisher.trackOutcome = () => {};
-      await publisher.launch(selectedTask, provider);
+      const scopeOptions = {
+        tracker,
+        principal: 'controller-uid-fixture',
+        signingKey: controller.privateKey,
+      };
+      publisher.bindOrdinaryRecovery(f.client, scopeOptions);
+      await publisher.tick();
+      assert.equal(publisher.ordinaryRecovery.state, 'idle');
       assert.deepEqual(starts, [1]);
       if (scenario === 'provider-mismatch') {
         assert.match(launchError?.message, /Нет точной квитанции запуска/);
@@ -492,7 +520,6 @@ for (const scenario of selected)
       }
       await writeFile(artifact, scenario === 'wrong-artifact' ? '{}' : JSON.stringify(review));
       const worker = Object.assign(publisher, {
-        store,
         config: { ...publisher.config, maxAttempts: 1, retryBaseMs: 1000, retryMaxMs: 5000 },
         executor: {
           inspect: async () => ({
@@ -549,15 +576,13 @@ for (const scenario of selected)
         delete attempts.at(-1).quotaReservationId;
         store.update(task.id, { attempts });
       }
-      await worker.reconcile(store.get(task.id));
+      await worker.tick();
+      assert.equal(worker.ordinaryRecovery.state, 'held');
+      assert.equal(f.counters.terminalWrites, 0);
+      assert.deepEqual(starts, [1]);
       assert.equal(quotaRow().status, scenario === 'lost-quota-link' ? 'active' : 'released');
       if (unit) assert.equal(unit.trustedUnits.row(task, attempt).cleaned, 1);
       assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
-      const scopeOptions = {
-        tracker,
-        principal: 'controller-uid-fixture',
-        signingKey: controller.privateKey,
-      };
       const claim = receipt.claimIdentity;
       const unreported = openOrdinaryReservations(peer, f.client, scopeOptions);
       assert.equal(await unreported.prepare(claim), null);
@@ -638,6 +663,7 @@ for (const scenario of selected)
       }
 
       assert.equal(await publisher.publishSnapshot(), true);
+      publisher.store.close();
       assert.equal(f.counters.snapshots, 2);
       const after = (await f.send('GET', 'worker')).body.worker;
       assert.equal(after.current, null);
@@ -710,28 +736,44 @@ for (const scenario of selected)
         assert.deepEqual(unsigned.pending(), []);
         assert.deepEqual(reservations.candidates(), [claim]);
       }
+      const unrelated = peer.add(task.project, 'Dev-задача #90123: unrelated');
+      class FixtureScheduler extends IsolatedWorker {
+        environment() {
+          return {};
+        }
+        dispatchProbe(id) {
+          return id === SLOT_NVIDIA ? { model: 'nvidia/' + modelTiers.A[0] } : null;
+        }
+        selected = [];
+        async launch(row, slot) {
+          this.selected.push([row.id, slot]);
+        }
+      }
+      let scheduler;
+      t.after(() => scheduler?.store.close());
       const restartScheduler = (options, client = f.client) => {
-        const scheduler = Object.assign(Object.create(OrdinaryRecoveryWorker.prototype), {
-          store,
-          tracker,
-          mutating: Promise.resolve(),
-          config: { projects: {}, queueOrderTtlMs: Infinity },
-          sample: {},
-          sensor: () => ({}),
-          pollApprovedAnalytics() {},
-          async checkOpencodeVersion() {},
-          async flushTracker() {},
-          async ensureAvailability() {},
-          trustedUnits: { async cleanup() {} },
-          executorPaused: () => false,
-          async nextReady() {
-            return null;
+        scheduler?.store.close();
+        const current = new FixtureScheduler(
+          {
+            ...config,
+            stateDir: root,
+            projects: { [task.project]: project },
+            settleMs: 0,
+            freellmapiQuotaLimit: 1000000,
           },
-        });
-        scheduler.bindOrdinaryRecovery(client, options);
+          {},
+          () => ({ availableMiB: 4096, memoryPsi: 0 }),
+          tracker,
+        );
+        scheduler = current;
+        current.collector.unsubscribe();
+        current.bindOrdinaryRecovery(client, options);
         return async () => {
-          await scheduler.tick();
-          return scheduler.ordinaryRecovery;
+          assert.equal(current, scheduler);
+          current.selected.length = 0;
+          await current.tick();
+          assert.deepEqual(current.selected, store.paused() ? [] : [[unrelated.id, SLOT_NVIDIA]]);
+          return current.ordinaryRecovery;
         };
       };
       let tick = restartScheduler(scopeOptions);
@@ -768,7 +810,6 @@ for (const scenario of selected)
       assert.equal((await other.deliver({ ...intent, attempt: 2 })).state, 'conflict');
       assert.throws(() => peer.update(task.id, { status: 'running' }), /решение Pack/);
       assert.throws(() => peer.db.prepare('delete from tasks where id=?').run(task.id), /решение Pack/);
-      const unrelated = peer.add(task.project, 'Dev-задача #90123: unrelated');
       assert.throws(() => peer.update(unrelated.id, { devId: task.devId, status: 'running' }), /решение Pack/);
       assert.throws(() => peer.update(unrelated.id, { id: task.id, status: 'running' }), /решение Pack/);
       assert.equal(peer.update(unrelated.id, { status: 'running' }).devId, 90123);
@@ -1004,6 +1045,7 @@ for (const scenario of selected)
         assert.equal(f.counters.terminalWrites, 0);
         assert.deepEqual(reservations.pending(), [record]);
         peer.pause(false);
+        tick = restartScheduler({ principal: scopeOptions.principal });
       }
       f.faults.terminalReply = true;
       f.faults.receiptOffline = true;
