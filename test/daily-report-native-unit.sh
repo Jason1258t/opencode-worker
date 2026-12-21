@@ -187,10 +187,9 @@ sudo -u "$publisher" test ! -r "$source_file"
 # Лишняя запись ACL при той же маске должна остановить запуск до SQLite.
 sudo mkdir "$fixture_root/unsafe"
 unsafe="$fixture_root/unsafe/pack-daily-reports"
-sudo install -m 0400 "$stage/dummy" "$unsafe"
-sudo setfacl -m "u:$publisher:r,u:$runner:r" "$unsafe"
-sudo -u "$publisher" test -r "$unsafe"
-(cd "$fixture_root" && sudo -u "$publisher" env CREDENTIALS_DIRECTORY="$fixture_root/unsafe" STATE_DIRECTORY="$fixture_root" \
+reject_unsafe_copy() {
+  sudo -u "$publisher" test -r "$unsafe"
+  (cd "$fixture_root" && sudo -u "$publisher" env CREDENTIALS_DIRECTORY="$fixture_root/unsafe" STATE_DIRECTORY="$fixture_root" \
   "$node_bin" --input-type=module -e '
     const { publishOnce } = await import(process.env.STATE_DIRECTORY + "/daily-report-service.mjs");
     import assert from "node:assert/strict";
@@ -198,6 +197,17 @@ sudo -u "$publisher" test -r "$unsafe"
       OCW_DAILY_RUNNER_UID:process.argv[2],OCW_DAILY_PUBLISH:"1",OCW_DAILY_FIRST_DATE:"2020-01-01",
       OCW_DAILY_REPORT_TZ:"UTC",OCW_PACK_REPORT_ORIGIN:"https://pack.invalid"}), /Invalid scoped credential file/);
   ' "$controller_uid" "$runner_uid")
+  sudo test ! -e "$fixture_root/outbox.sqlite"
+}
+# Каждая копия доступна издателю, но имеет лишнее полномочие или запись.
+for extra in "u:$runner:r" "g:$runner:r" "g::r" "o::r" "u:$controller:---"; do
+  sudo install -m 0400 "$stage/dummy" "$unsafe"
+  sudo setfacl -m "u:$publisher:r,$extra" "$unsafe"
+  reject_unsafe_copy
+done
+sudo install -m 0440 -g "$publisher" "$stage/dummy" "$unsafe"
+reject_unsafe_copy
+printf '%s\n' '{"rejectedCredentialVariants":6}'
 
 sudo systemctl start "$publication" &
 start_job=$!
