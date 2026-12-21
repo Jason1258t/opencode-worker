@@ -4,7 +4,7 @@ set -euo pipefail
 image='docker.io/library/node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
 pack="${1:?Укажите путь к изолированному Pack}"
 test "$(git -C "$pack" rev-parse HEAD)" = 64d4ef4f8c45fd44a18d467375e13c8c150ccfa8
-for scenario in success partial failed tamper wrong-artifact wrong-check check-race cancelled cancel-in-flight new-claim residual; do
+for scenario in success partial failed tamper wrong-artifact wrong-check check-race lease-race cancelled cancel-in-flight new-claim residual; do
   { git archive --prefix=worker/ HEAD; git -C "$pack" archive --prefix=pack/ HEAD; } |
     docker run --rm -i --network none --read-only --cap-drop ALL --cap-add SETUID --cap-add SETGID \
       --security-opt no-new-privileges --pids-limit 64 --memory 512m \

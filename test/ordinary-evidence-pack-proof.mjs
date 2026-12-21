@@ -29,6 +29,7 @@ const scenarios = [
   'wrong-artifact',
   'wrong-check',
   'check-race',
+  'lease-race',
   'partial',
   'failed',
   'cancelled',
@@ -362,8 +363,18 @@ for (const scenario of selected)
         const mark = () => f.send('POST', route + '/checks', { done: [scope.num] }, 'operator');
         assert.equal((await mark()).status, 409);
         pendingCheck = { scope, approval, deadline };
-        if (scenario === 'check-race') {
-          assert.equal((await f.send('POST', route + '/checks', { add: ['Другая проверка'] }, 'operator')).status, 200);
+        if (scenario === 'lease-race' || scenario === 'check-race') {
+          if (scenario === 'lease-race') {
+            // Только временная SQLite. Имитируем чужую аренду даже без изменения rev.
+            const changed = db
+              .prepare('update tasks set claim_id=?,claim_expires_at=?,claim_ttl=60000 where id=? and rev=?')
+              .run(randomUUID(), Date.now() + 60000, a.devId, receipt.committedRev);
+            assert.equal(changed.changes, 1);
+          } else
+            assert.equal(
+              (await f.send('POST', route + '/checks', { add: ['Другая проверка'] }, 'operator')).status,
+              200,
+            );
           assert.equal((await mark()).status, 409);
           assert.equal(db.prepare('select count(*) as n from checks where done=1').get().n, 0);
           assert.equal((await f.send('GET', route)).body.task.status, 'doing');

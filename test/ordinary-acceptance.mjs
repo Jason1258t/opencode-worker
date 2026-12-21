@@ -46,6 +46,8 @@ function currentAcceptance(db, scope, done) {
     join worker_start_receipt s on s.task_id=l.task_id and s.identity=l.claim and s.principal=l.principal
     join tasks t on t.id=s.task_id and t.rev=s.committed_rev and t.project=s.project
       and t.assignee=s.holder and t.queue_generation=s.generation and t.status='doing'
+      and t.claim_id is null and t.claim_expires_at is null and t.claim_ttl is null
+      and t.branch='feat/fixture' and s.principal='controller-uid-fixture'
     join worker_reconcile_control c on c.task_id=t.id and c.start_identity=s.identity and c.principal=s.principal
     join checks k on k.task_id=t.id and k.removed_at is null
     join notes n on n.task_id=t.id and n.id=? and n.kind='report'
