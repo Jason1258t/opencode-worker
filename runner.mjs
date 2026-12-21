@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import { checkpointWorktree } from './save-worktree.mjs';
 import { classifyAttemptStage } from './attempt-stage.mjs';
 import { createToolRecoveryEvidence } from './interruption-recovery.mjs';
@@ -18,7 +19,7 @@ import { planMainCloneCleanup, applyMainCloneCleanup } from './main-clone-cleanu
 import { git, run } from './process.mjs';
 import { isolateProviderEnvironment, PILOT_MODEL, readOptionalEnvironment } from './config.mjs';
 import { retryAfter } from './retry.mjs';
-import { startOpenCodeSession, confirmedExecution } from './opencode-session.mjs';
+import { startOpenCodeSession, confirmedExecution, readProfile, readInstructions } from './opencode-session.mjs';
 import { compactEvents } from './opencode-events.mjs';
 let nativeSession;
 let preparingGit = false;
@@ -809,6 +810,20 @@ async function main() {
       ? { skipped: true, reason: 'Подготовка самостоятельного репозитория не требует игрового стенда' }
       : await standSelfCheck(attempt, workflowRepo, env);
   const controllerOwnsRelease = automaticReleaseOwnsDelivery(task.project, project);
+  let readConfig;
+  if (task.project === 'tfc-plans' && !attempt.pilot && !attempt.ordinaryAdmission && !attempt.recovery) {
+    try {
+      const projectConfig = JSON.parse(fs.readFileSync(path.join(attempt.worktree, 'opencode.json'), 'utf8'));
+      // Вложенный worktree получает внешние зависимости из основной копии.
+      const engine = path.join(attempt.worktree, 'scripts/mcp/code-engine.mjs');
+      if (fs.existsSync(engine)) {
+        createRequire(engine).resolve('quickjs-emscripten');
+        readConfig = readProfile(task.project, attempt, env, projectConfig.mcp?.servers?.['tfc-pack-read']);
+      }
+    } catch {
+      log('Профиль чтения MCP проекта недоступен, использую штатную конфигурацию.\n');
+    }
+  }
   const instructions = attempt.pilot
     ? `Ограниченный пилот FreeLLMAPI. Исправления и отчёт пиши по-русски.
 Работай только с исходниками и документацией в текущей рабочей копии. Доступны чтение, поиск и редактирование; shell и внешние инструменты не предоставляются.
@@ -817,6 +832,7 @@ async function main() {
 ${pilotScope.expectedFile ? `Один итоговый файл в корне: ${pilotScope.expectedFile} (UTF-8, непустой, до 16 КиБ и 200 строк). Не меняй входные документы и не создавай другие файлы. Ответ в чате не заменяет файл.` : ''}
 `
     : `Ты автономный OpenCode Worker. Отвечай и пиши отчёты по-русски.
+${readConfig ? readInstructions : ''}
 ${attempt.recovery ? `Это продолжение прерванной попытки ${attempt.recovery.from} в той же сессии и worktree. Сначала проверь git status/diff, свою историю, журнал dev-задачи и связанные worktrees SDK. Сохрани незакоммиченные изменения; не начинай реализацию заново и не повторяй уже выполненные внешние действия. Заверши незаконченные проверки и следуй указанному ниже порядку выпуска.` : ''}
 ${attempt.recovery?.note === 'false-blocker' ? 'Прошлая попытка заявила недоступность стенда, не вызвав ни одного стендового инструмента, хотя самопроверка воркера прошла. Это не факт, а незавершённая работа: выполни инструмент и приложи его вывод, повторять заявление без вызова нельзя.' : ''}
 Текущее устройство: ${os.hostname()} (${process.platform}), а не компьютер владельца.
@@ -902,7 +918,8 @@ ${JSON.stringify(detail, null, 2)}
     },
     command: config.opencode,
     cwd: modelWorkspace,
-    env: modelEnv,
+    env: readConfig ? { ...modelEnv, OPENCODE_CONFIG_CONTENT: readConfig } : modelEnv,
+    warmRead: Boolean(readConfig),
     title: attempt.pilot ? 'Documentation pilot' : `Dev #${task.devId} / ${task.id}`,
     sessionId: attempt.recovery?.sessionId,
     identity: {
