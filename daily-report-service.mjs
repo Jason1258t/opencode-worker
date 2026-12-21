@@ -1,7 +1,7 @@
 import { constants, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { DailyReportPublisher } from './daily-report-publisher.mjs';
+import { DailyReportPublisher, previousCivilDate } from './daily-report-publisher.mjs';
 import { DAILY_INPUT, readDailyInput } from './daily-report-input.mjs';
 
 const PATH = '/dev/daily-reports';
@@ -122,6 +122,14 @@ export async function publishOnce(env = process.env) {
   if (!isAbsolute(env.STATE_DIRECTORY ?? '') || (env.STATE_DIRECTORY ?? '').includes(':') || !env.OCW_DAILY_REPORT_TZ)
     throw new Error('Explicit isolated publisher state and time zone required');
   const exporterUid = isolatedPublisherIdentity(env, process.getuid?.());
+  const firstDate = env.OCW_DAILY_FIRST_DATE;
+  if (typeof firstDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(firstDate))
+    throw new Error('First fully isolated civil date required');
+  const firstInstant = new Date(firstDate + 'T00:00:00Z');
+  if (!Number.isFinite(firstInstant.getTime()) || firstInstant.toISOString().slice(0, 10) !== firstDate)
+    throw new Error('Invalid first fully isolated civil date');
+  if (previousCivilDate(Date.now(), env.OCW_DAILY_REPORT_TZ) < firstDate)
+    return { state: 'not-ready', reason: 'before-isolated-day' };
   const publisher = new DailyReportPublisher({
     enabled: true,
     dbPath: join(env.STATE_DIRECTORY, 'outbox.sqlite'),

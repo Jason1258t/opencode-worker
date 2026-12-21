@@ -34,3 +34,15 @@ jobs:
       - run: node --test test/daily-report-pack.test.mjs
         env:
           PACK_DAILY_TEST_SOURCE: ${{ github.workspace }}/.pack-test-source
+
+      - name: Prove actual Linux UID and file isolation in a disposable container
+        run: |
+          docker pull node:24-bookworm
+          image="$(docker image inspect --format '{{.Id}}' node:24-bookworm)"
+          docker run --rm --network none --read-only \
+            --cap-drop ALL --cap-add CHOWN --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
+            --tmpfs /var/lib:rw,nosuid,nodev,size=16m \
+            --tmpfs /tmp:rw,nosuid,nodev,size=8m \
+            -e OCW_DAILY_BOUNDARY_FIXTURE=networkless-oci-tmpfs \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
+            --workdir /src "$image" node test/daily-report-linux-boundary.mjs

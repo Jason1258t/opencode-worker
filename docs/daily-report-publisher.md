@@ -66,3 +66,65 @@ Enable only after staged acceptance and explicit owner approval:
 5. Rollback: stop/disable timer and oneshot first, remove enable marker, revoke
    scoped key before reverting receiver, disable controller exporter. Preserve
    isolated outbox and receipts; don't remove or change worker queue/DB.
+
+### Selecting an authoritative producer on the installed Pack contract
+
+The pinned Pack `c4f3d68b` does **not** have a sufficient authoritative daily
+attempt ledger. `worker_start_receipt` has one current row per task and is
+rejected after status/revision/assignment or generation change; it is not a
+terminal outcome or acceptance. The worker snapshot is a bounded replaceable
+worker submission, not authoritative retained history. Generic reports are
+uploaded artifacts, and `daily_reports` is the output, not a source. Do not
+derive an apparently complete report from established task status, snapshot
+history, uploaded artifacts, or receipt times alone. A later durable terminal
+event ledger would be a separate contract and is not required for this wiring.
+
+Existing ordinary and sandbox code call `systemd-run --user`; namespace
+`PrivateUsers=yes` does not prove a distinct host UID. In particular, ordinary
+runner presence/fallback currently filters `/proc` to the controller UID. An
+operator must stage the isolated mode on disposable attempts before relying on
+it. A dedicated publisher or root-owned file alone does not make input from a
+shared-UID controller and runner trustworthy.
+
+**Bounded rollout order:**
+
+1. On a disposable worker lane, verify an already supported distinct runner
+   launch service or stage a narrowly scoped fixed runner unit/backend. No
+   general-purpose privileged command broker. Keep original worker functional as
+   rollback. Validate normal and sandbox paths, executor fallback and resume,
+   cgroup stop/cleanup, immutable task IDs, permitted worktree and artifact
+   handoff, CDP group policy, network and tracker confidentiality. No production
+   switch until every enabled runner route, including fallback, cannot write
+   exporter state/inbox or act as exporter. A separate service running as the same
+   UID does not count, and a single isolated slot on a mixed-trust exporter does
+   not count.
+2. On production, only an authorized operator can provision verified accounts,
+   groups, isolated runner launch, root-owned reviewed publisher code/service,
+   and establish a clean cutover between trust domains. The first reportable day
+   must be a **whole** civil day in that audited isolated regime. Set
+   `OCW_DAILY_FIRST_DATE=YYYY-MM-DD` (same configured timezone) and start with
+   fresh publisher state for a new trust domain; prior state is a retained
+   archive, not live input. Before that day has completed the entrypoint does not
+   open credentials or an outbox. No backfill of earlier shared-UID history.
+3. Independently validate the chosen exact HTTPS ingress: accepted request
+   forwards the dedicated header only to the scoped Pack endpoint, and logs
+   (proxy, upstream access/errors, service and TLS terminator) omit it; no URL
+   token/redirect/fallback, generic authorization unchanged. The legacy proxy is
+   known to **strip** that header, not a usable ingress proof. Use a disposable
+   stage first; any production proxy edit and issuance of the short-lived scoped
+   credential are separate host-owner/security actions. Do not log either in
+   smoke output.
+4. Only then enable; record one actual scheduled sealed delivery and optional
+   safe replay with a matching receipt, authenticated portal read, resulting
+   service/timer/queue states and smoke across both owners. On failure disable and
+   revoke before any scoped receiver rollback, preserve committed receipts and
+   publisher SQLite. Credential-authority faults must not silently clear the
+   durable hold or generate new bytes for an already sealed row.
+
+The Linux CI OCI fixture has no external network, uses disposable UID changes
+only inside the container, mounts checkout read-only, and tests actual processes,
+POSIX ownership and mode, three distinct identities, and the production
+entrypoint with a dummy credential and durable outbox. It does not install a
+system unit or change the runner host, and it does not prove the actual
+`systemd` credential copy mount, production UIDs/groups, TLS ingress, or live
+timer/portal.
