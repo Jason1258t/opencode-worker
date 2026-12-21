@@ -1241,7 +1241,10 @@ main().catch(async (e) => {
   await nativeSession?.stop();
   const message = redact(e.message);
   const failure = e.network ?? errorInfo?.failure ?? null;
-  const stageEvidence = classifyAttemptStage(failureStage, failure);
+  const ordinaryClaimUncertain = Boolean(attempt.ordinaryAdmission && e.delivery === 'unknown');
+  const stageEvidence = ordinaryClaimUncertain
+    ? { stage: 'tracker-claim', claimOutcomeUncertain: true }
+    : classifyAttemptStage(failureStage, failure);
   log(`\nОшибка: ${message}\n`);
   sessionLine({ k: 'error', t: Date.now(), text: message.slice(0, 4000) });
   // Сбой сети узнаётся и по тексту: ssh и провайдер не всегда отдают структурированную ошибку
@@ -1251,7 +1254,7 @@ main().catch(async (e) => {
     isNetworkFailure(failure) ||
     isNetworkFailure({ cause: { message } }) ||
     (preparingGit && /^git: таймаут \d+ мс/.test(message));
-  // До старта агента внешних действий ещё нет — повторяется любая ошибка: сеть появится — worker дождётся,
+  // До старта агента повтор возможен только без неопределённой внешней записи: сеть появится — worker дождётся,
   // при сети — повтор в лимите maxAttempts. После старта новую попытку не запускают (инструменты уже
   // действовали вовне): сетевой сбой помечается продолжаемым, и следующая попытка продолжит ту же сессию.
   const safety = retrySafety({ agentStarted, toolUsed, errorEvent: !!errorEvent, networkLike });
@@ -1270,13 +1273,13 @@ main().catch(async (e) => {
     status: 'error',
     detail: message.slice(0, 300),
     ...(failure ? { error: { message, ...failure } } : { error: { message } }),
-    // Сбой до старта агента: внешних действий не было, повтор не зацикливание (loop.mjs пропускает pre)
-    ...(agentStarted ? {} : { pre: true }),
+    // Неопределённый ordinary claim не является доказанным сбоем до внешних действий.
+    ...(agentStarted || ordinaryClaimUncertain ? {} : { pre: true }),
   });
   save({
     ok: false,
     error: message,
-    ...((attempt.pilot || attempt.ordinaryAdmission) && !agentStarted && { pre: true }),
+    ...((attempt.pilot || attempt.ordinaryAdmission) && !agentStarted && !ordinaryClaimUncertain && { pre: true }),
     ...(e.setupBlocked || (preparingGit && !networkLike) ? { setupBlocked: true } : {}),
     ...(e.falseBlocker ? { falseBlocker: true } : {}),
     ...(e.pilotArtifactFailed ? { pilotArtifactFailed: true } : {}),
