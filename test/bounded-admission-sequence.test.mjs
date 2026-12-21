@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { Store } from '../store.mjs';
 import { checkBoundedExecutorAdmission } from '../bounded-executor-admission.mjs';
 import { claimOrdinaryBrief } from '../ordinary-tracker-admission.mjs';
+import { TfcPlansTracker } from '../tracker-tfc-plans.mjs';
 import { BOUNDED_DOCS_PROFILE, PUBLIC_DOCS_AREA, ordinaryScopeDigest } from '../ordinary-execution.mjs';
 
 const packRoot = process.env.OCW_BOUNDED_PACK_SOURCE;
@@ -16,7 +17,7 @@ const principal = { via: 'key', role: 'admin', name: 'ocworker', id: 'synthetic-
 
 // Только тестовая последовательность, не новый контроллер или production API.
 // Настоящие Store, reserveQuota, claimOrdinaryBrief и Pack CAS; нет модели и credentials.
-async function fixture(t) {
+async function fixture(t, { adapter = false } = {}) {
   assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: packRoot, encoding: 'utf8' }).trim(), packRevision);
   const { openDev } = await import(pathToFileURL(path.join(packRoot, 'pack-server/lib/dev.mjs')));
   const temp = await mkdtemp(path.join(os.tmpdir(), 'ocw-bounded-sequence-'));
@@ -42,6 +43,8 @@ async function fixture(t) {
     advanceAfterClaim: false,
     advanceBeforeClaim: false,
     beforeClaimCrash: false,
+    responseChange: null,
+    emptyReply: false,
   };
   let clock = Date.now();
   let posts = 0;
@@ -62,7 +65,7 @@ async function fixture(t) {
       throw error;
     }
   };
-  const tracker = {
+  const direct = {
     request: async (method, endpoint, body) => {
       if (method === 'POST' && endpoint.endsWith('/start')) {
         events.push('cas');
@@ -79,11 +82,28 @@ async function fixture(t) {
         const payload = await route(method, endpoint, request);
         if (fault.advanceAfterClaim) clock += 31000;
         if (fault.replyLost) throw new Error('Ответ потерян после настоящего CAS');
-        return payload;
+        return fault.emptyReply ? {} : { ...payload, task: { ...payload.task, ...fault.responseChange } };
       }
       return route(method, endpoint, body);
     },
   };
+  const tracker = adapter
+    ? new TfcPlansTracker({ url: 'https://fixture.invalid', token: 'synthetic-only', agentName: 'OCWorker' })
+    : direct;
+  if (adapter)
+    tracker.transport = async (target, init) => {
+      assert.equal(new URL(target).origin, 'https://fixture.invalid');
+      const endpoint = new URL(target).pathname.slice('/dev/'.length);
+      try {
+        return Response.json(
+          await direct.request(init.method, endpoint, init.body ? JSON.parse(init.body) : undefined),
+        );
+      } catch (error) {
+        if (error.definite)
+          return Response.json({ error: 'Однозначный отказ тестового Pack' }, { status: error.status });
+        throw error;
+      }
+    };
   const card = (
     await route('POST', 'tasks', {
       title: 'Публичный синтетический обзор',
@@ -317,7 +337,7 @@ test(
   async (t) => {
     for (const id of ['main', 'freellmapi'])
       await t.test(`${id}: доверенный тестовый пул → резерв → CAS → один permit`, async (t) => {
-        const f = await fixture(t);
+        const f = await fixture(t, { adapter: true });
         assert.equal(await f.run(id), 'permit');
         assert.deepEqual(f.events, ['reserve', 'cas', 'permit']);
         assert.equal((await f.row()).status, 'doing');
@@ -416,6 +436,34 @@ test(
       assert.equal(outcomes.filter((r) => r.status === 'fulfilled').length, 1);
       assert.equal(outcomes.filter((r) => r.status === 'rejected' && r.reason.status === 409).length, 1);
       assert.equal((await f.row()).rev, f.card.rev + 1);
+    });
+    await t.test('штатный адаптер и bounded receipt удерживают неверный ответ после настоящего CAS', async (t) => {
+      for (const id of ['main', 'freellmapi'])
+        for (const change of [
+          { project: 'other-private-marker' },
+          { rev: 'stale' },
+          { kind: 'feature' },
+          { area: 'agents' },
+          'empty',
+        ]) {
+          const f = await fixture(t, { adapter: true });
+          if (change === 'empty') f.fault.emptyReply = true;
+          else f.fault.responseChange = change.rev ? { rev: f.card.rev } : change;
+          assert.equal(await f.run(id), 'hold');
+          assert.equal((await f.row()).status, 'doing');
+          assert.equal(f.pool(id).activeReservations, 3000);
+          f.restart();
+          assert.equal(await f.run(id), 'hold');
+          assert.deepEqual(f.counts(), { posts: 1, permits: 0, reservations: 1 });
+        }
+    });
+    await t.test('неопределённость доставки штатного адаптера не превращается в definite-release', async (t) => {
+      const f = await fixture(t, { adapter: true });
+      f.fault.rejectClaim = true;
+      assert.equal(await f.run('main'), 'hold');
+      assert.equal((await f.row()).status, 'queued');
+      assert.equal(f.pool('main').activeReservations, 3000);
+      assert.deepEqual(f.counts(), { posts: 1, permits: 0, reservations: 1 });
     });
   },
 );
