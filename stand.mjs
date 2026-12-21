@@ -9,7 +9,7 @@
  * собирает сам воркер (детерминированно, до старта агента), а заявление о недоступности без
  * выполненного инструмента — не итог попытки, а ошибка, которую попытка обязана исправить.
  *
- * Модуль не поднимает стенд и не правит его: только read-only проверки через MCP (`stand_runtime`,
+ * Модуль не поднимает стенд и не правит его: только проверки состояния через MCP (`stand_runtime`,
  * `stand_jobs`) тем же путём, что и агент, — `scripts/mcp-call.mjs tfc-pack …`.
  */
 import fs from 'node:fs';
@@ -64,11 +64,72 @@ export function standProbeArgs(workflowRepo, tool) {
   return [path.join(workflowRepo, 'scripts/mcp-call.mjs'), 'tfc-pack', tool, '{}', '--timeout', '60'];
 }
 
+// Формат scripts/stand-queue-remote.mjs. Код выхода 0 означает получение статуса,
+// в том числе отрицательного. Не ищем подтверждение в произвольных заметках очереди.
+function runtimeEvidence([line = '', hash = '', sdk = '']) {
+  const bridge = /^Стенд через мост отправителя: worker ([A-Za-z0-9._+-]+): готов\.$/.exec(line);
+  if (bridge) {
+    const sha = /^SHA256 выпуска: ([a-f0-9]{64})\.$/.exec(hash)?.[1];
+    if (!sha || sdk !== 'Пакет SDK отправителя: ' + bridge[1] + ' (' + sha.slice(0, 8) + ').') return null;
+    return line + ' ' + sha;
+  }
+  const standalone = /^Самостоятельный стенд ([A-Za-z0-9._+-]+): готов\.$/.exec(line);
+  const digest = /^SHA256 выпуска: ([a-f0-9]{64})\.$/.exec(hash)?.[1];
+  const standalonePid = /^Исполнитель TFC: ([1-9]\d*)\.$/.exec(sdk)?.[1];
+  if (standalone && digest && standalonePid) return 'standalone ' + standalone[1] + ' ' + digest + ' ' + standalonePid;
+  const checkout =
+    /^Runtime очереди: актуален — HEAD ([a-f0-9]{8}), origin\/main \1, ветка main, впереди 0, позади 0, изменения нет$/.exec(
+      line,
+    );
+  const loaded = /^Исполнитель ([1-9]\d*) загрузил ([a-f0-9]{8})\.$/.exec(hash);
+  if (checkout && loaded && loaded[2] === checkout[1]) return 'checkout ' + checkout[1] + ' ' + loaded[1];
+  return null;
+}
+
+function queueEvidence(lines) {
+  if (!/^(?:стенд свободен$|стенд занят заданием |идёт задание |идёт фоновая проверка печати схем )/.test(lines[0]))
+    return null;
+  const line = lines[1] ?? '';
+  if (line.startsWith('Стенд через мост отправителя: ')) return runtimeEvidence(lines.slice(1));
+  const prefix = 'Runtime очереди: актуален — ';
+  if (!line.startsWith(prefix)) return null;
+  try {
+    const status = JSON.parse(line.slice(prefix.length));
+    if (status?.ok !== true || status.bridge || !Number.isSafeInteger(status.worker?.pid) || status.worker.pid <= 0)
+      return null;
+    if (status.standalone === true) {
+      const identity = status.identity;
+      if (
+        typeof identity?.version !== 'string' ||
+        typeof identity.sha256 !== 'string' ||
+        !/^([a-f0-9]{64})$/.test(identity.sha256)
+      )
+        return null;
+      return 'standalone ' + identity.version + ' ' + identity.sha256 + ' ' + status.worker.pid;
+    }
+    if (
+      typeof status.head === 'string' &&
+      /^[a-f0-9]{40}$/.test(status.head) &&
+      status.head === status.upstream &&
+      status.worker.head === status.head &&
+      status.branch === 'main' &&
+      status.dirty === false &&
+      !status.indexLock &&
+      status.ahead === 0 &&
+      status.behind === 0
+    )
+      return 'checkout ' + status.head.slice(0, 8) + ' ' + status.worker.pid;
+  } catch {
+    // Неизвестный формат очереди не доказывает готовность.
+  }
+  return null;
+}
+
 /**
- * Read-only самопроверка стенда: `stand_runtime` и `stand_jobs` через мост отправителя.
+ * Самопроверка стенда: `stand_runtime` и `stand_jobs` через мост отправителя.
  *
  * Возвращает { skipped } без TFC_STAND_TARGET (стенд этому воркеру не настроен) либо
- * { ok, text, checkedAt, failures }. Один повтор на инструмент: разовый таймаут моста не
+ * { ok, text, checkedAt, failures }. Один повтор при сбое вызова или пустом выводе. Разовый таймаут моста не
  * должен выглядеть как «стенда нет». Факты дальше идут в промпт как есть, без пересказа.
  */
 export async function standPreflight({ workflowRepo, env, timeout = 30000 } = {}) {
@@ -77,17 +138,24 @@ export async function standPreflight({ workflowRepo, env, timeout = 30000 } = {}
   if (!fs.existsSync(script)) return { skipped: true, reason: `нет ${script}` };
   const parts = [];
   const failures = [];
+  let runtime = null;
   for (const tool of ['stand_runtime', 'stand_jobs']) {
     const args = standProbeArgs(workflowRepo, tool);
     let last = null;
     for (let tryNumber = 1; tryNumber <= 2; tryNumber++) {
       try {
         const result = await run(process.execPath, args, { env, timeout, allowFailure: true });
-        last = { ok: !result.timedOut && result.code === 0, text: (result.stdout || result.stderr || '').trim() };
+        const text = result.stdout.trim();
+        const received = !result.timedOut && result.code === 0 && Boolean(text);
+        const lines = text.split(/\r?\n/);
+        const evidence = tool === 'stand_runtime' ? runtimeEvidence(lines) : queueEvidence(lines);
+        if (tool === 'stand_runtime') runtime = received ? evidence : null;
+        const ok = received && Boolean(evidence) && (!runtime || runtime === evidence);
+        last = { ok, text: text || result.stderr.trim() || (result.timedOut ? 'таймаут' : 'пустой ответ') };
+        if (received) break;
       } catch (e) {
         last = { ok: false, text: e.message };
       }
-      if (last.ok) break;
     }
     if (!last.ok) failures.push(tool);
     parts.push(`${tool}:\n${last.text || 'пустой ответ'}`);
@@ -105,11 +173,8 @@ export function standFactsText(preflight, now = new Date()) {
 ${preflight.text}
 
 Правила работы со стендом по этим фактам:
-- Самопроверка прошла — «стенд недоступен» не является фактом. Живая приёмка выполняется инструментами
-  (stand_submit → stand_wait, addon_stand, pack_client) через мост; «не проверял» и «недоступно» без
-  выполненного вызова — незавершённая работа, а не блокировка.
-- Инструмент отказал — это отказ инструмента, а не отсутствие стенда: сохрани точную строку отказа,
-  повтори один раз другим маршрутом (shell MCP ↔ npm run stand-queue) и только потом фиксируй блокировку
-  с этой строкой и обеими командами.
-- Самопроверка отказала — приведи её строку целиком, не заменяй её выводом по памяти.`;
+${preflight.ok ? '- Самопроверка прошла — «стенд недоступен» не является фактом. Проверено только чтение статуса и очереди. Приёмка требует результата задания.' : '- Самопроверка не подтвердила готовность. Укажи инструмент и причину отказа. Не меняй настройки и права.'}
+- При таймауте или потере ответа не повторяй stand_submit, addon_stand и другие операции записи другим маршрутом или тем же вызовом.
+- Если известен ID, используй stand_wait для этого задания. Если ID неизвестен, проверь stand_jobs без cancel в соответствующей очереди. При неоднозначности остановись и передай на ручную сверку.
+- Повторить один раз можно только чтение stand_runtime без update или stand_jobs без cancel.`;
 }

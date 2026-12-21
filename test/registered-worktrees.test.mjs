@@ -259,3 +259,100 @@ test('подмодуль с собственным фильтром защищё
   assert.equal(fs.existsSync(path.join(sub, 'FILTER_CALLED')), false);
   assert.deepEqual(job.lastResult.audit.projects[0].counts, { protected: 1 });
 });
+
+test('скрытые изменения и игнорируемые данные не входят в чистые влитые деревья', async (t) => {
+  const { config, tasks, git, project, tree } = registry(t);
+  const repo = project('hidden');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'scratch/\n');
+  fs.writeFileSync(path.join(repo, 'tracked'), 'original');
+  git(repo, 'add', '.gitignore', 'tracked');
+  git(repo, 'commit', '-m', 'base files');
+  const ignored = tree('hidden'),
+    skipped = tree('hidden'),
+    assumed = tree('hidden');
+  fs.mkdirSync(path.join(ignored, 'scratch'));
+  const hidden = path.join(ignored, 'scratch', 'local-only');
+  fs.writeFileSync(hidden, 'keep');
+  for (const [dir, flag] of [
+    [skipped, '--skip-worktree'],
+    [assumed, '--assume-unchanged'],
+  ]) {
+    git(dir, 'update-index', flag, 'tracked');
+    fs.writeFileSync(path.join(dir, 'tracked'), 'changed');
+  }
+  const clean = tree('hidden');
+  const roots = [ignored, skipped, assumed, clean];
+  const snapshot = () =>
+    roots.map((dir) => fs.readFileSync(git(dir, 'rev-parse', '--path-format=absolute', '--git-path', 'index').trim()));
+  for (const dir of roots) assert.equal(git(dir, '--no-optional-locks', 'status', '--porcelain=v1'), '');
+  const before = snapshot();
+  const scheduler = new Scheduler(config, () => tasks);
+  const job = scheduler.add({ ...weekly, cwd: repo });
+  config.weeklyWorkspaceAuditJobId = job.id;
+  await scheduler.runDue();
+  const { audit } = scheduler.get(job.id).lastResult;
+  assert.equal(audit.complete, true);
+  assert.deepEqual(audit.projects, [{ project: 'hidden', counts: { cleanMerged: 1, protected: 2, dirty: 1 } }]);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(fs.readFileSync(hidden, 'utf8'), 'keep');
+  for (const dir of [skipped, assumed]) assert.equal(fs.readFileSync(path.join(dir, 'tracked'), 'utf8'), 'changed');
+  assert.ok(!JSON.stringify(audit).includes('local-only'));
+});
+
+test('предупреждение Git при нулевом коде не подтверждает чистоту и не блокирует соседний проект', async (t) => {
+  const { config, tasks, git, project, tree } = registry(t);
+  const repo = project('warning');
+  tree('warning');
+  const loop = path.join(repo, '.git', 'ignore-loop');
+  fs.symlinkSync('ignore-loop', loop);
+  git(repo, 'config', 'core.excludesFile', loop);
+  project('healthy');
+  tree('healthy');
+  const scheduler = new Scheduler(config, () => tasks);
+  const job = scheduler.add({ ...weekly, cwd: repo });
+  config.weeklyWorkspaceAuditJobId = job.id;
+  await scheduler.runDue();
+  const result = scheduler.get(job.id).lastResult;
+  assert.equal(result.audit.complete, false);
+  assert.deepEqual(result.audit.projects, [
+    { project: 'warning', counts: { unavailable: 1 } },
+    { project: 'healthy', counts: { cleanMerged: 1 } },
+  ]);
+  assert.ok(!JSON.stringify(result).includes('ignore-loop'));
+});
+
+test('merge-base с кодом 1 и диагностикой не доказывает невлитую ветку', async (t) => {
+  const { config, tasks, project, tree } = registry(t);
+  const repo = project('ambiguous');
+  tree('ambiguous');
+  project('healthy');
+  tree('healthy');
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-git-'));
+  const saved = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = saved;
+    fs.rmSync(bin, { recursive: true, force: true });
+  });
+  fs.writeFileSync(
+    path.join(bin, 'git'),
+    `#!/bin/sh
+case "$7/$8" in
+  */ambiguous/merge-base) echo "unverified-history" >&2; exit 1 ;;
+esac
+PATH=\${PATH#*:} exec git "$@"
+`,
+    { mode: 0o700 },
+  );
+  process.env.PATH = bin + path.delimiter + saved;
+  const scheduler = new Scheduler(config, () => tasks);
+  const job = scheduler.add({ ...weekly, cwd: repo });
+  config.weeklyWorkspaceAuditJobId = job.id;
+  await scheduler.runDue();
+  const { audit } = scheduler.get(job.id).lastResult;
+  assert.equal(audit.complete, false);
+  assert.deepEqual(audit.projects, [
+    { project: 'ambiguous', counts: { unavailable: 1 } },
+    { project: 'healthy', counts: { cleanMerged: 1 } },
+  ]);
+  assert.ok(!JSON.stringify(audit).includes('unverified-history'));
+});
