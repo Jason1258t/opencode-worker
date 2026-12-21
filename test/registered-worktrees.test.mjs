@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Scheduler } from '../scheduler.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -319,4 +319,209 @@ test('предупреждение Git при нулевом коде не по�
     { project: 'healthy', counts: { cleanMerged: 1 } },
   ]);
   assert.ok(!JSON.stringify(result).includes('ignore-loop'));
+});
+
+import { Store } from '../store.mjs';
+import { createWorktreeQuarantine } from '../workspace-quarantine.mjs';
+
+function completedFixture(t, delivery = 'pushed') {
+  const { config, git, project } = registry(t);
+  const repo = project('demo');
+  const vault = path.join(config.stateDir, 'vault');
+  fs.mkdirSync(vault, { mode: 0o700 });
+  const store = new Store(path.join(config.stateDir, 'queue.sqlite'));
+  t.after(() => store.close());
+  const { id } = store.add('demo', 'Dev-задача #994', null, 7);
+  const short = id.replaceAll('-', '');
+  const branch = 'feat/ocw-994-' + short.slice(0, 8) + '-1';
+  const source = path.join(repo, '.claude/worktrees/ocw-' + short + '-1');
+  fs.writeFileSync(path.join(repo, 'tracked'), 'delivered');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'scratch/\n');
+  git(repo, 'add', '.gitignore', 'tracked');
+  git(repo, 'commit', '-m', 'delivered');
+  git(repo, 'worktree', 'add', '-b', branch, source);
+  const head = git(repo, 'rev-parse', 'HEAD').trim();
+  const attempt = { number: 1, worktree: source, branch, outcome: 'completed' };
+  store.update(id, { status: 'completed', attempts: [attempt] });
+  store.finalizeAttempt(id, 1, {
+    outcome: 'completed',
+    result: { ok: true, branch, commits: [head], provenance: { queueId: id, queueGeneration: 7, attemptNumber: 1 } },
+  });
+  const origin = 'https://invalid.example/demo.git';
+  git(repo, 'remote', 'add', 'origin', origin);
+  store.recordAttemptReleaseIntent(id, 1, {
+    project: 'demo',
+    commit: head,
+    ref: 'refs/heads/main',
+    siteDeployRequested: false,
+    originFingerprint: createHash('sha256')
+      .update(repo + '\0' + origin)
+      .digest('hex'),
+  });
+  store.recordAttemptRelease(id, 1, { ready: true, delivery, checks: 'passed', commit: head, ref: 'refs/heads/main' });
+  const grants = new Map();
+  const api = createWorktreeQuarantine({
+    projects: config.projects,
+    store,
+    vault,
+    consumeGrant: (request) => {
+      const approved = grants.get(request.grantId);
+      if (!approved) return false;
+      grants.delete(request.grantId);
+      assert.deepEqual(request, approved);
+      return true;
+    },
+  });
+  function grant(expected, archiveId) {
+    const grantId = randomUUID().replaceAll('-', '');
+    const request = {
+      grantId,
+      action: archiveId ? 'restore' : 'quarantine',
+      plan: expected,
+      ...(archiveId ? { archiveId } : {}),
+    };
+    grants.set(grantId, structuredClone(request));
+    return { id, grantId, expected, action: request.action, archiveId };
+  }
+  return { id, git, repo, source, vault, store, attempt, api, grant, head };
+}
+
+test('отдельный допуск, восстановимый архив и обратимый перенос исходного дерева', async (t) => {
+  const { id, git, repo, source, vault, store, api, grant, head } = completedFixture(t);
+  const before = store.get(id);
+  const refs = git(repo, 'show-ref');
+  const plan = await api.plan(id);
+  assert.deepEqual(fs.readdirSync(vault), []);
+  const request = grant(plan);
+  await assert.rejects(api.apply({ ...request, grantId: '0'.repeat(32) }));
+  assert.deepEqual(fs.readdirSync(vault), []);
+  const { archiveId, sha256 } = await api.apply(request);
+  const dir = path.join(vault, archiveId);
+  assert.match(sha256, /^[a-f0-9]{64}$/);
+  assert.equal(git(path.join(dir, 'verified.git'), 'show', 'HEAD:tracked'), 'delivered');
+  assert.equal(git(repo, 'show-ref'), refs);
+  assert.equal(fs.existsSync(source), false);
+  assert.equal(git(path.join(dir, 'tree'), 'rev-parse', 'HEAD').trim(), head);
+  await assert.rejects(api.apply(request));
+  const receipt = await api.apply(grant(plan, archiveId));
+  assert.equal(receipt.sha256, sha256);
+  assert.equal(fs.readFileSync(path.join(source, 'tracked'), 'utf8'), 'delivered');
+  assert.equal(git(repo, 'show-ref'), refs);
+  assert.deepEqual(store.get(id), before);
+});
+
+test('без подтверждённой доставки перемещение невозможно', async (t) => {
+  const { api, id } = completedFixture(t, 'deploy-unknown');
+  await assert.rejects(api.plan(id));
+});
+
+test('изменение состояния после плана запрещает архив и перенос', async (t) => {
+  for (const reason of ['active', 'resume', 'dirty', 'ignored', 'unmerged', 'locked', 'generation', 'busy']) {
+    await t.test(reason, async (t) => {
+      const { api, id, grant, git, repo, vault, source, store } = completedFixture(t);
+      const plan = await api.plan(id);
+      if (reason === 'active') store.update(id, { status: 'running' });
+      if (reason === 'resume') store.update(id, { recovery: { worktree: source } });
+      if (reason === 'dirty') fs.writeFileSync(path.join(source, 'tracked'), 'changed');
+      if (reason === 'ignored') {
+        fs.mkdirSync(path.join(source, 'scratch'));
+        fs.writeFileSync(path.join(source, 'scratch', 'local'), 'keep');
+      }
+      if (reason === 'unmerged') git(source, 'commit', '--allow-empty', '-m', 'local');
+      if (reason === 'locked') git(repo, 'worktree', 'lock', source);
+      if (reason === 'generation') store.update(id, { queueGeneration: 8 });
+      if (reason === 'busy') fs.mkdirSync(path.join(repo, '.git', 'ocw-main.lock'));
+      await assert.rejects(api.apply(grant(plan)));
+      assert.equal(fs.existsSync(source), true);
+      assert.deepEqual(fs.readdirSync(vault), []);
+    });
+  }
+});
+
+test('сбой записи до переноса или после него сверяется по исходному номеру без повтора', async (t) => {
+  for (const phase of ['manifest', 'changed', 'lock', 'done', 'restore', 'cancel', 'tamper']) {
+    await t.test(phase, async (t) => {
+      const { id, api, grant, store, vault, source, repo } = completedFixture(t);
+      const plan = await api.plan(id);
+      const dir = path.join(vault, plan.archiveId);
+      const lock = path.join(repo, '.git', 'ocw-main.lock');
+      const original = fs.openSync;
+      const controller = new AbortController();
+      let fault = false;
+      const hook = t.mock.method(fs, 'openSync', (file, flags, ...rest) => {
+        if (typeof file === 'string' && file.startsWith(dir + path.sep) && flags === 'wx') {
+          const name = path.basename(file);
+          if (
+            (phase === 'manifest' && name === 'manifest.json') ||
+            (phase === 'done' && name.endsWith('.done')) ||
+            (phase === 'restore' && name.startsWith('restore-') && name.endsWith('.intent'))
+          ) {
+            fault = true;
+            throw Object.assign(new Error('нет места'), { code: 'ENOSPC' });
+          }
+          if (name.endsWith('.intent') && phase === 'cancel') {
+            fault = true;
+            controller.abort();
+          }
+          if (name.endsWith('.intent') && phase === 'tamper') {
+            fault = true;
+            fs.appendFileSync(path.join(dir, 'source.bundle'), 'corrupt');
+          }
+          if (name.endsWith('.intent') && phase === 'changed') {
+            fault = true;
+            fs.writeFileSync(path.join(source, 'late'), 'keep');
+          }
+          if (name.endsWith('.intent') && phase === 'lock') {
+            fault = true;
+            fs.renameSync(lock, lock + '.old');
+            fs.mkdirSync(lock);
+            fs.writeFileSync(path.join(lock, 'owner'), 'other');
+          }
+        }
+        return original(file, flags, ...rest);
+      });
+      if (phase === 'restore') {
+        await api.apply(grant(plan));
+        await assert.rejects(api.apply(grant(plan, plan.archiveId)));
+      } else await assert.rejects(api.apply(grant(plan), controller.signal));
+      hook.mock.restore();
+      assert.equal(fault, true);
+      if (phase === 'lock') assert.equal(fs.readFileSync(path.join(lock, 'owner'), 'utf8'), 'other');
+      if (phase === 'changed') assert.equal(fs.readFileSync(path.join(source, 'late'), 'utf8'), 'keep');
+      if (['done', 'restore'].includes(phase)) {
+        store.update(id, { notice: 'служебная запись' });
+        assert.equal((await api.status(plan)).state, 'quarantined');
+        await api.apply(grant(plan, plan.archiveId));
+        assert.equal((await api.status(plan)).state, 'original');
+      }
+      assert.equal(fs.readFileSync(path.join(source, 'tracked'), 'utf8'), 'delivered');
+    });
+  }
+});
+
+test('откат не перезаписывает появившийся путь и отказывает при порче архива или правках в карантине', async (t) => {
+  for (const reason of ['occupied', 'corrupt', 'modified', 'locked']) {
+    await t.test(reason, async (t) => {
+      const { id, api, grant, vault, source, git, repo } = completedFixture(t);
+      const plan = await api.plan(id);
+      const { archiveId } = await api.apply(grant(plan));
+      const dir = path.join(vault, archiveId);
+      const parked = path.join(dir, 'tree');
+      if (reason === 'occupied') fs.writeFileSync(source, 'mine');
+      if (reason === 'corrupt') fs.appendFileSync(path.join(dir, 'source.bundle'), 'corruption');
+      if (reason === 'modified') fs.writeFileSync(path.join(parked, 'local'), 'keep');
+      if (reason === 'locked') git(repo, 'worktree', 'lock', parked);
+      await assert.rejects(api.apply(grant(plan, archiveId)));
+      assert.equal(fs.existsSync(parked), true);
+      if (reason === 'occupied') assert.equal(fs.readFileSync(source, 'utf8'), 'mine');
+      if (reason === 'modified') assert.equal(fs.readFileSync(path.join(parked, 'local'), 'utf8'), 'keep');
+    });
+  }
+});
+
+test('уже влитый предок не заменяет точный результат попытки', async (t) => {
+  const { id, git, source, api, vault } = completedFixture(t);
+  git(source, 'reset', '--keep', 'HEAD~1');
+  await assert.rejects(api.plan(id));
+  assert.deepEqual(fs.readdirSync(vault), []);
 });

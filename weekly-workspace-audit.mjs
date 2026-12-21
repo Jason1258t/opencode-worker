@@ -91,6 +91,10 @@ async function inspectTree(repo, fields, owners, known, base, deadline) {
   if (['failed', 'cancelled'].includes(task.status) || attempt.recovery || task.recovery || attempt.result?.resumeable)
     return 'resumable';
   if (task.status !== 'completed' || task.cleanupError) return 'protected';
+  return inspectCheckout(repo, dir, ref, sha, base, deadline);
+}
+
+export async function inspectCheckout(repo, dir, ref, sha, base, deadline) {
   const read = (...args) => git(dir, deadline, ...args);
   if (
     fs.realpathSync(dir) !== dir ||
@@ -178,3 +182,6 @@ export async function auditProjects(projects, tasks, end) {
     complete: rows.length > 0 && rows.every((row) => !row.error && !row.counts?.unavailable),
   };
 }
+
+// Повторная сверка локальной копии перед отдельно разрешённой операцией менеджера.
+export { git as workspaceGit };

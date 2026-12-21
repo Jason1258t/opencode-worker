@@ -317,9 +317,12 @@ export async function prepareWorkspaces(repo, worktree, { workspacesHelperPath }
 export async function withMainCloneLock(
   repo,
   fn,
-  { timeoutMs = 1200000, staleMs = 1800000, heartbeatMs = 60000, onWait } = {},
+  { timeoutMs = 1200000, staleMs = 1800000, heartbeatMs = 60000, onWait, exactMain = false } = {},
 ) {
-  const lock = path.join(await commonGitDir(repo), 'ocw-main.lock');
+  const common = exactMain ? path.join(repo, '.git') : await commonGitDir(repo);
+  if (exactMain && (fs.realpathSync(common) !== common || !fs.lstatSync(common).isDirectory()))
+    throw new Error('Не подтверждён основной клон');
+  const lock = path.join(common, 'ocw-main.lock');
   const deadline = Date.now() + timeoutMs;
   let waited = false;
   for (;;) {
@@ -335,7 +338,7 @@ export async function withMainCloneLock(
       } catch {
         age = 0;
       }
-      if (age > staleMs) {
+      if (!exactMain && age > staleMs) {
         fs.rmSync(lock, { recursive: true, force: true });
         continue;
       }
@@ -345,6 +348,32 @@ export async function withMainCloneLock(
         onWait?.();
       }
       await delay(1000);
+    }
+  }
+  // Короткое обслуживание не отбирает чужой замок и не снимает заменённый каталог.
+  if (exactMain) {
+    const owner = path.join(lock, 'owner');
+    const before = fs.lstatSync(lock, { bigint: true });
+    const stamp = 'pid ' + process.pid + ' ' + randomBytes(16).toString('hex') + '\n';
+    fs.writeFileSync(owner, stamp, { mode: 0o600, flag: 'wx' });
+    const assertHeld = () => {
+      const current = fs.lstatSync(lock, { bigint: true });
+      if (
+        !current.isDirectory() ||
+        before.ino !== current.ino ||
+        before.dev !== current.dev ||
+        fs.realpathSync(lock) !== lock ||
+        !fs.lstatSync(owner).isFile() ||
+        fs.readFileSync(owner, 'utf8') !== stamp
+      )
+        throw new Error('Замок основной копии изменён');
+    };
+    try {
+      return await fn(assertHeld);
+    } finally {
+      assertHeld();
+      fs.unlinkSync(owner);
+      fs.rmdirSync(lock);
     }
   }
   try {
