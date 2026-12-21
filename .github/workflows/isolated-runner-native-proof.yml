@@ -8,7 +8,7 @@ jobs:
     timeout-minutes: 8
     strategy:
       matrix:
-        scenario: [dispatch, pre-cancel]
+        scenario: [dispatch, pre-cancel, witness, witness-failure]
     steps:
       - uses: actions/checkout@v4
         with:
