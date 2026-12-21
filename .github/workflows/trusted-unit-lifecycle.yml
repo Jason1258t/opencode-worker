@@ -1,0 +1,28 @@
+name: Retained systemd lifecycle
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: |
+          set -euo pipefail
+          sudo loginctl enable-linger "$(id -un)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for i in {1..30}; do
+            if test -S "$XDG_RUNTIME_DIR/bus" && systemctl --user show-environment >/dev/null; then break; fi
+            sleep 1
+          done
+          systemctl --user show-environment >/dev/null
+          node test/trusted-unit-linux.mjs | tee "$RUNNER_TEMP/trusted-unit-proof.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trusted-unit-lifecycle-proof
+          path: ${{ runner.temp }}/trusted-unit-proof.json
