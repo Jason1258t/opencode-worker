@@ -298,3 +298,25 @@ test('скрытые изменения и игнорируемые данные
   for (const dir of [skipped, assumed]) assert.equal(fs.readFileSync(path.join(dir, 'tracked'), 'utf8'), 'changed');
   assert.ok(!JSON.stringify(audit).includes('local-only'));
 });
+
+test('предупреждение Git при нулевом коде не подтверждает чистоту и не блокирует соседний проект', async (t) => {
+  const { config, tasks, git, project, tree } = registry(t);
+  const repo = project('warning');
+  tree('warning');
+  const loop = path.join(repo, '.git', 'ignore-loop');
+  fs.symlinkSync('ignore-loop', loop);
+  git(repo, 'config', 'core.excludesFile', loop);
+  project('healthy');
+  tree('healthy');
+  const scheduler = new Scheduler(config, () => tasks);
+  const job = scheduler.add({ ...weekly, cwd: repo });
+  config.weeklyWorkspaceAuditJobId = job.id;
+  await scheduler.runDue();
+  const result = scheduler.get(job.id).lastResult;
+  assert.equal(result.audit.complete, false);
+  assert.deepEqual(result.audit.projects, [
+    { project: 'warning', counts: { unavailable: 1 } },
+    { project: 'healthy', counts: { cleanMerged: 1 } },
+  ]);
+  assert.ok(!JSON.stringify(result).includes('ignore-loop'));
+});

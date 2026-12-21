@@ -52,7 +52,7 @@ export function checkWeeklyJob(job, jobs, { projects, weeklyWorkspaceAuditJobId 
 async function git(repo, deadline, ...args) {
   const timeout = Math.min(5000, deadline - Date.now());
   if (timeout <= 0) throw new Error('Время аудита истекло');
-  const { stdout } = await execute(
+  const { stdout, stderr } = await execute(
     'git',
     ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', repo, ...args],
     {
@@ -69,6 +69,7 @@ async function git(repo, deadline, ...args) {
       },
     },
   );
+  if (stderr.trim()) throw new Error('Git не подтвердил полноту проверки');
   return stdout;
 }
 
