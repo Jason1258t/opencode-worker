@@ -73,11 +73,7 @@ function persist(path, value, mode) {
     }
     return true;
   } finally {
-    try {
-      if (staged) fs.unlinkSync(stage);
-    } catch (e) {
-      if (e.code !== 'ENOENT') throw e;
-    }
+    if (staged) fs.rmSync(stage, { force: true });
   }
 }
 

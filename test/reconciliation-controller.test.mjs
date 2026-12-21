@@ -440,3 +440,27 @@ test('in-flight terminal result cannot overwrite a stopping ledger; exact Pack w
   assert.deepEqual(await f.controller.stop(), { state: 'committed', attempts: 1, reason: 'terminal-won-order' });
   assert.deepEqual(f.box.pending(), []);
 });
+
+test('independent Pack proof acknowledgement survives restart without spending terminal sends', async (t) => {
+  let ready = false;
+  const offered = [];
+  const f = await fixture(t, {
+    options: {
+      prepareDelivery(intent) {
+        offered.push(intent);
+        return ready;
+      },
+    },
+  });
+  f.controller.recordAdmission(f.spec);
+  f.prove();
+  assert.deepEqual(await f.controller.tick(), { state: 'sealed', attempts: 0 });
+  assert.equal(f.calls.length, 0);
+  f.restart();
+  assert.deepEqual(await f.controller.tick(), { state: 'sealed', attempts: 0 });
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(offered[0], offered[1]);
+  ready = true;
+  assert.equal((await f.controller.tick()).state, 'committed');
+  assert.deepEqual(f.calls, [offered[0]]);
+});
