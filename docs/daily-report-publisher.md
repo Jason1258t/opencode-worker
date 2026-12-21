@@ -162,3 +162,8 @@ paths, Node 24 and a private network. It checks missing credential refusal,
 a synthetic systemd credential copy during startup, access denial for runner
 and controller, and an empty inbox blocking publication. No timer is started.
 This does not certify day coverage, a production proxy or live identities.
+
+For systemd copies with mode 0440, Linux requires the distribution acl package
+at /usr/bin/getfacl. Only root:root with the exact read-only named publisher
+ACL and no group or other access is accepted. Missing tooling or additional
+entries fail closed. The check uses the open descriptor, never the token value.

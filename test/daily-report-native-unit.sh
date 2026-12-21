@@ -6,6 +6,10 @@ test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "$(uname -s)" = Linux
 test "$(ps -o comm= 1 | tr -d '[:space:]')" = systemd
 node_bin="$(command -v node)"
+if ! test -x /usr/bin/getfacl; then
+  sudo apt-get update -qq
+  sudo apt-get install -y acl
+fi
 fixture_root="$(sudo mktemp -d /var/lib/ocw-daily-native.XXXXXXXX)"
 suffix=${fixture_root##*.}
 suffix=$(printf '%s' "$suffix" | tr '[:upper:]' '[:lower:]')
@@ -162,7 +166,7 @@ sed -e "s|/etc/ocw-daily-publisher|$fixture_root|g" \
     deploy/daily-report/ocw-daily-publisher.service >"$stage/$publication"
 cat >>"$stage/$publication" <<UNIT
 PrivateNetwork=yes
-ExecStartPre=/usr/bin/stat -c %%a-%%u-%%g %d/pack-daily-reports
+ExecStartPre=/usr/bin/getfacl -cnE %d/pack-daily-reports
 ExecStartPre=/usr/bin/test -r %d/pack-daily-reports
 ExecStartPost=/usr/bin/sleep 8
 UNIT
@@ -180,6 +184,21 @@ printf '%s' "$dummy" >"$stage/dummy"
 source_file="$fixture_root/pack-daily-reports"
 sudo install -m 0400 "$stage/dummy" "$source_file"
 sudo -u "$publisher" test ! -r "$source_file"
+# Лишняя запись ACL при той же маске должна остановить запуск до SQLite.
+sudo mkdir "$fixture_root/unsafe"
+unsafe="$fixture_root/unsafe/pack-daily-reports"
+sudo install -m 0400 "$stage/dummy" "$unsafe"
+sudo setfacl -m "u:$publisher:r,u:$runner:r" "$unsafe"
+sudo -u "$publisher" test -r "$unsafe"
+(cd "$fixture_root" && sudo -u "$publisher" env CREDENTIALS_DIRECTORY="$fixture_root/unsafe" STATE_DIRECTORY="$fixture_root" \
+  "$node_bin" --input-type=module -e '
+    const { publishOnce } = await import(process.env.STATE_DIRECTORY + "/daily-report-service.mjs");
+    import assert from "node:assert/strict";
+    await assert.rejects(publishOnce({...process.env,OCW_DAILY_EXPORTER_UID:process.argv[1],
+      OCW_DAILY_RUNNER_UID:process.argv[2],OCW_DAILY_PUBLISH:"1",OCW_DAILY_FIRST_DATE:"2020-01-01",
+      OCW_DAILY_REPORT_TZ:"UTC",OCW_PACK_REPORT_ORIGIN:"https://pack.invalid"}), /Invalid scoped credential file/);
+  ' "$controller_uid" "$runner_uid")
+
 sudo systemctl start "$publication" &
 start_job=$!
 for _ in {1..100}; do
@@ -188,7 +207,7 @@ for _ in {1..100}; do
 done
 pid="$(systemctl show -p ControlPID --value "$publication")"
 if test "$pid" -le 1; then
-  sudo journalctl -u "$publication" -o cat --no-pager | grep -E '^[0-9]+-[0-9]+-[0-9]+$|status=[0-9]+|^daily-report-publisher: unavailable$' || true
+  sudo journalctl -u "$publication" -o cat --no-pager | grep -E '^(user|mask|group|other):|status=[0-9]+|^daily-report-publisher: unavailable$' || true
   exit 1
 fi
 copy="/proc/$pid/root/run/credentials/$publication/pack-daily-reports"
