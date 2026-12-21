@@ -211,6 +211,11 @@ if test "$pid" -le 1; then
   exit 1
 fi
 copy="/proc/$pid/root/run/credentials/$publication/pack-daily-reports"
+# start-post становится виден до завершения монтирования в дочернем процессе.
+for _ in {1..50}; do
+  if sudo test -f "$copy"; then break; fi
+  sleep 0.05
+done
 sudo cmp "$source_file" "$copy"
 check_copy() {
   sudo nsenter --target "$pid" --mount -- setpriv --reuid "$1" --regid "$1" --clear-groups /usr/bin/test "${@:2}" "/run/credentials/$publication/pack-daily-reports"
