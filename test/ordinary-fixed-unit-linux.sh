@@ -9,7 +9,7 @@ fi
 # The GitHub setup-node payload is made available via a root-owned test-only path.
 node=${2:-/usr/bin/node}
 if [[ ! -x "$node" ]]; then echo "Missing fixed Node runtime"; exit 78; fi
-id=$(cut -c1-18 < /proc/sys/kernel/random/uuid | tr -d '-\n')
+id=$(cut -c1-18 < /proc/sys/kernel/random/uuid | tr -d -- '-\n')
 account=ocw-bdoc-$id
 sibling_account=ocw-bdoc-0000000000000000
 root=/var/lib/ocw-ordinary-enrollment/$id
