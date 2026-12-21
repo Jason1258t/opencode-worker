@@ -60,5 +60,6 @@ export async function runNative(job) {
   await chmod(join(snapshot, 'value.js'), 0o644);
   await rename(snapshot, job.workspace);
   const artifact = JSON.parse(await readFile(join(dir, 'ordinary-review.json'), 'utf8'));
+  assert.ok(!JSON.stringify({ raw, artifact }).includes(job.gateway.token));
   return { result: raw, artifact };
 }

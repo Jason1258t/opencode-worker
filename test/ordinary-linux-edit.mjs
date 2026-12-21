@@ -13,7 +13,7 @@ for (const file of [job.queue, job.pack, job.privateMarker]) {
 await mkdir(job.workspace, { mode: 0o755 });
 if (job.scenario === 'opencode') {
   const { result, artifact } = await runNative(job);
-  process.send({ result, artifact });
+  await writeFile('/tmp/ordinary-native.json', JSON.stringify({ result, artifact }), { flag: 'wx', mode: 0o644 });
   process.disconnect();
 } else {
   const value = job.scenario === 'failed' ? 0 : job.scenario === 'partial' ? 3 : 2;

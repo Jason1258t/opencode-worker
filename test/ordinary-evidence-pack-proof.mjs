@@ -9,7 +9,7 @@ import { randomUUID, createHash, generateKeyPairSync, createPublicKey, sign } fr
 import { DatabaseSync } from 'node:sqlite';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fixture } from './reconciliation-pack-http-fixture.mjs';
@@ -72,6 +72,16 @@ for (const scenario of selected)
       const status = failed || partial ? 'todo' : 'review';
       const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
       if (linux) prepareDisposableRole();
+      const native = linux && scenario === 'opencode';
+      const editor = native
+        ? fork(new URL('./ordinary-linux-edit.mjs', import.meta.url), [], {
+            uid: 10483,
+            gid: 10483,
+            env: {},
+            execArgv: [],
+          })
+        : null;
+      const exited = editor && once(editor, 'exit');
       const observer = hosted
         ? await hostedChannel(false)
         : fork(new URL('./local-edit-observer.mjs', import.meta.url), [], {
@@ -83,7 +93,7 @@ for (const scenario of selected)
                   DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
                 }
               : linux
-                ? { OCW_ORDINARY_DISPOSABLE: '1' }
+                ? { OCW_ORDINARY_DISPOSABLE: '1', ...(native && { OCW_DIRECT_EDITOR: '1' }) }
                 : {},
             execArgv: [],
           });
@@ -302,21 +312,20 @@ for (const scenario of selected)
             branch: 'feat/fixture',
           });
         let grant;
-        if (scenario === 'opencode') {
+        if (native) {
           const bundle = '/tmp/source.bundle';
           await git(project.repo, 'bundle', 'create', bundle, 'HEAD');
-          await (await import('node:fs/promises')).chmod(bundle, 0o644);
+          await chmod(bundle, 0o644);
           const gateway = await runnerAdmission({ tracker, task, attempt, profile, begin });
           t.after(() => gateway.close());
-          const early = once(observer, 'message').then(() => {
-            throw Error('Редактор завершился до допуска');
+          const disconnected = once(observer, 'exit').then(() => {
+            throw Error('Сбой наблюдателя до допуска');
           });
+          const queue = join(root, 'queue.db');
           observer.send({
             scenario,
             key,
-            runner: JSON.parse(bytes),
-            gateway: { url: gateway.url, token: gateway.token },
-            bundle,
+            pid: editor.pid,
             input: await readFile(join(snapshot.workspace, 'value.js'), 'utf8'),
             digest: snapshot.inputs.get('value.js'),
             profile,
@@ -324,12 +333,26 @@ for (const scenario of selected)
             commit: profile.sourceCommit,
             artifact: join(shared, 'ordinary-review.json'),
             packFile,
-            queue: join(root, 'queue.db'),
+            queue,
+          });
+          const [{ url }] = await Promise.race([once(observer, 'message'), disconnected]);
+          assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/);
+          editor.send({
+            scenario,
+            key,
+            url,
+            workspace: '/tmp/ordinary-result',
+            queue,
+            pack: packFile,
+            privateMarker: hello.privateMarker,
+            runner: JSON.parse(bytes),
+            gateway: { url: gateway.url, token: gateway.token },
+            bundle,
           });
           grant = await Promise.race([
             gateway.accepted,
-            early,
-            once(observer, 'exit').then(() => {
+            disconnected,
+            exited.then(() => {
               throw Error('Сбой редактора до допуска');
             }),
           ]);
@@ -400,12 +423,14 @@ for (const scenario of selected)
       await publisher.launch(selectedTask, provider);
       assert.deepEqual(starts, [1]);
       const artifact = join(shared ?? attempt.dir, 'ordinary-review.json');
-      if (scenario === 'opencode') observer.send({ receipt });
-      else
+      if (native) {
+        assert.deepEqual(await exited, [0, null]);
+        observer.send({ receipt });
+      } else
         observer.send({
           scenario,
           unitProof: unit?.unitProof,
-          ...(hosted || scenario === 'opencode' ? { key } : {}),
+          ...(hosted ? { key } : {}),
           input,
           digest,
           profile,
@@ -431,6 +456,13 @@ for (const scenario of selected)
       if (hosted || scenario === 'opencode') {
         assert.equal(calls, 3);
         assert.equal(execution.ordinaryReview, 'ordinary-review.json');
+      }
+      if (native) {
+        const raw = JSON.parse(await readFile('/tmp/ordinary-native.json', 'utf8'));
+        assert.deepEqual(raw, { result: execution, artifact: review });
+        assert.equal(execution.provenance.queueId, task.id);
+        assert.equal(execution.provenance.attemptNumber, attempt.number);
+        assert.ok(!JSON.stringify(raw).includes(key));
       }
       await writeFile(artifact, scenario === 'wrong-artifact' ? '{}' : JSON.stringify(review));
       const worker = Object.assign(publisher, {
@@ -755,6 +787,56 @@ for (const scenario of selected)
   );
 
 if (!hosted && !systemd && !process.env.OCW_ORDINARY_DISPOSABLE) {
+  test('Одноразовый вход runner отклоняет чужую попытку и повтор до вызова Pack', async (t) => {
+    const task = { id: randomUUID(), devId: 7, project: 'fixture', queueGeneration: 2 };
+    const attempt = { executorId: 'freellmapi', ordinaryAdmission: { trackerRev: 3 } };
+    const profile = { profile: LOCAL_CODE_PROFILE };
+    const tracker = {
+      request: async () => ({
+        task: {
+          id: 7,
+          project: task.project,
+          queueGeneration: 2,
+          status: 'queued',
+          workerMayTake: true,
+          title: 'fixture',
+          rev: 3,
+        },
+      }),
+    };
+    let calls = 0;
+    const g = await runnerAdmission({
+      tracker,
+      task,
+      attempt,
+      profile,
+      begin: () => {
+        calls++;
+        throw Error('Запрещено');
+      },
+    });
+    t.after(() => g.close());
+    const route = g.url + '/dev/tasks/7';
+    const headers = { Authorization: 'Bearer ' + g.token };
+    assert.equal((await fetch(route)).status, 403);
+    assert.equal((await fetch(g.url + '/dev/tasks/8', { headers })).status, 409);
+    assert.equal((await fetch(route, { headers })).status, 200);
+    const rejected = assert.rejects(g.accepted, { name: 'AssertionError' });
+    const body = {
+      by: 'OCWorker',
+      executorAdmission: true,
+      note: 'Изолированное выполнение кода без публикации.',
+      queueClaim: {
+        id: randomUUID(),
+        generation: 2,
+        admission: { devId: 7, project: 'fixture', rev: 3, executorId: attempt.executorId, profileId: profile.profile },
+      },
+    };
+    assert.equal((await fetch(route + '/start', { headers, method: 'POST', body: JSON.stringify(body) })).status, 409);
+    await rejected;
+    await g.checkReplay();
+    assert.equal(calls, 0);
+  });
   test('Одна квитанция при двух независимых клиентах разрешает ровно один запуск', async (t) => {
     const f = await fixture(t, {
       exclusiveLaunch: true,

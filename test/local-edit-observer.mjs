@@ -17,9 +17,11 @@ import assert from 'node:assert/strict';
 
 const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
 if (linux) prepareDisposableRole();
-const runner = linux
-  ? fork(new URL('./ordinary-linux-edit.mjs', import.meta.url), [], { uid: 10483, gid: 10483, env: {}, execArgv: [] })
-  : null;
+const direct = linux && process.env.OCW_DIRECT_EDITOR === '1';
+const runner =
+  linux && !direct
+    ? fork(new URL('./ordinary-linux-edit.mjs', import.meta.url), [], { uid: 10483, gid: 10483, env: {}, execArgv: [] })
+    : null;
 if (linux) dropFixtureRole(10482);
 const ipc = hosted ? await hostedChannel(true) : process;
 const isolated = linux || Boolean(hosted);
@@ -57,38 +59,26 @@ try {
   } else if (linux) {
     await assert.rejects(readFile(start.queue), { code: 'EACCES' });
     await assert.rejects(open(start.packFile, 'r+'), { code: 'EACCES' });
-    assert.deepEqual(editorProcesses(), [runner.pid]);
-    const exited = once(runner, 'exit');
-    const model = start.scenario === 'opencode' ? await localEditModel('.', start.key) : null;
-    runner.on('message', (msg) => {
-      assert.equal(native, undefined);
-      native = msg;
-    });
-    const grant = model ? once(ipc, 'message') : null;
-    runner.send({
-      scenario: start.scenario,
-      workspace,
-      queue: start.queue,
-      pack: start.packFile,
-      privateMarker,
-      ...(model
-        ? {
-            runner: start.runner,
-            gateway: start.gateway,
-            bundle: start.bundle,
-            input: start.input,
-            digest: start.digest,
-            key: model.key,
-            url: model.url,
-            profile: start.profile,
-            brief: start.brief,
-          }
-        : {}),
-    });
-    const [status, signal] = await exited;
-    if (grant && status === 0) start.receipt = (await grant)[0].receipt;
-    calls = model?.finish();
-    assert.equal(signal, null);
+    let status;
+    if (direct) {
+      assert.equal(start.scenario, 'opencode');
+      assert.ok(!start.gateway && !start.runner);
+      assert.deepEqual(editorProcesses(), [start.pid]);
+      const model = await localEditModel('.', start.key);
+      ipc.send({ url: model.url });
+      start.receipt = (await once(ipc, 'message'))[0].receipt;
+      assert.deepEqual(editorProcesses(), []);
+      native = JSON.parse(await readFile('/tmp/ordinary-native.json', 'utf8'));
+      calls = model.finish();
+      status = 0;
+    } else {
+      assert.deepEqual(editorProcesses(), [runner.pid]);
+      const exited = once(runner, 'exit');
+      runner.send({ scenario: start.scenario, workspace, queue: start.queue, pack: start.packFile, privateMarker });
+      const [code, signal] = await exited;
+      assert.equal(signal, null);
+      status = code;
+    }
     if (editorProcesses().length) {
       await new Promise((resolve, reject) => {
         ipc.send({ held: true, reason: 'editor-active' }, (error) => (error ? reject(error) : resolve()));
