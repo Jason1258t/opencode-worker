@@ -21,7 +21,16 @@ import { createTerminalReconciliation, terminalIntent } from '../terminal-reconc
 const { openOrdinaryEvidence } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-evidence-ledger.mjs')
 );
-const scenarios = ['success', 'tamper', 'partial', 'failed', 'cancelled', 'cancel-in-flight', 'new-claim'];
+const scenarios = [
+  'provider-mismatch',
+  'success',
+  'tamper',
+  'partial',
+  'failed',
+  'cancelled',
+  'cancel-in-flight',
+  'new-claim',
+];
 const systemd = process.env.OCW_ORDINARY_SYSTEMD === '1';
 if (systemd) {
   assert.equal(process.env.GITHUB_ACTIONS, 'true');
@@ -112,7 +121,7 @@ for (const scenario of selected)
           profileId: LOCAL_CODE_PROFILE,
         }),
       });
-      const a = await f.queue();
+      const a = await f.queue(null, { deferSnapshot: true });
       const key = randomUUID();
       const profile = {
         profile: LOCAL_CODE_PROFILE,
@@ -150,6 +159,10 @@ for (const scenario of selected)
       const attempt = {
         number: 1,
         dir: work,
+        provider: scenario === 'provider-mismatch' ? 'nvidia' : 'freellmapi',
+        model: config.model,
+        startedAt: Date.now(),
+        activeMs: 0,
         ...(systemd ? { unit: 'ocw-' + a.queueId.replaceAll('-', '') + '-1.service' } : {}),
         executorId: a.executorId,
         ordinaryAdmission: {
@@ -165,22 +178,61 @@ for (const scenario of selected)
         },
       };
       const task = store.update(a.queueId, { status: 'running', attempts: [attempt] });
-      const tracker = { request: async (method, url) => (await f.send(method, url)).body };
-      f.faults.startReply = true;
-      const { receipt, brief } = await startOrdinaryReconciliation({
-        config,
-        project,
-        task,
-        attempt,
-        slot: a.executorId,
-        key,
-        client: f.client,
-        tracker,
-        claimIdentity: a.claimIdentity,
+      const tracker = f.tracker();
+      // Диагностика модели и хоста отключена. Очередь и слоты строит сам Worker из Store.
+      const publisher = Object.assign(Object.create(Worker.prototype), {
         store,
-        invocation,
-        branch: 'feat/fixture',
+        tracker,
+        syncError: null,
+        snapshotPublishedAt: 0,
+        config: { ...config, projects: { [a.project]: project }, snapshotHeartbeatMs: 60000 },
+        model: {},
+        sample: {},
+        rememberEvaluation: () => {},
+        evaluateTask: () => null,
+        taskPairs: () => [],
+        backgroundActivity: () => null,
+        workerUpdateState: () => null,
+        providerReady: () => false,
+        modelsSnapshot: () => [],
+        availabilityState: () => null,
+        freellmapiSnapshotState: () => null,
+        speedProbeStatus: () => null,
+        opencodeUpdateState: () => null,
       });
+      assert.equal(await publisher.publishSnapshot(), true);
+      assert.equal(f.counters.snapshots, 1);
+      assert.equal(await publisher.publishSnapshot(), true);
+      assert.equal(f.counters.snapshots, 1);
+      const before = (await f.send('GET', 'worker')).body.worker;
+      assert.equal(before.currentByExecutor.freellmapi.queueId, a.queueId);
+      assert.equal(before.currentByExecutor.freellmapi.attempt.number, a.attempt);
+      assert.equal(before.activeByProvider[attempt.provider].queueId, a.queueId);
+      f.faults.startReply = scenario !== 'provider-mismatch';
+      const begin = () =>
+        startOrdinaryReconciliation({
+          config,
+          project,
+          task,
+          attempt,
+          slot: a.executorId,
+          key,
+          client: f.client,
+          tracker,
+          claimIdentity: a.claimIdentity,
+          store,
+          invocation,
+          branch: 'feat/fixture',
+        });
+      if (scenario === 'provider-mismatch') {
+        await assert.rejects(begin(), /Нет точной квитанции запуска/);
+        assert.equal((await f.send('GET', 'tasks/' + a.devId)).body.task.status, 'queued');
+        assert.equal(f.counters.starts, 1);
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal(db.prepare('select count(*) as n from ordinary_launch').get().n, 0);
+        return;
+      }
+      const { receipt, brief } = await begin();
       assert.equal(brief.trim(), 'fixture only');
       assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
       const unit = systemd ? await launchUnit(t, store, task, attempt, receipt, invocation, root) : null;
@@ -220,9 +272,9 @@ for (const scenario of selected)
         assert.equal(execution.ordinaryReview, 'ordinary-review.json');
       }
       await writeFile(artifact, tamper ? '{}' : JSON.stringify(review));
-      const worker = Object.assign(Object.create(Worker.prototype), {
+      const worker = Object.assign(publisher, {
         store,
-        config: { ...config, projects: { [a.project]: project }, maxAttempts: 1, retryBaseMs: 1000, retryMaxMs: 5000 },
+        config: { ...publisher.config, maxAttempts: 1, retryBaseMs: 1000, retryMaxMs: 5000 },
         executor: {
           inspect: async () => ({
             LoadState: 'loaded',
@@ -274,9 +326,16 @@ for (const scenario of selected)
       assert.equal(report.status, 201);
       const reportId = report.body.notes.find((n) => n.kind === 'report').id;
       const intent = terminalIntent(receipt, await f.client.readFence(receipt));
-      assert.equal(
-        (await f.send('PUT', 'worker', { currentByExecutor: { main: null, freellmapi: null }, waiting: [] })).status,
-        200,
+      assert.equal(await publisher.publishSnapshot(), true);
+      assert.equal(f.counters.snapshots, 2);
+      const after = (await f.send('GET', 'worker')).body.worker;
+      assert.equal(after.current, null);
+      assert.deepEqual(after.currentByExecutor, { main: null, freellmapi: null });
+      assert.deepEqual(after.waiting, []);
+      const [row] = after.history;
+      assert.deepEqual(
+        [row.queueId, row.number, row.executorId, row.outcome],
+        [a.queueId, a.attempt, a.executorId, failed ? 'failed' : 'completed'],
       );
       const binding = {
         principal: 'controller-uid-fixture',

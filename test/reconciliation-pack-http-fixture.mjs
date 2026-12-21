@@ -1,5 +1,6 @@
 // Run only against a paired isolated checkout, never a deployment:
 // OCW_PACK_DEV_MODULE=/absolute/server/pack-server/lib/dev.mjs node --test this-file
+import { TfcPlansTracker } from '../tracker-tfc-plans.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -68,7 +69,7 @@ export async function fixture(
     }
   }
   let outbox = openTerminalReconciliationOutbox(dbPath);
-  const counters = { starts: 0, terminalWrites: 0 };
+  const counters = { starts: 0, terminalWrites: 0, snapshots: 0 };
   const faults = {
     startReply: false,
     terminalReply: false,
@@ -101,6 +102,7 @@ export async function fixture(
     }
     try {
       if (!who) return finish(401, {});
+      if (req.method === 'PUT' && parts[0] === 'worker') counters.snapshots++;
       let content = '';
       for await (const chunk of req) content += chunk;
       if (
@@ -181,7 +183,7 @@ export async function fixture(
   };
   const client = createTerminalReconciliation({ enabled: true, orderedControl, exclusiveLaunch, send });
   const idle = () => send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
-  async function queue(previous = null) {
+  async function queue(previous = null, { deferSnapshot = false } = {}) {
     const t = previous
       ? await send('POST', `tasks/${previous.devId}/requeue`, {}, 'operator')
       : await send(
@@ -222,6 +224,7 @@ export async function fixture(
       start.executorId = 'freellmapi';
       start.profileId = taskRow.profileId;
     }
+    if (deferSnapshot) return start;
     const published = await send('PUT', 'worker', {
       currentByExecutor: {
         [start.executorId]: {
@@ -260,6 +263,13 @@ export async function fixture(
   }
   return {
     send,
+    tracker: () =>
+      new TfcPlansTracker({
+        enabled: true,
+        url: new URL(base).origin,
+        token: credentials.controller,
+        agentName: 'OCWorker',
+      }),
     client,
     queue,
     complete: async (...args) => (await complete(...args)).intent,
