@@ -37,8 +37,8 @@ jobs:
 
       - name: Prove actual Linux UID and file isolation in a disposable container
         run: |
-          docker pull node:24-bookworm
-          image="$(docker image inspect --format '{{.Id}}' node:24-bookworm)"
+          image='docker.io/library/node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
+          docker pull "$image"
           docker run --rm --network none --read-only \
             --cap-drop ALL --cap-add CHOWN --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
             --tmpfs /var/lib:rw,nosuid,nodev,size=16m \

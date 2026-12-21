@@ -59,13 +59,17 @@ function snippet(uid, body, extraEnv) {
 }
 const denied = (fn) => `assert.throws(()=>${fn}, {code:'EACCES'});`;
 
+// Fixture root has no DAC override. Its group allows setting and inspecting the
+// setgid inbox; all actual test actors start with supplementary groups cleared.
+process.setgroups([PUBLISHER]);
 privateDirectory(controllerDir, EXPORTER, EXPORTER, 0o700);
 privateDirectory(inbox, EXPORTER, PUBLISHER, 0o2750);
-privateDirectory(creds, PUBLISHER, PUBLISHER, 0o700);
-privateDirectory(states, PUBLISHER, PUBLISHER, 0o700);
+mkdirSync(creds, { mode: 0o700 });
 // Structurally valid fake literal; no corresponding credential exists anywhere.
 writeFileSync(credentialFile, 'tfc_daily_000000000000_' + 'x'.repeat(43), { mode: 0o400, flag: 'wx' });
 chownSync(credentialFile, PUBLISHER, PUBLISHER);
+chownSync(creds, PUBLISHER, PUBLISHER);
+privateDirectory(states, PUBLISHER, PUBLISHER, 0o700);
 
 snippet(
   EXPORTER,
@@ -111,7 +115,7 @@ const deployEnv = {
 };
 const early = asUid(PUBLISHER, [entry], { ...deployEnv, OCW_DAILY_FIRST_DATE: '2999-01-01' });
 assert.deepEqual(JSON.parse(early), { state: 'not-ready', reason: 'before-isolated-day' });
-assert.throws(() => statSync(states + '/outbox.sqlite'), { code: 'ENOENT' });
+snippet(PUBLISHER, `assert.throws(()=>readFileSync(${JSON.stringify(states + '/outbox.sqlite')}),{code:'ENOENT'});`);
 const output = asUid(PUBLISHER, [entry], deployEnv);
 assert.deepEqual(JSON.parse(output), { state: 'pending', reason: 'network' });
 snippet(
