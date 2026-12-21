@@ -172,6 +172,7 @@ function parseAt(text) {
 const help = `Очередь OpenCode Worker
   ocw add --project tfc-plans --text 'Dev-задача #430 «…» — dev_get id=430 — URL'
   ocw add --project tfc-plans --file prompt.txt  (или --file - для stdin)
+  ocw quality catalog | evaluate --file FILE --db FILE | show ID --db FILE — офлайн-проверка записанного ответа
   ocw list | current | history | status | resources
   ocw show ID | logs ID [--attempt N] [--offset B] [--limit B] [--filter TEXT] [--stream S] | cancel ID | retry ID [--resume] [--force]
   ocw diagnose ID — все попытки, последний полезный шаг, активная команда, длительность, артефакты, состояние dev-задачи
@@ -227,6 +228,7 @@ async function main() {
         '--project',
         '--text',
         '--file',
+        '--db',
         '--attempt',
         '--url',
         '--config',
@@ -262,6 +264,43 @@ async function main() {
   const [command, id] = positional;
   if (!command) {
     console.log(help);
+    return;
+  }
+  if (command === 'quality') {
+    const { qualityCatalog, prepareQualityStorage, recordQualityRun, readQualityRun } =
+      await import('./quality-cases.mjs');
+    if (id === 'catalog') {
+      console.log(JSON.stringify(qualityCatalog(), null, 2));
+      return;
+    }
+    if (!['evaluate', 'show'].includes(id) || !flags.db)
+      throw new Error('Нужны quality evaluate --file FILE --db FILE либо quality show ID --db FILE');
+    const { DatabaseSync } = await import('node:sqlite');
+    if (id === 'evaluate' && !flags.file) throw new Error('Нужен файл записанного прогона --file');
+    let input;
+    if (id === 'evaluate') {
+      const handle = fs.openSync(flags.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const stat = fs.fstatSync(handle);
+        if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('Нужен обычный JSON-файл не более 1 МБ');
+        const buffer = Buffer.alloc(stat.size + 1);
+        const bytes = fs.readSync(handle, buffer, 0, buffer.length, 0);
+        if (bytes !== stat.size) throw new Error('Входной файл изменился во время чтения');
+        input = JSON.parse(buffer.subarray(0, bytes).toString('utf8'));
+      } finally {
+        fs.closeSync(handle);
+      }
+    }
+    if (id === 'show' && !positional[2]) throw new Error('Нужен ID прогона');
+    const db = new DatabaseSync(flags.db, { readOnly: id === 'show' });
+    try {
+      if (id === 'evaluate') prepareQualityStorage(db);
+      const result = id === 'evaluate' ? recordQualityRun(db, input) : readQualityRun(db, positional[2]);
+      if (!result) throw new Error('Прогон не найден');
+      console.log(JSON.stringify(result, null, 2));
+    } finally {
+      db.close();
+    }
     return;
   }
   if (command === 'admin') {

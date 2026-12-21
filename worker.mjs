@@ -1,3 +1,4 @@
+import { qualitySummary } from './quality-cases.mjs';
 import { IsolatedControllerCanary } from './isolated-controller-canary.mjs';
 import { TrustedUnitLifecycle } from './trusted-unit-lifecycle.mjs';
 import { safeStreamRecovery } from './interruption-recovery.mjs';
@@ -1410,6 +1411,7 @@ export class Worker {
       opencode: this.opencodeUpdateState(),
       stats: this.store.modelStats(),
       passiveStats: this.passiveStatsSnapshot(),
+      qualityCases: qualitySummary(this.store.db),
       history,
       updatedAt: Date.now(),
     };
