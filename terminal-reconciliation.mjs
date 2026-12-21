@@ -70,21 +70,70 @@ export function validateTerminalReconciliationReceipt(receipt, intent) {
   return validIntent(intent) ? terminalReceipt({ receipt }, intent) : null;
 }
 
-export function createTerminalReconciliation({ enabled = false, send }) {
+export function createTerminalReconciliation({ enabled = false, orderedControl = false, send }) {
   // send is dedicated controller-only transport, must return raw HTTP {status,body} and never append "by".
   // It owns credential custody, timeout validation, target origin, TLS and redirect rejection.
   if (!enabled) return null;
   if (typeof send !== 'function') throw new TypeError('Dedicated reconciliation transport required');
   const get = (path) => send('GET', path);
   const post = (path, body) => send('POST', path, body);
+  const supported = orderedControl ? 'v2' : 'v1';
+  const suffix = orderedControl ? '-ordered' : '';
+  function controlState(body) {
+    const x = body?.control;
+    if (x?.state === 'armed' && uuid(x.completionId) && positive(x.expiresAt))
+      return { state: 'armed', completionId: x.completionId, expiresAt: x.expiresAt };
+    if (['revoked', 'expired', 'committed'].includes(x?.state)) return result(x.state);
+    return result('unknown');
+  }
+  async function readControl({ devId, claimIdentity }) {
+    try {
+      const r = await get(`tasks/${devId}/reconciliation-control?claimIdentity=${claimIdentity}`);
+      return r.status === 200 ? controlState(r.body) : result('unknown');
+    } catch {
+      return result('unknown');
+    }
+  }
+  async function mutateControl(binding, action, body) {
+    let r;
+    try {
+      r = await post(`tasks/${binding.devId}/reconciliation-${action}`, body);
+    } catch {
+      /* Read back the exact server guard after an uncertain transition. */
+    }
+    if (r?.status === 200) return controlState(r.body);
+    const current = await readControl(binding);
+    if (current.state === 'committed' || current.state === 'revoked' || current.state === 'expired') return current;
+    if (r?.status === 409) return result('conflict');
+    if ([400, 401, 403, 404].includes(r?.status)) return result('held');
+    return current;
+  }
+  async function revoke(receipt) {
+    if (!startReceipt({ startReceipt: receipt }, receipt)) throw new TypeError('Invalid exact stop authority');
+    const { claimIdentity, queueId, generation, attempt, committedRev } = receipt;
+    const r = await mutateControl(receipt, 'revoke', {
+      claimIdentity,
+      queueId,
+      generation,
+      attempt,
+      baseRev: committedRev,
+    });
+    // "armed" and expiry are not acknowledgements of a durable revocation.
+    return ['revoked', 'committed'].includes(r.state) ? r : result('unknown');
+  }
 
   async function negotiate() {
     try {
       const r = await get('worker/reconciliation-capability');
       const c = r.body?.reconciliation;
-      if (r.status === 200 && c?.version === 1 && c.exactStartReceipt === true && c.terminalReceipt === true)
-        return 'v1';
-      return r.status === 403 || r.status === 404 ? 'unsupported' : 'unavailable';
+      if (
+        r.status === 200 &&
+        c?.exactStartReceipt === true &&
+        c?.terminalReceipt === true &&
+        (orderedControl ? c.version === 2 && c.controlFence === 'server-cas-v1' : c.version === 1)
+      )
+        return supported;
+      return [200, 403, 404].includes(r.status) ? 'unsupported' : 'unavailable';
     } catch {
       return 'unavailable';
     }
@@ -113,11 +162,11 @@ export function createTerminalReconciliation({ enabled = false, send }) {
       !/^[a-z][a-z0-9-]{0,47}$/.test(expected.profileId)
     )
       throw new TypeError('Invalid exact ordinary start');
-    if ((await negotiate()) !== 'v1') return result('disabled');
+    if ((await negotiate()) !== supported) return result('disabled');
     // Call once. Never infer a new start from a lost reply or from a new ordinary read.
     let response;
     try {
-      response = await post(`tasks/${expected.devId}/reconcile-start`, {
+      response = await post(`tasks/${expected.devId}/reconcile-start${suffix}`, {
         branch,
         baseRev: expected.baseRev,
         executorId: expected.executorId,
@@ -159,11 +208,20 @@ export function createTerminalReconciliation({ enabled = false, send }) {
     // Read first on resume, including after server state and the card itself have changed.
     const committed = await readCommitted(intent);
     if (committed) return result('committed', { receipt: committed });
-    if ((await negotiate()) !== 'v1') return result('unknown');
+    if ((await negotiate()) !== supported) return result('unknown');
     const { devId, ...body } = intent;
+    if (orderedControl) {
+      const armed = await mutateControl(intent, 'arm', body);
+      if (armed.state === 'committed') {
+        const receipt = await readCommitted(intent);
+        return receipt ? result('committed', { receipt }) : result('unknown');
+      }
+      if (armed.state !== 'armed' || armed.completionId !== intent.completionId)
+        return result(armed.state === 'unknown' ? 'unknown' : 'held');
+    }
     let r;
     try {
-      r = await post(`tasks/${devId}/reconcile-attempt`, body);
+      r = await post(`tasks/${devId}/reconcile-attempt${suffix}`, body);
     } catch {
       /* Uncertain write. Check durable receipt, never retry blindly inside this call. */
     }
@@ -183,7 +241,15 @@ export function createTerminalReconciliation({ enabled = false, send }) {
             : 'unknown',
     );
   }
-  return { negotiate, startExact, readStart, readFence, readReceipt: readCommitted, deliver };
+  return {
+    negotiate,
+    startExact,
+    readStart,
+    readFence,
+    readReceipt: readCommitted,
+    deliver,
+    ...(orderedControl && { revoke }),
+  };
 }
 
 const INTENT_KEYS = 'attempt,baseRev,claimIdentity,completionId,devId,fence,generation,queueId';

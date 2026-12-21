@@ -6,6 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
@@ -23,7 +24,7 @@ const identities = {
   operator: { via: 'key', role: 'admin', name: 'operator', id: 'operator-fixture' },
 };
 
-async function fixture(t, { enabled = true } = {}) {
+async function fixture(t, { enabled = true, orderedControl = false } = {}) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'tfc-1048-paired-'));
   const packPath = path.join(temp, 'pack');
   const dbPath = path.join(temp, 'completion.db');
@@ -31,6 +32,7 @@ async function fixture(t, { enabled = true } = {}) {
   const options = enabled
     ? {
         authorizeReconciliationController: (who) => who.id === identities.controller.id,
+        ...(orderedControl && { authorizeReconciliationControl: (who) => who.id === identities.controller.id }),
         verifyReconciliationAuthority: ({ principal, start, completionId, fence, reportId }) => {
           const expected = authority.get(completionId);
           if (
@@ -52,7 +54,25 @@ async function fixture(t, { enabled = true } = {}) {
   let pack = openDev(packPath, options);
   let outbox = openTerminalReconciliationOutbox(dbPath);
   const counters = { starts: 0, terminalWrites: 0 };
-  const faults = { startReply: false, terminalReply: false, receiptOffline: false, versionedStartGone: false };
+  const faults = {
+    startReply: false,
+    terminalReply: false,
+    receiptOffline: false,
+    versionedStartGone: false,
+    revokeReply: false,
+    terminalBarrier: null,
+  };
+  function pauseTerminal() {
+    let entered, release;
+    const arrived = new Promise((resolve) => {
+      entered = resolve;
+    });
+    const pause = new Promise((resolve) => {
+      release = resolve;
+    });
+    faults.terminalBarrier = { entered, pause };
+    return { arrived, release };
+  }
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const who = identities[req.headers.authorization?.replace(/^Bearer /, '')];
@@ -65,9 +85,18 @@ async function fixture(t, { enabled = true } = {}) {
       if (!who) return finish(401, {});
       let content = '';
       for await (const chunk of req) content += chunk;
-      if (req.method === 'POST' && ['reconcile-start', 'start'].includes(parts[2])) counters.starts++;
-      if (faults.versionedStartGone && parts[2] === 'reconcile-start') return finish(404, {});
-      if (req.method === 'POST' && parts[2] === 'reconcile-attempt') counters.terminalWrites++;
+      if (req.method === 'POST' && ['reconcile-start-ordered', 'reconcile-start', 'start'].includes(parts[2]))
+        counters.starts++;
+      if (faults.versionedStartGone && parts[2]?.startsWith('reconcile-start')) return finish(404, {});
+      if (req.method === 'POST' && parts[2]?.startsWith('reconcile-attempt')) {
+        counters.terminalWrites++;
+        const barrier = faults.terminalBarrier;
+        if (barrier) {
+          faults.terminalBarrier = null;
+          barrier.entered();
+          await barrier.pause;
+        }
+      }
       if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
       const [status, payload] = await pack.route(
         req.method,
@@ -76,13 +105,18 @@ async function fixture(t, { enabled = true } = {}) {
         content && JSON.parse(content),
         who,
       );
-      if (status === 200 && parts[2] === 'reconcile-start' && faults.startReply) {
+      if (status === 200 && parts[2]?.startsWith('reconcile-start') && faults.startReply) {
         faults.startReply = false;
         res.destroy();
         return;
       }
-      if (status === 200 && parts[2] === 'reconcile-attempt' && faults.terminalReply) {
+      if (status === 200 && parts[2]?.startsWith('reconcile-attempt') && faults.terminalReply) {
         faults.terminalReply = false;
+        res.destroy();
+        return;
+      }
+      if (status === 200 && parts[2] === 'reconciliation-revoke' && faults.revokeReply) {
+        faults.revokeReply = false;
         res.destroy();
         return;
       }
@@ -109,7 +143,7 @@ async function fixture(t, { enabled = true } = {}) {
     });
     return { status: r.status, body: await r.json() };
   };
-  const client = createTerminalReconciliation({ enabled: true, send });
+  const client = createTerminalReconciliation({ enabled: true, orderedControl, send });
   const idle = () => send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
   async function queue(previous = null) {
     const t = previous
@@ -180,8 +214,21 @@ async function fixture(t, { enabled = true } = {}) {
     complete,
     counters,
     faults,
+    pauseTerminal,
+    expireAuthority() {
+      const fixtureDb = new DatabaseSync(path.join(packPath, 'dev.db'));
+      try {
+        fixtureDb.prepare('update worker_reconcile_control set expires_at=1').run();
+      } finally {
+        fixtureDb.close();
+      }
+    },
     get outbox() {
       return outbox;
+    },
+    downgrade() {
+      pack.close();
+      pack = openDev(packPath, { ...options, authorizeReconciliationControl: undefined });
     },
     restart() {
       pack.close();
@@ -284,4 +331,132 @@ test('same holder on a newer generation defeats old proof even with a matching d
   assert.equal(card.status, 'doing');
   assert.equal(card.rev, current.receipt.committedRev);
   assert.equal(card.branch, 'feat/new');
+});
+
+test('ordered capability prevents downgrade and requires explicit separate current control scope', async (t) => {
+  const f = await fixture(t, { orderedControl: true });
+  assert.equal(await f.client.negotiate(), 'v2');
+  const v1 = createTerminalReconciliation({ enabled: true, send: f.send });
+  assert.equal(await v1.negotiate(), 'unsupported');
+  const expected = await f.queue();
+  assert.equal((await v1.startExact(expected, 'feat/exact')).state, 'disabled');
+  assert.equal(f.counters.starts, 0);
+  assert.equal((await f.send('POST', `tasks/${expected.devId}/reconciliation-revoke`, {}, 'runner')).status, 403);
+  const old = await fixture(t);
+  const v2 = createTerminalReconciliation({ enabled: true, orderedControl: true, send: old.send });
+  assert.equal(await v2.negotiate(), 'unsupported');
+  assert.equal((await old.send('POST', 'tasks/1/reconciliation-arm', {})).status, 404);
+});
+
+test('revocation beats a sealed, armed and in-flight terminal POST even if revoke reply is lost', async (t) => {
+  const f = await fixture(t, { orderedControl: true });
+  const a = await f.queue();
+  const { receipt } = await f.client.startExact(a, 'feat/exact');
+  const intent = await f.complete(receipt);
+  const barrier = f.pauseTerminal();
+  const sending = f.client.deliver(intent);
+  await barrier.arrived;
+  try {
+    f.faults.revokeReply = true;
+    assert.equal((await f.client.revoke(receipt)).state, 'revoked');
+  } finally {
+    barrier.release();
+  }
+  assert.equal((await sending).state, 'conflict');
+  f.restart();
+  assert.equal((await f.client.deliver(intent)).state, 'held');
+  assert.equal((await f.client.deliver({ ...intent, completionId: randomUUID() })).state, 'held');
+  assert.equal(f.counters.terminalWrites, 1, 'no second POST after durable revocation');
+  const task = (await f.send('GET', `tasks/${a.devId}`)).body;
+  assert.equal(task.task.status, 'doing');
+  assert.equal(task.notes.filter((n) => n.text === 'doing → review').length, 0);
+});
+
+test('first commit wins ordered arbitration and later stop preserves exact historical readback', async (t) => {
+  const f = await fixture(t, { orderedControl: true });
+  const a = await f.queue();
+  const { receipt } = await f.client.startExact(a, 'feat/exact');
+  const intent = await f.complete(receipt);
+  f.faults.terminalReply = true;
+  const done = await f.client.deliver(intent);
+  assert.equal(done.state, 'committed');
+  assert.equal((await f.client.revoke(receipt)).state, 'committed');
+  assert.deepEqual(await f.client.deliver(intent), done);
+  const card = (await f.send('GET', `tasks/${a.devId}`)).body;
+  assert.equal(card.notes.filter((n) => n.text === 'doing → review').length, 1);
+  assert.equal(f.counters.terminalWrites, 1);
+});
+
+test('revocation before arm persists a tombstone; expiry never re-arms a sealed request', async (t) => {
+  const f = await fixture(t, { orderedControl: true });
+  const a = await f.queue();
+  const first = await f.client.startExact(a, 'feat/first');
+  assert.equal((await f.client.revoke(first.receipt)).state, 'revoked');
+  const stale = await f.complete(first.receipt);
+  assert.equal((await f.client.deliver(stale)).state, 'held');
+  const b = await f.queue(a);
+  const second = await f.client.startExact(b, 'feat/second');
+  const intent = await f.complete(second.receipt);
+  const barrier = f.pauseTerminal();
+  const sending = f.client.deliver(intent);
+  await barrier.arrived;
+  try {
+    f.expireAuthority();
+  } finally {
+    barrier.release();
+  }
+  assert.equal((await sending).state, 'conflict');
+  assert.equal((await f.client.deliver(intent)).state, 'held');
+  assert.equal(f.counters.terminalWrites, 1);
+});
+
+test('operator edit and newer claim win over old armed send; old revoke never touches new holder', async (t) => {
+  const f = await fixture(t, { orderedControl: true });
+  const a = await f.queue();
+  const first = await f.client.startExact(a, 'feat/first');
+  const original = await f.complete(first.receipt);
+  const barrier = f.pauseTerminal();
+  const sending = f.client.deliver(original);
+  await barrier.arrived;
+  try {
+    assert.equal((await f.send('POST', `tasks/${a.devId}/checks`, { undone: [1] }, 'operator')).status, 200);
+  } finally {
+    barrier.release();
+  }
+  assert.equal((await sending).state, 'conflict');
+  const current = (await f.send('GET', `tasks/${a.devId}`)).body;
+  assert.equal(current.task.rev, original.baseRev);
+  assert.equal(current.task.checklist[0].done, false);
+  const b = await f.queue(a);
+  const second = await f.client.startExact(b, 'feat/second');
+  assert.equal(second.state, 'started');
+  assert.equal((await f.client.revoke(first.receipt)).state, 'revoked');
+  assert.equal((await f.client.deliver(original)).state, 'held');
+  const newer = (await f.send('GET', `tasks/${a.devId}`)).body;
+  assert.equal(newer.task.status, 'doing');
+  assert.equal(newer.task.branch, 'feat/second');
+  assert.equal(newer.task.rev, second.receipt.committedRev);
+});
+
+test('downgrade after arm rejects both the in-flight v2 URL and a direct v1 submission', async (t) => {
+  const f = await fixture(t, { orderedControl: true });
+  const a = await f.queue();
+  const first = await f.client.startExact(a, 'feat/exact');
+  const intent = await f.complete(first.receipt);
+  const barrier = f.pauseTerminal();
+  const sending = f.client.deliver(intent);
+  await barrier.arrived;
+  try {
+    f.downgrade();
+  } finally {
+    barrier.release();
+  }
+  assert.equal((await sending).state, 'held');
+  const { devId, ...body } = intent;
+  assert.equal((await f.send('POST', `tasks/${devId}/reconcile-attempt`, body)).status, 409);
+  assert.equal((await f.send('GET', `tasks/${devId}`)).body.task.status, 'doing');
+  // A fresh v1 claim in the same store still has the legacy behavior.
+  const b = await f.queue();
+  const fallback = createTerminalReconciliation({ enabled: true, send: f.send });
+  assert.equal((await fallback.startExact(b, 'feat/legacy')).state, 'started');
 });
