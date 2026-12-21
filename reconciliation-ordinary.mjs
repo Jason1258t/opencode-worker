@@ -4,11 +4,20 @@ import { REASONS } from './instance.mjs';
 import { terminalIntent, validateTerminalReconciliationReceipt } from './terminal-reconciliation.mjs';
 import { isDeepStrictEqual } from 'node:util';
 
+const startSchema = `create table if not exists ordinary_start_scope(
+    claim text primary key not null, principal text not null, branch text not null
+  );
+  create table if not exists ordinary_start_intent(
+    queue_id text not null, attempt integer not null, claim text unique not null,
+    invocation text unique not null, admission text not null, receipt text, granted integer not null default 0,
+    primary key(queue_id,attempt))`;
+
 // Изолированный вход контроллера. Планировщик его не включает.
 export async function startOrdinaryReconciliation({
   client,
   tracker,
   claimIdentity,
+  principal,
   branch,
   invocation,
   store,
@@ -18,6 +27,10 @@ export async function startOrdinaryReconciliation({
   const { task, attempt } = context;
   const admission = attempt.ordinaryAdmission;
   if (
+    typeof principal !== 'string' ||
+    !principal.trim() ||
+    typeof branch !== 'string' ||
+    !branch.trim() ||
     profile.profile !== LOCAL_CODE_PROFILE ||
     task.cancelRequested ||
     task.status !== 'running' ||
@@ -27,10 +40,8 @@ export async function startOrdinaryReconciliation({
     throw new Error('Нет текущей обычной попытки');
   const { brief, rev } = await readOrdinaryBrief({ tracker, task, attempt, profile });
   const { db } = store;
-  db.exec(`create table if not exists ordinary_start_intent(
-    queue_id text not null, attempt integer not null, claim text unique not null,
-    invocation text unique not null, admission text not null, receipt text, granted integer not null default 0,
-    primary key(queue_id,attempt))`);
+  requireAutocommit(db);
+  db.exec(startSchema);
   if (!isDeepStrictEqual(task, store.get(task.id))) throw new Error('Локальное назначение изменилось');
   db.prepare('insert into ordinary_start_intent(queue_id,attempt,claim,invocation,admission) values(?,?,?,?,?)').run(
     task.id,
@@ -55,6 +66,7 @@ export async function startOrdinaryReconciliation({
     branch,
     invocation,
     (receipt) => {
+      requireAutocommit(db);
       if (!isDeepStrictEqual(task, store.get(task.id))) return false;
       return (
         db
@@ -75,6 +87,7 @@ export async function startOrdinaryReconciliation({
         .run(claimIdentity, JSON.stringify(started.receipt), invocation).changes !== 1
     )
       throw new Error('Право запуска не подтверждено');
+    db.prepare('insert into ordinary_start_scope values(?,?,?)').run(claimIdentity, principal, branch);
     const attempts = task.attempts.slice();
     attempts[attempts.length - 1] = { ...attempt, invocation, startReceipt: started.receipt };
     store.update(task.id, { attempts });
@@ -142,6 +155,17 @@ function localControllerRecord(store, binding, invocation) {
     store.list().some((other) => other.devId === start.devId && other.id !== task.id)
   )
     return null;
+  if (attempt.quotaReservationId != null) {
+    const quota = store.db
+      .prepare('select task_id,attempt_id,status from quota_reservations where id=?')
+      .get(attempt.quotaReservationId);
+    if (
+      quota?.task_id !== task.id ||
+      quota.attempt_id !== String(start.attempt) ||
+      !['released', 'settled'].includes(quota.status)
+    )
+      return null;
+  }
   let outcome;
   if (task.status === 'failed') {
     if (
@@ -209,12 +233,21 @@ when exists(select 1 from ordinary_terminal_lock where decision is null and (dev
 begin select raise(abort,'Ожидается решение Pack'); end;
 `;
 
-export function openOrdinaryReservations(store, client) {
+function requireAutocommit(db) {
+  if (db.isTransaction !== false) throw new Error('Согласование требует отдельной транзакции');
+}
+
+export function openOrdinaryReservations(store, client, { tracker, principal } = {}) {
   if (typeof client?.revoke !== 'function' || typeof client.readReceipt !== 'function')
     throw new Error('Нужен упорядоченный протокол Pack');
   const { db } = store;
+  if (typeof principal !== 'string' || !principal.trim()) throw Error('Не указан контроллер попытки');
+  requireAutocommit(db);
+  db.exec(startSchema);
   db.exec(schema);
-  const find = db.prepare('select record,decision,stopping from ordinary_terminal_lock where claim=?');
+  const own = "json_extract(record,'$.binding.principal')=?";
+  const lookup = db.prepare('select record,decision,stopping from ordinary_terminal_lock where claim=? and ' + own);
+  const find = (claim) => lookup.get(claim, principal);
   const insert = db.prepare(
     'insert into ordinary_terminal_lock(dev_id,queue_id,claim,completion,record) values(?,?,?,?,?)',
   );
@@ -222,55 +255,106 @@ export function openOrdinaryReservations(store, client) {
   const grant = db.prepare('insert into ordinary_terminal_send values(?)');
   const consume = db.prepare(`delete from ordinary_terminal_send where claim=? and exists(
     select 1 from ordinary_terminal_lock where claim=ordinary_terminal_send.claim
-    and record=? and stopping=0 and decision is null)`);
+    and record=? and stopping=0 and decision is null
+    and exists(select 1 from ordinary_start_scope s where s.claim=ordinary_terminal_lock.claim and s.principal=?))`);
   const settle = db.prepare(
     'update ordinary_terminal_lock set decision=? where claim=? and record=? and decision is null',
   );
-  function requireAutocommit() {
-    if (db.isTransaction !== false) throw new Error('Согласование требует отдельной транзакции');
+  const eligible = `select i.claim,i.receipt,i.invocation,s.branch
+    from ordinary_start_intent i join ordinary_start_scope s using(claim)
+    join attempt_results r on r.task_id=i.queue_id and r.number=i.attempt
+    join tasks t on t.id=i.queue_id and t.status=r.outcome
+    where i.granted=1 and s.principal=? and r.outcome in ('completed','failed')`;
+  function reserve(fields, row, source) {
+    const { invocation } = row;
+    const { start, fence } = fields;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!isDeepStrictEqual(row, source.get(principal, start.claimIdentity))) {
+        db.exec('ROLLBACK');
+        return null;
+      }
+      const existing = find(start.claimIdentity);
+      let record;
+      if (existing) {
+        record = JSON.parse(existing.record);
+        if (
+          existing.stopping ||
+          existing.decision !== null ||
+          record.invocation !== invocation ||
+          record.validUntil <= Date.now() ||
+          !isDeepStrictEqual(record.binding, { ...fields, completionId: record.binding.completionId })
+        )
+          record = null;
+      } else {
+        if (db.prepare(`select 1 from tasks where ${inconsistentIdentity('tasks')} limit 1`).get())
+          throw new Error('Несогласованные данные очереди');
+        const { completionId } = terminalIntent(start, fence);
+        record = localControllerRecord(store, { ...fields, completionId }, invocation);
+        if (record) {
+          insert.run(start.devId, start.queueId, start.claimIdentity, completionId, JSON.stringify(record));
+          grant.run(start.claimIdentity);
+        }
+      }
+      db.exec('COMMIT');
+      return record;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   }
   const controller = {
-    reserve(binding, invocation) {
-      const { start, completionId, fence } = binding;
-      terminalIntent(start, fence, completionId);
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        const existing = find.get(start.claimIdentity);
-        let record;
-        if (existing) {
-          record = JSON.parse(existing.record);
-          if (
-            existing.stopping ||
-            existing.decision !== null ||
-            record.invocation !== invocation ||
-            !isDeepStrictEqual(record.binding, binding)
-          )
-            throw new Error('Попытка уже связана с другим решением');
-        } else {
-          if (db.prepare(`select 1 from tasks where ${inconsistentIdentity('tasks')} limit 1`).get())
-            throw new Error('Несогласованные данные очереди');
-          record = localControllerRecord(store, binding, invocation);
-          if (record) {
-            insert.run(start.devId, start.queueId, start.claimIdentity, completionId, JSON.stringify(record));
-            grant.run(start.claimIdentity);
-          }
-        }
-        db.exec('COMMIT');
-        return record;
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+    candidates() {
+      requireAutocommit(db);
+      return db
+        .prepare(
+          eligible + ' and not exists(select 1 from ordinary_terminal_lock l where l.claim=i.claim) order by i.rowid',
+        )
+        .all(principal)
+        .map((row) => row.claim);
+    },
+    async prepare(claim) {
+      requireAutocommit(db);
+      const source = db.prepare(eligible + ' and i.claim=?');
+      const row = source.get(principal, claim);
+      if (!row || !tracker) return null;
+      const start = JSON.parse(row.receipt);
+      if (start.claimIdentity !== claim || !localControllerRecord(store, { start }, row.invocation)) return null;
+      const exact = await client.readStart({ ...start, branch: row.branch, baseRev: start.committedRev - 1 });
+      if (!isDeepStrictEqual(start, exact)) return null;
+      const fence = await client.readFence(start);
+      if (!fence) return null;
+      const { task, notes } = await tracker.request('GET', 'tasks/' + start.devId);
+      const report = Array.isArray(notes) && notes.findLast((n) => n.kind === 'report');
+      if (
+        task?.id !== start.devId ||
+        task.project !== start.project ||
+        task.queueGeneration !== start.generation ||
+        task.status !== 'doing' ||
+        task.rev !== start.committedRev ||
+        task.branch !== row.branch ||
+        task.assignee !== start.holder ||
+        task.claimId ||
+        report?.task !== start.devId ||
+        !Number.isSafeInteger(report.id) ||
+        report.id < 1 ||
+        !/^ordinary-review[.]json sha256 [a-f0-9]{64}$/.test(report.text) ||
+        (await client.readFence(start)) !== fence
+      )
+        return null;
+      requireAutocommit(db);
+      // После последнего await выбираем единственное завершение под той же блокировкой, что и резерв.
+      return reserve({ principal, start, fence, reportId: report.id }, row, source);
     },
     pending() {
       return db
-        .prepare('select record from ordinary_terminal_lock where decision is null')
-        .all()
+        .prepare('select record from ordinary_terminal_lock where decision is null and ' + own)
+        .all(principal)
         .map((row) => JSON.parse(row.record));
     },
     async deliver(intent) {
-      requireAutocommit();
-      const row = find.get(intent.claimIdentity);
+      requireAutocommit(db);
+      const row = find(intent.claimIdentity);
       if (!row) return { state: 'held' };
       const {
         binding: { start, completionId, fence },
@@ -282,13 +366,15 @@ export function openOrdinaryReservations(store, client) {
         return decision.state === 'committed' ? decision : { state: 'held' };
       }
       if (row.stopping) return { state: 'held' };
-      if (!consume.run(start.claimIdentity, row.record).changes) return controller.resolve(start.claimIdentity);
+      if (!(JSON.parse(row.record).validUntil > Date.now())) return controller.resolve(start.claimIdentity);
+      if (!consume.run(start.claimIdentity, row.record, principal).changes)
+        return controller.resolve(start.claimIdentity);
       const result = await client.deliver(sealed);
       return result.state === 'committed' ? controller.resolve(start.claimIdentity) : result;
     },
     async resume(claim) {
-      requireAutocommit();
-      const row = find.get(claim);
+      requireAutocommit(db);
+      const row = find(claim);
       if (!row) return { state: 'held' };
       if (row.stopping || row.decision !== null) return controller.resolve(claim);
       const {
@@ -298,11 +384,14 @@ export function openOrdinaryReservations(store, client) {
       return controller.deliver(terminalIntent(start, fence, completionId));
     },
     async resolve(claim, { cancel = false } = {}) {
-      requireAutocommit();
+      requireAutocommit(db);
       // Фиксируем остановку до сети. После сбоя можно только подтвердить исход или повторить отзыв.
       if (cancel)
-        db.prepare('update ordinary_terminal_lock set stopping=1 where claim=? and decision is null').run(claim);
-      const row = find.get(claim);
+        db.prepare('update ordinary_terminal_lock set stopping=1 where claim=? and decision is null and ' + own).run(
+          claim,
+          principal,
+        );
+      const row = find(claim);
       if (!row) throw new Error('Нет резервирования попытки');
       if (row.decision !== null) return JSON.parse(row.decision);
       const {
@@ -316,9 +405,9 @@ export function openOrdinaryReservations(store, client) {
         if (!receipt) return { state: 'unknown' };
         decision = { state: 'committed', receipt };
       }
-      requireAutocommit();
+      requireAutocommit(db);
       settle.run(JSON.stringify(decision), claim, row.record);
-      return JSON.parse(find.get(claim).decision);
+      return JSON.parse(find(claim).decision);
     },
   };
   return controller;

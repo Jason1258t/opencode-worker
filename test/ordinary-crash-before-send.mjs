@@ -6,8 +6,12 @@ const [, , path, claim] = process.argv;
 const unexpected = () => {
   throw new Error('Неожиданный вызов Pack');
 };
-await openOrdinaryReservations(new Store(path), {
-  revoke: unexpected,
-  readReceipt: unexpected,
-  deliver: () => process.exit(73),
-}).resume(claim);
+await openOrdinaryReservations(
+  new Store(path),
+  {
+    revoke: unexpected,
+    readReceipt: unexpected,
+    deliver: () => process.exit(73),
+  },
+  { principal: 'controller-uid-fixture' },
+).resume(claim);

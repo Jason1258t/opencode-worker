@@ -306,6 +306,7 @@ for (const scenario of selected)
             key,
             client: f.client,
             tracker,
+            principal: 'controller-uid-fixture',
             claimIdentity: a.claimIdentity,
             store,
             invocation,
@@ -546,6 +547,11 @@ for (const scenario of selected)
       assert.equal(quotaRow().status, 'released');
       if (unit) assert.equal(unit.trustedUnits.row(task, attempt).cleaned, 1);
       assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
+      const scopeOptions = { tracker, principal: 'controller-uid-fixture' };
+      const claim = receipt.claimIdentity;
+      const unreported = openOrdinaryReservations(peer, f.client, scopeOptions);
+      assert.equal(await unreported.prepare(claim), null);
+      assert.deepEqual(unreported.pending(), []);
       const route = 'tasks/' + a.devId;
       const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(JSON.stringify(review)).digest('hex');
       const report = await f.send('POST', route + '/notes', { text, kind: 'report' });
@@ -620,7 +626,7 @@ for (const scenario of selected)
         assert.equal((await mark()).status, 409);
         if (tamper) await writeFile(artifact, '{}');
       }
-      const intent = terminalIntent(receipt, await f.client.readFence(receipt));
+
       assert.equal(await publisher.publishSnapshot(), true);
       assert.equal(f.counters.snapshots, 2);
       const after = (await f.send('GET', 'worker')).body.worker;
@@ -632,25 +638,68 @@ for (const scenario of selected)
         [row.queueId, row.number, row.executorId, row.outcome],
         [a.queueId, a.attempt, a.executorId, failed ? 'failed' : 'completed'],
       );
-      const binding = {
-        principal: 'controller-uid-fixture',
-        start: receipt,
-        completionId: intent.completionId,
-        fence: intent.fence,
-        reportId,
-      };
-      let reservations = openOrdinaryReservations(store, f.client);
+      let reservations = openOrdinaryReservations(store, f.client, scopeOptions);
+      assert.deepEqual(reservations.candidates(), [claim]);
+      assert.equal(await reservations.prepare(randomUUID()), null);
+      const foreign = openOrdinaryReservations(peer, f.client, { tracker, principal: 'other-controller' });
+      assert.deepEqual(foreign.candidates(), []);
+      assert.equal(await foreign.prepare(claim), null);
       store.update(task.id, { cancelRequested: true });
-      assert.equal(reservations.reserve(binding, invocation), null);
+      assert.equal(await reservations.prepare(claim), null);
       assert.deepEqual(reservations.pending(), []);
       store.update(task.id, { cancelRequested: false });
+      if (scenario === 'success') {
+        const changing = openOrdinaryReservations(peer, f.client, {
+          ...scopeOptions,
+          tracker: {
+            async request(...args) {
+              const latest = await tracker.request(...args);
+              assert.equal(
+                (await f.send('POST', route + '/notes', { text: 'Смена состояния после чтения', kind: 'note' })).status,
+                201,
+              );
+              return latest;
+            },
+          },
+        });
+        assert.equal(await changing.prepare(claim), null);
+        assert.deepEqual(reservations.pending(), []);
+        const racing = openOrdinaryReservations(peer, f.client, {
+          ...scopeOptions,
+          tracker: {
+            async request(...args) {
+              const latest = await tracker.request(...args);
+              store.update(task.id, { cancelRequested: true });
+              return latest;
+            },
+          },
+        });
+        assert.equal(await racing.prepare(claim), null);
+        assert.equal(store.get(task.id).cancelRequested, true);
+        store.update(task.id, { cancelRequested: false });
+        assert.deepEqual(reservations.pending(), []);
+      }
       store.close();
       store = new Store(join(root, 'queue.db'));
-      reservations = openOrdinaryReservations(store, f.client);
-      const record = reservations.reserve(binding, invocation);
-      const other = openOrdinaryReservations(peer, f.client);
-      assert.deepEqual(other.reserve(binding, invocation), record);
-      assert.throws(() => other.reserve({ ...binding, reportId: reportId + 1 }, invocation));
+      reservations = openOrdinaryReservations(store, f.client, scopeOptions);
+      const other = openOrdinaryReservations(peer, f.client, scopeOptions);
+      const discovered = reservations.candidates();
+      assert.deepEqual(discovered, [claim]);
+      const [record, second] = await Promise.all([reservations.prepare(discovered[0]), other.prepare(claim)]);
+      assert.ok(record);
+      assert.deepEqual(second, record);
+      assert.deepEqual(reservations.candidates(), []);
+      const { binding } = record;
+      assert.deepEqual(binding.start, receipt);
+      assert.equal(binding.reportId, reportId);
+      assert.equal(binding.principal, scopeOptions.principal);
+      assert.equal(record.invocation, invocation);
+      assert.deepEqual(foreign.pending(), []);
+      assert.equal((await foreign.resume(claim)).state, 'held');
+      await assert.rejects(foreign.resolve(claim, { cancel: true }), /Нет резервирования/);
+      assert.equal(f.counters.terminalWrites, 0);
+      assert.deepEqual(await other.prepare(claim), record);
+      const intent = terminalIntent(receipt, binding.fence, binding.completionId);
       const retry = () => peer.add(task.project, 'Dev-задача #' + task.devId + ': retry', Date.now(), a.generation + 1);
       assert.throws(retry);
       assert.equal((await other.deliver({ ...intent, attempt: 2 })).state, 'conflict');
@@ -762,16 +811,20 @@ for (const scenario of selected)
         return;
       }
       if (scenario === 'cancelled') {
-        const disconnected = openOrdinaryReservations(peer, {
-          ...f.client,
-          revoke: async () => ({ state: 'unknown' }),
-        });
+        const disconnected = openOrdinaryReservations(
+          peer,
+          {
+            ...f.client,
+            revoke: async () => ({ state: 'unknown' }),
+          },
+          scopeOptions,
+        );
         assert.equal((await disconnected.resolve(receipt.claimIdentity, { cancel: true })).state, 'unknown');
         assert.throws(retry);
         store.close();
         store = new Store(join(root, 'queue.db'));
-        reservations = openOrdinaryReservations(store, f.client);
-        assert.throws(() => reservations.reserve(binding, invocation));
+        reservations = openOrdinaryReservations(store, f.client, scopeOptions);
+        assert.equal(await reservations.prepare(claim), null);
         assert.equal((await reservations.deliver(intent)).state, 'held');
         assert.equal(f.counters.terminalWrites, 0);
         assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'revoked');
@@ -791,7 +844,7 @@ for (const scenario of selected)
       store.close();
       store = new Store(join(root, 'queue.db'));
       assert.equal(store.attemptResult(task.id, 1).outcome, failed ? 'failed' : 'completed');
-      reservations = openOrdinaryReservations(store, f.client);
+      reservations = openOrdinaryReservations(store, f.client, scopeOptions);
       assert.deepEqual(reservations.pending(), [record]);
       assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'unknown');
       assert.equal(f.counters.terminalWrites, 1);
@@ -803,7 +856,7 @@ for (const scenario of selected)
       assert.equal(final.receipt.status, status);
       assert.deepEqual(await reservations.resolve(receipt.claimIdentity), final);
       assert.deepEqual(other.pending(), []);
-      assert.throws(() => other.reserve(binding, invocation));
+      assert.equal(await other.prepare(claim), null);
       assert.ok(retry());
       assert.deepEqual(await other.resume(receipt.claimIdentity), final);
       assert.equal(f.counters.starts, 1);
