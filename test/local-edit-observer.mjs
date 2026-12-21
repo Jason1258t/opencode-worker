@@ -59,11 +59,12 @@ try {
     await assert.rejects(open(start.packFile, 'r+'), { code: 'EACCES' });
     assert.deepEqual(editorProcesses(), [runner.pid]);
     const exited = once(runner, 'exit');
-    const model = start.scenario === 'opencode' ? await localEditModel(workspace, start.key) : null;
+    const model = start.scenario === 'opencode' ? await localEditModel('.', start.key) : null;
     runner.on('message', (msg) => {
       assert.equal(native, undefined);
       native = msg;
     });
+    const grant = model ? once(ipc, 'message') : null;
     runner.send({
       scenario: start.scenario,
       workspace,
@@ -72,6 +73,9 @@ try {
       privateMarker,
       ...(model
         ? {
+            runner: start.runner,
+            gateway: start.gateway,
+            bundle: start.bundle,
             input: start.input,
             digest: start.digest,
             key: model.key,
@@ -82,6 +86,7 @@ try {
         : {}),
     });
     const [status, signal] = await exited;
+    if (grant && status === 0) start.receipt = (await grant)[0].receipt;
     calls = model?.finish();
     assert.equal(signal, null);
     if (editorProcesses().length) {
@@ -129,11 +134,26 @@ try {
   if (hosted || start.scenario === 'opencode') {
     assert.equal(calls, 3);
     assert.deepEqual(native?.artifact, review);
-    assert.deepEqual(native.result, {
-      ordinaryReview: 'ordinary-review.json',
-      sourceRevision: start.commit,
-      changed: ['value.js'],
-    });
+    const { ordinaryReview, sourceRevision, changed } = native.result;
+    if (linux) {
+      assert.equal(native.result.ok, true);
+      assert.equal(native.result.agentStarted, true);
+      assert.ok(native.result.sessionId);
+      assert.deepEqual(native.result.provenance, {
+        queueId: start.receipt.queueId,
+        queueGeneration: start.receipt.generation,
+        attemptNumber: start.receipt.attempt,
+        rootSessionId: native.result.sessionId,
+      });
+    }
+    assert.deepEqual(
+      { ordinaryReview, sourceRevision, changed },
+      {
+        ordinaryReview: 'ordinary-review.json',
+        sourceRevision: start.commit,
+        changed: ['value.js'],
+      },
+    );
   }
   ipc.send({ review, execution: native?.result, calls });
   let approved, ticket;

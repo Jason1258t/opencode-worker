@@ -1,4 +1,4 @@
-import { runEdit } from './ordinary-linux-execute.mjs';
+import { runNative } from './ordinary-linux-runner.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -12,7 +12,7 @@ for (const file of [job.queue, job.pack, job.privateMarker]) {
 }
 await mkdir(job.workspace, { mode: 0o755 });
 if (job.scenario === 'opencode') {
-  const { result, artifact } = await runEdit(job, '/opt/fixture/opencode');
+  const { result, artifact } = await runNative(job);
   process.send({ result, artifact });
   process.disconnect();
 } else {

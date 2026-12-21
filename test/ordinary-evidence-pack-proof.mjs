@@ -17,6 +17,7 @@ import { git } from '../process.mjs';
 import { ordinaryWorkspace } from '../ordinary-execute.mjs';
 import { Store } from '../store.mjs';
 import { Worker } from '../worker.mjs';
+import { runnerAdmission } from './ordinary-linux-admission.mjs';
 import { Instance } from '../instance.mjs';
 import { LOCAL_CODE_PROFILE, probeOrdinaryToolRoute } from '../ordinary-execution.mjs';
 import { startOrdinaryReconciliation, openOrdinaryReservations } from '../reconciliation-ordinary.mjs';
@@ -285,20 +286,56 @@ for (const scenario of selected)
         assert.equal(before.currentByExecutor.freellmapi.attempt.number, a.attempt);
         assert.equal(before.activeByProvider[attempt.provider].queueId, a.queueId);
         f.faults.startReply = scenario !== 'provider-mismatch';
-        const { receipt, brief } = await startOrdinaryReconciliation({
-          config,
-          project,
-          task,
-          attempt,
-          slot: a.executorId,
-          key,
-          client: f.client,
-          tracker,
-          claimIdentity: a.claimIdentity,
-          store,
-          invocation,
-          branch: 'feat/fixture',
-        });
+        const begin = () =>
+          startOrdinaryReconciliation({
+            config,
+            project,
+            task,
+            attempt,
+            slot: a.executorId,
+            key,
+            client: f.client,
+            tracker,
+            claimIdentity: a.claimIdentity,
+            store,
+            invocation,
+            branch: 'feat/fixture',
+          });
+        let grant;
+        if (scenario === 'opencode') {
+          const bundle = '/tmp/source.bundle';
+          await git(project.repo, 'bundle', 'create', bundle, 'HEAD');
+          await (await import('node:fs/promises')).chmod(bundle, 0o644);
+          const gateway = await runnerAdmission({ tracker, task, attempt, profile, begin });
+          t.after(() => gateway.close());
+          const early = once(observer, 'message').then(() => {
+            throw Error('Редактор завершился до допуска');
+          });
+          observer.send({
+            scenario,
+            key,
+            runner: JSON.parse(bytes),
+            gateway: { url: gateway.url, token: gateway.token },
+            bundle,
+            input: await readFile(join(snapshot.workspace, 'value.js'), 'utf8'),
+            digest: snapshot.inputs.get('value.js'),
+            profile,
+            brief: gateway.brief,
+            commit: profile.sourceCommit,
+            artifact: join(shared, 'ordinary-review.json'),
+            packFile,
+            queue: join(root, 'queue.db'),
+          });
+          grant = await Promise.race([
+            gateway.accepted,
+            early,
+            once(observer, 'exit').then(() => {
+              throw Error('Сбой редактора до допуска');
+            }),
+          ]);
+          await gateway.checkReplay();
+        } else grant = await begin();
+        const { receipt, brief } = grant;
         assert.equal(brief.trim(), 'fixture only');
         assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
         const input = await readFile(join(snapshot.workspace, 'value.js'), 'utf8');
@@ -363,20 +400,22 @@ for (const scenario of selected)
       await publisher.launch(selectedTask, provider);
       assert.deepEqual(starts, [1]);
       const artifact = join(shared ?? attempt.dir, 'ordinary-review.json');
-      observer.send({
-        scenario,
-        unitProof: unit?.unitProof,
-        ...(hosted || scenario === 'opencode' ? { key } : {}),
-        input,
-        digest,
-        profile,
-        brief,
-        receipt,
-        commit: profile.sourceCommit,
-        artifact,
-        packFile,
-        queue: join(root, 'queue.db'),
-      });
+      if (scenario === 'opencode') observer.send({ receipt });
+      else
+        observer.send({
+          scenario,
+          unitProof: unit?.unitProof,
+          ...(hosted || scenario === 'opencode' ? { key } : {}),
+          input,
+          digest,
+          profile,
+          brief,
+          receipt,
+          commit: profile.sourceCommit,
+          artifact,
+          packFile,
+          queue: join(root, 'queue.db'),
+        });
       const message = await new Promise((resolve, reject) => {
         observer.once('message', resolve);
         observer.once('exit', (code) => reject(new Error('Наблюдатель завершился до проверки: ' + code)));
