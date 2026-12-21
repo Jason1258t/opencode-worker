@@ -72,6 +72,7 @@ export function createApi(worker, scheduler = null) {
           return res.end(png);
         }
         if (url.pathname === '/status') return reply(200, worker.status());
+        if (url.pathname === '/quota' && !url.search) return reply(200, worker.trustedQuota.snapshot());
         if (url.pathname === '/resources') return reply(200, worker.resources());
         if (url.pathname === '/model') return reply(200, worker.modelState());
         const history = /^\/model\/probe\/(main|freellmapi)$/.exec(url.pathname);
@@ -242,6 +243,18 @@ export function createApi(worker, scheduler = null) {
         if (speedProbe && !url.search) {
           // Existing Bearer-authenticated control; no caller-supplied model, endpoint, or credentials.
           return reply(200, await worker.runSpeedProbe(speedProbe[1] ?? 'main'));
+        }
+        if (url.pathname === '/quota/refresh' && !url.search) {
+          const data = await body(req);
+          if (
+            !data ||
+            typeof data !== 'object' ||
+            Array.isArray(data) ||
+            Object.keys(data).length !== 1 ||
+            typeof data.sourceId !== 'string'
+          )
+            return reply(400, { error: 'Нужен только sourceId защищённого источника' });
+          return reply(200, worker.trustedQuota.refresh(data.sourceId));
         }
         if (['/admin/update', '/admin/self-update'].includes(url.pathname)) {
           const data = validateUpdateRequest(await body(req));

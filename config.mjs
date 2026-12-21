@@ -1,4 +1,5 @@
 import { validateTrackerPrivateRoute } from './tracker-private-route.mjs';
+import { validateQuotaSources } from './trusted-quota.mjs';
 import {
   validateScreenshotAccess,
   validateScreenshotApproval,
@@ -428,6 +429,7 @@ export function loadConfig(file = defaultConfigPath()) {
   config.trustedScreenshotAccess = validateScreenshotAccess(config.trustedScreenshotAccess, config.projects);
   config.trustedScreenshotCanary = validateScreenshotCanaryLimits(config.trustedScreenshotCanary);
   if (config.trackerPrivateRoute !== undefined) validateTrackerPrivateRoute(config.trackerPrivateRoute);
+  validateQuotaSources(config.trustedQuotaSources);
   return config;
 }
 
