@@ -124,22 +124,7 @@ for (const scenario of selected)
       let db, ledger, packFile;
       let scope, applyCheck;
       const evidence = {
-        publish(who, { payload, signature }) {
-          const {
-            record: { binding },
-          } = JSON.parse(payload);
-          assert.equal(binding.principal, who.id);
-          ledger.append('controller', payload, Buffer.from(signature, 'base64'));
-          const proof = ledger.verify(binding);
-          const validUntil =
-            proof &&
-            db
-              .prepare(
-                "select min(json_extract(payload,'$.record.validUntil')) as deadline from ordinary_evidence where completion=?",
-              )
-              .get(binding.completionId).deadline;
-          return { binding, proof, validUntil };
-        },
+        keys,
         accept(who, approval) {
           return applyCheck(who, scope, approval);
         },
@@ -159,9 +144,6 @@ for (const scenario of selected)
         },
         close() {
           db.close();
-        },
-        verify(binding) {
-          return ledger.verify(binding);
         },
       };
       const remote = new Store(join(root, 'other-scheduler.db'));
@@ -574,11 +556,6 @@ for (const scenario of selected)
         tracker,
         principal: 'controller-uid-fixture',
         signingKey: controller.privateKey,
-        async publishController(envelope) {
-          const result = await f.send('POST', 'fixture-controller', envelope);
-          assert.equal(result.status, 200);
-          return result.body;
-        },
       };
       const claim = receipt.claimIdentity;
       const unreported = openOrdinaryReservations(peer, f.client, scopeOptions);
@@ -768,7 +745,18 @@ for (const scenario of selected)
       const signature = sign(null, Buffer.from(payload), controller.privateKey);
       assert.throws(() => ledger.append('witness', payload, signature));
       const envelope = { payload, signature: signature.toString('base64') };
-      assert.equal((await f.send('POST', 'fixture-controller', envelope, 'runner')).status, 403);
+      const relayController = (data) => f.client.publishEvidence(binding, 'controller', data);
+      assert.equal(
+        (
+          await f.send(
+            'POST',
+            route + '/reconciliation-evidence',
+            { ...envelope, source: 'controller', claimIdentity: claim },
+            'runner',
+          )
+        ).status,
+        403,
+      );
       f.faults.statementReply = true;
       assert.equal((await reservations.resume(claim)).state, 'unknown');
       const savedStatement = db
@@ -796,7 +784,11 @@ for (const scenario of selected)
         assert.equal((await f.send('GET', route)).body.task.status, 'doing');
         return;
       }
-      ledger.append('witness', proof.payload, Buffer.from(proof.signature, 'base64'));
+      f.faults.statementReply = true;
+      await assert.rejects(f.client.publishEvidence(binding, 'witness', proof), /fetch failed/);
+      f.restart();
+      const confirmation = await f.client.publishEvidence(binding, 'witness', proof);
+      assert.equal(confirmation.proof.invocation, invocation);
       assert.equal(ledger.verify(binding).kind, status === 'review' ? 'accepted' : 'releasable');
       await writeFile(artifact, '{}');
       const saved = db
@@ -829,27 +821,35 @@ for (const scenario of selected)
             reply.proof.reportId++;
           },
         ]) {
-          const mismatched = openOrdinaryReservations(peer, f.client, {
-            ...scopeOptions,
-            async publishController(data) {
-              const reply = await scopeOptions.publishController(data);
-              corrupt(reply);
-              return reply;
+          const mismatched = openOrdinaryReservations(
+            peer,
+            {
+              ...f.client,
+              async publishEvidence(...args) {
+                const reply = await f.client.publishEvidence(...args);
+                corrupt(reply);
+                return reply;
+              },
             },
-          });
+            scopeOptions,
+          );
           assert.equal((await mismatched.resume(claim)).state, 'held');
           assert.equal(f.counters.terminalWrites, 0);
         }
       }
       if (scenario === 'cancel-during-evidence') {
-        const race = openOrdinaryReservations(peer, f.client, {
-          ...scopeOptions,
-          async publishController(data) {
-            const reply = await scopeOptions.publishController(data);
-            assert.equal((await reservations.resolve(claim, { cancel: true })).state, 'revoked');
-            return reply;
+        const race = openOrdinaryReservations(
+          peer,
+          {
+            ...f.client,
+            async publishEvidence(...args) {
+              const reply = await f.client.publishEvidence(...args);
+              assert.equal((await reservations.resolve(claim, { cancel: true })).state, 'revoked');
+              return reply;
+            },
           },
-        });
+          scopeOptions,
+        );
         assert.equal((await race.resume(claim)).state, 'revoked');
         assert.equal(f.counters.terminalWrites, 0);
         assert.equal((await f.send('GET', route)).body.task.status, 'doing');
@@ -872,7 +872,7 @@ for (const scenario of selected)
         const finished = once(child, 'exit');
         const [request] = await once(child, 'message');
         assert.deepEqual(request, envelope);
-        child.send(await scopeOptions.publishController(request));
+        child.send(await relayController(request));
         assert.deepEqual(await finished, [73, null]);
         assert.equal((await other.resume(receipt.claimIdentity)).state, 'unknown');
         assert.equal(f.counters.terminalWrites, 0);
@@ -1116,6 +1116,19 @@ if (!hosted && !systemd && !process.env.OCW_ORDINARY_DISPOSABLE) {
     }
     assert.equal(f.counters.starts, 1);
     assert.equal((await f.client.startExclusive(expected, 'feat/exact', invocation, () => true)).state, 'started');
+  });
+  test('Для пары свидетельств требуется явная поддержка даже на v3', async (t) => {
+    const f = await fixture(t, { orderedControl: true, exclusiveLaunch: true });
+    const client = createTerminalReconciliation({
+      enabled: true,
+      orderedControl: true,
+      exclusiveLaunch: true,
+      signedEvidence: true,
+      send: f.send,
+    });
+    const start = { ...(await f.queue()), executorId: 'freellmapi', profileId: LOCAL_CODE_PROFILE };
+    assert.equal((await client.startExclusive(start, 'feat/old', randomUUID(), () => true)).state, 'disabled');
+    assert.equal(f.counters.starts, 0);
   });
   test('Обычный клиент v3 не начинает работу на прежнем протоколе', async (t) => {
     const f = await fixture(t, { orderedControl: true });

@@ -37,24 +37,25 @@ export async function fixture(
         ordinaryLaunchControl: exclusiveLaunch,
         authorizeReconciliationController: (who) => who.id === identities.controller.id,
         ...(orderedControl && { authorizeReconciliationControl: (who) => who.id === identities.controller.id }),
-        verifyReconciliationAuthority:
-          evidence?.verify ??
-          (({ principal, start, completionId, fence, reportId }) => {
-            const expected = authority.get(completionId);
-            if (
-              principal !== identities.controller.id ||
-              expected?.devId !== start.devId ||
-              expected?.claimIdentity !== start.claimIdentity ||
-              expected?.queueId !== start.queueId ||
-              expected?.generation !== start.generation ||
-              expected?.attempt !== start.attempt ||
-              expected?.baseRev !== start.committedRev ||
-              expected?.fence !== fence ||
-              expected?.reportId !== reportId
-            )
-              return null;
-            return expected.proof;
-          }),
+        ordinaryEvidenceKeys: evidence?.keys,
+        verifyReconciliationAuthority: evidence?.keys
+          ? undefined
+          : ({ principal, start, completionId, fence, reportId }) => {
+              const expected = authority.get(completionId);
+              if (
+                principal !== identities.controller.id ||
+                expected?.devId !== start.devId ||
+                expected?.claimIdentity !== start.claimIdentity ||
+                expected?.queueId !== start.queueId ||
+                expected?.generation !== start.generation ||
+                expected?.attempt !== start.attempt ||
+                expected?.baseRev !== start.committedRev ||
+                expected?.fence !== fence ||
+                expected?.reportId !== reportId
+              )
+                return null;
+              return expected.proof;
+            },
       }
     : {};
   let pack = openDev(packPath, options);
@@ -123,16 +124,6 @@ export async function fixture(
       if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
       const body = content && JSON.parse(content);
       // Только изолированная обвязка. Оператор определяется по временной учётной записи.
-      if (evidence?.publish && req.method === 'POST' && parts.length === 1 && parts[0] === 'fixture-controller') {
-        if (role !== 'controller') return finish(403, {});
-        const result = evidence.publish(who, body);
-        if (faults.statementReply) {
-          faults.statementReply = false;
-          res.destroy();
-          return;
-        }
-        return finish(200, result);
-      }
       if (evidence?.accept && req.method === 'POST' && parts.length === 1 && parts[0] === 'fixture-approval') {
         const result = evidence.accept(who, body);
         if (faults.checkReply) {
@@ -143,6 +134,11 @@ export async function fixture(
         return finish(200, result);
       }
       const [status, payload] = await pack.route(req.method, parts, url.searchParams, body, who);
+      if (status === 200 && parts[2] === 'reconciliation-evidence' && faults.statementReply) {
+        faults.statementReply = false;
+        res.destroy();
+        return;
+      }
       if (status === 200 && parts[2] === 'reconcile-launch' && faults.launchReply) {
         faults.launchReply = false;
         res.destroy();
@@ -196,7 +192,13 @@ export async function fixture(
     });
     return { status: r.status, body: await r.json() };
   };
-  const client = createTerminalReconciliation({ enabled: true, orderedControl, exclusiveLaunch, send });
+  const client = createTerminalReconciliation({
+    enabled: true,
+    orderedControl,
+    exclusiveLaunch,
+    signedEvidence: Boolean(evidence?.keys),
+    send,
+  });
   const idle = () => send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
   async function queue(previous = null, { deferSnapshot = false } = {}) {
     const t = previous

@@ -1,5 +1,6 @@
 // #1048 isolated controller adapter. Not invoked by either ordinary runner or production scheduler.
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -74,6 +75,7 @@ export function createTerminalReconciliation({
   enabled = false,
   orderedControl = false,
   exclusiveLaunch = false,
+  signedEvidence = false,
   send,
 }) {
   // send is dedicated controller-only transport, must return raw HTTP {status,body} and never append "by".
@@ -82,6 +84,7 @@ export function createTerminalReconciliation({
   if (typeof send !== 'function') throw new TypeError('Dedicated reconciliation transport required');
   const get = (path) => send('GET', path);
   const post = (path, body) => send('POST', path, body);
+  if (signedEvidence && !exclusiveLaunch) throw new TypeError('Для публикации нужен запуск v3');
   if (exclusiveLaunch && !orderedControl) throw new TypeError('Нужен упорядоченный протокол');
   const supported = exclusiveLaunch ? 'v3' : orderedControl ? 'v2' : 'v1';
   const suffix = orderedControl ? '-ordered' : '';
@@ -135,6 +138,7 @@ export function createTerminalReconciliation({
       if (
         r.status === 200 &&
         c?.exactStartReceipt === true &&
+        (!signedEvidence || c.evidence === 'signed-pair-v1') &&
         c?.terminalReceipt === true &&
         (exclusiveLaunch
           ? c.version === 3 && c.controlFence === 'server-cas-v1' && c.launchFence === 'consume-once-v1'
@@ -147,6 +151,35 @@ export function createTerminalReconciliation({
     } catch {
       return 'unavailable';
     }
+  }
+  async function publishEvidence(binding, source, { payload, signature }) {
+    const { start } = binding;
+    if (
+      !['controller', 'witness'].includes(source) ||
+      !startReceipt({ startReceipt: start }, start) ||
+      typeof payload !== 'string' ||
+      Buffer.byteLength(payload) > 16384 ||
+      typeof signature !== 'string' ||
+      signature.length !== 88
+    )
+      throw new TypeError('Некорректное свидетельство');
+    const message = JSON.parse(payload);
+    if (
+      message.protocol !== 'ocw-ordinary-v1' ||
+      message.source !== source ||
+      !isDeepStrictEqual(message.record?.binding, binding)
+    )
+      throw new TypeError('Свидетельство другой попытки');
+    if ((await negotiate()) !== supported) throw Error('Публикация не подтверждена');
+    const r = await post('tasks/' + start.devId + '/reconciliation-evidence', {
+      claimIdentity: start.claimIdentity,
+      source,
+      payload,
+      signature,
+    });
+    if (r.status !== 200 || !isDeepStrictEqual(r.body?.binding, binding))
+      throw Error('Нет подтверждения записи свидетельства');
+    return r.body;
   }
   async function readStart(expected) {
     try {
@@ -286,6 +319,7 @@ export function createTerminalReconciliation({
   }
   return {
     negotiate,
+    ...(signedEvidence ? { publishEvidence } : {}),
     ...(exclusiveLaunch ? { startExclusive } : { startExact }),
     readStart,
     readFence,

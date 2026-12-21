@@ -34,6 +34,7 @@ export async function startOrdinaryReconciliation({
   const { task, attempt } = context;
   const admission = attempt.ordinaryAdmission;
   if (
+    typeof client?.publishEvidence !== 'function' ||
     typeof principal !== 'string' ||
     !principal.trim() ||
     typeof branch !== 'string' ||
@@ -284,7 +285,7 @@ function confirmsPair(record, reply) {
   return ['failed', 'partial'].includes(record.outcome) && proof.kind === 'releasable' && proof.safeToReturn === true;
 }
 
-export function openOrdinaryReservations(store, client, { tracker, principal, signingKey, publishController } = {}) {
+export function openOrdinaryReservations(store, client, { tracker, principal, signingKey } = {}) {
   if (typeof client?.revoke !== 'function' || typeof client.readReceipt !== 'function')
     throw new Error('Нужен упорядоченный протокол Pack');
   const { db } = store;
@@ -423,16 +424,17 @@ export function openOrdinaryReservations(store, client, { tracker, principal, si
       // После расходования разрешения остаётся только чтение точной квитанции.
       if (!saved || !(record.validUntil > Date.now())) return controller.resolve(start.claimIdentity);
       if (
-        typeof publishController !== 'function' ||
+        typeof client.publishEvidence !== 'function' ||
         saved.payload !== JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'controller', record })
       )
         return { state: 'held' };
       let reply;
       try {
-        reply = await publishController({
+        const envelope = {
           payload: saved.payload,
           signature: Buffer.from(saved.signature).toString('base64'),
-        });
+        };
+        reply = await client.publishEvidence(record.binding, 'controller', envelope);
       } catch {
         return { state: 'unknown' };
       }
