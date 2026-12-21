@@ -3,15 +3,17 @@ import { EventEmitter, once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { networkInterfaces } from 'node:os';
-import { readFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 
 export const hosted = process.env.OCW_UNIT_ROOT;
 export function hostedRole(uid) {
   assert.match(hosted, /^\/opt\/ocw-pair\.[a-zA-Z0-9]+$/);
   assert.equal(process.getuid(), uid);
-  assert.equal(process.getgid(), uid === 10481 ? 10482 : uid);
+  assert.equal(process.getgid(), uid === 10481 || uid === 10484 ? 10482 : uid);
   assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
+  if (uid === 10482 || uid === 10483)
+    assert.throws(() => accessSync(join(hosted, 'operator'), constants.X_OK), { code: 'EACCES' });
   const status = readFileSync('/proc/self/status', 'utf8');
   assert.match(status, /^CapEff:\s+0+$/m);
   assert.match(status, /^NoNewPrivs:\s+1$/m);
@@ -19,11 +21,12 @@ export function hostedRole(uid) {
 }
 
 // Только между двумя непривилегированными процессами одноразового CI.
-export async function hostedChannel(witness) {
-  hostedRole(witness ? 10482 : 10481);
-  const path = join(hosted, 'witness', 'proof.sock');
+export async function hostedChannel(listen, role = 'witness') {
+  assert.ok(['operator', 'witness'].includes(role));
+  hostedRole(listen ? (role === 'operator' ? 10484 : 10482) : 10481);
+  const path = join(hosted, role, 'proof.sock');
   let socket;
-  if (witness) {
+  if (listen) {
     const server = createServer();
     process.umask(0o007);
     server.listen(path);

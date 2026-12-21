@@ -16,6 +16,7 @@ import { randomUUID, createHash, generateKeyPairSync, createPublicKey, sign } fr
 import { DatabaseSync } from 'node:sqlite';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chmod, mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -84,13 +85,15 @@ for (const scenario of selected)
       const native = linux && scenario === 'opencode';
       const variable = variableEdit(scenario);
       const criterion = variable ? variableCriterion : fixedCriterion;
-      const operator = variable
-        ? fork(new URL('./ordinary-operator.mjs', import.meta.url), [], {
-            ...(linux ? { uid: 10484, gid: 10482 } : {}),
-            env: {},
-            execArgv: [],
-          })
-        : null;
+      const operator = hosted
+        ? await hostedChannel(false, 'operator')
+        : variable
+          ? fork(new URL('./ordinary-operator.mjs', import.meta.url), [], {
+              ...(linux ? { uid: 10484, gid: 10482 } : {}),
+              env: {},
+              execArgv: [],
+            })
+          : null;
       const greeting = operator && once(operator, 'message');
       if (operator)
         t.after(() => {
@@ -206,6 +209,11 @@ for (const scenario of selected)
         'Подготовить контрольный файл',
       );
       profile.sourceCommit = (await git(project.repo, 'rev-parse', 'HEAD')).stdout.trim();
+      const operatorHello = operator && (await greeting)[0];
+      if (hosted) {
+        assert.match(operatorHello.unit, /^[a-f0-9]{32}$/);
+        assert.equal(await readFile(join(hosted, 'monitor', 'operator-start'), 'utf8'), operatorHello.unit);
+      }
       evidence.policy = {
         operatorId: 'operator-fixture',
         principal: 'controller-uid-fixture',
@@ -220,7 +228,7 @@ for (const scenario of selected)
         invocation,
         commit: profile.sourceCommit,
         ...(variable
-          ? { operatorKey: createPublicKey((await greeting)[0]) }
+          ? { operatorKey: createPublicKey(hosted ? operatorHello.pem : operatorHello) }
           : { artifact: expectedDigest(profile.sourceCommit) }),
       };
       f.restart();
@@ -661,7 +669,18 @@ for (const scenario of selected)
           }
           operator.send(approval);
           approval.operatorSignature = (await signed)[0];
-          assert.deepEqual(await stopped, [0, null]);
+          assert.deepEqual(await stopped, hosted ? [0] : [0, null]);
+          if (hosted) {
+            for (let i = 0; ; i++) {
+              try {
+                assert.equal(await readFile(join(hosted, 'monitor', 'operator-exit'), 'utf8'), operatorHello.unit);
+                break;
+              } catch (error) {
+                if (error.code !== 'ENOENT' || i >= 100) throw error;
+                await delay(50);
+              }
+            }
+          }
           if (scenario === 'variable-changed') {
             assert.deepEqual(approval.operatorSignature, { held: true });
             observer.send({ start: receipt, reportId });

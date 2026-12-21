@@ -28,7 +28,7 @@ export async function localEditModel(workspace, key, verifyRunner = null) {
           : {
               path: file,
               content:
-                process.env.OCW_DIRECT_EDITOR === '1'
+                process.env.OCW_DIRECT_EDITOR === '1' || process.env.OCW_UNIT_ROOT
                   ? 'export const value = ' + 2 * randomInt(500, 5000) + ';'
                   : 'export const value = 2;',
             };

@@ -29,7 +29,10 @@ const privateMarker = hosted ? join(hosted, 'witness', 'marker') : linux ? '/tmp
 if (isolated) await writeFile(privateMarker, 'fixture', { mode: 0o600, flag: 'wx' });
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const invocation = randomUUID();
-ipc.send({ privateMarker, invocation, key: publicKey.export({ format: 'pem', type: 'spki' }) });
+const identity = { invocation, key: publicKey.export({ format: 'pem', type: 'spki' }) };
+if (hosted)
+  await writeFile(join(hosted, 'witness', 'identity.json'), JSON.stringify(identity), { flag: 'wx', mode: 0o640 });
+ipc.send({ privateMarker, ...identity });
 const [start] = await once(ipc, 'message');
 const workspace = start.unitProof
   ? join(start.unitProof.dir, 'edit')

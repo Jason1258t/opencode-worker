@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 
 export const criterion = 'В value.js изменено только значение экспорта value с 1 на 2';
 export const variableCriterion = 'В value.js изменено только значение экспорта value на четырёхзначное чётное число';
-export const variableEdit = (scenario) => ['variable', 'variable-changed', 'opencode'].includes(scenario);
+export const variableEdit = (scenario) => ['variable', 'variable-changed', 'opencode', 'hosted'].includes(scenario);
 export const allowedValue = (content) =>
   typeof content === 'string' && /^export const value = [1-9][0-9]{2}[02468];$/.test(content);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');

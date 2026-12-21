@@ -42,7 +42,7 @@ jobs:
       - name: Штатный OpenCode с локальной моделью в одноразовом контейнере
         run: cd worker && bash test/ordinary-linux-native.sh ../pack
 
-      - name: Одна попытка под systemd с тремя UID и нативным OpenCode
+      - name: Одна попытка под systemd с четырьмя UID и нативным OpenCode
         env:
           OCW_RUNNER_KIND: ${{ runner.environment }}
         run: cd worker && bash test/ordinary-hosted.sh ../pack
