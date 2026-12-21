@@ -173,6 +173,7 @@ const help = `Очередь OpenCode Worker
   ocw add --project tfc-plans --text 'Dev-задача #430 «…» — dev_get id=430 — URL'
   ocw add --project tfc-plans --file prompt.txt  (или --file - для stdin)
   ocw quality catalog | evaluate --file FILE --db FILE | show ID --db FILE — офлайн-проверка записанного ответа
+  ocw quality fixture --file SCENARIO --db FILE --run-id ID | recover ID --db FILE — только собственная HTTP-фикстура
   ocw list | current | history | status | resources
   ocw show ID | logs ID [--attempt N] [--offset B] [--limit B] [--filter TEXT] [--stream S] | cancel ID | retry ID [--resume] [--force]
   ocw diagnose ID — все попытки, последний полезный шаг, активная команда, длительность, артефакты, состояние dev-задачи
@@ -229,6 +230,7 @@ async function main() {
         '--text',
         '--file',
         '--db',
+        '--run-id',
         '--attempt',
         '--url',
         '--config',
@@ -267,18 +269,22 @@ async function main() {
     return;
   }
   if (command === 'quality') {
-    const { qualityCatalog, prepareQualityStorage, recordQualityRun, readQualityRun } =
+    const { qualityCatalog, prepareQualityStorage, recordQualityRun, readQualityRun, finalizeQualityJournal } =
       await import('./quality-cases.mjs');
+    if (Object.keys(flags).some((k) => !['file', 'db', 'run-id', 'json'].includes(k)))
+      throw new Error('В quality не допускаются сетевые настройки и управляющие флаги');
     if (id === 'catalog') {
       console.log(JSON.stringify(qualityCatalog(), null, 2));
       return;
     }
-    if (!['evaluate', 'show'].includes(id) || !flags.db)
-      throw new Error('Нужны quality evaluate --file FILE --db FILE либо quality show ID --db FILE');
+    if (!['evaluate', 'show', 'fixture', 'recover'].includes(id) || !flags.db)
+      throw new Error(
+        'Команды quality: catalog, evaluate, fixture, show, recover; для записи и чтения нужен --db FILE',
+      );
     const { DatabaseSync } = await import('node:sqlite');
-    if (id === 'evaluate' && !flags.file) throw new Error('Нужен файл записанного прогона --file');
+    if (['evaluate', 'fixture'].includes(id) && !flags.file) throw new Error('Нужен файл записанного прогона --file');
     let input;
-    if (id === 'evaluate') {
+    if (['evaluate', 'fixture'].includes(id)) {
       const handle = fs.openSync(flags.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
         const stat = fs.fstatSync(handle);
@@ -291,11 +297,26 @@ async function main() {
         fs.closeSync(handle);
       }
     }
-    if (id === 'show' && !positional[2]) throw new Error('Нужен ID прогона');
+    if (['show', 'recover'].includes(id) && !positional[2]) throw new Error('Нужен ID прогона');
     const db = new DatabaseSync(flags.db, { readOnly: id === 'show' });
     try {
-      if (id === 'evaluate') prepareQualityStorage(db);
-      const result = id === 'evaluate' ? recordQualityRun(db, input) : readQualityRun(db, positional[2]);
+      if (id !== 'show') prepareQualityStorage(db);
+      let result;
+      if (id === 'evaluate') result = recordQualityRun(db, input);
+      else if (id === 'recover') result = finalizeQualityJournal(db, positional[2], { recover: true });
+      else if (id === 'fixture') {
+        const { runQualityFixture } = await import('./quality-runner.mjs');
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        process.once('SIGINT', abort);
+        process.once('SIGTERM', abort);
+        try {
+          result = await runQualityFixture(db, { scenario: input, runId: flags['run-id'], signal: controller.signal });
+        } finally {
+          process.off('SIGINT', abort);
+          process.off('SIGTERM', abort);
+        }
+      } else result = readQualityRun(db, positional[2]);
       if (!result) throw new Error('Прогон не найден');
       console.log(JSON.stringify(result, null, 2));
     } finally {

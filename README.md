@@ -1723,3 +1723,40 @@ qualityMeasured=false и modelQualityScore=null сохраняются для в
 Живой запуск с доверенной границей физических вызовов и подтверждённой атрибуцией,
 интеграция такого запуска с benchmark pipeline и реальные оценки модели отслеживаются в #1013.
 Существующие demo-adapters не становятся независимыми проверками от наличия этого импорта.
+
+### Журнал изолированного benchmark runner (#1013)
+
+`ocw quality fixture --file scenario.json --db acceptance.db --run-id fixture-1`
+поднимает собственную заглушку на 127.0.0.1 с временным портом и проверяет три кейса
+через реальные HTTP-попытки. Адрес живой модели, ключи, proxy-env и redirect не используются;
+никаких внешних endpoint или режимов live в этой команде нет.
+
+Сценарий: schemaVersion=1, timeoutMs=20…1000 (по умолчанию100), maxRetries=0|1
+(по умолчанию1), cases — объект с тремя id из `quality catalog`. Значение каждого id —
+массив из1–2 ответов. Ответ имеет kind=response|timeout|partial-timeout|disconnect|oversize;
+для response доступны status, model, content. Содержание — данные заглушки, не исполняемый код.
+
+Runner создаёт physicalCallId, пишет start до отправки, dispatch при ClientRequest.finish, затем end с исходом HTTP,
+хешем наблюдённого тела, wireBodyComplete/observedBytes, длительностью monotonic, фактическим model из ответа и вердиктом
+проверяющего кода по тому же наблюдённому output. Только временное тело в памяти
+передаётся evaluator; в SQLite нет текстов запросов/ответов. Проверяющий код не принимает
+балл из ответа или флаг независимости из входного JSON. Запись start — намерение, не доказательство отправки. attempts считает намерения,
+physicalCalls — попытки с dispatchObserved; это передача запроса локальному transport,
+не подтверждение обработки провайдером. HTTP-ответы учитываются отдельно.
+Журнал и контекст сохраняются
+в objective_quality_capture_runs/journal, итог — в существующие objective_quality_runs/calls.
+
+429/5xx/network/timeout могут повториться один раз; остальные исходы не повторяются.
+Отмена прерывает текущий запрос и следующие кейсы. Это политика фикстуры, не политика
+провайдера с квотами или Retry-After. Replay завершённого runId не отправляет HTTP-запросы;
+смена конфигурации отклоняется. Незавершённый runId не переигрывается автоматически.
+`ocw quality recover RUN_ID --db acceptance.db` строит итог только из журнала:
+недостающий end остаётся unknown/interrupted без выдуманного времени завершения.
+Восстановление отклоняется, пока процесс владельца журнала существует; неизвестный PID не трактуется как остановка.
+
+Импорт evaluate не может занять ID журнала runner. Журнал находится на доверенной
+стороне приложения; защита от произвольной модификации SQLite оператором не заявляется.
+provenanceStatus=runner-observed-fixture подтверждает наблюдение runner за HTTP-фикстурой,
+не качество модели: sourceKind=synthetic, qualityMeasured=false и modelQualityScore=null.
+Счётчик runnerObservedFixtureRuns публикуется отдельно внутри qualityCases.
+Подключение реального transport с бюджетом и подтверждение живого качества остаются в #1013.

@@ -1,5 +1,5 @@
 /** Офлайн-проверка записанных ответов: никаких вызовов моделей или исполнения их кода. */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const canonical = (v) =>
@@ -60,6 +60,7 @@ const EVALUATOR_HASH = createHash('sha256')
   .update(readFileSync(new URL(import.meta.url)))
   .digest('hex');
 const DATASET = { id: 'ocw-objective-smoke', version: '1.0.0', cases: CASES };
+export const hashQualityEvidence = digest;
 export const QUALITY_DATASET_HASH = digest(DATASET);
 export function qualityCatalog() {
   return {
@@ -125,9 +126,16 @@ export function prepareQualityStorage(db) {
     CREATE TABLE IF NOT EXISTS objective_quality_calls (
     run_id TEXT NOT NULL, physical_call_id TEXT NOT NULL, logical_request_id TEXT NOT NULL,
     retry_index INTEGER NOT NULL, outcome TEXT NOT NULL, error_class TEXT, record_json TEXT NOT NULL,
-    PRIMARY KEY(run_id, physical_call_id));`);
+    PRIMARY KEY(run_id, physical_call_id));
+    CREATE TABLE IF NOT EXISTS objective_quality_capture_runs (
+      run_id TEXT PRIMARY KEY, context_json TEXT NOT NULL, status TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS objective_quality_journal (
+      run_id TEXT NOT NULL, call_id TEXT NOT NULL, phase TEXT NOT NULL, event_json TEXT NOT NULL,
+      PRIMARY KEY(run_id,call_id,phase));`);
 }
 export function recordQualityRun(db, input) {
+  if (input?.runId && db.prepare('SELECT 1 FROM objective_quality_capture_runs WHERE run_id=?').get(input.runId))
+    throw new Error('ID принадлежит журналу runner; импорт не может его заменить');
   if (
     input?.schemaVersion !== 1 ||
     !text(input.runId) ||
@@ -260,19 +268,23 @@ export function recordQualityRun(db, input) {
     unverified: CASES.length - cases.filter((c) => c.verdict !== 'unverified').length,
     physicalCalls: calls.length,
   };
+  persistQualityRecord(db, record, calls);
+  return { duplicate: false, record };
+}
+function persistQualityRecord(db, record, calls) {
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare('INSERT INTO objective_quality_runs VALUES(?,?,?,?,?)').run(
-      input.runId,
-      inputHash,
-      input.sourceKind,
+      record.runId,
+      record.inputHash,
+      record.sourceKind,
       record.recordedAt,
       JSON.stringify(record),
     );
     const put = db.prepare('INSERT INTO objective_quality_calls VALUES(?,?,?,?,?,?,?)');
     for (const c of calls)
       put.run(
-        input.runId,
+        record.runId,
         c.physicalCallId,
         c.logicalRequestId,
         c.retryIndex,
@@ -285,7 +297,250 @@ export function recordQualityRun(db, input) {
     db.exec('ROLLBACK');
     throw e;
   }
-  return { duplicate: false, record };
+}
+
+/** Журнал принадлежит приложению; импорт JSON не имеет пути записи событий runner. */
+export function openQualityFixtureJournal(db, { runId, configHash, runnerHash }) {
+  if (!text(runId) || !text(configHash) || !text(runnerHash)) fail();
+  const old = db.prepare('SELECT context_json,status FROM objective_quality_capture_runs WHERE run_id=?').get(runId);
+  if (old) {
+    const context = JSON.parse(old.context_json);
+    if (
+      context.configHash !== configHash ||
+      context.datasetHash !== QUALITY_DATASET_HASH ||
+      context.runnerHash !== runnerHash
+    )
+      throw new Error('ID runner уже занят другой конфигурацией');
+    const record = readQualityRun(db, runId);
+    if (record) return { duplicate: true, record };
+    throw new Error('Прогон не завершён: используйте quality recover, повторная отправка запрещена');
+  }
+  if (db.prepare('SELECT 1 FROM objective_quality_runs WHERE run_id=?').get(runId))
+    throw new Error('ID занят импортированным прогоном');
+  const catalog = qualityCatalog();
+  const context = {
+    ...catalog,
+    cases: catalog.cases.map((c) => ({ id: c.id, version: c.version })),
+    runId,
+    configHash,
+    runnerHash,
+    ownerPid: process.pid,
+    startedAt: Date.now(),
+  };
+  db.prepare('INSERT INTO objective_quality_capture_runs VALUES(?,?,?)').run(runId, JSON.stringify(context), 'running');
+  const active = new WeakMap();
+  const append = (callId, phase, event) =>
+    db
+      .prepare('INSERT INTO objective_quality_journal VALUES(?,?,?,?)')
+      .run(runId, callId, phase, JSON.stringify(event));
+  return {
+    duplicate: false,
+    begin(caseId, retryIndex) {
+      if (
+        !catalog.cases.some((c) => c.id === caseId) ||
+        !Number.isInteger(retryIndex) ||
+        retryIndex < 0 ||
+        retryIndex > 1
+      )
+        fail();
+      if (
+        db.prepare('SELECT status FROM objective_quality_capture_runs WHERE run_id=?').get(runId)?.status !== 'running'
+      )
+        throw new Error('Журнал уже завершён');
+      const previous = db
+        .prepare('SELECT phase,event_json FROM objective_quality_journal WHERE run_id=?')
+        .all(runId)
+        .map((row) => ({ ...JSON.parse(row.event_json), phase: row.phase }))
+        .filter((row) => row.caseId === caseId);
+      if (previous.filter((row) => row.phase === 'start').length !== retryIndex) fail();
+      if (
+        retryIndex &&
+        !previous.some(
+          (row) =>
+            row.phase === 'end' &&
+            row.retryIndex === retryIndex - 1 &&
+            row.outcome === 'failed' &&
+            ['timeout', 'network', 'rate-limit', 'server'].includes(row.errorClass),
+        )
+      )
+        fail();
+      const handle = {};
+      const event = {
+        caseId,
+        logicalRequestId: runId + ':' + caseId,
+        physicalCallId: randomUUID(),
+        retryIndex,
+        startedAt: Date.now(),
+      };
+      append(event.physicalCallId, 'start', event);
+      active.set(handle, { start: event, monotonic: performance.now() });
+      return handle;
+    },
+    dispatch(handle) {
+      const state = active.get(handle);
+      if (!state || state.dispatched) throw new Error('Нет новой отправки этого журнала');
+      append(state.start.physicalCallId, 'dispatch', { physicalCallId: state.start.physicalCallId, at: Date.now() });
+      state.dispatched = true;
+    },
+    end(handle, observation) {
+      const state = active.get(handle);
+      if (!state) throw new Error('Нет незавершённого вызова этого журнала');
+      if (
+        db.prepare('SELECT status FROM objective_quality_capture_runs WHERE run_id=?').get(runId)?.status !== 'running'
+      )
+        throw new Error('Журнал уже завершён');
+      const start = state.start;
+      const { outcome, errorClass, httpStatus, actualModel, wireBody, output, reasonCode, bodyComplete } = observation;
+      if (
+        !['completed', 'failed', 'cancelled'].includes(outcome) ||
+        !Buffer.isBuffer(wireBody) ||
+        wireBody.length > 32768
+      )
+        fail();
+      const artifact =
+        outcome === 'completed' && typeof output === 'string'
+          ? evaluateObjectiveCase(start.caseId, output)
+          : { verdict: 'unverified', score: null, checks: { response: false } };
+      const event = {
+        ...start,
+        dispatchObserved: state.dispatched === true,
+        endedAt: Date.now(),
+        durationMs: Math.max(0, performance.now() - state.monotonic),
+        outcome,
+        errorClass,
+        httpStatus,
+        actualModel,
+        reasonCode,
+        observationSource: 'runner-http-fixture',
+        wireBodyComplete: bodyComplete === true,
+        observedBytes: wireBody.length,
+        wireResponseHash: createHash('sha256').update(wireBody).digest('hex'),
+        responseHash: typeof output === 'string' ? digest(output) : null,
+        artifact,
+      };
+      append(start.physicalCallId, 'end', event);
+      active.delete(handle);
+      return event;
+    },
+    cancel() {
+      db.prepare('INSERT OR IGNORE INTO objective_quality_journal VALUES(?,?,?,?)').run(
+        runId,
+        'run',
+        'cancel',
+        JSON.stringify({ at: Date.now() }),
+      );
+    },
+    finish() {
+      return finalizeQualityJournal(db, runId);
+    },
+  };
+}
+
+/** Восстановление только из журнала: оно никогда не отправляет запросов. */
+export function finalizeQualityJournal(db, runId, { recover = false } = {}) {
+  const row = db.prepare('SELECT context_json FROM objective_quality_capture_runs WHERE run_id=?').get(runId);
+  if (!row) throw new Error('Журнал runner не найден');
+  const existing = readQualityRun(db, runId);
+  if (existing) return { duplicate: true, record: existing };
+  const context = JSON.parse(row.context_json);
+  if (recover && context.ownerPid) {
+    try {
+      process.kill(context.ownerPid, 0);
+      throw new Error('Runner ещё существует: восстановление разрешено только после его остановки');
+    } catch (e) {
+      if (e.code !== 'ESRCH') throw e;
+    }
+  }
+  const events = db
+    .prepare('SELECT phase,event_json FROM objective_quality_journal WHERE run_id=? ORDER BY call_id,phase')
+    .all(runId);
+  const starts = events.filter((e) => e.phase === 'start').map((e) => JSON.parse(e.event_json));
+  const ends = new Map(
+    events
+      .filter((e) => e.phase === 'end')
+      .map((e) => {
+        const v = JSON.parse(e.event_json);
+        return [v.physicalCallId, v];
+      }),
+  );
+  if (!recover && starts.some((s) => !ends.has(s.physicalCallId)))
+    throw new Error('В журнале есть незавершённый вызов');
+  const dispatches = new Set(
+    events.filter((e) => e.phase === 'dispatch').map((e) => JSON.parse(e.event_json).physicalCallId),
+  );
+  const calls = starts.map(
+    (s) =>
+      ends.get(s.physicalCallId) ?? {
+        ...s,
+        dispatchObserved: dispatches.has(s.physicalCallId),
+        outcome: 'unknown',
+        errorClass: 'interrupted',
+        endedAt: null,
+        observationSource: 'runner-http-fixture',
+        wireBodyComplete: null,
+        observedBytes: null,
+        wireResponseHash: null,
+        responseHash: null,
+        artifact: { verdict: 'unverified', score: null, checks: { response: false } },
+      },
+  );
+  const runCancelled = events.some((e) => e.phase === 'cancel');
+  const cases = context.cases.map((c) => {
+    const attempts = calls.filter((x) => x.caseId === c.id).sort((a, b) => a.retryIndex - b.retryIndex);
+    const last = attempts.at(-1);
+    return {
+      caseId: c.id,
+      caseVersion: c.version,
+      logicalRequestId: runId + ':' + c.id,
+      logicalOutcome: last?.outcome ?? (runCancelled ? 'cancelled' : 'unknown'),
+      attempts: attempts.length,
+      physicalCalls: attempts.filter((a) => a.dispatchObserved).length,
+      firstAttemptPassed: attempts[0]?.artifact.verdict === 'passed',
+      ...(last?.artifact ?? { verdict: 'unverified', score: null, checks: { response: false } }),
+    };
+  });
+  const record = {
+    schemaVersion: 1,
+    datasetId: context.datasetId,
+    datasetVersion: context.datasetVersion,
+    datasetHash: context.datasetHash,
+    evaluatorVersion: context.evaluatorVersion,
+    evaluatorHash: context.evaluatorHash,
+    runId,
+    inputHash: digest({ context, events }),
+    runnerHash: context.runnerHash,
+    sourceKind: 'synthetic',
+    provenanceStatus: 'runner-observed-fixture',
+    provenance: {
+      project: 'fixture',
+      executor: 'fixture-only',
+      requestedModel: 'fixture/requested-model',
+      harness: 'ocw-quality-fixture-http',
+      harnessVersion: '1',
+      configHash: context.configHash,
+      sourceRevision: context.runnerHash,
+    },
+    qualityMeasured: false,
+    modelQualityScore: null,
+    recordedAt: Date.now(),
+    cases,
+    coverage: { evaluated: cases.filter((c) => c.verdict !== 'unverified').length, required: context.cases.length },
+    passed: cases.filter((c) => c.verdict === 'passed').length,
+    failed: cases.filter((c) => c.verdict === 'failed').length,
+    unverified: cases.filter((c) => c.verdict === 'unverified').length,
+    attempts: calls.length,
+    physicalCalls: calls.filter((c) => c.dispatchObserved).length,
+    receivedResponses: calls.filter((c) => c.httpStatus !== null && c.httpStatus !== undefined).length,
+    journalRecovered: recover,
+    runCancelled,
+    journalHash: digest(events),
+  };
+  persistQualityRecord(db, record, calls);
+  db.prepare('UPDATE objective_quality_capture_runs SET status=? WHERE run_id=?').run(
+    recover ? 'recovered' : 'finished',
+    runId,
+  );
+  return { duplicate: false, record: readQualityRun(db, runId) };
 }
 export function readQualityRun(db, runId) {
   const row = db.prepare('SELECT verdict_json FROM objective_quality_runs WHERE run_id=?').get(runId);
@@ -307,6 +562,11 @@ export function qualitySummary(db) {
     datasetHash: QUALITY_DATASET_HASH,
     syntheticRuns: rows.find((r) => r.source_kind === 'synthetic')?.n ?? 0,
     unverifiedRecordedRuns: rows.find((r) => r.source_kind === 'recorded')?.n ?? 0,
+    runnerObservedFixtureRuns: db
+      .prepare(
+        "SELECT count(*) AS n FROM objective_quality_runs WHERE json_extract(verdict_json,'$.provenanceStatus')='runner-observed-fixture'",
+      )
+      .get().n,
     qualityMeasured: false,
     modelQualityScore: null,
   };
