@@ -26,17 +26,30 @@ try {
       '--permission',
       '--allow-fs-write=' + workspace,
       '-e',
-      "require('node:fs').writeFileSync('value.js','export const value = 2;')",
+      start.scenario === 'failed'
+        ? "require('node:fs').writeFileSync('value.js','export const value = 0;');process.exitCode=7"
+        : start.scenario === 'partial'
+          ? "require('node:fs').writeFileSync('value.js','export const value = 3;')"
+          : "require('node:fs').writeFileSync('value.js','export const value = 2;')",
     ],
     { cwd: workspace, env: {}, timeout: 5000 },
   );
-  assert.equal(child.status, 0, child.stderr.toString());
+  assert.ok([0, 7].includes(child.status), child.stderr.toString());
   const review = await verifyOrdinaryEdits({
     workspace,
     commit: start.commit,
     inputs: new Map([[file, createHash('sha256').update(before).digest('hex')]]),
   });
-  assert.equal(review.changes[0].content, expected);
+  const content = review.changes[0].content;
+  const outcome =
+    child.status === 7 && content === 'export const value = 0;'
+      ? 'failed'
+      : child.status === 0 && content === 'export const value = 3;'
+        ? 'partial'
+        : child.status === 0 && content === expected
+          ? 'success'
+          : null;
+  assert.ok(outcome);
   process.send({ review });
   const [binding] = await once(process, 'message');
   assert.deepEqual(binding.start, start.receipt);
@@ -55,10 +68,12 @@ try {
       invocation,
       issuedAt,
       validUntil: issuedAt + 30000,
-      outcome: 'success',
+      outcome,
+      artifact: review,
       noIrreversibleEffect: true,
-      acceptance: 'verified',
-      requiredDelivery: 'verified',
+      acceptance: outcome === 'success' ? 'verified' : 'incomplete',
+      requiredDelivery: outcome === 'success' ? 'verified' : 'none-pending',
+      safeRemainder: outcome !== 'success',
     };
     const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'witness', record });
     process.send({ payload, signature: sign(null, Buffer.from(payload), privateKey).toString('base64') });
