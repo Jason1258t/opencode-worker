@@ -3733,8 +3733,8 @@ export class Worker {
       observe('unknown', 'Состояние systemd недоступно; слот остаётся занят до подтверждения');
       return;
     }
-    const retained =
-      this.trustedUnits.owns(task, attempt) && state?.ActiveState === 'active' && state?.SubState === 'exited';
+    const ownsRetainedUnit = this.trustedUnits.owns(task, attempt);
+    const retained = ownsRetainedUnit && state?.ActiveState === 'active' && state?.SubState === 'exited';
     const retainedPresence = retained ? await this.executor.runnerPresence(attempt, state) : null;
     if (retained && retainedPresence !== false) {
       observe('retained-process', 'Защищённый unit ещё содержит процесс или отсутствие процесса не подтверждено');
@@ -3743,7 +3743,7 @@ export class Worker {
     const retainedSuccess = retained && this.trustedUnits.success(task, attempt, state, retainedPresence);
     const active =
       !retained && ['active', 'activating', 'deactivating', 'reloading', 'refreshing'].includes(state?.ActiveState);
-    if (active && this.trustedUnits.owns(task, attempt) && !this.trustedUnits.matches(task, attempt, state, true)) {
+    if (active && ownsRetainedUnit && !this.trustedUnits.matches(task, attempt, state, true)) {
       this.trustedUnits.unresolved(task, attempt, 'active-identity-unconfirmed');
       observe(
         'retained-identity-unconfirmed',
@@ -3768,7 +3768,7 @@ export class Worker {
       this.sample.memoryHighMiB = policy.highMiB;
       this.sample.memoryUsedMiB = Number.isFinite(usedMiB) ? Math.round(usedMiB) : undefined;
       if (mode !== attempt.resourceMode || policy.highMiB !== attempt.memoryHighMiB) {
-        await this.executor.mode(attempt.unit, mode, policy);
+        await this.executor.mode(attempt.unit, mode, policy, { retainResult: ownsRetainedUnit });
         if (mode !== attempt.resourceMode)
           appendJournal(attempt.dir, {
             stage: 'resources',

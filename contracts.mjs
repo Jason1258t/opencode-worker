@@ -2782,6 +2782,7 @@ export function linkWorkspaces(wt) {
 
   await step('Снимок #971', 'Точный retained lifecycle и запреты проверяются через worker.reconcile', async () => {
     for (const scenario of [
+      'disabled',
       'success',
       'first-read-failure',
       'false-first-bind',
@@ -2798,6 +2799,8 @@ export function linkWorkspaces(wt) {
     ]) {
       const { worker: w, executor: ex } = makeWorker(path.join(temp, 'trusted-' + scenario), { repo });
       try {
+        if (scenario !== 'disabled')
+          w.config.trustedScreenshotCanary = { runtimeSeconds: 30, memoryMiB: 512, swapMiB: 0 };
         w.trustedUnits.bootId = () => 'cccccccc-cccc-cccc-cccc-cccccccccccc';
         const row = w.store.add('tfc-plans', 'Dev-задача #971 «Synthetic screenshot» — dev_get id=971');
         w.store.update(row.id, { queueGeneration: 4 });
@@ -2818,6 +2821,7 @@ export function linkWorkspaces(wt) {
           return originalInspect(...args);
         };
         ex.start = async (...args) => {
+          assert.equal(args[3].retainResult, scenario !== 'disabled');
           await originalStart(...args);
           if (scenario === 'restart-before-bind') w.trustedUnits.startScopes.clear();
           if (scenario === 'lost-start-reply') throw Error('known live lost reply');
@@ -2859,6 +2863,8 @@ export function linkWorkspaces(wt) {
           ExecMainCode: '1',
           ExecMainStatus: '0',
         };
+        if (scenario === 'disabled')
+          Object.assign(ex.state[attempt.unit], { ActiveState: 'inactive', SubState: 'dead' });
         if (scenario === 'missing-binding') {
           w.store.db.prepare('DELETE FROM trusted_unit_lifecycle').run();
           Object.assign(ex.state[attempt.unit], { ActiveState: 'inactive', SubState: 'dead' });

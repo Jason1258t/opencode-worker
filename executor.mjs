@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run, git } from './process.mjs';
+import { validateScreenshotCanaryLimits } from './trusted-screenshot.mjs';
 
 const runner = fileURLToPath(new URL('./runner.mjs', import.meta.url));
 export class Executor {
@@ -16,7 +17,7 @@ export class Executor {
         '--user',
         'show',
         unit,
-        '--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp,InvocationID,ExecMainStartTimestampMonotonic,RemainAfterExit,ExecStart',
+        '--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,ExecMainPID,ExecMainCode,ControlGroup,MemoryCurrent,MemoryHigh,MemoryMax,MemorySwapMax,RuntimeMaxUSec,ExitType,FreezerState,ActiveEnterTimestamp,InactiveEnterTimestamp,StateChangeTimestamp,InvocationID,ExecMainStartTimestampMonotonic,RemainAfterExit,ExecStart',
       ],
       { allowFailure: true, timeout: 10000 },
     );
@@ -108,9 +109,10 @@ export class Executor {
   async start(task, attempt, project, { retainResult = false } = {}) {
     const c = this.config;
     const isolatedLocal = attempt.pilot || attempt.ordinaryAdmission;
+    const limits = retainResult ? validateScreenshotCanaryLimits(c.trustedScreenshotCanary) : null;
+    if (retainResult && !limits) throw new Error('Доверенный снимок требует разрешённых лимитов canary');
     const properties = {
       Slice: 'ocw.slice',
-      ...(retainResult && { RemainAfterExit: 'yes' }),
       CPUWeight: 20,
       CPUQuota: c.cpuQuota,
       MemoryHigh: 'infinity',
@@ -122,6 +124,15 @@ export class Executor {
       KillMode: 'control-group',
       TimeoutStopSec: '15s',
       ...(isolatedLocal && { RuntimeMaxSec: '5min' }),
+      ...(limits && {
+        RemainAfterExit: 'yes',
+        // Keep the hard systemd deadline active until the last runner child exits.
+        ExitType: 'cgroup',
+        RuntimeMaxSec: limits.runtimeSeconds + 's',
+        TimeoutStartSec: '15s',
+        MemoryMax: limits.memoryMiB + 'M',
+        MemorySwapMax: String(limits.swapMiB * 1048576),
+      }),
       Nice: 10,
       IOSchedulingClass: 'best-effort',
       IOSchedulingPriority: 7,
@@ -194,7 +205,7 @@ export class Executor {
       }
     }
   }
-  async mode(unit, mode, policy = {}) {
+  async mode(unit, mode, policy = {}, { retainResult = false } = {}) {
     if (mode === 'critical') {
       await run('systemctl', ['--user', 'freeze', unit], { timeout: 10000 });
     } else {
@@ -207,8 +218,10 @@ export class Executor {
           '--runtime',
           unit,
           `MemoryHigh=${policy.highMiB == null ? 'infinity' : policy.highMiB + 'M'}`,
-          'MemoryMax=infinity',
-          `MemorySwapMax=${mode === 'normal' ? 'infinity' : this.config.memorySwapMax}`,
+          // Retained units keep the hard limits actually applied at launch, even across a config change.
+          ...(retainResult
+            ? []
+            : ['MemoryMax=infinity', `MemorySwapMax=${mode === 'normal' ? 'infinity' : this.config.memorySwapMax}`]),
           `CPUQuota=${mode === 'normal' ? this.config.cpuQuota : this.config.busyCpuQuota}`,
           `CPUWeight=${mode === 'normal' ? 20 : 1}`,
           `IOWeight=${mode === 'normal' ? 10 : 1}`,

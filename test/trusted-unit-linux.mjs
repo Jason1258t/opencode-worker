@@ -14,6 +14,9 @@ const config = {
   stateDir: path.join(root, 'control'),
   agentHome: path.join(root, 'agent'),
   cpuQuota: '100%',
+  busyCpuQuota: '50%',
+  memorySwapMax: '256M',
+  trustedScreenshotCanary: { runtimeSeconds: 15, memoryMiB: 512, swapMiB: 0 },
 };
 for (const name of ['control', 'agent', 'project']) await fs.mkdir(path.join(root, name));
 const runner = path.join(root, 'project/synthetic-runner.mjs');
@@ -32,21 +35,28 @@ db.exec('CREATE TABLE attempt_results (task_id TEXT, number INTEGER, outcome TEX
 const rule = { fixtureId: 'freellmapi-mobile', manifestSha256: 'a'.repeat(64) };
 let life = new TrustedUnitLifecycle(db, () => rule);
 const created = [];
-async function start(code, retainResult, child = false, mode = 'direct') {
+async function assertKernelMemoryLimits(state) {
+  assert.ok(state.ControlGroup?.startsWith('/'));
+  const directory = path.resolve('/sys/fs/cgroup', '.' + state.ControlGroup);
+  assert.ok(directory.startsWith('/sys/fs/cgroup/'));
+  assert.equal((await fs.readFile(path.join(directory, 'memory.max'), 'utf8')).trim(), String(512 * 1048576));
+  assert.equal((await fs.readFile(path.join(directory, 'memory.swap.max'), 'utf8')).trim(), '0');
+}
+async function start(code, retainResult, child = false, mode = 'direct', activeExecutor = executor) {
   const task = { id: randomUUID(), project: 'fixture', devId: 982, queueGeneration: 1 };
   const attempt = { number: 1, unit: `ocw-${task.id.replaceAll('-', '')}-1.service`, dir: path.join(root, task.id) };
   await fs.mkdir(attempt.dir);
   await fs.writeFile(
     path.join(attempt.dir, 'input.json'),
-    JSON.stringify({ code, delay: mode === 'lost-reply' ? 1500 : 0, child }),
+    JSON.stringify({ code, delay: mode === 'lost-reply' ? 1500 : mode === 'long' ? 30000 : 0, child }),
   );
   if (retainResult) assert.ok(life.prepare(task, attempt));
-  await executor.start(task, attempt, { repo: path.join(root, 'project') }, { retainResult });
+  await activeExecutor.start(task, attempt, { repo: path.join(root, 'project') }, { retainResult });
   created.push(attempt);
   if (retainResult) {
-    if (mode === 'restart-gap') {
+    if (['restart-gap', 'long', 'unbound-child'].includes(mode)) {
       const restarted = new TrustedUnitLifecycle(db, () => rule);
-      assert.equal(await restarted.confirmStart(task, attempt, executor, true), false);
+      assert.equal(await restarted.confirmStart(task, attempt, activeExecutor, true), false);
       assert.equal(restarted.row(task, attempt).identity, null);
     } else if (mode === 'first-read' || mode === 'lost-reply') {
       let first = true;
@@ -68,11 +78,73 @@ async function start(code, retainResult, child = false, mode = 'direct') {
         ),
         true,
       );
-    } else assert.ok(life.bind(task, attempt, await executor.inspect(attempt.unit)));
+    } else assert.ok(life.bind(task, attempt, await activeExecutor.inspect(attempt.unit)));
   }
   return { task, attempt };
 }
 try {
+  const shortExecutor = new Executor(
+    {
+      ...config,
+      trustedScreenshotCanary: { runtimeSeconds: 4, memoryMiB: 512, swapMiB: 0 },
+    },
+    { runnerPath: runner },
+  );
+  const unbounded = await start(0, false, false, 'long', shortExecutor);
+  const ordinaryState = await shortExecutor.inspect(unbounded.attempt.unit);
+  assert.equal(ordinaryState.RemainAfterExit, 'no');
+  assert.equal(ordinaryState.ExitType, 'main');
+  assert.equal(ordinaryState.RuntimeMaxUSec, 'infinity');
+  assert.equal(ordinaryState.MemoryMax, 'infinity');
+  assert.equal(ordinaryState.MemorySwapMax, 'infinity');
+  await shortExecutor.stop(unbounded.attempt.unit);
+
+  const bounded = await start(0, true, true);
+  await executor.mode(bounded.attempt.unit, 'pressure', { highMiB: 384 }, { retainResult: true });
+  await executor.mode(bounded.attempt.unit, 'normal', {}, { retainResult: true });
+  const afterMode = await executor.inspect(bounded.attempt.unit);
+  assert.equal(afterMode.MemoryMax, String(512 * 1048576));
+  assert.equal(afterMode.MemorySwapMax, '0');
+  assert.equal(afterMode.ExitType, 'cgroup');
+  await assertKernelMemoryLimits(afterMode);
+  await executor.stop(bounded.attempt.unit);
+
+  for (const mode of ['long', 'unbound-child']) {
+    const sample = await start(0, true, mode === 'unbound-child', mode, shortExecutor);
+    const deployed = await shortExecutor.inspect(sample.attempt.unit);
+    assert.equal(deployed.MemoryMax, String(512 * 1048576));
+    assert.equal(deployed.MemorySwapMax, '0');
+    assert.equal(deployed.ExitType, 'cgroup');
+    assert.match(deployed.RuntimeMaxUSec, /^4s$/);
+    await assertKernelMemoryLimits(deployed);
+    assert.equal(shortExecutor.runnerPresence(sample.attempt, deployed), true);
+    if (mode === 'unbound-child') {
+      // Prove the main runner has exited but its real child keeps the service running.
+      const grace = Date.now() + 2000;
+      let childState = deployed;
+      while (childState.MainPID !== '0' && Date.now() < grace) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        childState = await shortExecutor.inspect(sample.attempt.unit);
+      }
+      assert.equal(childState.MainPID, '0');
+      assert.equal(childState.ActiveState, 'active');
+      assert.equal(childState.SubState, 'running');
+      assert.equal(shortExecutor.runnerPresence(sample.attempt, childState), true);
+    }
+    const deadline = Date.now() + 12000;
+    let observed;
+    do {
+      observed = await shortExecutor.inspect(sample.attempt.unit);
+      if (observed.Result === 'timeout' && observed.ActiveState === 'failed') break;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    } while (Date.now() < deadline);
+    // No controller action on the unknown invocation; systemd enforced its own lifetime.
+    assert.equal(observed.Result, 'timeout');
+    assert.equal(observed.ActiveState, 'failed');
+    assert.equal(shortExecutor.runnerPresence(sample.attempt, observed), false);
+    assert.equal(life.row(sample.task, sample.attempt).identity, null);
+    assert.equal(await life.cleanup(sample.task, sample.attempt, shortExecutor), false);
+  }
   const ordinary = await start(0, false);
   await new Promise((resolve) => setTimeout(resolve, 1500));
   assert.equal((await executor.inspect(ordinary.attempt.unit)).LoadState, 'not-found', 'Обычный быстрый unit выгружен');
@@ -162,6 +234,9 @@ try {
       knownLiveLostReplyRecovered: true,
       restartBeforeBindUnresolved: true,
       drainedBeforeRollback: true,
+      unboundRunnerAndChildExpired: true,
+      resourceUpdatesPreservedCaps: true,
+      unrelatedOrdinaryUnitUnchanged: true,
     }),
   );
 } finally {

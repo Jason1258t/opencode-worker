@@ -16,6 +16,22 @@ const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const socketPath = '/run/ocw-screenshot/capture.sock';
 
+/** Protected, explicitly approved resource envelope for exact screenshot attempts only. */
+export function validateScreenshotCanaryLimits(value) {
+  if (value === undefined || value === null) return null;
+  const within = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
+  if (
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).sort().join(',') !== 'memoryMiB,runtimeSeconds,swapMiB' ||
+    !within(value.runtimeSeconds, 1, 300) ||
+    !within(value.memoryMiB, 256, 4096) ||
+    !within(value.swapMiB, 0, 1024)
+  )
+    throw new Error('trustedScreenshotCanary: runtimeSeconds 1–300, memoryMiB 256–4096, swapMiB 0–1024');
+  return Object.freeze({ ...value });
+}
+
 export function validateScreenshotApproval(value, projects) {
   if (value === undefined || value === null) return null;
   if (

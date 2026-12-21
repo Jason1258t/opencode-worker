@@ -291,6 +291,7 @@ export class Instance {
       ...this.config,
       modelDelegation: restricted ? {} : delegation,
       token: undefined,
+      trustedScreenshotCanary: undefined,
       projects: undefined,
       freellmapiKey: this.provider === SLOT_FREELLM && !restricted ? this.config.freellmapiKey : undefined,
       ollamaKey: this.provider === SLOT_OLLAMA && !restricted ? this.config.ollamaKey : undefined,
@@ -342,7 +343,7 @@ export class Instance {
         }
       }
       if (ordinaryAdmission) await beforeStart(task, attempt);
-      const retainResult = trustedUnits?.prepare(task, attempt) === true;
+      const retainResult = Boolean(this.config.trustedScreenshotCanary && trustedUnits?.prepare(task, attempt));
       await this.executor.start(task, attempt, project, { retainResult });
       const identityConfirmed = !retainResult || (await trustedUnits.confirmStart(task, attempt, this.executor, true));
       if (!identityConfirmed)
