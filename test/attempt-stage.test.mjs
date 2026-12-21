@@ -81,7 +81,11 @@ async function interrupted(t, change = {}) {
   worker.workspaceHygiene = async () => ({});
   worker.networkUp = async () => change.online === true;
   const writes = [];
-  worker.tracker = { release: () => writes.push('release'), note: () => writes.push('note') };
+  worker.tracker = {
+    request: async () => ({ task: { status: 'doing' } }),
+    release: () => writes.push('release'),
+    note: () => writes.push('note'),
+  };
   const row = worker.store.add('demo', 'Dev-задача #1058', null, 7);
   const id = row.id;
   const attempt = {
@@ -122,6 +126,15 @@ async function interrupted(t, change = {}) {
   return { worker, git, worktree, read, id, lists, writes };
 }
 
+test('контрольный release виден через очередь исходящих и тестовый трекер', async (t) => {
+  const { worker, read, writes } = await interrupted(t, { generation: 8 });
+  worker.trackOutcome(read(), true, { dropped: true });
+  assert.equal(read().trackerOutcome, 'release');
+  await worker.flushTracker();
+  assert.deepEqual(writes, ['release']);
+  assert.equal(read().trackerOutcome, 'done');
+});
+
 test('неясная сессия, поколение или передача работы исключают повтор после возврата сети', async (t) => {
   for (const change of [
     { generation: 8 },
@@ -132,6 +145,7 @@ test('неясная сессия, поколение или передача р
   ]) {
     await t.test(JSON.stringify(change), async (t) => {
       const { read, lists, worker, writes } = await interrupted(t, change);
+      assert.notEqual(read().trackerOutcome, 'release');
       await worker.flushTracker();
       assert.deepEqual(writes, []);
       assert.equal(lists, 0);
@@ -216,6 +230,7 @@ test('при доступной сети потеря записи продол�
       worker.store.update(id, { recovery: field === 'note' ? { ...read().recovery, note: null } : null });
       worker.instanceFor = () => assert.fail('свежий старт запрещён');
       await worker.launch(read());
+      assert.notEqual(read().trackerOutcome, 'release');
       await worker.flushTracker();
       assert.equal(read().status, 'failed');
       assert.deepEqual(writes, []);
