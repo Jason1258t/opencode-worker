@@ -226,6 +226,9 @@ export function openOrdinaryReservations(store, client) {
   const settle = db.prepare(
     'update ordinary_terminal_lock set decision=? where claim=? and record=? and decision is null',
   );
+  function requireAutocommit() {
+    if (db.isTransaction !== false) throw new Error('Согласование требует отдельной транзакции');
+  }
   const controller = {
     reserve(binding, invocation) {
       const { start, completionId, fence } = binding;
@@ -266,6 +269,7 @@ export function openOrdinaryReservations(store, client) {
         .map((row) => JSON.parse(row.record));
     },
     async deliver(intent) {
+      requireAutocommit();
       const row = find.get(intent.claimIdentity);
       if (!row) return { state: 'held' };
       const {
@@ -283,6 +287,7 @@ export function openOrdinaryReservations(store, client) {
       return result.state === 'committed' ? controller.resolve(start.claimIdentity) : result;
     },
     async resume(claim) {
+      requireAutocommit();
       const row = find.get(claim);
       if (!row) return { state: 'held' };
       if (row.stopping || row.decision !== null) return controller.resolve(claim);
@@ -293,6 +298,7 @@ export function openOrdinaryReservations(store, client) {
       return controller.deliver(terminalIntent(start, fence, completionId));
     },
     async resolve(claim, { cancel = false } = {}) {
+      requireAutocommit();
       // Фиксируем остановку до сети. После сбоя можно только подтвердить исход или повторить отзыв.
       if (cancel)
         db.prepare('update ordinary_terminal_lock set stopping=1 where claim=? and decision is null').run(claim);
@@ -310,6 +316,7 @@ export function openOrdinaryReservations(store, client) {
         if (!receipt) return { state: 'unknown' };
         decision = { state: 'committed', receipt };
       }
+      requireAutocommit();
       settle.run(JSON.stringify(decision), claim, row.record);
       return JSON.parse(find.get(claim).decision);
     },

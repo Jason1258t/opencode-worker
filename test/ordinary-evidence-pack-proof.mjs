@@ -516,6 +516,14 @@ for (const scenario of selected)
         assert.equal(await readFile(join(project.repo, 'value.js'), 'utf8'), 'uncommitted');
       }
       if (scenario === 'crash-before-send') {
+        peer.db.exec('BEGIN IMMEDIATE');
+        try {
+          await assert.rejects(other.resume(receipt.claimIdentity), /отдельной транзакции/);
+          await assert.rejects(other.deliver(intent), /отдельной транзакции/);
+          await assert.rejects(other.resolve(receipt.claimIdentity, { cancel: true }), /отдельной транзакции/);
+        } finally {
+          peer.db.exec('ROLLBACK');
+        }
         const child = fork(
           new URL('./ordinary-crash-before-send.mjs', import.meta.url),
           [join(root, 'queue.db'), receipt.claimIdentity],
