@@ -45,3 +45,5 @@ test('exact authenticated one-shot approval and reviewed inactive release requir
   assert.equal((await run({ grantId, action })).status, 'denied');
   assert.equal(starts, 1);
 });
+
+import './workspace-tools-cases.mjs';
