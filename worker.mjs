@@ -1665,6 +1665,9 @@ export class Worker {
         );
       if (!['failed', 'cancelled'].includes(task.status) || task.cleanupError)
         throw new Error('Повтор доступен после завершённой ошибки или отмены');
+      const memoryPrevious = task.attempts.at(-1);
+      if (memoryPrevious && this.store.attemptResult(id, memoryPrevious.number)?.reason === REASONS.memoryIdle)
+        throw new Error('Ручной повтор после memory-idle требует отдельной приёмки (#1021); трекер не изменён');
       if (task.loop?.detected && !force)
         throw new Error(
           `Обнаружен повтор одного шага без прогресса (${task.loop.reason ?? task.loop.signature ?? 'подробности в ocw diagnose'}). ` +

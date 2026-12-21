@@ -553,3 +553,20 @@ test('выключение opt-in после перезапуска запрещ
     });
   }
 });
+
+test('ручной retry после memory-idle отклоняется до трекера и восстановления файлов', async (t) => {
+  for (const resume of [false, true]) {
+    for (const force of [false, true]) {
+      await t.test(JSON.stringify({ resume, force }), async (t) => {
+        const { worker, read, id, worktree } = await interrupted(t, { memory: true });
+        worker.store.update(id, { status: 'failed' });
+        const before = read();
+        worker.tracker = new Proxy({}, { get: () => assert.fail('трекер не должен вызываться') });
+        await assert.rejects(worker.retry(id, { resume, force }), /Ручной повтор после memory-idle/);
+        assert.deepEqual(read(), before);
+        assert.equal(fs.readFileSync(path.join(worktree, 'draft'), 'utf8'), 'unstaged');
+        assert.equal(fs.readFileSync(path.join(worktree, 'new'), 'utf8'), 'untracked');
+      });
+    }
+  }
+});
