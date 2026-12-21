@@ -173,6 +173,7 @@ const help = `Очередь OpenCode Worker
   ocw add --project tfc-plans --text 'Dev-задача #430 «…» — dev_get id=430 — URL'
   ocw add --project tfc-plans --file prompt.txt  (или --file - для stdin)
   ocw quality catalog | evaluate --file FILE --db FILE | show ID --db FILE — офлайн-проверка записанного ответа
+  ocw quota show | refresh SOURCE — свежесть доверенных наблюдений, обновление только из защищённого источника
   ocw quality pipeline-fixture --file SCENARIO --db FILE --run-id ID — штатный pipeline с локальным transport
   ocw quality fixture --file SCENARIO --db FILE --run-id ID | recover ID --db FILE — только собственная HTTP-фикстура
   ocw list | current | history | status | resources
@@ -267,6 +268,26 @@ async function main() {
   const [command, id] = positional;
   if (!command) {
     console.log(help);
+    return;
+  }
+  if (command === 'quota') {
+    if (
+      Object.keys(flags).some((k) => !['url', 'config', 'json'].includes(k)) ||
+      !['show', 'refresh'].includes(id) ||
+      positional.length !== (id === 'show' ? 2 : 3)
+    )
+      throw new Error('Команды: ocw quota show | refresh SOURCE; числовой бюджет и путь не принимаются');
+    console.log(
+      JSON.stringify(
+        await apiRequest(
+          flags,
+          id === 'show' ? '/quota' : '/quota/refresh',
+          id === 'show' ? {} : { method: 'POST', body: { sourceId: positional[2] } },
+        ),
+        null,
+        2,
+      ),
+    );
     return;
   }
   if (command === 'quality') {
