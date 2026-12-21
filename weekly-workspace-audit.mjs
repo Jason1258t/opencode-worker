@@ -52,7 +52,7 @@ export function checkWeeklyJob(job, jobs, { projects, weeklyWorkspaceAuditJobId 
 async function git(repo, deadline, ...args) {
   const timeout = Math.min(5000, deadline - Date.now());
   if (timeout <= 0) throw new Error('Время аудита истекло');
-  const { stdout } = await execute(
+  const { stdout, stderr } = await execute(
     'git',
     ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', repo, ...args],
     {
@@ -69,6 +69,7 @@ async function git(repo, deadline, ...args) {
       },
     },
   );
+  if (stderr.trim()) throw new Error('Git не подтвердил полноту проверки');
   return stdout;
 }
 
@@ -102,15 +103,26 @@ async function inspectTree(repo, fields, owners, known, base, deadline) {
   // Локальные clean/process-фильтры могут запускать команды даже из git status.
   if (/^filter\..+\.(clean|process)$/m.test(await read('config', '--name-only', '--list'))) return 'protected';
   // У подмодуля собственная конфигурация фильтров. Не входить в него даже при смене индекса.
-  const index = await read('ls-files', '--stage', '-z');
-  if (/(?:^|\0)160000 /.test(index)) return 'protected';
-  if (await read('status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=all'))
+  // Только обычные записи индекса. S и строчные метки скрывают изменения от status.
+  const index = await read('ls-files', '-v', '--stage', '-z');
+  if (index.split('\0').some((entry) => entry && (!entry.startsWith('H ') || entry.startsWith('H 160000 '))))
+    return 'protected';
+  if (
+    await read(
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=normal',
+      '--ignored=matching',
+      '--ignore-submodules=all',
+    )
+  )
     return 'dirty';
   try {
     await git(repo, deadline, 'merge-base', '--is-ancestor', sha, base);
     return 'cleanMerged';
   } catch (error) {
-    if (error.code === 1 && !error.killed) return 'unmerged';
+    if (error.code === 1 && !error.killed && error.stderr?.trim() === '') return 'unmerged';
     throw error;
   }
 }

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { qualitySummary } from './quality-cases.mjs';
 import { TrustedQuota } from './trusted-quota.mjs';
 import { runReleaseChecks, safeReleaseFailure, releaseFailureReason } from './release-checks.mjs';
@@ -59,7 +60,7 @@ import {
   resolveOllamaKey,
   saveModelChoice,
 } from './config.mjs';
-import { recoverAttempt } from './recovery.mjs';
+import { recoverAttempt, verifyRecovery, rootSessionForAttempt } from './recovery.mjs';
 import { appendJournal, lastUsefulStep, readJournal, readTools } from './journal.mjs';
 import { artifactList, diffSummary, exportAttempt, relatedWorktrees, restoreCancelledAttempt } from './artifacts.mjs';
 import { detectLoop } from './loop.mjs';
@@ -1720,6 +1721,7 @@ export class Worker {
           queueGeneration: queuedCard.task.queueGeneration,
         }),
         recovery,
+        automaticResumeFrom: null,
         status: 'pending',
         error: null,
         cancelRequested: false,
@@ -3499,6 +3501,75 @@ export class Worker {
       availability: this.availability.records,
     });
   }
+  // Проверка по первому зафиксированному результату, а не по изменяемому result.json.
+  automaticRecoveryIdentity(task, attempt) {
+    const record = this.store.attemptResult(task.id, attempt.number);
+    const result = record?.result;
+    const source = result?.provenance;
+    const generation = task.queueGeneration;
+    const local = !this.tracker && generation == null && source?.queueGeneration == null;
+    if (
+      record?.outcome !== 'failed' ||
+      !safeStreamRecovery(task, attempt, result) ||
+      (!local && (!Number.isSafeInteger(generation) || generation < 1 || source.queueGeneration !== generation)) ||
+      completionCaveat(result).completionKind ||
+      result.stageEvidence?.claimOutcomeUncertain ||
+      this.store.hasReleaseEvidence(task.id)
+    )
+      throw new Error('Не доказана безопасность продолжения исходной попытки');
+    return {
+      queueId: task.id,
+      generation: generation ?? null,
+      sessionId: source.rootSessionId,
+      provider: attempt.provider,
+    };
+  }
+
+  stopRecovery(task) {
+    this.store.update(task.id, {
+      status: 'failed',
+      error: 'Продолжение остановлено: требуется сверка исходной попытки и доставки',
+      finishedAt: Date.now(),
+      waitNetwork: false,
+      recovery: null,
+    });
+  }
+
+  lostScheduledRecovery(task) {
+    const last = task.attempts.at(-1);
+    const scheduled = task.automaticResumeFrom != null && task.automaticResumeFrom === last?.number;
+    if (!scheduled && !task.waitNetwork) return false;
+    const result = last && this.store.attemptResult(task.id, last.number)?.result;
+    if (!scheduled && (!result?.resumeable || !this.agentStarted(last, result))) return false;
+    if (
+      ['verified-stream', 'false-blocker'].includes(task.recovery?.note) &&
+      result?.sessionId &&
+      task.recovery.sessionId === result.sessionId
+    )
+      return false;
+    if (isDeepStrictEqual(task, this.store.get(task.id))) this.stopRecovery(task);
+    return true;
+  }
+
+  async verifyScheduledRecovery(task) {
+    const saved = task.recovery;
+    const previous = task.attempts.at(-1);
+    const identity = this.automaticRecoveryIdentity(task, previous);
+    if (
+      saved.from !== previous.number ||
+      saved.queueId !== identity.queueId ||
+      saved.generation !== identity.generation ||
+      saved.provider !== identity.provider ||
+      saved.expectedModel !== previous.model ||
+      saved.worktree !== previous.worktree ||
+      saved.branch !== previous.branch ||
+      saved.sessionId !== identity.sessionId ||
+      (await rootSessionForAttempt(previous)) !== identity.sessionId
+    )
+      throw new Error('Сохранённое продолжение относится к другой попытке');
+    await verifyRecovery(this.config.projects[task.project], saved, identity.provider);
+  }
+
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
     const id = this.executorId(provider);
     const paused = () => this.store.paused() || this.executorPaused(id);
@@ -3511,6 +3582,18 @@ export class Worker {
     )
       return;
     task = current;
+    if (this.lostScheduledRecovery(task)) return;
+    const scheduled = ['verified-stream', 'false-blocker'].includes(task.recovery?.note);
+    if (scheduled) {
+      try {
+        await this.verifyScheduledRecovery(task);
+      } catch {
+        if (!isDeepStrictEqual(this.store.get(task.id), task)) return;
+        this.stopRecovery(task);
+        return;
+      }
+      if (!isDeepStrictEqual(this.store.get(task.id), task) || paused()) return;
+    }
     const nvidiaPlan = provider === SLOT_NVIDIA ? this.nvidiaAdmissionDecision(task) : null;
     if (nvidiaPlan && (provider !== SLOT_NVIDIA || nvidiaPlan.action !== 'retry')) {
       if (provider === SLOT_NVIDIA && task.error !== 'Ожидание свежей проверки резерва NVIDIA того же тира')
@@ -3625,6 +3708,19 @@ export class Worker {
     ) {
       if (reservation) this.store.releaseQuota(reservation.id);
       return;
+    }
+    if (scheduled) {
+      if (!isDeepStrictEqual(current, this.store.get(task.id))) {
+        if (reservation) this.store.releaseQuota(reservation.id);
+        return;
+      }
+      try {
+        this.automaticRecoveryIdentity(current, current.attempts.at(-1));
+      } catch {
+        if (reservation) this.store.releaseQuota(reservation.id);
+        this.stopRecovery(current);
+        return;
+      }
     }
     const started = await this.instanceFor(provider).start(task, {
       trustedUnits: this.trustedUnits,
@@ -4038,13 +4134,13 @@ export class Worker {
     }
     const routeFault = !crashed && nvidiaRouteFault({ task, attempt, result });
     const safeNetworkRecovery = safeStreamRecovery(task, attempt, result);
-    const safeFalseBlockerRecovery = result.falseBlocker === true && !task.cancelRequested;
+    const requestedContinuation = !result.ok && result.resumeable === true && this.agentStarted(attempt, result);
     if (!result.ok && this.agentStarted(attempt, result)) {
       // A runner can still prove an existing non-network retry happened before every tool.
       // A started stream interruption, however, must never fall back to a fresh task.
       result.retryable =
         !routeFault && result.retryable === true && result.toolUsed === false && result.resumeable !== true;
-      result.resumeable = safeNetworkRecovery || safeFalseBlockerRecovery;
+      result.resumeable = safeNetworkRecovery;
     }
     // Эксплуатационный контекст исполнителя для оценки #683 (не меняет исход попытки).
     // firstAccepted/regressed/accepted пишутся внешней приёмкой (#696); если их нет —
@@ -4073,7 +4169,8 @@ export class Worker {
     result.modelMs = typeof result.modelMs === 'number' ? result.modelMs : null;
     result.tokens = typeof result.tokens === 'number' ? result.tokens : null;
     const updated = this.store.update(task.id, {
-      status: result.ok ? 'completed' : 'pending',
+      // Пока идёт сверка, падение процесса не должно оставить задачу для старта с нуля.
+      status: result.ok ? 'completed' : requestedContinuation ? 'failed' : 'pending',
       recovery: attempt.recovery ?? null,
       attempts: task.attempts,
       finishedAt: null,
@@ -4167,8 +4264,9 @@ export class Worker {
     // Сетевой сбой после старта агента — не повтор попытки, а продолжение той же сессии (как retry --resume):
     // агент сверит уже сделанное и закончит оставшееся. Заграждения те же: maxAttempts и зацикливание.
     let recovery = null;
+    let recoveryDenied = requestedContinuation && !safeNetworkRecovery;
     if (
-      (safeNetworkRecovery || safeFalseBlockerRecovery) &&
+      safeNetworkRecovery &&
       !result.ok &&
       !pilotAttempt &&
       !loop.detected &&
@@ -4177,20 +4275,21 @@ export class Worker {
       retries + 1 < this.config.maxAttempts
     ) {
       try {
-        recovery = await recoverAttempt(this.config.projects[task.project], attempt, this.config);
+        const identity = this.automaticRecoveryIdentity(task, attempt);
+        recovery = await recoverAttempt(this.config.projects[task.project], attempt, this.config, identity);
         // Продолжение после ложной блокировки: следующая попытка получит в промпте факты самопроверки
         // и прямое указание выполнить стендовый инструмент, а не повторять заявление.
-        if (result.falseBlocker) recovery.note = 'false-blocker';
-        else {
-          recovery.note = 'verified-stream';
-          recovery.expectedModel = attempt.model;
-        }
+        recovery.queueId = identity.queueId;
+        recovery.generation = identity.generation;
+        recovery.note = result.falseBlocker ? 'false-blocker' : 'verified-stream';
+        recovery.expectedModel = attempt.model;
       } catch (e) {
+        recoveryDenied = true;
         appendJournal(attempt.dir, {
           stage: 'resume',
           event: 'schedule',
           status: 'error',
-          detail: `продолжение невозможно — обычный повтор или финальный сбой: ${e.message}`,
+          detail: `продолжение отклонено, требуется ручная сверка: ${e.message}`,
           attempt: attempt.number,
           error: { message: e.message },
         });
@@ -4201,6 +4300,7 @@ export class Worker {
       !result.ok &&
       !pilotAttempt &&
       !resume &&
+      !recoveryDenied &&
       result.retryable &&
       (!this.agentStarted(attempt, result) || (result.toolUsed === false && !result.resumeable)) &&
       !loop.detected &&
@@ -4212,6 +4312,7 @@ export class Worker {
     const networkError = !result.ok && result.network && isNetworkFailure(result.network);
     const canAttemptMore = retries + 1 < this.config.maxAttempts;
     const waitNetwork =
+      !recoveryDenied &&
       !result.ok &&
       !pilotAttempt &&
       !loop.detected &&
@@ -4258,14 +4359,17 @@ export class Worker {
       attempts: updated.attempts,
       result: updated.result,
       recovery: resume ? recovery : null,
+      automaticResumeFrom: resume ? attempt.number : null,
       nvidiaFailover,
       error: result.ok
         ? null
-        : waitNetwork
-          ? `Ожидание сети: ${failureText(result.network) || String(result.error ?? '').slice(0, 200)}`
-          : waitingForSameTier
-            ? 'Ожидание свежей проверки резерва NVIDIA того же тира'
-            : (updated.error ?? 'Попытка завершилась ошибкой'),
+        : recoveryDenied
+          ? 'Продолжение отклонено: требуется ручная сверка попытки и доставки'
+          : waitNetwork
+            ? `Ожидание сети: ${failureText(result.network) || String(result.error ?? '').slice(0, 200)}`
+            : waitingForSameTier
+              ? 'Ожидание свежей проверки резерва NVIDIA того же тира'
+              : (updated.error ?? 'Попытка завершилась ошибкой'),
       finishedAt: result.ok || waitNetwork || resume || retry ? null : Date.now(),
       retryCount: waitNetwork ? retries : resume || retry ? retries + 1 : retries,
       notBefore: waitNetwork
@@ -4314,7 +4418,7 @@ export class Worker {
         attempt: attempt.number,
       });
     }
-    if (!result.ok && !resume && !retry && !waitNetwork && !claimOutcomeUncertain) {
+    if (!result.ok && !resume && !retry && !waitNetwork && !claimOutcomeUncertain && !recoveryDenied) {
       this.trackOutcome(final, this.agentStarted(attempt, result), { dropped: true });
       await this.afterFailure(final, attempt);
     }
@@ -5153,6 +5257,7 @@ export class Worker {
         }
         // Сеть вернулась к задаче, которая ждала её. Если задачу нельзя ни повторить,
         // ни продолжить сессию — возвращаем в «Надо», иначе она застрянет в ожидании сети.
+        if (this.lostScheduledRecovery(next)) return;
         if (next.waitNetwork) {
           const lastAttempt = next.attempts.at(-1);
           const lastResult = lastAttempt ? (this.store.attemptResult(next.id, lastAttempt.number)?.result ?? {}) : {};
@@ -5301,6 +5406,7 @@ export class Worker {
         }
         // Сеть вернулась к задаче, которая ждала её. Если задачу нельзя ни повторить,
         // ни продолжить сессию — возвращаем в «Надо», иначе она застрянет в ожидании сети.
+        if (this.lostScheduledRecovery(next.task)) continue;
         if (next.task.waitNetwork) {
           const lastAttempt = next.task.attempts.at(-1);
           const lastResult = lastAttempt

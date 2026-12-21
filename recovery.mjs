@@ -120,11 +120,15 @@ export async function rootSessionForAttempt(attempt) {
   throw new Error('Идентификатор ведущей сессии не доказан; автоматическое продолжение запрещено');
 }
 
-export async function recoverAttempt(project, attempt, config) {
+export async function recoverAttempt(project, attempt, config, expected = null) {
   if (!attempt) throw new Error('Нет предыдущей попытки для продолжения');
   const sessionId = await rootSessionForAttempt(attempt);
+  if (expected && sessionId !== expected.sessionId)
+    throw new Error('Ведущая сессия не совпадает с результатом попытки');
   // Продолжение остаётся в слоте прошлой попытки: её worktree, ветка и сессия — одни и те же.
   const provider = attemptProvider(attempt);
+  if (expected && (!provider || provider !== expected.provider))
+    throw new Error('Исходный слот продолжения не подтверждён');
   const recovery = {
     sessionId,
     worktree: attempt.worktree,

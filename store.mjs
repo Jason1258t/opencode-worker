@@ -771,6 +771,16 @@ export class Store {
         .run(JSON.stringify(intent), taskId, number).changes === 1
     );
   }
+  // Даже незавершённое намерение выпуска запрещает повтор внешних действий этой записи очереди.
+  hasReleaseEvidence(taskId) {
+    return Boolean(
+      this.db
+        .prepare(
+          'SELECT 1 FROM attempt_release_intent WHERE task_id=? UNION ALL SELECT 1 FROM attempt_release WHERE task_id=? LIMIT 1',
+        )
+        .get(taskId, taskId),
+    );
+  }
   pendingAttemptRelease(limit = 1) {
     return this.db
       .prepare(
