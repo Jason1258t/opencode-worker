@@ -1,3 +1,4 @@
+import { launchUnit } from './ordinary-unit-proof.mjs';
 import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,8 +22,18 @@ const { openOrdinaryEvidence } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-evidence-ledger.mjs')
 );
 const scenarios = ['success', 'tamper', 'partial', 'failed', 'cancelled', 'cancel-in-flight', 'new-claim'];
-const selected = process.env.OCW_ORDINARY_DISPOSABLE === '1' ? [process.env.OCW_ORDINARY_CASE] : scenarios;
-assert.ok(selected.every((name) => scenarios.includes(name) || ['opencode', 'residual'].includes(name)));
+const systemd = process.env.OCW_ORDINARY_SYSTEMD === '1';
+if (systemd) {
+  assert.equal(process.env.GITHUB_ACTIONS, 'true');
+  assert.equal(process.env.OCW_RUNNER_KIND, 'github-hosted');
+  assert.equal(process.env.OCW_ORDINARY_DISPOSABLE, undefined);
+}
+const selected = systemd
+  ? ['systemd']
+  : process.env.OCW_ORDINARY_DISPOSABLE === '1'
+    ? [process.env.OCW_ORDINARY_CASE]
+    : scenarios;
+assert.ok(selected.every((name) => scenarios.includes(name) || ['opencode', 'residual', 'systemd'].includes(name)));
 for (const scenario of selected)
   test(
     'Обычная попытка с раздельными свидетельствами — ' + scenario,
@@ -35,19 +46,30 @@ for (const scenario of selected)
       const linux = process.env.OCW_ORDINARY_DISPOSABLE === '1';
       if (linux) prepareDisposableRole();
       const observer = fork(new URL('./local-edit-observer.mjs', import.meta.url), [], {
-        env: linux ? { OCW_ORDINARY_DISPOSABLE: '1' } : {},
+        env: systemd
+          ? {
+              HOME: process.env.HOME,
+              PATH: process.env.PATH,
+              XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+              DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
+            }
+          : linux
+            ? { OCW_ORDINARY_DISPOSABLE: '1' }
+            : {},
         execArgv: [],
       });
       const handshake = once(observer, 'message');
       if (linux) dropFixtureRole(10481);
       const shared = linux ? '/tmp/ordinary-pack-view' : null;
       if (linux) await mkdir(shared, { mode: 0o750 });
-      const root = await mkdtemp(join(tmpdir(), 'ordinary-http-'));
+      const root = await mkdtemp(join(systemd ? process.env.HOME : tmpdir(), 'ordinary-http-'));
+      const work = systemd ? await mkdtemp(join(process.env.HOME, 'ordinary-attempt-')) : root;
       let store = new Store(join(root, 'queue.db'));
 
       t.after(async () => {
         if (!linux && observer.exitCode === null) observer.kill();
         store.close();
+        if (systemd) await rm(work, { recursive: true, force: true });
         await rm(root, { recursive: true, force: true });
       });
       const [hello] = await handshake;
@@ -127,7 +149,8 @@ for (const scenario of selected)
       const config = { agentName: 'OCWorker', model: 'freellmapi/' + profile.route, freellmapiEnabled: true };
       const attempt = {
         number: 1,
-        dir: root,
+        dir: work,
+        ...(systemd ? { unit: 'ocw-' + a.queueId.replaceAll('-', '') + '-1.service' } : {}),
         executorId: a.executorId,
         ordinaryAdmission: {
           queueId: a.queueId,
@@ -160,9 +183,11 @@ for (const scenario of selected)
       });
       assert.equal(brief.trim(), 'fixture only');
       assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
-      const artifact = join(shared ?? root, 'ordinary-review.json');
+      const unit = systemd ? await launchUnit(t, store, task, attempt, receipt, invocation, root) : null;
+      const artifact = join(shared ?? work, 'ordinary-review.json');
       observer.send({
         scenario,
+        unitProof: unit?.unitProof,
         ...(snapshot
           ? {
               key,
@@ -208,6 +233,13 @@ for (const scenario of selected)
           }),
         },
         trustedUnits: { owns: () => false, cleanup: async () => true },
+        ...(unit
+          ? {
+              executor: unit.executor,
+              trustedUnits: unit.trustedUnits,
+              trustedScreenshot: { attach: async () => null },
+            }
+          : {}),
         collector: { recordNativeGeneration: async () => {}, recordUsageTree: async () => {} },
         workspaceHygiene: async () => null,
         ordinaryRouteState: () => null,
@@ -221,8 +253,18 @@ for (const scenario of selected)
             ...(execution ?? { ordinaryReview: 'ordinary-review.json' }),
             ...(partial ? { completionKind: 'handoff', warning: 'Остаток работы' } : {}),
           };
-      await writeFile(join(root, 'result.json'), JSON.stringify(result));
+      if (!unit) await writeFile(join(root, 'result.json'), JSON.stringify(result));
+      else {
+        const state = await unit.executor.inspect(attempt.unit);
+        assert.ok(unit.trustedUnits.success(task, attempt, state, unit.executor.runnerPresence(attempt, state)));
+        assert.equal(
+          unit.trustedUnits.success(task, attempt, { ...state, InvocationID: '0'.repeat(32) }, false),
+          false,
+        );
+        assert.equal(unit.trustedUnits.success(task, attempt, state, true), false);
+      }
       await worker.reconcile(store.get(task.id));
+      if (unit) assert.equal(unit.trustedUnits.row(task, attempt).cleaned, 1);
       assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
       const route = 'tasks/' + a.devId;
       if (status === 'review')
@@ -291,6 +333,7 @@ for (const scenario of selected)
         .prepare("select payload from ordinary_evidence where role='witness' and completion=?")
         .get(intent.completionId);
       assert.deepEqual(JSON.parse(saved.payload).record.artifact, review);
+      if (unit) assert.deepEqual(JSON.parse(saved.payload).record.systemd, unit.unitProof.identity);
       if (scenario === 'opencode') {
         assert.deepEqual(JSON.parse(saved.payload).record.isolation, {
           editorUid: 10483,
@@ -390,7 +433,7 @@ for (const scenario of selected)
     },
   );
 
-if (!process.env.OCW_ORDINARY_DISPOSABLE) {
+if (!systemd && !process.env.OCW_ORDINARY_DISPOSABLE) {
   test('Одна квитанция при двух независимых клиентах разрешает ровно один запуск', async (t) => {
     const f = await fixture(t, {
       exclusiveLaunch: true,

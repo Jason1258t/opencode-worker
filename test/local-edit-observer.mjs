@@ -1,3 +1,4 @@
+import { observeUnit } from './ordinary-unit-proof.mjs';
 // Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
 import { localEditModel } from './ordinary-linux-model.mjs';
 import { generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
@@ -23,13 +24,22 @@ const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const invocation = randomUUID();
 process.send({ privateMarker, invocation, key: publicKey.export({ format: 'pem', type: 'spki' }) });
 const [start] = await once(process, 'message');
-const workspace = linux ? '/tmp/ordinary-result' : await realpath(await mkdtemp(join(tmpdir(), 'edit-observer-')));
+const workspace = start.unitProof
+  ? join(start.unitProof.dir, 'edit')
+  : linux
+    ? '/tmp/ordinary-result'
+    : await realpath(await mkdtemp(join(tmpdir(), 'edit-observer-')));
 try {
   const before = 'export const value = 1;';
   const file = 'value.js';
   const expected = 'export const value = 2;';
-  let child, native, calls;
-  if (linux) {
+  let child, native, calls, systemd;
+  if (start.unitProof) {
+    assert.equal(start.scenario, 'systemd');
+    assert.equal(linux, false);
+    systemd = await observeUnit(start, invocation);
+    child = { status: 0, stderr: '' };
+  } else if (linux) {
     await assert.rejects(readFile(start.queue), { code: 'EACCES' });
     await assert.rejects(open(start.packFile, 'r+'), { code: 'EACCES' });
     assert.deepEqual(editorProcesses(), [runner.pid]);
@@ -137,6 +147,7 @@ try {
       validUntil: issuedAt + 30000,
       outcome,
       artifact: review,
+      systemd,
       isolation: linux ? { editorUid: 10483, remaining: 0, externalNetwork: false, modelCalls: calls ?? 0 } : undefined,
       noIrreversibleEffect: true,
       acceptance: outcome === 'success' ? 'verified' : 'incomplete',
@@ -147,6 +158,6 @@ try {
     process.send({ payload, signature: sign(null, Buffer.from(payload), privateKey).toString('base64') });
   }
 } finally {
-  if (!linux) await rm(workspace, { recursive: true, force: true });
+  if (!linux && !start.unitProof) await rm(workspace, { recursive: true, force: true });
   process.disconnect();
 }
