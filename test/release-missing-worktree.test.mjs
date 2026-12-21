@@ -213,3 +213,84 @@ test('Классификатор ограничивает этапы и не р�
       : { stage: 'project-check', class: 'missing-tool', code: 'ENOENT' },
   );
 });
+
+test('Безопасный сбой сохраняется через reconcile, журнал, diagnose и публичную историю', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-observation-'));
+  const worker = new Worker(
+    { stateDir: dir, projects: {}, agentName: 'fixture', maxAttempts: 1, pollMs: 25 },
+    {
+      async inspect() {
+        return { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', MainPID: 0, Result: 'success' };
+      },
+    },
+  );
+  t.after(async () => {
+    await worker.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const { safeReleaseFailure, releaseFailureReason } = await import('../release-checks.mjs');
+  const failure = { stage: 'contracts', class: 'exit', code: 7 };
+  const secret = 'fixture-secret-not-for-projection';
+  for (const bad of [
+    { ...failure, stage: secret },
+    { ...failure, class: secret },
+    { ...failure, code: secret },
+    { ...failure, stderr: secret },
+  ])
+    assert.equal(safeReleaseFailure(bad), null);
+  worker.releaseStage = async () => ({
+    ready: false,
+    checks: 'failed',
+    delivery: 'blocked',
+    reason: releaseFailureReason(failure),
+    failure,
+  });
+  const row = worker.store.add('fixture', 'Dev-задача #1051');
+  const attempt = {
+    number: 1,
+    unit: 'fixture-unit',
+    dir,
+    startedAt: Date.now() - 100,
+    provider: 'nvidia',
+    model: 'fixture',
+    activeMs: 50,
+  };
+  worker.store.update(row.id, { status: 'running', attempts: [attempt] });
+  fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({ ok: true, commits: [], finishedAt: Date.now() }));
+  await worker.reconcile(worker.store.get(row.id));
+  assert.deepEqual(worker.store.attemptRelease(row.id, 1).failure, failure);
+  const journal = fs.readFileSync(path.join(dir, 'journal.jsonl'), 'utf8');
+  assert.match(journal, /класс exit, код 7/);
+  const snapshot = await worker.snapshot();
+  assert.deepEqual(snapshot.history[0].release.failure, failure);
+  assert.match(snapshot.history[0].release.warning, /код 7/);
+  const diagnosis = await worker.diagnose(row.id);
+  assert.deepEqual(diagnosis.attempts[0].release.failure, failure);
+  assert.ok(!JSON.stringify(snapshot).includes(secret));
+  // Историческая/повреждённая квитанция не протаскивает произвольный failure в публичный снимок.
+  worker.store.attemptRelease = () => ({
+    ready: false,
+    checks: 'failed',
+    delivery: 'blocked',
+    failure: { ...failure, code: secret },
+    reason: secret,
+  });
+  const malformed = await worker.snapshot();
+  assert.equal(malformed.history[0].release.failure, undefined);
+  assert.ok(!JSON.stringify(malformed).includes(secret));
+});
+
+test('Пустой список без worktree остаётся отсутствием выпуска, а не приёмкой', async () => {
+  const ctx = Object.assign(Object.create(Worker.prototype), {
+    config: { projects: { fixture: { repo: os.tmpdir() } } },
+  });
+  const receipt = await ctx.releaseStage({
+    task: { project: 'fixture' },
+    attempt: { number: 1 },
+    result: { ok: true, commits: [] },
+  });
+  assert.equal(receipt.ready, true);
+  assert.equal(receipt.checks, 'not-run');
+  assert.equal(receipt.delivery, 'not-requested');
+  assert.equal(receipt.accepted, undefined);
+});

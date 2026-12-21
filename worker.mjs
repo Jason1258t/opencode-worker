@@ -1,4 +1,4 @@
-import { runReleaseChecks } from './release-checks.mjs';
+import { runReleaseChecks, safeReleaseFailure, releaseFailureReason } from './release-checks.mjs';
 import { IsolatedControllerCanary } from './isolated-controller-canary.mjs';
 import { TrustedUnitLifecycle } from './trusted-unit-lifecycle.mjs';
 import { safeStreamRecovery } from './interruption-recovery.mjs';
@@ -1352,14 +1352,16 @@ export class Worker {
       if (attempt.outcome === 'completed') {
         const release = this.store.attemptRelease(attempt.queueId, attempt.number);
         if (release) {
-          row.release = { checks: release.checks, delivery: release.delivery };
+          const failure = safeReleaseFailure(release.failure);
+          row.release = { checks: release.checks, delivery: release.delivery, ...(failure && { failure }) };
           // Акт доставки хранится отдельно от фактического результата модели.
           // Не читаем произвольные поля/сырой reason из штатной квитанции в публичный снимок.
           if (!release.ready && release.delivery !== 'pilot-hold')
             row.release.warning =
-              release.delivery === 'git-confirmed'
+              releaseFailureReason(failure) ??
+              (release.delivery === 'git-confirmed'
                 ? 'Коммиты в origin/main; проверки выпуска и деплой не подтверждены.'
-                : 'Доставка не подтверждена.';
+                : 'Доставка не подтверждена.');
         }
       }
       if (!globalNewest) {
@@ -4363,14 +4365,14 @@ export class Worker {
           stage: 'release',
           event: receipt.delivery,
           status: receipt.ready ? 'ok' : 'error',
-          detail: receipt.reason ?? 'Проверки выпуска завершены.',
+          detail: releaseFailureReason(receipt.failure) ?? receipt.reason ?? 'Проверки выпуска завершены.',
           attempt: attempt.number,
         });
         if (!receipt.ready) {
           const prior = this.store.get(final.id).notice;
           const outcome =
             receipt.delivery === 'git-confirmed' ? 'Git-доставка подтверждена' : 'доставка не подтверждена';
-          const note = `Очередь воркера: выполнение попытки ${attempt.number} завершено, ${outcome}. ${receipt.reason ?? ''}`;
+          const note = `Очередь воркера: выполнение попытки ${attempt.number} завершено, ${outcome}. ${releaseFailureReason(receipt.failure) ?? receipt.reason ?? ''}`;
           this.notice(final, prior ? `${prior}\n\n${note}` : note);
         } else {
           try {
@@ -4673,7 +4675,7 @@ export class Worker {
           }
           const failure = await runReleaseChecks(checks, worktree);
           if (failure)
-            return receipt('failed', 'blocked', `Проверка выпуска ${failure.stage} не пройдена; доставки не было.`, {
+            return receipt('failed', 'blocked', releaseFailureReason(failure), {
               failure,
             });
           if (typeof branch !== 'string' || (await git(worktree, 'branch', '--show-current')).stdout.trim() !== branch)

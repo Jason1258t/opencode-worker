@@ -31,3 +31,44 @@ export async function runReleaseChecks(checks, cwd) {
   }
   return null;
 }
+
+// Защищённая проекция квитанции: неизвестные поля и значения не публикуются.
+export function safeReleaseFailure(value) {
+  const stages = [
+    'contracts',
+    'smoke',
+    'lint',
+    'check',
+    'project-check',
+    'distribution',
+    'format',
+    'types',
+    'package',
+    'syntax',
+    'diff',
+    'check-plan',
+  ];
+  const classes = ['missing-tool', 'permission', 'execution', 'timeout', 'signal', 'exit', 'invalid-plan'];
+  if (
+    !value ||
+    Object.keys(value).sort().join(',') !== 'class,code,stage' ||
+    !stages.includes(value.stage) ||
+    !classes.includes(value.class)
+  )
+    return null;
+  const code = value.code;
+  if (
+    code !== null &&
+    !['ENOENT', 'EACCES', 'EPERM'].includes(code) &&
+    !(Number.isInteger(code) && code >= 0 && code <= 255)
+  )
+    return null;
+  return { stage: value.stage, class: value.class, code };
+}
+
+export function releaseFailureReason(value) {
+  const failure = safeReleaseFailure(value);
+  return failure
+    ? `Проверка выпуска ${failure.stage} не пройдена: класс ${failure.class}, код ${failure.code ?? 'не установлен'}; доставки не было.`
+    : null;
+}
