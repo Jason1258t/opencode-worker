@@ -62,6 +62,58 @@ export async function readSSE(body, accept, overflow = () => {}) {
   }
 }
 
+// OpenCode 2.1 публикует MCP внутри execute. Состав каталога фиксируется в начале шага.
+export const readInstructions = `Для чтения сборки используй execute. Собирай цепочку в один вызов, например:
+return await tools["tfc-pack-read"].code({code:'const tags=async id=>(await tags_of({id})).items;const a=await tags("minecraft:iron_ingot"),b=await tags("minecraft:gold_ingot");return a.filter(t=>b.includes(t))'})
+Функции чтения глобальны только внутри строки code. Сигнатуры при необходимости — code({code:""}). Не вызывай pack_code. Запись и dev вызывай отдельными инструментами.`;
+
+export function readProfile(project, attempt, env, server) {
+  if (
+    project !== 'tfc-plans' ||
+    attempt.pilot ||
+    attempt.ordinaryAdmission ||
+    attempt.recovery ||
+    env.OPENCODE_CONFIG_CONTENT ||
+    env.OCW_READ_CODE_ONLY === '0'
+  )
+    return null;
+  if (
+    server?.type !== 'local' ||
+    server.enabled === false ||
+    JSON.stringify(server.command) !== JSON.stringify(['node', 'scripts/mcp/server-read.mjs'])
+  )
+    return null;
+  // В inline-конфигурации OpenCode 2.1 нужен плоский mcp, в проектном файле — mcp.servers.
+  return JSON.stringify({
+    mcp: {
+      'tfc-pack-read': {
+        type: 'local',
+        command: server.command,
+        environment: { ...server.environment, TFC_CODE_ONLY: '1' },
+      },
+    },
+  });
+}
+
+export async function waitForRead(request, cwd, timeout = 8000) {
+  const signal = AbortSignal.timeout(timeout);
+  try {
+    while (!signal.aborted) {
+      const response = await request('/api/mcp', {
+        signal,
+        headers: { 'x-opencode-directory': encodeURIComponent(cwd) },
+      });
+      const state = response.data?.find((s) => s.name === 'tfc-pack-read')?.status?.status;
+      if (state === 'connected') return true;
+      if (state === 'failed' || state === 'disabled') return false;
+      await delay(150, undefined, { signal });
+    }
+  } catch {
+    /* Старые версии API и недоступный MCP не блокируют запуск агента. */
+  }
+  return false;
+}
+
 export async function startOpenCodeSession({
   command,
   cwd,
@@ -77,6 +129,7 @@ export async function startOpenCodeSession({
   identity,
   delegation,
   diagnostic,
+  warmRead = false,
   childIdleTimeoutMs = 600000,
 }) {
   const password = randomBytes(32).toString('base64url');
@@ -140,7 +193,7 @@ export async function startOpenCodeSession({
   const request = async (endpoint, options = {}) => {
     const response = await fetch(new URL(endpoint, url), {
       ...options,
-      headers,
+      headers: { ...headers, ...options.headers },
       signal: options.signal
         ? AbortSignal.any([options.signal, AbortSignal.timeout(20000)])
         : AbortSignal.timeout(20000),
@@ -209,6 +262,12 @@ export async function startOpenCodeSession({
       if (typeof sessionId !== 'string' || !sessionId.startsWith('ses'))
         throw new Error('OpenCode server не создал сессию');
     }
+    if (warmRead)
+      diagnostic(
+        (await waitForRead(request, cwd))
+          ? 'MCP tfc-pack-read: подключён перед первым шагом'
+          : 'MCP tfc-pack-read: подключение не подтверждено, доступен shell MCP',
+      );
     projection = new OpenCodeTree({
       sessionId,
       emit,
