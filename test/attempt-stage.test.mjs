@@ -435,3 +435,33 @@ test('таймаут активного продолжения по памяти
   await worker.flushTracker();
   assert.deepEqual(writes, []);
 });
+
+test('потеря привязки memory-idle не превращает продолжение в сетевое', async (t) => {
+  for (const field of ['recovery', 'attempt', 'both', 'source', 'note', 'evidence', 'binding']) {
+    await t.test(field, async (t) => {
+      const { worker, read, writes, id } = await interrupted(t, { memory: true });
+      const { recovery, attempts, automaticResumeFrom } = read();
+      assert.equal(recovery.memoryIdle, true);
+      if (field === 'recovery' || field === 'both') delete recovery.memoryIdle;
+      if (field === 'attempt' || field === 'both') delete attempts[0].memoryIdle;
+      if (field === 'note') recovery.note = 'false-blocker';
+      if (field === 'evidence') attempts[0].memoryIdle.limitMs++;
+      worker.store.update(id, {
+        recovery: field === 'binding' ? null : recovery,
+        attempts,
+        automaticResumeFrom: field === 'source' || field === 'binding' ? null : automaticResumeFrom,
+        notBefore: Date.now() - 1,
+      });
+      worker.sample.mode = 'normal';
+      worker.normalSince = Date.now() - 2000;
+      worker.reserveTaskQuota = async () => assert.fail('резерв без привязки');
+      worker.instanceFor = () => assert.fail('старт без привязки');
+      await worker.launch(read());
+      assert.equal(read().status, 'failed');
+      assert.equal(read().recovery, null);
+      assert.notEqual(read().trackerOutcome, 'release');
+      await worker.flushTracker();
+      assert.deepEqual(writes, []);
+    });
+  }
+});

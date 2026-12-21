@@ -3532,11 +3532,48 @@ export class Worker {
     });
   }
 
+  // Маркер продолжения после освобождения памяти нельзя потерять или подменить сетевым.
+  memoryRecoveryBound(task, previous, record) {
+    if (!previous) return !task.recovery?.memoryIdle;
+    const saved = task.recovery;
+    const memory = record?.reason === REASONS.memoryIdle;
+    if (!memory && !previous.memoryIdle && !saved?.memoryIdle) return true;
+    const result = record?.result;
+    return (
+      memory &&
+      record.outcome === 'failed' &&
+      previous.memoryIdle?.kind === 'controller-idle' &&
+      previous.memoryIdle.shortenedByMemoryPressure === true &&
+      saved?.memoryIdle === true &&
+      saved.note === 'verified-stream' &&
+      task.automaticResumeFrom === previous.number &&
+      saved.from === previous.number &&
+      typeof result?.memoryStop === 'string' &&
+      /^[a-f0-9]{32}$/.test(result.memoryStop) &&
+      isDeepStrictEqual(result.interruption, {
+        ...previous.memoryIdle,
+        nextAction: 'resume-after-memory',
+        unitReleased: true,
+      })
+    );
+  }
+
   lostScheduledRecovery(task) {
     const last = task.attempts.at(-1);
     const scheduled = task.automaticResumeFrom != null && task.automaticResumeFrom === last?.number;
+    const automatic =
+      scheduled ||
+      task.recovery?.note === 'verified-stream' ||
+      task.recovery?.memoryIdle ||
+      (task.status === 'blocked' && last?.memoryIdle && task.retryCount > 0);
+    if (!automatic && !task.waitNetwork) return false;
+    const record = last && this.store.attemptResult(task.id, last.number);
+    if (automatic && !this.memoryRecoveryBound(task, last, record)) {
+      if (isDeepStrictEqual(task, this.store.get(task.id))) this.stopRecovery(task);
+      return true;
+    }
     if (!scheduled && !task.waitNetwork) return false;
-    const result = last && this.store.attemptResult(task.id, last.number)?.result;
+    const result = record?.result;
     if (!scheduled && (!result?.resumeable || !this.agentStarted(last, result))) return false;
     if (
       ['verified-stream', 'false-blocker'].includes(task.recovery?.note) &&
@@ -3553,6 +3590,7 @@ export class Worker {
     const previous = task.attempts.at(-1);
     const identity = this.automaticRecoveryIdentity(task, previous);
     if (
+      !this.memoryRecoveryBound(task, previous, this.store.attemptResult(task.id, previous.number)) ||
       saved.from !== previous.number ||
       saved.queueId !== identity.queueId ||
       saved.generation !== identity.generation ||
