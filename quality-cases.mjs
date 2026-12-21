@@ -1,6 +1,7 @@
 /** Офлайн-проверка записанных ответов: никаких вызовов моделей или исполнения их кода. */
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { decodeQualityHttpObservation, QUALITY_HTTP_OBSERVATION } from './quality-http-observation.mjs';
 
 const canonical = (v) =>
   Array.isArray(v)
@@ -308,7 +309,8 @@ export function openQualityFixtureJournal(db, { runId, configHash, runnerHash })
     if (
       context.configHash !== configHash ||
       context.datasetHash !== QUALITY_DATASET_HASH ||
-      context.runnerHash !== runnerHash
+      context.runnerHash !== runnerHash ||
+      context.observationContract?.decoderHash !== QUALITY_HTTP_OBSERVATION.decoderHash
     )
       throw new Error('ID runner уже занят другой конфигурацией');
     const record = readQualityRun(db, runId);
@@ -324,6 +326,7 @@ export function openQualityFixtureJournal(db, { runId, configHash, runnerHash })
     runId,
     configHash,
     runnerHash,
+    observationContract: QUALITY_HTTP_OBSERVATION,
     ownerPid: process.pid,
     startedAt: Date.now(),
   };
@@ -379,6 +382,10 @@ export function openQualityFixtureJournal(db, { runId, configHash, runnerHash })
     dispatch(handle) {
       const state = active.get(handle);
       if (!state || state.dispatched) throw new Error('Нет новой отправки этого журнала');
+      if (
+        db.prepare('SELECT status FROM objective_quality_capture_runs WHERE run_id=?').get(runId)?.status !== 'running'
+      )
+        throw new Error('Журнал уже завершён');
       append(state.start.physicalCallId, 'dispatch', { physicalCallId: state.start.physicalCallId, at: Date.now() });
       state.dispatched = true;
     },
@@ -390,13 +397,20 @@ export function openQualityFixtureJournal(db, { runId, configHash, runnerHash })
       )
         throw new Error('Журнал уже завершён');
       const start = state.start;
-      const { outcome, errorClass, httpStatus, actualModel, wireBody, output, reasonCode, bodyComplete } = observation;
-      if (
-        !['completed', 'failed', 'cancelled'].includes(outcome) ||
-        !Buffer.isBuffer(wireBody) ||
-        wireBody.length > 32768
-      )
-        fail();
+      const {
+        outcome,
+        errorClass,
+        httpStatus,
+        actualModel,
+        actualModelSource,
+        wireBody,
+        output,
+        reasonCode,
+        bodyComplete,
+        termination,
+      } = decodeQualityHttpObservation(observation);
+      if (httpStatus !== null && !state.dispatched)
+        throw new Error('HTTP-ответ требует наблюдённой передачи transport');
       const artifact =
         outcome === 'completed' && typeof output === 'string'
           ? evaluateObjectiveCase(start.caseId, output)
@@ -410,6 +424,11 @@ export function openQualityFixtureJournal(db, { runId, configHash, runnerHash })
         errorClass,
         httpStatus,
         actualModel,
+        actualModelSource,
+        termination,
+        observationContractVersion: QUALITY_HTTP_OBSERVATION.version,
+        observationDecoderHash: QUALITY_HTTP_OBSERVATION.decoderHash,
+        dispatchBoundary: QUALITY_HTTP_OBSERVATION.dispatchBoundary,
         reasonCode,
         observationSource: 'runner-http-fixture',
         wireBodyComplete: bodyComplete === true,
@@ -475,6 +494,12 @@ export function finalizeQualityJournal(db, runId, { recover = false } = {}) {
         dispatchObserved: dispatches.has(s.physicalCallId),
         outcome: 'unknown',
         errorClass: 'interrupted',
+        termination: 'interrupted',
+        actualModel: null,
+        actualModelSource: 'unknown',
+        observationContractVersion: context.observationContract?.version ?? null,
+        observationDecoderHash: context.observationContract?.decoderHash ?? null,
+        dispatchBoundary: context.observationContract?.dispatchBoundary ?? null,
         endedAt: null,
         observationSource: 'runner-http-fixture',
         wireBodyComplete: null,
@@ -509,6 +534,8 @@ export function finalizeQualityJournal(db, runId, { recover = false } = {}) {
     runId,
     inputHash: digest({ context, events }),
     runnerHash: context.runnerHash,
+    observationContract: context.observationContract ?? null,
+    physicalCallCountBasis: 'observed-transport-handoff',
     sourceKind: 'synthetic',
     provenanceStatus: 'runner-observed-fixture',
     provenance: {
@@ -517,6 +544,7 @@ export function finalizeQualityJournal(db, runId, { recover = false } = {}) {
       requestedModel: 'fixture/requested-model',
       harness: 'ocw-quality-fixture-http',
       harnessVersion: '1',
+      transportMode: 'fixture-only',
       configHash: context.configHash,
       sourceRevision: context.runnerHash,
     },

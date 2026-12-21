@@ -1778,3 +1778,34 @@ provenanceStatus=runner-observed-fixture подтверждает наблюде
 не качество модели: sourceKind=synthetic, qualityMeasured=false и modelQualityScore=null.
 Счётчик runnerObservedFixtureRuns публикуется отдельно внутри qualityCases.
 Подключение реального transport с бюджетом и подтверждение живого качества остаются в #1013.
+
+### Шов наблюдения HTTP-ответа (#1013)
+
+`quality-http-observation.mjs` задаёт `ocw-http-observation-v1`: доверенный transport
+передаёт в журнал только `{ termination, httpStatus, wireBody }`. termination —
+eof|timeout|cancelled|network|oversize; тело — Buffer до 32768 байт. При отсутствии
+HTTP-статуса bytes отсутствуют, eof требует статуса. Входные output/score/model,
+provenance и иные производные поля отклоняются. Разбор ограниченного UTF-8/JSON,
+извлечение output/actualModel, классификация и оценка принадлежат приложению.
+Сам модуль не открывает сеть, не принимает URL/ключи и не запускает код ответа.
+
+Контекст capture journal фиксирует версию и hash decoder до отправки. Завершение
+с HTTP-статусом требует предшествующего dispatch; каждая физическая попытка всё так
+же получает отдельный ID, а retries используют классификацию записанного исхода.
+`physicalCallCountBasis=observed-transport-handoff` означает наблюдение
+ClientRequest.finish, не подтверждение обработки провайдером. actualModelSource —
+response-body-reported либо unknown: строка model из ответа не является проверенной
+атрибуцией провайдера. Новые поля не превращают фикстуру в живое качество.
+
+Replay с другим decoder hash отклоняется. Recovery исторического контекста без
+нового контракта оставляет его version/hash/boundary неизвестными, а не присваивает
+текущую версию задним числом. Отсутствующий end остаётся unknown/interrupted.
+Payload по-прежнему не сохраняется: только hashes, метаданные и вердикт. JSON-импорт
+recorded остаётся недоверенной записью и не получает observer provenance.
+
+Реализация ограничена non-stream OpenAI-подобным ответом собственной HTTP-фикстуры.
+Adapter seam проверяет форму и соответствие производных полей bytes, но не способен
+доказать физическое происхождение bytes, предоставленных произвольным кодом.
+Наблюдатель должен принадлежать доверенному родителю; данные дочернего adapter таким
+правом не обладают. Stream/SSE, provider transport и его разрешённая живая приёмка
+остаются в #1013; admission и лимиты bounded speed probe не меняются.

@@ -53,28 +53,18 @@ function observeRequest(endpoint, payload, { timeoutMs, signal, onDispatch }) {
   return new Promise((resolve, reject) => {
     let body = Buffer.alloc(0),
       status = null,
-      bodyComplete = false,
       done = false,
       timer,
       request;
-    const finish = (outcome, errorClass, reasonCode, output, actualModel = null) => {
+    const finish = (termination) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', cancel);
-      resolve({
-        outcome,
-        errorClass,
-        reasonCode,
-        httpStatus: status,
-        actualModel,
-        output,
-        wireBody: body,
-        bodyComplete,
-      });
+      resolve({ termination, httpStatus: status, wireBody: body });
     };
     const cancel = () => {
-      finish('cancelled', 'cancelled', 'cancelled');
+      finish('cancelled');
       request?.destroy();
     };
     if (signal?.aborted) {
@@ -83,7 +73,7 @@ function observeRequest(endpoint, payload, { timeoutMs, signal, onDispatch }) {
     }
     signal?.addEventListener('abort', cancel, { once: true });
     timer = setTimeout(() => {
-      finish('failed', 'timeout', 'timeout');
+      finish('timeout');
       request?.destroy();
     }, timeoutMs);
     // URL создан этим же процессом. Ни proxy-env, ни redirect, ни скрытых повторов здесь нет.
@@ -95,40 +85,15 @@ function observeRequest(endpoint, payload, { timeoutMs, signal, onDispatch }) {
         response.on('data', (chunk) => {
           if (body.length + chunk.length > 32768) {
             body = Buffer.concat([body, chunk]).subarray(0, 32768);
-            finish('failed', 'unknown', 'oversize');
+            finish('oversize');
             request.destroy();
             return;
           }
           body = Buffer.concat([body, chunk]);
         });
-        response.on('aborted', () => finish('failed', 'network', 'network'));
-        response.on('error', () => finish('failed', 'network', 'network'));
-        response.on('end', () => {
-          bodyComplete = true;
-          if (status !== 200) {
-            finish('failed', status === 429 ? 'rate-limit' : status >= 500 ? 'server' : 'unknown', 'http-status');
-            return;
-          }
-          let parsed;
-          try {
-            parsed = JSON.parse(body.toString('utf8'));
-          } catch {
-            finish('failed', 'unknown', 'invalid-envelope');
-            return;
-          }
-          const output = parsed?.choices?.[0]?.message?.content;
-          const actualModel =
-            typeof parsed?.model === 'string' && parsed.model.length <= 512 && !/[\r\n]/.test(parsed.model)
-              ? parsed.model
-              : null;
-          finish(
-            'completed',
-            null,
-            typeof output === 'string' ? null : 'missing-output',
-            typeof output === 'string' ? output : undefined,
-            actualModel,
-          );
-        });
+        response.on('aborted', () => finish('network'));
+        response.on('error', () => finish('network'));
+        response.on('end', () => finish('eof'));
       },
     );
     request.once('finish', () => {
@@ -141,7 +106,7 @@ function observeRequest(endpoint, payload, { timeoutMs, signal, onDispatch }) {
         reject(e);
       }
     });
-    request.on('error', () => finish('failed', 'network', 'network'));
+    request.on('error', () => finish('network'));
     request.end(JSON.stringify(payload));
   });
 }
@@ -220,8 +185,11 @@ export async function runQualityFixture(db, { scenario, runId = randomUUID(), si
           },
           { timeoutMs: config.timeoutMs, signal, onDispatch: () => journal.dispatch(handle) },
         );
-        journal.end(handle, result);
-        if (result.outcome !== 'failed' || !['timeout', 'network', 'rate-limit', 'server'].includes(result.errorClass))
+        const recorded = journal.end(handle, result);
+        if (
+          recorded.outcome !== 'failed' ||
+          !['timeout', 'network', 'rate-limit', 'server'].includes(recorded.errorClass)
+        )
           break;
       }
     }
