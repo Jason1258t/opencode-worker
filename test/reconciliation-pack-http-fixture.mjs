@@ -121,13 +121,16 @@ export async function fixture(
         }
       }
       if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
-      const [status, payload] = await pack.route(
-        req.method,
-        parts,
-        url.searchParams,
-        content && JSON.parse(content),
-        who,
-      );
+      const body = content && JSON.parse(content);
+      if (
+        evidence?.allowCheck &&
+        req.method === 'POST' &&
+        parts[0] === 'tasks' &&
+        parts[2] === 'checks' &&
+        !evidence.allowCheck(Number(parts[1]), body, role)
+      )
+        return finish(409, {});
+      const [status, payload] = await pack.route(req.method, parts, url.searchParams, body, who);
       if (status === 200 && parts[2] === 'reconcile-launch' && faults.launchReply) {
         faults.launchReply = false;
         res.destroy();
@@ -193,7 +196,7 @@ export async function fixture(
             title: 'fixture only',
             project: native ? 'fixture-site' : 'isolated-testing',
             status: 'queued',
-            checklist: ['Verify checkout evidence'],
+            checklist: [evidence?.criterion ?? 'Verify checkout evidence'],
           },
           'operator',
         );

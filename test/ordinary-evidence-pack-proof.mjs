@@ -1,3 +1,4 @@
+import { criterion, acceptanceScope, acceptsCheck } from './ordinary-acceptance.mjs';
 import { launchUnit } from './ordinary-unit-proof.mjs';
 import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
 import { test } from 'node:test';
@@ -25,6 +26,9 @@ const scenarios = [
   'provider-mismatch',
   'success',
   'tamper',
+  'wrong-artifact',
+  'wrong-check',
+  'check-race',
   'partial',
   'failed',
   'cancelled',
@@ -87,7 +91,27 @@ for (const scenario of selected)
       const controller = generateKeyPairSync('ed25519');
       const keys = { controller: controller.publicKey, witness: createPublicKey(hello.key) };
       let db, ledger, packFile;
+      let pendingCheck;
       const evidence = {
+        allowCheck(id, body, who) {
+          if (
+            who === 'operator' &&
+            ['wrong-check', 'check-race'].includes(scenario) &&
+            JSON.stringify(body) === JSON.stringify({ add: ['Другая проверка'] })
+          )
+            return true;
+          const request = pendingCheck;
+          pendingCheck = null;
+          return (
+            who === 'operator' &&
+            request &&
+            id === request.scope.receipt.devId &&
+            JSON.stringify(body) === JSON.stringify({ done: [request.scope.num] }) &&
+            Date.now() < request.deadline &&
+            acceptsCheck(db, keys.witness, request.scope, request.approval)
+          );
+        },
+        criterion,
         shared,
         open(dir) {
           packFile = join(dir, 'dev.db');
@@ -129,32 +153,29 @@ for (const scenario of selected)
         files: ['value.js'],
         dataPolicy: 'public-source-and-card',
         requiredTools: ['read', 'edit'],
-        sourceCommit: 'a'.repeat(40),
       };
       const project = { profile: 'preparation', ordinaryFree: profile };
-      let snapshot;
-      if (scenario === 'opencode') {
-        project.repo = join(root, 'local-source');
-        await mkdir(project.repo);
-        await git(project.repo, 'init', '-q', '-b', 'main');
-        await writeFile(join(project.repo, 'value.js'), 'export const value = 1;');
-        await git(project.repo, 'add', 'value.js');
-        await git(
-          project.repo,
-          '-c',
-          'user.name=Fixture',
-          '-c',
-          'user.email=fixture@example.invalid',
-          '-c',
-          'commit.gpgsign=false',
-          'commit',
-          '-qm',
-          'Подготовить контрольный файл',
-        );
-        profile.sourceCommit = (await git(project.repo, 'rev-parse', 'HEAD')).stdout.trim();
-        await writeFile(join(project.repo, 'value.js'), 'uncommitted');
-        snapshot = await ordinaryWorkspace({ project, attempt: { dir: root }, profile });
-      }
+
+      project.repo = join(root, 'local-source');
+      await mkdir(project.repo);
+      await git(project.repo, 'init', '-q', '-b', 'main');
+      await writeFile(join(project.repo, 'value.js'), 'export const value = 1;');
+      await git(project.repo, 'add', 'value.js');
+      await git(
+        project.repo,
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        'Подготовить контрольный файл',
+      );
+      profile.sourceCommit = (await git(project.repo, 'rev-parse', 'HEAD')).stdout.trim();
+      await writeFile(join(project.repo, 'value.js'), 'uncommitted');
+      const snapshot = await ordinaryWorkspace({ project, attempt: { dir: root }, profile });
       const config = { agentName: 'OCWorker', model: 'freellmapi/' + profile.route, freellmapiEnabled: true };
       const attempt = {
         number: 1,
@@ -240,13 +261,9 @@ for (const scenario of selected)
       observer.send({
         scenario,
         unitProof: unit?.unitProof,
-        ...(snapshot
-          ? {
-              key,
-              input: await readFile(join(snapshot.workspace, 'value.js'), 'utf8'),
-              digest: snapshot.inputs.get('value.js'),
-            }
-          : {}),
+        ...(scenario === 'opencode' ? { key } : {}),
+        input: await readFile(join(snapshot.workspace, 'value.js'), 'utf8'),
+        digest: snapshot.inputs.get('value.js'),
         profile,
         brief,
         receipt,
@@ -271,7 +288,7 @@ for (const scenario of selected)
         assert.equal(calls, 3);
         assert.equal(execution.ordinaryReview, 'ordinary-review.json');
       }
-      await writeFile(artifact, tamper ? '{}' : JSON.stringify(review));
+      await writeFile(artifact, scenario === 'wrong-artifact' ? '{}' : JSON.stringify(review));
       const worker = Object.assign(publisher, {
         store,
         config: { ...publisher.config, maxAttempts: 1, retryBaseMs: 1000, retryMaxMs: 5000 },
@@ -319,12 +336,47 @@ for (const scenario of selected)
       if (unit) assert.equal(unit.trustedUnits.row(task, attempt).cleaned, 1);
       assert.equal(store.get(task.id).status, failed ? 'failed' : 'completed');
       const route = 'tasks/' + a.devId;
-      if (status === 'review')
-        assert.equal((await f.send('POST', route + '/checks', { done: [1] }, 'operator')).status, 200);
       const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(JSON.stringify(review)).digest('hex');
       const report = await f.send('POST', route + '/notes', { text, kind: 'report' });
       assert.equal(report.status, 201);
       const reportId = report.body.notes.find((n) => n.kind === 'report').id;
+      let scope;
+      if (status === 'review') {
+        if (scenario === 'wrong-check')
+          assert.equal((await f.send('POST', route + '/checks', { add: ['Другая проверка'] }, 'operator')).status, 200);
+        const deadline = Date.now() + 10000;
+        observer.send({ reportId });
+        const [approval] = await once(observer, 'message');
+        scope = acceptanceScope(receipt, invocation, reportId, review, profile.sourceCommit);
+        if (['wrong-check', 'wrong-artifact'].includes(scenario)) {
+          assert.deepEqual(approval, { held: true });
+          assert.equal(acceptsCheck(db, keys.witness, scope, approval), false);
+          assert.equal(db.prepare('select count(*) as n from checks where done=1').get().n, 0);
+          assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+          assert.equal(f.counters.terminalWrites, 0);
+          return;
+        }
+        assert.equal(acceptsCheck(db, keys.controller, scope, approval), false);
+        assert.equal(acceptsCheck(db, keys.witness, { ...scope, invocation: randomUUID() }, approval), false);
+        assert.equal(acceptsCheck(db, keys.witness, scope, approval), true);
+        const mark = () => f.send('POST', route + '/checks', { done: [scope.num] }, 'operator');
+        assert.equal((await mark()).status, 409);
+        pendingCheck = { scope, approval, deadline };
+        if (scenario === 'check-race') {
+          assert.equal((await f.send('POST', route + '/checks', { add: ['Другая проверка'] }, 'operator')).status, 200);
+          assert.equal((await mark()).status, 409);
+          assert.equal(db.prepare('select count(*) as n from checks where done=1').get().n, 0);
+          assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+          assert.equal(f.counters.terminalWrites, 0);
+          observer.send({ start: receipt, reportId });
+          assert.deepEqual((await once(observer, 'message'))[0], { held: true });
+          return;
+        }
+        assert.equal((await mark()).status, 200);
+        assert.equal((await mark()).status, 409);
+        assert.equal(acceptsCheck(db, keys.witness, scope, approval), false);
+        if (tamper) await writeFile(artifact, '{}');
+      }
       const intent = terminalIntent(receipt, await f.client.readFence(receipt));
       assert.equal(await publisher.publishSnapshot(), true);
       assert.equal(f.counters.snapshots, 2);
@@ -392,6 +444,7 @@ for (const scenario of selected)
         .prepare("select payload from ordinary_evidence where role='witness' and completion=?")
         .get(intent.completionId);
       assert.deepEqual(JSON.parse(saved.payload).record.artifact, review);
+      assert.deepEqual(JSON.parse(saved.payload).record.acceptedCheck, scope);
       if (unit) assert.deepEqual(JSON.parse(saved.payload).record.systemd, unit.unitProof.identity);
       if (scenario === 'opencode') {
         assert.deepEqual(JSON.parse(saved.payload).record.isolation, {

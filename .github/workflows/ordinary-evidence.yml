@@ -5,6 +5,7 @@ on:
       - reconciliation-ordinary.mjs
       - ordinary-tracker-admission.mjs
       - test/local-edit-observer.mjs
+      - test/ordinary-acceptance.mjs
       - test/ordinary-linux-*
       - test/ordinary-evidence-pack-proof.mjs
       - test/reconciliation-pack-http-fixture.mjs

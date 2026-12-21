@@ -22,9 +22,15 @@ Run `bash test/ordinary-linux-native.sh /absolute/path/to/pack-checkout /path/to
 
 The observer first confirms visibility of the editor PID in /proc and checks its UID, effective capabilities and no-new-privileges flag. It checks for remaining editor processes at exit and again before signing. In the `residual` case an extra process under the editor UID prevents a signature. These snapshots assume a dedicated PID namespace and a single launcher. They cannot establish continuous process supervision on a shared host.
 
+## Acceptance of the fixed local edit
+
+The disposable issue has one explicit criterion. Only the export in value.js may change from 1 to 2. Every case creates a temporary Git repository and reads the committed input through ordinaryWorkspace despite a dirty working copy. The witness verifies the exact change, the saved review and its report. It reads the current start, consumed launch, controller record and checklist from Pack in read-only mode. It signs a separate approval bound to the receipt, invocation, commit, artifact digest, report and criterion. The fixture operator can mark that item only after a fresh signature and a second database check. The HTTP fixture consumes the pending approval on first use and expires it after ten seconds. An extra item injected before approval or before the write prevents marking. The witness rechecks the completed criterion and artifact before its terminal signature.
+
+This gate belongs to the single-writer fixture. It does not provide transactional checklist authorization for concurrent production writers or define acceptance for other tasks. It issues no credentials to the editor.
+
 ## Publication from the isolated queue
 
-Worker.publishSnapshot reads the private Store before admission and after Worker.reconcile. TfcPlansTracker sends the snapshots to the disposable Pack server under the fixture controller identity. The test reads back the current slot, provider and attempt, then checks the terminal history and empty slots. A conflicting provider leaves the fixture queued without a launch grant. Model availability, host diagnostics, checklist acceptance and controller authorization are fixture inputs. The competing scheduler used for race injection still publishes a constructed snapshot. This test does not grant production publication authority.
+Worker.publishSnapshot reads the private Store before admission and after Worker.reconcile. TfcPlansTracker sends the snapshots to the disposable Pack server under the fixture controller identity. The test reads back the current slot, provider and attempt, then checks the terminal history and empty slots. A conflicting provider leaves the fixture queued without a launch grant. Model availability, host diagnostics and controller authorization are fixture inputs. The competing scheduler used for race injection still publishes a constructed snapshot. This test does not grant production publication authority.
 
 ## Shared launch across scheduler databases
 

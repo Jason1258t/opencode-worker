@@ -1,3 +1,4 @@
+import { inspectAcceptance } from './ordinary-acceptance.mjs';
 import { observeUnit } from './ordinary-unit-proof.mjs';
 // Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
 import { localEditModel } from './ordinary-linux-model.mjs';
@@ -33,6 +34,9 @@ try {
   const before = 'export const value = 1;';
   const file = 'value.js';
   const expected = 'export const value = 2;';
+  assert.equal(createHash('sha256').update(before).digest('hex'), start.digest);
+  assert.equal(start.input, before);
+  assert.match(start.commit, /^[a-f0-9]{40}$/);
   let child, native, calls, systemd;
   if (start.unitProof) {
     assert.equal(start.scenario, 'systemd');
@@ -113,8 +117,6 @@ try {
   assert.ok(outcome);
   if (start.scenario === 'opencode') {
     assert.equal(calls, 3);
-    assert.equal(createHash('sha256').update(before).digest('hex'), start.digest);
-    assert.equal(start.input, before);
     assert.deepEqual(native?.artifact, review);
     assert.deepEqual(native.result, {
       ordinaryReview: 'ordinary-review.json',
@@ -123,6 +125,22 @@ try {
     });
   }
   process.send({ review, execution: native?.result, calls });
+  let approved;
+  if (outcome === 'success') {
+    const [request] = await once(process, 'message');
+    approved = await inspectAcceptance(start, invocation, request.reportId, review, false);
+    if (!approved || (linux && editorProcesses().length !== 0)) {
+      await new Promise((resolve, reject) =>
+        process.send({ held: true }, (error) => (error ? reject(error) : resolve())),
+      );
+      process.disconnect();
+      process.exit(0);
+    }
+    process.send({
+      scope: approved,
+      signature: sign(null, Buffer.from(JSON.stringify(approved)), privateKey).toString('base64'),
+    });
+  }
   const [binding] = await once(process, 'message');
   assert.deepEqual(binding.start, start.receipt);
   const db = new DatabaseSync(start.packFile, { readOnly: true });
@@ -134,6 +152,9 @@ try {
   const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(bytes).digest('hex');
   if (
     (linux && editorProcesses().length !== 0) ||
+    (approved &&
+      (binding.reportId !== approved.reportId ||
+        !(await inspectAcceptance(start, invocation, binding.reportId, review, true)))) ||
     report?.text !== text ||
     (await readFile(start.artifact, 'utf8')) !== bytes
   )
@@ -148,6 +169,7 @@ try {
       outcome,
       artifact: review,
       systemd,
+      acceptedCheck: approved,
       isolation: linux ? { editorUid: 10483, remaining: 0, externalNetwork: false, modelCalls: calls ?? 0 } : undefined,
       noIrreversibleEffect: true,
       acceptance: outcome === 'success' ? 'verified' : 'incomplete',
