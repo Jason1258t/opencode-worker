@@ -5,7 +5,15 @@ import { terminalIntent, validateTerminalReconciliationReceipt } from './termina
 import { isDeepStrictEqual } from 'node:util';
 
 // Изолированный вход контроллера. Планировщик его не включает.
-export async function startOrdinaryReconciliation({ client, tracker, claimIdentity, branch, ...context }) {
+export async function startOrdinaryReconciliation({
+  client,
+  tracker,
+  claimIdentity,
+  branch,
+  invocation,
+  store,
+  ...context
+}) {
   const profile = ordinaryContract(context);
   const { task, attempt } = context;
   const admission = attempt.ordinaryAdmission;
@@ -18,7 +26,20 @@ export async function startOrdinaryReconciliation({ client, tracker, claimIdenti
   )
     throw new Error('Нет текущей обычной попытки');
   const brief = await readOrdinaryBrief({ tracker, task, attempt, profile });
-  const started = await client.startExact(
+  const { db } = store;
+  db.exec(`create table if not exists ordinary_start_intent(
+    queue_id text not null, attempt integer not null, claim text unique not null,
+    invocation text unique not null, admission text not null, receipt text, granted integer not null default 0,
+    primary key(queue_id,attempt))`);
+  if (!isDeepStrictEqual(task, store.get(task.id))) throw new Error('Локальное назначение изменилось');
+  db.prepare('insert into ordinary_start_intent(queue_id,attempt,claim,invocation,admission) values(?,?,?,?,?)').run(
+    task.id,
+    attempt.number,
+    claimIdentity,
+    invocation,
+    JSON.stringify(admission),
+  );
+  const started = await client.startExclusive(
     {
       devId: task.devId,
       queueId: task.id,
@@ -32,8 +53,36 @@ export async function startOrdinaryReconciliation({ client, tracker, claimIdenti
       profileId: admission.profileId,
     },
     branch,
+    invocation,
+    (receipt) => {
+      if (!isDeepStrictEqual(task, store.get(task.id))) return false;
+      return (
+        db
+          .prepare('update ordinary_start_intent set receipt=? where claim=? and invocation=? and receipt is null')
+          .run(JSON.stringify(receipt), claimIdentity, invocation).changes === 1
+      );
+    },
   );
   if (started.state !== 'started') throw new Error('Нет точной квитанции запуска');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (
+      !isDeepStrictEqual(task, store.get(task.id)) ||
+      db
+        .prepare(
+          'update ordinary_start_intent set granted=1 where claim=? and receipt=? and invocation=? and granted=0',
+        )
+        .run(claimIdentity, JSON.stringify(started.receipt), invocation).changes !== 1
+    )
+      throw new Error('Право запуска не подтверждено');
+    const attempts = task.attempts.slice();
+    attempts[attempts.length - 1] = { ...attempt, invocation, startReceipt: started.receipt };
+    store.update(task.id, { attempts });
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
   return { brief, receipt: started.receipt };
 }
 
@@ -41,6 +90,17 @@ export async function startOrdinaryReconciliation({ client, tracker, claimIdenti
 function localControllerRecord(store, binding, invocation) {
   const { start } = binding;
   const task = store.get(start.queueId);
+  const grant = store.db
+    .prepare('select * from ordinary_start_intent where claim=? and invocation=? and granted=1')
+    .get(start.claimIdentity, invocation);
+  if (
+    !grant ||
+    grant.queue_id !== start.queueId ||
+    grant.attempt !== start.attempt ||
+    !isDeepStrictEqual(JSON.parse(grant.receipt), start) ||
+    !isDeepStrictEqual(JSON.parse(grant.admission), task?.attempts.at(-1)?.ordinaryAdmission)
+  )
+    return null;
   const attempt = task?.attempts.at(-1);
   const result = store.attemptResult(start.queueId, start.attempt);
   const release = store.attemptRelease(start.queueId, start.attempt);

@@ -23,13 +23,17 @@ const identities = {
   operator: { via: 'key', role: 'admin', name: 'operator', id: 'operator-fixture' },
 };
 
-export async function fixture(t, { enabled = true, orderedControl = false, native = false, evidence, admission } = {}) {
+export async function fixture(
+  t,
+  { enabled = true, orderedControl = false, native = false, evidence, admission, exclusiveLaunch = false } = {},
+) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'tfc-1048-paired-'));
   const packPath = path.join(evidence?.shared ?? temp, 'pack');
   const dbPath = path.join(temp, 'completion.db');
   const authority = new Map();
   const options = enabled
     ? {
+        ordinaryLaunchControl: exclusiveLaunch,
         authorizeReconciliationController: (who) => who.id === identities.controller.id,
         ...(orderedControl && { authorizeReconciliationControl: (who) => who.id === identities.controller.id }),
         verifyReconciliationAuthority:
@@ -97,7 +101,10 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
       if (!who) return finish(401, {});
       let content = '';
       for await (const chunk of req) content += chunk;
-      if (req.method === 'POST' && ['reconcile-start-ordered', 'reconcile-start', 'start'].includes(parts[2]))
+      if (
+        req.method === 'POST' &&
+        ['reconcile-start-exclusive', 'reconcile-start-ordered', 'reconcile-start', 'start'].includes(parts[2])
+      )
         counters.starts++;
       if (faults.versionedStartGone && parts[2]?.startsWith('reconcile-start')) return finish(404, {});
       if (req.method === 'POST' && parts[2]?.startsWith('reconcile-attempt')) {
@@ -117,6 +124,11 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
         content && JSON.parse(content),
         who,
       );
+      if (status === 200 && parts[2] === 'reconcile-launch' && faults.launchReply) {
+        faults.launchReply = false;
+        res.destroy();
+        return;
+      }
       if (status === 200 && parts[2]?.startsWith('reconcile-start') && faults.startReply) {
         faults.startReply = false;
         res.destroy();
@@ -165,7 +177,7 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     });
     return { status: r.status, body: await r.json() };
   };
-  const client = createTerminalReconciliation({ enabled: true, orderedControl, send });
+  const client = createTerminalReconciliation({ enabled: true, orderedControl, exclusiveLaunch, send });
   const idle = () => send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
   async function queue(previous = null) {
     const t = previous
@@ -218,6 +230,7 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
           trackerRev: start.baseRev,
           executorId: start.executorId,
           executionProfileId: start.profileId,
+          ...(exclusiveLaunch ? { attempt: { number: start.attempt } } : {}),
         },
         [start.executorId === 'main' ? 'freellmapi' : 'main']: null,
       },

@@ -23,14 +23,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Jason1258t/tfc-server
-          ref: 3d2bbd10f53b133777ef5e375268df84fb569c73
+          ref: 312a362a031deaaa4da9bd8de87d56490d52c8b9
           path: pack
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: |
-          test "$(git -C pack rev-parse HEAD)" = 3d2bbd10f53b133777ef5e375268df84fb569c73
+          test "$(git -C pack rev-parse HEAD)" = 312a362a031deaaa4da9bd8de87d56490d52c8b9
           OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/ordinary-evidence-pack-proof.mjs worker/test/ordinary-tracker-admission.test.mjs
       - name: Проверка разделения процессов в Linux
         run: cd worker && bash test/ordinary-linux-pair.sh ../pack

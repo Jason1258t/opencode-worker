@@ -3,7 +3,7 @@ set -euo pipefail
 # Одноразовые контейнеры получают только исходники из двух точных ревизий.
 image='docker.io/library/node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
 pack="${1:?Укажите путь к изолированному Pack}"
-test "$(git -C "$pack" rev-parse HEAD)" = 3d2bbd10f53b133777ef5e375268df84fb569c73
+test "$(git -C "$pack" rev-parse HEAD)" = 312a362a031deaaa4da9bd8de87d56490d52c8b9
 for scenario in success partial failed tamper cancelled cancel-in-flight new-claim; do
   { git archive --prefix=worker/ HEAD; git -C "$pack" archive --prefix=pack/ HEAD; } |
     docker run --rm -i --network none --read-only --cap-drop ALL --cap-add SETUID --cap-add SETGID \

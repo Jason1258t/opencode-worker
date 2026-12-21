@@ -70,14 +70,20 @@ export function validateTerminalReconciliationReceipt(receipt, intent) {
   return validIntent(intent) ? terminalReceipt({ receipt }, intent) : null;
 }
 
-export function createTerminalReconciliation({ enabled = false, orderedControl = false, send }) {
+export function createTerminalReconciliation({
+  enabled = false,
+  orderedControl = false,
+  exclusiveLaunch = false,
+  send,
+}) {
   // send is dedicated controller-only transport, must return raw HTTP {status,body} and never append "by".
   // It owns credential custody, timeout validation, target origin, TLS and redirect rejection.
   if (!enabled) return null;
   if (typeof send !== 'function') throw new TypeError('Dedicated reconciliation transport required');
   const get = (path) => send('GET', path);
   const post = (path, body) => send('POST', path, body);
-  const supported = orderedControl ? 'v2' : 'v1';
+  if (exclusiveLaunch && !orderedControl) throw new TypeError('Нужен упорядоченный протокол');
+  const supported = exclusiveLaunch ? 'v3' : orderedControl ? 'v2' : 'v1';
   const suffix = orderedControl ? '-ordered' : '';
   function controlState(body) {
     const x = body?.control;
@@ -130,7 +136,11 @@ export function createTerminalReconciliation({ enabled = false, orderedControl =
         r.status === 200 &&
         c?.exactStartReceipt === true &&
         c?.terminalReceipt === true &&
-        (orderedControl ? c.version === 2 && c.controlFence === 'server-cas-v1' : c.version === 1)
+        (exclusiveLaunch
+          ? c.version === 3 && c.controlFence === 'server-cas-v1' && c.launchFence === 'consume-once-v1'
+          : orderedControl
+            ? c.version === 2 && c.controlFence === 'server-cas-v1'
+            : c.version === 1)
       )
         return supported;
       return [200, 403, 404].includes(r.status) ? 'unsupported' : 'unavailable';
@@ -146,7 +156,7 @@ export function createTerminalReconciliation({ enabled = false, orderedControl =
       return null;
     }
   }
-  async function startExact(expected, branch) {
+  async function startExact(expected, branch, invocation) {
     if (
       !positive(expected?.devId) ||
       !uuid(expected.queueId) ||
@@ -166,8 +176,9 @@ export function createTerminalReconciliation({ enabled = false, orderedControl =
     // Call once. Never infer a new start from a lost reply or from a new ordinary read.
     let response;
     try {
-      response = await post(`tasks/${expected.devId}/reconcile-start${suffix}`, {
+      response = await post(`tasks/${expected.devId}/reconcile-start${exclusiveLaunch ? '-exclusive' : suffix}`, {
         branch,
+        ...(exclusiveLaunch ? { invocation } : {}),
         baseRev: expected.baseRev,
         executorId: expected.executorId,
         profileId: expected.profileId,
@@ -185,6 +196,28 @@ export function createTerminalReconciliation({ enabled = false, orderedControl =
     const receipt = await readStart({ ...expected, branch });
     if (receipt) return result('started', { receipt });
     return result(response?.status === 409 ? 'conflict' : 'unknown');
+  }
+  // Чтение квитанции запуска позволяет узнать владельца, но не разрешает исполнение.
+  async function startExclusive(expected, branch, invocation, saveAdmission) {
+    if (!uuid(invocation) || typeof saveAdmission !== 'function') throw new TypeError('Нет привязки запуска');
+    const accepted = await startExact(expected, branch, invocation);
+    if (accepted.state !== 'started') return accepted;
+    const { receipt } = accepted;
+    if (saveAdmission(receipt) !== true) return result('held');
+    const claimIdentity = receipt.claimIdentity;
+    try {
+      const response = await post(`tasks/${receipt.devId}/reconcile-launch`, { claimIdentity, invocation });
+      if (
+        response.status === 200 &&
+        response.body?.launch?.claimIdentity === claimIdentity &&
+        response.body.launch.invocation === invocation
+      )
+        return accepted;
+      if ([400, 401, 403, 404, 409].includes(response.status)) return result('held');
+    } catch {
+      /* Потеря ответа не даёт разрешения. */
+    }
+    return result('unknown');
   }
   async function readFence(receipt) {
     if (!startReceipt({ startReceipt: receipt }, receipt)) throw new TypeError('Invalid exact start receipt');
@@ -243,7 +276,7 @@ export function createTerminalReconciliation({ enabled = false, orderedControl =
   }
   return {
     negotiate,
-    startExact,
+    ...(exclusiveLaunch ? { startExclusive } : { startExact }),
     readStart,
     readFence,
     readReceipt: readCommitted,

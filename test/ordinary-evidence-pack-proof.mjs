@@ -1,7 +1,7 @@
 import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, createPublicKey, sign } from 'node:crypto';
+import { randomUUID, createHash, generateKeyPairSync, createPublicKey, sign } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
@@ -13,7 +13,7 @@ import { Store } from '../store.mjs';
 import { Worker } from '../worker.mjs';
 import { ordinaryScopeDigest, ordinaryRouteFingerprint, LOCAL_CODE_PROFILE } from '../ordinary-execution.mjs';
 import { startOrdinaryReconciliation, openOrdinaryReservations } from '../reconciliation-ordinary.mjs';
-import { terminalIntent } from '../terminal-reconciliation.mjs';
+import { createTerminalReconciliation, terminalIntent } from '../terminal-reconciliation.mjs';
 
 const { openOrdinaryEvidence } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-evidence-ledger.mjs')
@@ -74,6 +74,7 @@ for (const scenario of selected)
     const f = await fixture(t, {
       evidence,
       orderedControl: true,
+      exclusiveLaunch: true,
       admission: (row) => ({
         id: (row.queueGeneration === 1 ? store : remote).add(
           row.project,
@@ -114,6 +115,7 @@ for (const scenario of selected)
     };
     const task = store.update(a.queueId, { status: 'running', attempts: [attempt] });
     const tracker = { request: async (method, url) => (await f.send(method, url)).body };
+    f.faults.startReply = true;
     const { receipt, brief } = await startOrdinaryReconciliation({
       config,
       project,
@@ -124,11 +126,12 @@ for (const scenario of selected)
       client: f.client,
       tracker,
       claimIdentity: a.claimIdentity,
+      store,
+      invocation,
       branch: 'feat/fixture',
     });
     assert.equal(brief.trim(), 'fixture only');
-    Object.assign(attempt, { invocation, startReceipt: receipt });
-    store.update(task.id, { attempts: [attempt] });
+    assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
     const artifact = join(shared ?? root, 'ordinary-review.json');
     observer.send({
       scenario,
@@ -240,17 +243,22 @@ for (const scenario of selected)
       const gate = f.pauseTerminal();
       const pending = reservations.deliver(intent);
       await gate.arrived;
+      let next;
       try {
-        const next = await f.queue(a);
+        next = await f.queue(a);
         assert.ok(next.generation > a.generation);
-        assert.equal((await f.client.startExact(next, 'feat/new')).state, 'started');
+        assert.notEqual((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
       } finally {
         gate.release();
       }
       assert.equal((await pending).state, 'held');
       const current = (await f.send('GET', route)).body.task;
-      assert.equal(current.branch, 'feat/new');
-      assert.equal(current.status, 'doing');
+      assert.equal(current.status, 'queued');
+      assert.throws(() => ledger.confirmStopped(binding));
+      assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
+      assert.notEqual((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
+      ledger.confirmStopped(binding);
+      assert.equal((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
       return;
     }
     if (scenario === 'cancel-in-flight') {
@@ -316,3 +324,81 @@ for (const scenario of selected)
     assert.equal(store.attemptRelease(task.id, 1)?.ready, failed ? undefined : false);
     assert.equal((await f.send('GET', 'tasks/' + task.devId)).body.task.status, status);
   });
+
+if (!process.env.OCW_ORDINARY_DISPOSABLE) {
+  test('Одна квитанция при двух независимых клиентах разрешает ровно один запуск', async (t) => {
+    const f = await fixture(t, {
+      exclusiveLaunch: true,
+      orderedControl: true,
+      admission: () => ({ id: randomUUID(), profileId: LOCAL_CODE_PROFILE }),
+    });
+    const expected = await f.queue();
+    const invocation = randomUUID();
+    const other = createTerminalReconciliation({
+      enabled: true,
+      orderedControl: true,
+      exclusiveLaunch: true,
+      send: f.send,
+    });
+    const admissions = [];
+    const remember = (receipt) => {
+      admissions.push(receipt);
+      return true;
+    };
+    f.faults.startReply = true;
+    const results = await Promise.all(
+      [f.client, other].map((client) => client.startExclusive(expected, 'feat/shared', invocation, remember)),
+    );
+    assert.deepEqual(results.map((x) => x.state).sort(), ['held', 'started']);
+    assert.equal(admissions.length, 2);
+    assert.deepEqual(admissions[0], admissions[1]);
+    assert.equal((await other.startExclusive(expected, 'feat/shared', randomUUID(), remember)).state, 'held');
+    assert.equal(
+      (
+        await f.send(
+          'POST',
+          'tasks/' + expected.devId + '/reconcile-launch',
+          { claimIdentity: expected.claimIdentity, invocation },
+          'runner',
+        )
+      ).status,
+      403,
+    );
+  });
+  test('Потерянный ответ разрешения не восстанавливает право исполнения после перезапуска', async (t) => {
+    const f = await fixture(t, {
+      exclusiveLaunch: true,
+      orderedControl: true,
+      admission: () => ({ id: randomUUID(), profileId: LOCAL_CODE_PROFILE }),
+    });
+    const expected = await f.queue();
+    const invocation = randomUUID();
+    f.faults.launchReply = true;
+    let receipt;
+    const result = await f.client.startExclusive(expected, 'feat/lost', invocation, (r) => {
+      receipt = r;
+      return true;
+    });
+    assert.equal(result.state, 'unknown');
+    f.restart();
+    assert.deepEqual(await f.client.readStart(expected), receipt);
+    assert.equal((await f.client.startExclusive(expected, 'feat/lost', invocation, () => true)).state, 'held');
+    assert.equal((await f.client.revoke(receipt)).state, 'revoked');
+    const next = await f.queue(expected);
+    assert.notEqual((await f.client.startExclusive(next, 'feat/later', randomUUID(), () => true)).state, 'started');
+  });
+  test('Обычный клиент v3 не начинает работу на прежнем протоколе', async (t) => {
+    const f = await fixture(t, { orderedControl: true });
+    const client = createTerminalReconciliation({
+      enabled: true,
+      orderedControl: true,
+      exclusiveLaunch: true,
+      send: f.send,
+    });
+    assert.equal(
+      (await client.startExclusive(await f.queue(), 'feat/old', randomUUID(), () => true)).state,
+      'disabled',
+    );
+    assert.equal(f.counters.starts, 0);
+  });
+}
