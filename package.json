@@ -21,7 +21,7 @@
     "check": "npm run lint && npm run format:check && npm run smoke && npm run contracts && npm run test:diagnostic-e2e && npm run test:daily-report && npm run test:daily-outbox && npm run test:pilot && node test/queue-assignment.mjs && node test/dynamic-dispatch.mjs && node test/ordinary-execution.mjs && npm run distribution:check",
     "test:pilot": "node test/pilot-fixture.mjs && node test/pilot-local-preparation.mjs",
     "test:daily-report": "node --test test/daily-report.test.mjs",
-    "test:daily-outbox": "node --test test/daily-report-publisher.test.mjs"
+    "test:daily-outbox": "node --test test/daily-report-publisher.test.mjs test/daily-report-service.test.mjs"
   },
   "devDependencies": {
     "oxlint": "^1.81.0",

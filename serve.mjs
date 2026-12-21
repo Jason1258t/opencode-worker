@@ -6,6 +6,9 @@ import { createV1DiagnosticApi } from './v1-diagnostic.mjs';
 import { applyProxyEnv } from './model.mjs';
 import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
 import { Scheduler } from './scheduler.mjs';
+import { readFileSync } from 'node:fs';
+import { exportDailyInput } from './daily-report-input.mjs';
+import { previousCivilDate } from './daily-report-publisher.mjs';
 
 process.umask(0o077);
 const config = loadConfig(process.argv[2]);
@@ -144,6 +147,27 @@ function speedProbeCycle() {
   if (!worker.stopping) speedProbeTimer = setTimeout(speedProbeCycle, config.speedProbeIntervalMs);
 }
 speedProbeCycle();
+// Metadata only, fixed local handoff. No token, HTTP, or new installer defaults in the controller.
+let dailyExportTimer;
+const dailyExportTimeZone = process.env.OCW_DAILY_EXPORT_TZ;
+if (dailyExportTimeZone) {
+  let exportedDate;
+  let exportError = false;
+  const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url))).version;
+  function dailyExportCycle() {
+    try {
+      const now = Date.now();
+      if (previousCivilDate(now, dailyExportTimeZone) !== exportedDate)
+        exportedDate = exportDailyInput(worker.store.db, { timeZone: dailyExportTimeZone, now, version });
+      exportError = false;
+    } catch {
+      if (!exportError) console.error('Офис OCW: снимок метаданных недоступен');
+      exportError = true;
+    }
+    if (!worker.stopping) dailyExportTimer = setTimeout(dailyExportCycle, 60_000);
+  }
+  dailyExportCycle();
+}
 // Канал сессий для сайта: соединение с сервером сборки и хвосты транскриптов смотрящих задач (session.mjs)
 worker.sessions?.start();
 console.log(`OpenCode Worker: http://${config.host}:${config.port}${tracker ? ', трекер подключён' : ''}`);
@@ -158,6 +182,7 @@ async function shutdown() {
   clearTimeout(scheduleTimer);
   clearTimeout(updateTimer);
   clearTimeout(speedProbeTimer);
+  clearTimeout(dailyExportTimer);
   server.close();
   server.closeIdleConnections();
   if (v1Server) {

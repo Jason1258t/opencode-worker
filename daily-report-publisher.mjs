@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS daily_outbox (
 CREATE INDEX IF NOT EXISTS daily_outbox_due ON daily_outbox(state, due_at, lease_until);
 `;
 
-function previousCivilDate(now, timeZone) {
+export function previousCivilDate(now, timeZone) {
   const local = new Intl.DateTimeFormat('sv-SE', {
     timeZone,
     year: 'numeric',
@@ -81,7 +81,7 @@ export class DailyReportPublisher {
     if (this.db.prepare('SELECT 1 FROM daily_outbox WHERE report_key=?').get(key)) return;
     const n = this.db.prepare("SELECT count(*) AS n FROM daily_outbox WHERE state='pending'").get().n;
     if (n >= MAX_PENDING_ROWS) return;
-    const metadata = this.readMetadata();
+    const metadata = this.readMetadata({ date, timeZone: this.timeZone });
     const payload = buildDailyReport({ ...metadata, date, timeZone: this.timeZone, generatedAt: now });
     const body = JSON.stringify({ schemaVersion: 1, key, payload });
     if (payload.reportKey !== key || Buffer.byteLength(body) > MAX_BODY_BYTES)

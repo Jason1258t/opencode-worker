@@ -11,3 +11,58 @@
 Server-side scoped #1046 source accepts HTTPS + exact raw `POST /dev/daily-reports` (no trailing slash or query), dedicated `X-TFC-Daily-Report-Authorization: Bearer …`, no generic `Authorization`. A separately approved broker or service identity must supply the scoped header without revealing the credential to this module, the runner or the model. The same UID/controller capability and file access must be checked explicitly: mode 0600 or leaving a token out of an environment is not proof of isolation. Do not mount or provision a key until the credential boundary between service and runner, exact egress, proxy header forwarding and redaction, revocation, and rollback are proven. No broad Pack key fallback. Stop the publisher and revoke the key before rolling back the scoped server path.
 
 The fixture verifies SQLite seal, concurrent claim, lost response, exact replay after restart/process exit, retry limits, conflict, and authorization hold. It does not prove a running deployment, actual credential custody, proxy handling or server ingress. These remain separate acceptance.
+
+## Optional Linux wiring (#1046)
+
+The historical description above applies to the reusable outbox. The optional
+`deploy/daily-report/` units add a distinct systemd oneshot and one timer; the
+main installer/updater does not install or activate them. The controller's
+`OCW_DAILY_EXPORT_TZ` (absent by default) emits only a bounded typed snapshot at
+`/var/lib/ocw-daily-inbox/report.json` for the preceding local date. It does
+not write a delivery database or open a network request. Export once per date per
+controller lifetime; restart may replace the input, but the publisher never
+reseals a day already in its SQLite. Missing/stale/malformed/overflowed input
+does not create an empty report. Prior sealed backlog may still retry.
+
+Enable only after staged acceptance and explicit owner approval:
+
+1. Verify the exact Pack release serves the restricted POST, including forwarding
+   only the required scoped header, no secret logging and neither redirects nor
+   route fallback. Prepare a dedicated short-lived, revocable publisher-only
+   credential using the server's штатная CLI. No ordinary worker/admin key.
+2. Provision the **separate** non-login system user/group `ocw-daily-report`
+   (not the worker UID). The only shared filesystem object is its read-only
+   metadata inbox: setgid directory `/var/lib/ocw-daily-inbox`, group
+   `ocw-daily-report`, mode 2750, owned by the controller service UID. The
+   publisher must not be added to the worker's groups. Verify it reads the inbox
+   but not worker DB/runner state; verify the worker/runner cannot read the
+   credential path, systemd credential copy, publisher SQLite or root-owned
+   service/code paths. No systemd/capability/sudo grant to the controller.
+   Fail closed on installations where runners can write as the exporter or
+   reach the exporter DB/inbox: distinct verified OS identities, files and
+   groups are a prerequisite for production, not just different strings in
+   configuration. The publisher rejects equal or missing UIDs and accepts only
+   regular inbox files owned by the configured exporter. Shared-UID deployment
+   is unsupported: a validated envelope alone does not attest its origin.
+3. As host owner, install matching reviewed `daily-report-service.mjs`,
+   `daily-report-input.mjs`, `daily-report-publisher.mjs`, `daily-report.mjs`
+   beneath root-owned `/opt/ocw-daily-publisher` (not any worker-writable
+   worktree, release symlink, or state directory) and install units as root.
+   Confirm `/usr/bin/node` is the approved Node ≥24 and verify the units.
+   Use root-only `/etc/ocw-daily-publisher/pack-daily-reports` (raw scoped
+   token without a Bearer prefix). The environment file defines
+   `OCW_DAILY_PUBLISH=1`, `OCW_DAILY_REPORT_TZ` (must match export TZ), and
+   `OCW_PACK_REPORT_ORIGIN` (exact HTTPS origin, no slash/path/query); it
+   also sets `OCW_DAILY_EXPORTER_UID` and `OCW_DAILY_RUNNER_UID` to the verified
+   distinct numerical IDs and never contains the credential. `LoadCredential` supplies it only to the
+   separate service. Enable metadata export on the controller through its
+   operator-owned drop-in. Pick the actual approved HTTPS origin; egress is the
+   fixed POST via ordinary certificate/hostname verification.
+4. Only after checks and explicit opt-in via `/etc/ocw-daily-publisher/enabled`,
+   run the service once and confirm exact Pack receipt and authenticated portal
+   read. Verify timer next-run, isolated failure, restart/receipt reuse; never
+   use production report evidence to run a different second attempt. CLI output
+   logs only outbox state and a bounded reason code.
+5. Rollback: stop/disable timer and oneshot first, remove enable marker, revoke
+   scoped key before reverting receiver, disable controller exporter. Preserve
+   isolated outbox and receipts; don't remove or change worker queue/DB.

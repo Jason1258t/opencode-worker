@@ -60,7 +60,7 @@ function completionCaveat(result) {
   return {};
 }
 
-function localDayBounds(date, formatter) {
+export function localDayBounds(date, formatter) {
   const civilDate = (ms) => formatter.format(new Date(ms));
   const utc = Date.parse(date + 'T00:00:00.000Z');
   if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 10) !== date)
