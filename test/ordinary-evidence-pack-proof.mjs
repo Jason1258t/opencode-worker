@@ -311,72 +311,97 @@ for (const scenario of selected)
             invocation,
             branch: 'feat/fixture',
           });
-        let grant;
-        if (native) {
-          const bundle = '/tmp/source.bundle';
+        const input = await readFile(join(snapshot.workspace, 'value.js'), 'utf8');
+        const digest = snapshot.inputs.get('value.js');
+        let grant,
+          unit = null;
+        if (native || hosted) {
+          const bundle = hosted ? join(hosted, 'admission', 'source.bundle') : '/tmp/source.bundle';
           await git(project.repo, 'bundle', 'create', bundle, 'HEAD');
-          await chmod(bundle, 0o644);
-          const gateway = await runnerAdmission({ tracker, task, attempt, profile, begin });
+          await chmod(bundle, hosted ? 0o640 : 0o644);
+          const gateway = await runnerAdmission({
+            tracker,
+            task,
+            attempt,
+            profile,
+            socketPath: hosted ? join(hosted, 'admission', 'start.sock') : join(root, 'start.sock'),
+            begin: async () => {
+              if (hosted) await unit.checkLaunch();
+              return begin();
+            },
+          });
           t.after(() => gateway.close());
           const disconnected = once(observer, 'exit').then(() => {
             throw Error('Сбой наблюдателя до допуска');
           });
           const queue = join(root, 'queue.db');
-          observer.send({
-            scenario,
-            key,
-            pid: editor.pid,
-            input: await readFile(join(snapshot.workspace, 'value.js'), 'utf8'),
-            digest: snapshot.inputs.get('value.js'),
-            profile,
-            brief: gateway.brief,
-            commit: profile.sourceCommit,
-            artifact: join(shared, 'ordinary-review.json'),
-            packFile,
-            queue,
-          });
-          const [{ url }] = await Promise.race([once(observer, 'message'), disconnected]);
-          assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/);
-          editor.send({
-            scenario,
-            key,
-            url,
-            workspace: '/tmp/ordinary-result',
-            queue,
-            pack: packFile,
-            privateMarker: hello.privateMarker,
-            runner: JSON.parse(bytes),
-            gateway: { url: gateway.url, token: gateway.token },
-            bundle,
-          });
-          grant = await Promise.race([
-            gateway.accepted,
-            disconnected,
-            exited.then(() => {
-              throw Error('Сбой редактора до допуска');
-            }),
-          ]);
-          await gateway.checkReplay();
-        } else grant = await begin();
-        const { receipt, brief } = grant;
-        assert.equal(brief.trim(), 'fixture only');
-        assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
-        const input = await readFile(join(snapshot.workspace, 'value.js'), 'utf8');
-        const digest = snapshot.inputs.get('value.js');
-        const unit = hosted
-          ? await launchHosted(store, task, attempt, {
-              receipt,
+          const brief = gateway.brief;
+          if (hosted) {
+            unit = await launchHosted(store, task, attempt, {
+              queueId: task.id,
               invocation,
-              queue: join(root, 'queue.db'),
+              queue,
               pack: packFile,
               brief,
               profile,
               digest,
               input,
-            })
-          : systemd
-            ? await launchUnit(t, store, task, attempt, receipt, invocation, root)
-            : null;
+            });
+            await writeFile(
+              join(hosted, 'admission', 'runner.json'),
+              JSON.stringify({
+                systemd: unit.unitProof.identity[1],
+                invocation,
+                runner: JSON.parse(bytes),
+                token: gateway.token,
+              }),
+              { mode: 0o640, flag: 'wx' },
+            );
+          }
+          observer.send({
+            scenario,
+            key,
+            queueId: task.id,
+            unitProof: unit?.unitProof,
+            pid: editor?.pid,
+            input,
+            digest,
+            profile,
+            brief,
+            commit: profile.sourceCommit,
+            artifact: join(shared, 'ordinary-review.json'),
+            packFile,
+            queue,
+          });
+          const outcomes = [gateway.accepted, disconnected];
+          if (native) {
+            const [{ url }] = await Promise.race([once(observer, 'message'), disconnected]);
+            assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/);
+            editor.send({
+              scenario,
+              key,
+              url,
+              workspace: '/tmp/ordinary-result',
+              queue,
+              pack: packFile,
+              privateMarker: hello.privateMarker,
+              runner: JSON.parse(bytes),
+              gateway: { url: gateway.url, token: gateway.token },
+              bundle,
+            });
+            outcomes.push(
+              exited.then(() => {
+                throw Error('Сбой редактора до допуска');
+              }),
+            );
+          }
+          grant = await Promise.race(outcomes);
+          await gateway.checkReplay();
+        } else grant = await begin();
+        const { receipt, brief } = grant;
+        assert.equal(brief.trim(), 'fixture only');
+        assert.deepEqual(store.get(task.id).attempts.at(-1).startReceipt, receipt);
+        if (systemd) unit = await launchUnit(t, store, task, attempt, receipt, invocation, root);
         return { receipt, brief, input, digest, unit };
       }
       const starts = [];
@@ -423,14 +448,13 @@ for (const scenario of selected)
       await publisher.launch(selectedTask, provider);
       assert.deepEqual(starts, [1]);
       const artifact = join(shared ?? attempt.dir, 'ordinary-review.json');
-      if (native) {
-        assert.deepEqual(await exited, [0, null]);
+      if (native || hosted) {
+        if (native) assert.deepEqual(await exited, [0, null]);
         observer.send({ receipt });
       } else
         observer.send({
           scenario,
           unitProof: unit?.unitProof,
-          ...(hosted ? { key } : {}),
           input,
           digest,
           profile,
@@ -501,6 +525,9 @@ for (const scenario of selected)
       if (hosted) {
         const output = JSON.parse(await readFile(join(hosted, 'output', 'execution.json'), 'utf8'));
         assert.deepEqual(output, { result: execution, artifact: review, systemd: unit.unitProof.identity[1] });
+        assert.ok(!JSON.stringify(output).includes(key));
+        assert.equal(execution.provenance.queueId, task.id);
+        assert.equal(execution.provenance.attemptNumber, attempt.number);
         await writeFile(join(attempt.dir, 'result.json'), JSON.stringify({ ok: true, ...output.result }), {
           flag: 'wx',
         });
@@ -805,7 +832,10 @@ if (!hosted && !systemd && !process.env.OCW_ORDINARY_DISPOSABLE) {
       }),
     };
     let calls = 0;
+    const sockets = await mkdtemp('/tmp/ocw-start-');
+    t.after(() => rm(sockets, { recursive: true, force: true }));
     const g = await runnerAdmission({
+      socketPath: join(sockets, 'start.sock'),
       tracker,
       task,
       attempt,

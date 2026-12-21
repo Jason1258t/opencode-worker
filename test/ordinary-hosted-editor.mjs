@@ -4,7 +4,8 @@ import { access, constants, readFile, writeFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
-import { runEdit } from './ordinary-linux-execute.mjs';
+import { runNative } from './ordinary-linux-runner.mjs';
+import { connectAdmission } from './ordinary-linux-socket.mjs';
 
 hostedRole(10483);
 const file = join(hosted, 'input', 'input.json');
@@ -34,7 +35,19 @@ for (let i = 0; i < 400; i++) {
     assert.deepEqual(grant, { ...input, systemd });
     assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/);
     await mkdir(workspace, { mode: 0o755 });
-    const result = await runEdit({ ...input, url, key, workspace }, join(hosted, 'opencode'));
+    const secret = JSON.parse(await readFile(join(hosted, 'admission', 'runner.json'), 'utf8'));
+    assert.equal(secret.runner.task.id, input.queueId);
+    assert.equal(secret.invocation, input.invocation);
+    assert.equal(secret.systemd, systemd);
+    const connection = await connectAdmission(join(hosted, 'admission', 'start.sock'));
+    const result = await runNative({
+      workspace,
+      url,
+      key,
+      runner: secret.runner,
+      bundle: join(hosted, 'admission', 'source.bundle'),
+      gateway: { url: connection.url, token: secret.token },
+    }).finally(() => connection.close());
     await writeFile(join(hosted, 'output', 'execution.json'), JSON.stringify({ ...result, systemd }), {
       flag: 'wx',
       mode: 0o644,

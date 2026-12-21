@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { Executor } from '../executor.mjs';
 import { TrustedUnitLifecycle } from '../trusted-unit-lifecycle.mjs';
 import { hosted } from './ordinary-hosted-channel.mjs';
-import { localEditModel } from './ordinary-linux-model.mjs';
+import { observedRunnerModel } from './ordinary-linux-model.mjs';
 
 const path = (...p) => join(hosted, ...p);
 const unitName = (id) => 'ocw-' + id.replaceAll('-', '') + '-1.service';
@@ -114,7 +114,7 @@ function exact(state, unit) {
 
 export async function launchHosted(store, task, attempt, input) {
   assert.equal(attempt.unit, unitName(task.id));
-  assert.equal(input.receipt.queueId, task.id);
+  assert.equal(input.queueId, task.id);
   const bytes = JSON.stringify(input);
   const executor = new HostedExecutor();
   const rule = {
@@ -143,12 +143,18 @@ export async function launchHosted(store, task, attempt, input) {
   const launch = { ...attempt, dir: path('input') };
   assert.ok(await trustedUnits.confirmStart(task, launch, executor, false));
   assert.deepEqual(JSON.parse(trustedUnits.row(task, attempt).identity), identity);
-  return { executor, trustedUnits, unitProof: { dir: path('output'), identity } };
+  async function checkLaunch() {
+    const live = await executor.inspect(attempt.unit);
+    assert.deepEqual(exact(live, attempt.unit), identity);
+    assert.equal(live.SubState, 'running');
+    assert.ok(executor.startEvidence(launch, live, false));
+  }
+  return { executor, trustedUnits, checkLaunch, unitProof: { dir: path('output'), identity } };
 }
 
 export async function observeHosted(start, invocation) {
   const executor = new HostedExecutor();
-  const unit = unitName(start.receipt.queueId);
+  const unit = unitName(start.queueId);
   const state = await executor.inspect(unit);
   const identity = exact(state, unit);
   assert.deepEqual(identity, start.unitProof.identity);
@@ -156,7 +162,7 @@ export async function observeHosted(start, invocation) {
   assert.ok(executor.startEvidence({ dir: path('input') }, state, false));
   assert.match(readFileSync('/proc/' + state.MainPID + '/status', 'utf8'), /^Uid:\s+10483\s+10483\s+10483\s+10483$/m);
   const input = {
-    receipt: start.receipt,
+    queueId: start.queueId,
     invocation,
     queue: start.queue,
     pack: start.packFile,
@@ -166,7 +172,12 @@ export async function observeHosted(start, invocation) {
     input: start.input,
   };
   assert.deepEqual(JSON.parse(await readFile(inputPath(), 'utf8')), input);
-  const model = await localEditModel(path('output', 'edit'), start.key);
+  const model = await observedRunnerModel(
+    Number(state.MainPID),
+    start.key,
+    path('worker', 'runner.mjs'),
+    path('output', 'private', 'input.json'),
+  );
   await writeFile(
     path('grant', 'release.tmp'),
     JSON.stringify({

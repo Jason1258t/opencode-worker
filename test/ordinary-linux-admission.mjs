@@ -1,11 +1,13 @@
 import { createServer } from 'node:http';
+import { chmod } from 'node:fs/promises';
+import { connectAdmission } from './ordinary-linux-socket.mjs';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { readOrdinaryBrief } from '../ordinary-tracker-admission.mjs';
 
-// Только одноразовый контейнер. Контроллер фиксирует маршрут и все поля до выдачи входа runner.
-export async function runnerAdmission({ tracker, task, attempt, profile, begin }) {
+// Только одноразовый контур. Контроллер фиксирует маршрут и все поля до выдачи входа runner.
+export async function runnerAdmission({ tracker, task, attempt, profile, begin, socketPath }) {
   const token = randomUUID();
   const route = '/dev/tasks/' + task.devId;
   const { brief, rev } = await readOrdinaryBrief({ tracker, task, attempt, profile });
@@ -58,9 +60,12 @@ export async function runnerAdmission({ tracker, task, attempt, profile, begin }
       decision.reject(error);
     }
   });
-  server.listen(0, '127.0.0.1');
+  if (socketPath) server.listen(socketPath);
+  else server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const url = 'http://127.0.0.1:' + server.address().port;
+  if (socketPath) await chmod(socketPath, 0o660);
+  const local = socketPath && (await connectAdmission(socketPath));
+  const url = local?.url ?? 'http://127.0.0.1:' + server.address().port;
   return {
     url,
     token,
@@ -73,6 +78,7 @@ export async function runnerAdmission({ tracker, task, attempt, profile, begin }
       assert.equal((await fetch(url + route, { headers })).status, 409);
     },
     close() {
+      local?.close();
       server.close();
       server.closeAllConnections();
     },

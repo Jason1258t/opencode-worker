@@ -1,3 +1,4 @@
+import { hosted } from './ordinary-hosted-channel.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,7 @@ import assert from 'node:assert/strict';
 
 const run = promisify(execFile);
 export async function runNative(job) {
-  const dir = '/tmp/editor-private';
+  const dir = hosted ? join(hosted, 'output', 'private') : '/tmp/editor-private';
   await mkdir(dir, { mode: 0o700 });
   const repo = join(dir, 'source');
   const env = { HOME: dir, PATH: '/usr/local/bin:/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1' };
@@ -32,7 +33,7 @@ export async function runNative(job) {
       ...config,
       environmentFile,
       freellmapiUrl: job.url,
-      opencode: '/opt/fixture/opencode',
+      opencode: hosted ? join(hosted, 'opencode') : '/opt/fixture/opencode',
       childIdleTimeoutMs: 10000,
       logMaxBytes: 200000,
     },

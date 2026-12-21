@@ -39,6 +39,7 @@ trap cleanup EXIT
 sudo cp -a --no-preserve=ownership "$stage/." "$root/"
 sudo chmod 0755 "$root"
 sudo install -d -o 10481 -g 10482 -m 0700 "$root/control"
+sudo install -d -o 10481 -g 10483 -m 2750 "$root/admission"
 sudo install -d -o 10481 -g 10482 -m 0750 "$root/shared"
 sudo install -d -o 10481 -g 10482 -m 0755 "$root/input"
 sudo install -d -o 10482 -g 10482 -m 0711 "$root/witness"
@@ -65,7 +66,7 @@ wait_path() {
 wait_path "$root/witness/proof.sock"
 phase=controller
 sudo systemd-run "${base[@]}" --unit="$controller" \
-  -p "ReadWritePaths=$root/control $root/input $root/shared" --setenv=HOME="$root/control" \
+  -p "ReadWritePaths=$root/control $root/admission $root/input $root/shared" --setenv=HOME="$root/control" \
   --setenv=OCW_PACK_DEV_MODULE="$root/pack/pack-server/lib/dev.mjs" --wait --pipe \
   /usr/bin/setpriv --reuid=10481 --regid=10482 --clear-groups "$node_bin" --test "$root/worker/test/ordinary-evidence-pack-proof.mjs" &
 pid=$!

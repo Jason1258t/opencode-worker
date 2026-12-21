@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { editorProcesses } from './ordinary-linux-role.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
@@ -68,4 +70,25 @@ export async function localEditModel(workspace, key, verifyRunner = null) {
       return calls;
     },
   };
+}
+
+export function observedRunnerModel(parent, key, runnerPath, inputPath) {
+  let identity;
+  return localEditModel('.', key, async () => {
+    // Проверяем живого потомка редактора на каждом запросе, независимо от result.json.
+    const pids = editorProcesses();
+    assert.ok(pids.includes(parent));
+    const children = (await readFile('/proc/' + parent + '/task/' + parent + '/children', 'utf8')).trim().split(/\s+/);
+    assert.equal(children.length, 1);
+    const pid = Number(children[0]);
+    assert.ok(pids.includes(pid));
+    const proc = '/proc/' + pid;
+    const command = await readFile(proc + '/cmdline', 'utf8');
+    assert.equal(command, [process.execPath, runnerPath, inputPath, ''].join('\0'));
+    const stat = await readFile(proc + '/stat', 'utf8');
+    const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    assert.match(started, /^[1-9][0-9]*$/);
+    identity ??= [pid, started];
+    assert.deepEqual([pid, started], identity);
+  });
 }
