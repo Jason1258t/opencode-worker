@@ -37,7 +37,6 @@ export class TfcPlansTracker extends TrackerClient {
     let out;
     try {
       const payload = body ? JSON.stringify({ ...body, by: this.agentName }) : undefined;
-      const sent = method === 'POST' && payload ? JSON.parse(payload) : undefined;
       response = await this.transport(target, {
         method,
         headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
@@ -51,7 +50,7 @@ export class TfcPlansTracker extends TrackerClient {
           if (signal.aborted) throw signal.reason;
           if (!(error instanceof SyntaxError)) throw error;
         }
-        if (!validTrackerResponse(method, endpoint, sent, out))
+        if (!validTrackerResponse(method, target, payload, out))
           throw Object.assign(new Error('Некорректный ответ трекера'), { code: 'TRACKER_INVALID_RESPONSE' });
       } else {
         out = await response.json().catch(() => null);
@@ -65,6 +64,8 @@ export class TfcPlansTracker extends TrackerClient {
         durationMs: Date.now() - started,
       });
       network.kind = trackerFailureKind(network);
+      network.cause.message = '';
+      if (network.kind === 'unknown') network.cause.code = null;
       throw Object.assign(
         new Error(
           `Dev tracker недоступен: ${network.operation} · ${network.endpoint} · ${network.cause.code ?? network.kind}`,

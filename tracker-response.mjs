@@ -19,10 +19,13 @@ export function trackerFailureKind({ status, cause }) {
   return 'unknown';
 }
 
-export function validTrackerResponse(method, endpoint, body, out) {
+export function validTrackerResponse(method, target, payload, out) {
   if (!out || typeof out !== 'object' || Array.isArray(out) || out.error || out.ok === false) return false;
-  const start = method.toUpperCase() === 'POST' && /^tasks\/(\d+)\/start\/?$/.exec(endpoint.split(/[?#]/, 1)[0]);
+  const start =
+    method === 'POST' &&
+    /\/tasks\/(\d+)\/start\/?$/.exec(decodeURIComponent(new URL(target).pathname).replace(/\/+/g, '/'));
   if (!start) return true;
+  const body = payload ? JSON.parse(payload) : undefined;
   const task = out.task;
   return (
     task?.id === Number(start[1]) &&

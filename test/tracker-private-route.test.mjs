@@ -198,12 +198,13 @@ test('код сбоя, HTTP и Retry-After сохраняются без вну�
     client.transport = async (_url, { signal }) => {
       calls++;
       assert.ok(signal instanceof AbortSignal);
-      if (typeof code === 'string') throw new TypeError('fetch failed', { cause: { code } });
+      if (typeof code === 'string') throw new TypeError('fetch failed fixture-only', { cause: { code } });
       return new Response('null', { status: code, headers: { 'retry-after': '17' } });
     };
     await assert.rejects(client.request('GET', 'tasks?query=fixture-only'), (error) => {
       assert.equal(error.network.kind, kind);
       assert.equal(error.delivery, undefined);
+      assert.doesNotMatch(JSON.stringify(error), /fixture-only/);
       assert.equal(error.network.endpoint, origin + '/dev/tasks');
       if (typeof code === 'number') assert.equal(error.retryAfterMs, 17000);
       return true;
@@ -221,7 +222,7 @@ test('поколение сверяется с отправленным запр
     return Response.json({ task: { id: 42, status: 'doing', queueGeneration: 8 } });
   };
   await assert.rejects(
-    client.request('post', 'tasks/42/start?notes=20', body),
+    client.request('post', './tasks/42/%73tart?notes=20', body),
     (error) => error.delivery === 'unknown' && error.network.kind === 'invalid-response',
   );
   client.transport = async () => Response.json({ error: 'Задача заблокирована fixture-only' }, { status: 409 });
