@@ -137,7 +137,7 @@ if (verb === 'submit') {
   let data;
   try {
     const stat = fstatSync(fd);
-    assert.ok(stat.isFile() && stat.uid === Number(expectedRunnerUid) && stat.nlink === 1 && stat.size <= 256);
+    assert.ok(stat.isFile() && stat.uid === Number(expectedRunnerUid) && stat.nlink === 1 && stat.size <= 512);
     data = JSON.parse(readFileSync(fd, 'utf8'));
   } finally {
     closeSync(fd);

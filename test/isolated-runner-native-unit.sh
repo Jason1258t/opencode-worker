@@ -98,6 +98,7 @@ wait_receipt() {
     if test "$(systemctl show -p ActiveState --value "$unit.service")" = failed; then break; fi
     sleep .2
   done
+  run_controller receipt "$id" "$runner_uid" || true
   systemctl show "$unit.service" -p ActiveState -p Result -p ExecMainCode -p ExecMainStatus
   sudo journalctl -u "$unit.service" -n 25 --no-pager
   return 1
