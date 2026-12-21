@@ -109,3 +109,23 @@ test('actual TLS checks original SNI, rejects wrong hostname, and respects abort
     code: 'ABORT_ERR',
   });
 });
+
+test('only ordinary worker queue polling sends the backwards-compatible marker', async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', (target, options) => {
+    calls.push({ target, method: options.method, sentBody: options.body !== undefined });
+    return new Response(JSON.stringify({ tasks: [{ id: 1 }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const tracker = createTfcPlansTracker({ url: origin, token: 'fixture-only' });
+  assert.deepEqual(await tracker.queued(), [{ id: 1 }]);
+  assert.deepEqual(await tracker.request('GET', 'tasks?status=queued&order=queue'), { tasks: [{ id: 1 }] });
+  await tracker.request('GET', 'tasks/1');
+  assert.deepEqual(calls, [
+    { target: origin + '/dev/tasks?status=queued&order=queue&ocwQueuePoll=1', method: 'GET', sentBody: false },
+    { target: origin + '/dev/tasks?status=queued&order=queue', method: 'GET', sentBody: false },
+    { target: origin + '/dev/tasks/1', method: 'GET', sentBody: false },
+  ]);
+});
