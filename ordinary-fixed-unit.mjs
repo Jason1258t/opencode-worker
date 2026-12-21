@@ -10,7 +10,7 @@ import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { BOUNDED_DOCS_PROFILE } from './ordinary-execution.mjs';
 import { executeOrdinaryBrief } from './ordinary-execute.mjs';
 
-const rootPattern = /^\/var\/lib\/ocw-ordinary-enrollment\/[0-9a-f]{16}$/;
+const rootPattern = /^\/var\/lib\/ocw-ordinary-ci-enrollment\/[0-9a-f]{16}$/;
 const hex = /^[0-9a-f]{64}$/;
 const enrollmentPattern = /^[0-9a-f]{16}$/;
 const invocationPattern = /^[0-9a-f]{32}$/;
@@ -141,6 +141,16 @@ async function state(root) {
   await dir(root, 0, [0o755]);
   const operator = join(root, 'operator');
   const custody = await dir(operator, 0, [0o2750]);
+  const proof = json(await boundedFile(join(operator, 'fixture.json'), 0, [0o640], 300));
+  const boot = (await fs.readFile('/proc/sys/kernel/random/boot_id', 'ascii')).trim();
+  if (
+    !exact(proof, ['schema', 'disposableProof', 'boot']) ||
+    proof.schema !== 1 ||
+    proof.disposableProof !== true ||
+    proof.boot !== boot ||
+    !bootPattern.test(boot)
+  )
+    reject();
   const data = await boundedFile(join(operator, 'enrollment.json'), 0, [0o640], MAX);
   const a = validateEnrollment(json(data), basename(root));
   if (custody.gid !== a.runnerGid) reject();

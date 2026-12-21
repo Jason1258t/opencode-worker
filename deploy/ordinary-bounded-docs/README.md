@@ -1,4 +1,4 @@
-# Single-use fixed bounded-docs unit (not installed)
+# Disposable fixed bounded-docs proof (not installed)
 
 This source and its Linux workflow exercise one fixed ordinary documentation
 candidate on a separate system UID. Neither the worker nor its installer
@@ -6,9 +6,11 @@ configures or enables it. There is no operation to claim a card, change a
 tracker status, accept/publish an artifact, grant permissions or send a report.
 
 - A separate owner prepares exactly one root-owned enrollment under
-  `/var/lib/ocw-ordinary-enrollment/<16 lowercase hex>/operator`. It includes a
+  `/var/lib/ocw-ordinary-ci-enrollment/<16 lowercase hex>/operator`. It includes a
   public brief, reviewed Markdown bytes/digests, canonical source commit and
   exact scope (queue identity, project, card, generation, attempt, tracker rev).
+  A separate root-owned current-boot marker is mandatory; the fixture setup
+  creates it only on a disposable Linux CI VM.
   The only controller action shown by the fixture is publishing
   `request/submit.json` atomically into its one fixed request directory;
   scope and SHA-256 must match the root-owned enrollment. None of the frame
@@ -23,7 +25,10 @@ tracker status, accept/publish an artifact, grant permissions or send a report.
   source in a single working directory (no repository/Git access), its one
   allocated model credential, and one operator-owned Unix model socket. The unique UID and group cannot access siblings’ working and operator directories. A
   private network namespace gives it only loopback; the code bridges its
-  internal loopback port to that fixed socket. It does not import the tracker
+  internal loopback port to that fixed socket. Private networking does not
+  remove access to pathname Unix sockets permitted by host file permissions;
+  do not install the unit on production hosts without an independent mount
+  and capability review that denies all unrelated authority. It does not import the tracker
   module or read the worker environment. The Unix server has to be a vetted
   inference-only broker; this component does not implement a production
   model/provider broker. Production custody additionally requires host
