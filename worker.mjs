@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { qualitySummary } from './quality-cases.mjs';
+import { TrustedQuota } from './trusted-quota.mjs';
 import { runReleaseChecks, safeReleaseFailure, releaseFailureReason } from './release-checks.mjs';
 import { IsolatedControllerCanary } from './isolated-controller-canary.mjs';
 import { TrustedUnitLifecycle } from './trusted-unit-lifecycle.mjs';
@@ -191,6 +192,7 @@ export class Worker {
     this.sensor = sensor;
     this.tracker = tracker;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
+    this.trustedQuota = new TrustedQuota(this.store.db, config.trustedQuotaSources);
     this.workspaceHygiene = createWorkspaceHygiene();
     this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot, {
       access: config.trustedScreenshotAccess,
@@ -452,6 +454,7 @@ export class Worker {
       // общий пул, расход, резервы). Данные для маршрутизации не дублируются: providerQuotas()
       // читает тот же снимок и подаёт его в существующий taskPairs → eligiblePairs.
       quotaSnapshot: this.quotaSnapshot(),
+      trustedQuota: this.trustedQuota?.snapshot() ?? { routingEnabled: false, slots: {} },
       opencode: this.opencodeUpdateState(),
       speedProbe: this.speedProbeStatus(),
     };
@@ -1662,6 +1665,9 @@ export class Worker {
         );
       if (!['failed', 'cancelled'].includes(task.status) || task.cleanupError)
         throw new Error('Повтор доступен после завершённой ошибки или отмены');
+      const memoryPrevious = task.attempts.at(-1);
+      if (memoryPrevious && this.store.attemptResult(id, memoryPrevious.number)?.reason === REASONS.memoryIdle)
+        throw new Error('Ручной повтор после memory-idle требует отдельной приёмки (#1021); трекер не изменён');
       if (task.loop?.detected && !force)
         throw new Error(
           `Обнаружен повтор одного шага без прогресса (${task.loop.reason ?? task.loop.signature ?? 'подробности в ocw diagnose'}). ` +
@@ -3532,11 +3538,61 @@ export class Worker {
     });
   }
 
+  // Маркер продолжения после освобождения памяти нельзя потерять или подменить сетевым.
+  memoryRecoveryBound(task, previous, record) {
+    if (!previous) return !task.recovery?.memoryIdle;
+    const saved = task.recovery;
+    const memory = record?.reason === REASONS.memoryIdle;
+    if (!memory && !previous.memoryIdle && !saved?.memoryIdle) return true;
+    const result = record?.result;
+    return (
+      this.config.memoryIdleAutoResume === true &&
+      memory &&
+      record.outcome === 'failed' &&
+      previous.memoryIdle?.kind === 'controller-idle' &&
+      previous.memoryIdle.shortenedByMemoryPressure === true &&
+      saved?.memoryIdle === true &&
+      saved.note === 'verified-stream' &&
+      task.automaticResumeFrom === previous.number &&
+      saved.from === previous.number &&
+      typeof result?.memoryStop === 'string' &&
+      /^[a-f0-9]{32}$/.test(result.memoryStop) &&
+      isDeepStrictEqual(result.interruption, {
+        ...previous.memoryIdle,
+        nextAction: 'resume-after-memory',
+        unitReleased: true,
+      })
+    );
+  }
+
+  // После запуска recovery переносится в попытку. Потеря её флага не разрешает release.
+  runningMemoryResume(task, attempt) {
+    if (attempt.recovery?.memoryIdle === true) return true;
+    const previous = task.attempts.at(-2);
+    if (!previous || (task.automaticResumeFrom !== previous.number && attempt.recovery?.from !== previous.number))
+      return false;
+    return (
+      Boolean(previous.memoryIdle) || this.store.attemptResult(task.id, previous.number)?.reason === REASONS.memoryIdle
+    );
+  }
+
   lostScheduledRecovery(task) {
     const last = task.attempts.at(-1);
     const scheduled = task.automaticResumeFrom != null && task.automaticResumeFrom === last?.number;
+    const record = last && this.store.attemptResult(task.id, last.number);
+    const automatic =
+      record?.reason === REASONS.memoryIdle ||
+      scheduled ||
+      task.recovery?.note === 'verified-stream' ||
+      task.recovery?.memoryIdle ||
+      (task.status === 'blocked' && last?.memoryIdle && task.retryCount > 0);
+    if (!automatic && !task.waitNetwork) return false;
+    if (automatic && !this.memoryRecoveryBound(task, last, record)) {
+      if (isDeepStrictEqual(task, this.store.get(task.id))) this.stopRecovery(task);
+      return true;
+    }
     if (!scheduled && !task.waitNetwork) return false;
-    const result = last && this.store.attemptResult(task.id, last.number)?.result;
+    const result = record?.result;
     if (!scheduled && (!result?.resumeable || !this.agentStarted(last, result))) return false;
     if (
       ['verified-stream', 'false-blocker'].includes(task.recovery?.note) &&
@@ -3553,6 +3609,7 @@ export class Worker {
     const previous = task.attempts.at(-1);
     const identity = this.automaticRecoveryIdentity(task, previous);
     if (
+      !this.memoryRecoveryBound(task, previous, this.store.attemptResult(task.id, previous.number)) ||
       saved.from !== previous.number ||
       saved.queueId !== identity.queueId ||
       saved.generation !== identity.generation ||
@@ -3580,6 +3637,20 @@ export class Worker {
       return;
     task = current;
     if (this.lostScheduledRecovery(task)) return;
+    const idleAttempt = task.attempts.at(-1);
+    if (idleAttempt?.memoryIdle && task.automaticResumeFrom === idleAttempt.number) {
+      if (
+        this.sample.mode !== 'normal' ||
+        !this.normalSince ||
+        Date.now() - this.normalSince < this.config.settleMs ||
+        Date.now() < task.notBefore
+      )
+        return;
+      if (!(await this.memoryUnitFree(idleAttempt))) {
+        if (isDeepStrictEqual(task, this.store.get(task.id))) this.stopRecovery(task);
+        return;
+      }
+    }
     const scheduled = ['verified-stream', 'false-blocker'].includes(task.recovery?.note);
     if (scheduled) {
       try {
@@ -3737,7 +3808,8 @@ export class Worker {
       delegation: nvidiaSelection ? { [nvidiaPlan.tier]: nvidiaSelection } : (this.model.delegation ?? {}),
       selection: nvidiaSelection ?? this.model.selection ?? null,
     });
-    if (ordinaryAdmission && !started.ok && reservation) this.store.releaseQuota(reservation.id);
+    if ((ordinaryAdmission || task.recovery?.memoryIdle) && !started.ok && reservation)
+      this.store.releaseQuota(reservation.id);
     if (!started.ok && !started.blocked) {
       const failed = this.store.get(task.id);
       this.finalizeAttempt(failed, failed.attempts.at(-1), {
@@ -3746,7 +3818,7 @@ export class Worker {
         error: `Запуск не состоялся: ${started.error}`,
       });
       this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
-      this.trackOutcome(failed, false);
+      if (!task.recovery?.memoryIdle) this.trackOutcome(failed, false);
     }
     if (started.ok && reservation) {
       const t = this.store.get(task.id);
@@ -3805,6 +3877,118 @@ export class Worker {
     }
     return path.join(attempt.dir, 'loop.json');
   }
+  async memoryUnitFree(attempt) {
+    try {
+      const state = await this.executor.inspect(attempt.unit);
+      return (
+        ['loaded', 'not-found'].includes(state.LoadState) &&
+        ['inactive', 'failed'].includes(state.ActiveState) &&
+        ['dead', 'failed'].includes(state.SubState) &&
+        [0, '0'].includes(state.MainPID) &&
+        (await this.executor.runnerPresence(attempt, state)) === false
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async requestMemoryStop(attempt) {
+    const nonce = randomBytes(16).toString('hex');
+    const resultFile = path.join(attempt.dir, 'result.json');
+    try {
+      if (fs.existsSync(resultFile)) return null;
+      fs.writeFileSync(path.join(attempt.dir, 'memory-stop.request'), nonce, { flag: 'wx', mode: 0o600 });
+      for (let i = 0; i < 30; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (fs.existsSync(resultFile)) return nonce;
+      }
+    } catch {
+      /* Остановка обязательна и при ошибке запроса. */
+    }
+    return null;
+  }
+
+  async stopMemoryUnit(attempt, active) {
+    if (active) {
+      try {
+        await this.executor.stop(attempt.unit);
+      } catch {
+        /* Завершившийся transient unit мог исчезнуть до systemctl stop. */
+      }
+    }
+    return this.memoryUnitFree(attempt);
+  }
+
+  async finishMemoryIdle(task, attempt, nonce) {
+    const interruption = attempt.memoryIdle;
+    const message = 'Сокращённый лимит ожидания при давлении памяти; требуется ручная проверка сессии';
+    let result = { ok: false, error: message, retryable: false, resumeable: false, interruption };
+    let recovery = null;
+    if (nonce && this.config.memoryIdleAutoResume === true) {
+      try {
+        const file = path.join(attempt.dir, 'result.json');
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error();
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const candidate = { ...saved, retryable: false, resumeable: true };
+        if (
+          saved.memoryStop !== nonce ||
+          saved.stageEvidence?.stage !== 'model' ||
+          saved.stageEvidence.claimOutcomeUncertain ||
+          saved.falseBlocker ||
+          completionCaveat(saved).completionKind ||
+          !safeStreamRecovery(task, attempt, candidate) ||
+          saved.provenance.queueGeneration !== task.queueGeneration ||
+          this.store.hasReleaseEvidence(task.id) ||
+          this.store.attemptResult(task.id, attempt.number)
+        )
+          throw new Error();
+        const expected = { sessionId: saved.sessionId, provider: attempt.provider };
+        const verified = await recoverAttempt(this.config.projects[task.project], attempt, this.config, expected);
+        if (this.store.hasReleaseEvidence(task.id)) throw new Error();
+        recovery = {
+          ...verified,
+          queueId: task.id,
+          generation: task.queueGeneration,
+          expectedModel: attempt.model,
+          memoryIdle: true,
+          note: 'verified-stream',
+        };
+        result = {
+          ...candidate,
+          interruption: { ...interruption, nextAction: 'resume-after-memory', unitReleased: true },
+        };
+      } catch {
+        /* Без полного свидетельства оставляем ручную проверку. */
+      }
+    }
+    if (!isDeepStrictEqual(task, this.store.get(task.id))) return;
+    if (attempt.quotaReservationId) {
+      try {
+        const usage = this.sumAttemptUsageTokens(attempt.dir);
+        if (usage === null) this.store.releaseQuota(attempt.quotaReservationId);
+        else this.store.settleQuota(attempt.quotaReservationId, usage);
+      } catch {
+        recovery = null;
+        result = { ok: false, error: message, retryable: false, resumeable: false, interruption };
+      }
+    }
+    this.finalizeAttempt(task, attempt, { outcome: 'failed', reason: REASONS.memoryIdle, error: message, result });
+    if (this.store.attemptResult(task.id, attempt.number)?.result?.memoryStop !== nonce) recovery = null;
+    this.store.update(task.id, {
+      attempts: task.attempts,
+      result: task.result,
+      recovery,
+      automaticResumeFrom: recovery ? attempt.number : null,
+      status: recovery ? 'blocked' : 'failed',
+      waitNetwork: false,
+      error: recovery ? 'Ожидание восстановления памяти для продолжения исходной сессии' : message,
+      finishedAt: recovery ? null : Date.now(),
+      notBefore: recovery ? Date.now() + Math.max(1000, retryDelay(this.config, task.retryCount ?? 0)) : 0,
+      retryCount: (task.retryCount ?? 0) + (recovery ? 1 : 0),
+    });
+  }
+
   async reconcile(task) {
     const attempt = task.attempts.at(-1);
     if (!attempt) throw new Error('Running без попытки');
@@ -3863,6 +4047,12 @@ export class Worker {
       );
       return;
     }
+    // После перезапуска не повторяем запрос и не используем поздний ответ.
+    if (attempt.memoryIdle) {
+      if (!(await this.stopMemoryUnit(attempt, active)))
+        return observe('memory-stop', 'Остановка процессов не подтверждена; слот занят');
+      return this.finishMemoryIdle(task, attempt, null);
+    }
     if (active) {
       if (state.ControlGroup?.startsWith('/')) attempt.unitControlGroup = state.ControlGroup;
       if (previous) {
@@ -3913,6 +4103,48 @@ export class Worker {
               ? 'Нет прогресса дольше сокращённого лимита при давлении памяти; требуется ручная проверка сессии'
               : 'Нет прогресса дольше разрешённого времени; автоматический повтор не доказан безопасным'
             : 'Превышено время выполнения';
+        if (
+          this.config.memoryIdleAutoResume === true &&
+          shortenedIdle &&
+          !exhausted &&
+          !attempt.pilot &&
+          !attempt.ordinaryAdmission
+        ) {
+          attempt.memoryIdle = {
+            kind: 'controller-idle',
+            observedMs: noProgressMs,
+            limitMs: idleLimit,
+            shortenedByMemoryPressure: true,
+            resourceMode: mode,
+            availableMiB: Number.isFinite(this.sample.availableMiB) ? this.sample.availableMiB : null,
+            memoryPsi: Number.isFinite(this.sample.memoryPsi) ? this.sample.memoryPsi : null,
+            sampleAt: Number.isFinite(this.sample.checkedAt) ? this.sample.checkedAt : null,
+            nextAction: 'manual-session-review',
+          };
+          const marked = this.store.update(task.id, { attempts: task.attempts });
+          const eligible =
+            attempt.provider === SLOT_NVIDIA &&
+            !ownsRetainedUnit &&
+            !attempt.recovery &&
+            task.attempts.length === 1 &&
+            !task.cancelRequested &&
+            Number.isSafeInteger(task.queueGeneration) &&
+            task.queueGeneration > 0 &&
+            (task.retryCount ?? 0) + 1 < this.config.maxAttempts &&
+            this.agentStarted(attempt) &&
+            !this.store.hasReleaseEvidence(task.id);
+          const nonce = eligible ? await this.requestMemoryStop(attempt) : null;
+          if (!(await this.stopMemoryUnit(attempt, true)))
+            return observe('memory-stop', 'Остановка процессов не подтверждена; слот занят');
+          appendJournal(attempt.dir, {
+            stage: 'systemd',
+            event: REASONS.memoryIdle,
+            status: 'error',
+            detail: 'Остановка по сокращённому лимиту памяти',
+            attempt: attempt.number,
+          });
+          return this.finishMemoryIdle(marked, attempt, nonce);
+        }
         await this.executor.stop(attempt.unit);
         appendJournal(attempt.dir, {
           stage: 'systemd',
@@ -3953,8 +4185,9 @@ export class Worker {
           }),
         });
         this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
-        // Упавшая задача возвращается в «Надо», даже если агент уже начал работу — иначе она остаётся «В работе»
-        this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
+        // После единственного продолжения нужна ручная сверка, включая жёсткий таймаут.
+        if (!this.runningMemoryResume(task, attempt))
+          this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
         await this.afterFailure(failed, attempt);
       } else this.store.update(task.id, { attempts: task.attempts });
       return;
@@ -4131,13 +4364,19 @@ export class Worker {
     }
     const routeFault = !crashed && nvidiaRouteFault({ task, attempt, result });
     const safeNetworkRecovery = safeStreamRecovery(task, attempt, result);
-    const requestedContinuation = !result.ok && result.resumeable === true && this.agentStarted(attempt, result);
+    const failedMemoryResume = !result.ok && this.runningMemoryResume(task, attempt);
+    if (failedMemoryResume) {
+      result.retryable = false;
+      result.resumeable = false;
+    }
+    const requestedContinuation =
+      failedMemoryResume || (!result.ok && result.resumeable === true && this.agentStarted(attempt, result));
     if (!result.ok && this.agentStarted(attempt, result)) {
       // A runner can still prove an existing non-network retry happened before every tool.
       // A started stream interruption, however, must never fall back to a fresh task.
       result.retryable =
         !routeFault && result.retryable === true && result.toolUsed === false && result.resumeable !== true;
-      result.resumeable = safeNetworkRecovery;
+      result.resumeable = !failedMemoryResume && safeNetworkRecovery;
     }
     // Эксплуатационный контекст исполнителя для оценки #683 (не меняет исход попытки).
     // firstAccepted/regressed/accepted пишутся внешней приёмкой (#696); если их нет —
@@ -4199,6 +4438,20 @@ export class Worker {
       } catch {
         /* резерв уже закрыт или недоступен — не меняем исход попытки */
       }
+    }
+    if (failedMemoryResume) {
+      this.store.update(task.id, {
+        attempts: updated.attempts,
+        result: updated.result,
+        recovery: null,
+        automaticResumeFrom: null,
+        status: 'failed',
+        error: 'Единственное продолжение после давления памяти не завершено; требуется ручная сверка',
+        finishedAt: Date.now(),
+        waitNetwork: false,
+      });
+      this.sessions?.finished(task.id, attempt.number);
+      return;
     }
     // Незавершённый предшественник (связи blocks): трекер не отдал задачу в работу. Это не провал
     // попытки и не повод к дропу — задача ждёт зависимость и вернётся в работу сама, когда та завершится.

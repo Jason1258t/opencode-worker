@@ -29,6 +29,7 @@ export const REASONS = {
   cancelled: 'cancelled',
   timeout: 'timeout',
   idle: 'idle',
+  memoryIdle: 'memory-idle',
   memory: 'memory',
   start: 'start-failure',
 };

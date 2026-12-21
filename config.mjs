@@ -1,4 +1,5 @@
 import { validateTrackerPrivateRoute } from './tracker-private-route.mjs';
+import { validateQuotaSources } from './trusted-quota.mjs';
 import {
   validateScreenshotAccess,
   validateScreenshotApproval,
@@ -33,6 +34,7 @@ export function loadConfig(file = defaultConfigPath()) {
     logMaxBytes: 32 * 1024 * 1024,
     // Старые memoryHigh/memoryMax больше не задают постоянный потолок исполнения.
     memoryIdleTimeoutMs: 300000,
+    memoryIdleAutoResume: false,
     memorySwapMax: '256M',
     cpuQuota: '400%',
     busyCpuQuota: '100%',
@@ -240,6 +242,7 @@ export function loadConfig(file = defaultConfigPath()) {
     if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(value)) continue;
     throw new Error(`${key}: нужен https или http на loopback`);
   }
+  if (typeof config.memoryIdleAutoResume !== 'boolean') throw new Error('memoryIdleAutoResume: boolean');
   // Зонд скорости моделей (#673): стрим-бенч по каждой разрешённой модели.
   if (typeof config.speedProbeEnabled !== 'boolean') throw new Error('speedProbeEnabled: boolean');
   if (typeof config.speedProbeManualOptIn !== 'boolean') throw new Error('speedProbeManualOptIn: boolean');
@@ -428,6 +431,7 @@ export function loadConfig(file = defaultConfigPath()) {
   config.trustedScreenshotAccess = validateScreenshotAccess(config.trustedScreenshotAccess, config.projects);
   config.trustedScreenshotCanary = validateScreenshotCanaryLimits(config.trustedScreenshotCanary);
   if (config.trackerPrivateRoute !== undefined) validateTrackerPrivateRoute(config.trackerPrivateRoute);
+  validateQuotaSources(config.trustedQuotaSources);
   return config;
 }
 
