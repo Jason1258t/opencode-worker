@@ -6,6 +6,12 @@ test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "$(uname -s)" = Linux
 scenario="${1:-dispatch}"
 case "$scenario" in dispatch|pre-cancel|witness|witness-failure|controller-canary) ;; *) exit 64 ;; esac
+ordered="${OCW_NATIVE_ORDER:-}"
+case "$ordered" in
+  "") ;;
+  cancel-first|commit-first) test "$scenario" = controller-canary ;;
+  *) exit 64 ;;
+esac
 test "$(ps -o comm= 1 | tr -d '[:space:]')" = systemd
 node_bin="$(command -v node)"
 fixture_root="$(sudo mktemp -d /var/lib/ocw-isolated-native.XXXXXXXX)"
@@ -20,10 +26,12 @@ stage="$(mktemp -d "$RUNNER_TEMP/ocw-isolated-native-units.XXXXXXXX")"
 controller_created=0
 runner_created=0
 witness_created=0
+ordered_pid=""
 trap 'cleanup' EXIT
 cleanup() {
   local status=$?
   trap - EXIT
+  if test -n "$ordered_pid"; then wait "$ordered_pid" || cat "$stage/ordered.log"; fi
   sudo systemctl stop "$unit.path" "$unit.service" "$unit_lifecycle.path" "$unit_lifecycle.service" >/dev/null 2>&1 || true
   sudo systemctl reset-failed "$unit.service" >/dev/null 2>&1 || true
   sudo systemctl disable --runtime "$unit.path" "$unit.service" "$unit_lifecycle.path" "$unit_lifecycle.service" >/dev/null 2>&1 || true
@@ -164,6 +172,31 @@ run_witness() {
 if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
   expires_at=$((($(date +%s)+100)*1000))
   if test "$scenario" = controller-canary; then
+    if test -n "$ordered"; then
+      test "$(git -C "$OCW_NATIVE_PACK_REPO" rev-parse HEAD)" = 711e620f73e96515d805c2a454cf2f553c469bf3
+      mkdir "$stage/pack-code"
+      git -C "$OCW_NATIVE_PACK_REPO" archive --format=tar HEAD pack-server | tar -xf - -C "$stage/pack-code"
+      sudo cp -a --no-preserve=ownership "$stage/pack-code" "$fixture_root/"
+      sudo chmod -R a-w "$fixture_root/pack-code"
+      # Pack listens only on loopback in a fresh network namespace, with no external interfaces.
+      sudo unshare --net -- /bin/bash -c '
+        set -euo pipefail
+        test "$(ip -o link show | wc -l)" = 1
+        ip link set lo up
+        cd "$2"
+        exec sudo -u "$1" -- env -i PATH=/usr/bin:/bin \
+          OCW_NATIVE_ROOT="$2" OCW_NATIVE_ORDER="$3" \
+          OCW_PACK_DEV_MODULE="$2/pack-code/pack-server/lib/dev.mjs" \
+          "$4" --test "$2/worker-code/test/isolated-ordered-pack-fixture.mjs"
+      ' _ "$controller" "$fixture_root" "$ordered" "$node_bin" >"$stage/ordered.log" 2>&1 &
+      ordered_pid=$!
+      for i in {1..100}; do
+        if sudo test -e "$fixture_root/control/ordered-ready"; then break; fi
+        if ! kill -0 "$ordered_pid" 2>/dev/null; then break; fi
+        sleep .1
+      done
+      if ! sudo test -e "$fixture_root/control/ordered-ready"; then cat "$stage/ordered.log"; exit 1; fi
+    fi
     jq -nc --arg id "$last" --argjson expiresAt "$expires_at" '{version:1,id:$id,project:"fixture-site",devId:71002,generation:2,attempt:1,expiresAt:$expiresAt}' >"$stage/admission.json"
     sudo install -o root -g root -m 0644 "$stage/admission.json" "$fixture_root/operator/admission.json"
     run_canary() {
@@ -200,6 +233,11 @@ if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
     run_witness start
     exit 1
   fi
+  if test -n "$ordered"; then
+    printf '%s' "$binding" >"$stage/ordered-launch.json"
+    sudo install -o root -g root -m 0644 "$stage/ordered-launch.json" "$fixture_root/operator/ordered-launch.pending"
+    sudo mv -T -- "$fixture_root/operator/ordered-launch.pending" "$fixture_root/operator/ordered-launch.json"
+  fi
   test "$(run_witness terminal | jq -r .phase)" = held-no-definitive-exit
   printf '%s' release >"$stage/release"
   sudo install -o root -g root -m 0644 "$stage/release" "$fixture_root/operator/release"
@@ -223,7 +261,8 @@ if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
   test "$(run_witness readback)" = "$finalized"
   if test "$scenario" = controller-canary; then
     printf '%s' "$finalized" >"$stage/observation.json"
-    sudo install -o root -g root -m 0644 "$stage/observation.json" "$fixture_root/operator/observation.json"
+    sudo install -o root -g root -m 0644 "$stage/observation.json" "$fixture_root/operator/observation.pending"
+    sudo mv -T -- "$fixture_root/operator/observation.pending" "$fixture_root/operator/observation.json"
     run_canary held-receiver-unknown
     wait "$receiver_pid"
     test "$(grep -c committed-once "$stage/receiver.log")" = 1
@@ -236,6 +275,14 @@ if [[ "$scenario" == witness* || "$scenario" == controller-canary ]]; then
     test "$(jq -c .receipt <<<"$delivered")" = "$(jq -c .receipt <<<"$effect")"
     test "$(jq -r .count <<<"$(run_effect inspect)")" = 1
     test "$(sudo journalctl -u "$unit_lifecycle.service" -o cat --no-pager | grep -c 'verified actual fixture lifecycle dispatch')" = 1
+    if test -n "$ordered"; then
+      printf '%s' "$delivered" >"$stage/ordered-effect.json"
+      sudo install -o root -g root -m 0644 "$stage/ordered-effect.json" "$fixture_root/operator/ordered-effect.pending"
+      sudo mv -T -- "$fixture_root/operator/ordered-effect.pending" "$fixture_root/operator/ordered-effect.json"
+      if ! wait "$ordered_pid"; then cat "$stage/ordered.log"; exit 1; fi
+      ordered_pid=""
+      cat "$stage/ordered.log"
+    fi
     printf '%s\n' '{"actualWorkerTick":true,"fixedEnrollment":true,"independentWitness":true,"lostReply":true,"freshControllerAndReceiver":true,"stableReceipt":true,"launches":1,"effects":1,"legacyFallback":false}'
     exit 0
   fi

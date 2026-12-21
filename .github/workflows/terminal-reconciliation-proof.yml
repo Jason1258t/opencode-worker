@@ -8,6 +8,7 @@ on:
       - test/reconciliation-controller.test.mjs
       - docs/reconciliation-controller-canary.md
       - test/terminal-reconciliation-pack-proof.mjs
+      - test/reconciliation-pack-http-fixture.mjs
       - .github/workflows/terminal-reconciliation-proof.yml
 
 permissions:
