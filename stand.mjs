@@ -75,12 +75,14 @@ function runtimeEvidence([line = '', hash = '', sdk = '']) {
   }
   const standalone = /^Самостоятельный стенд ([A-Za-z0-9._+-]+): готов\.$/.exec(line);
   const digest = /^SHA256 выпуска: ([a-f0-9]{64})\.$/.exec(hash)?.[1];
-  if (standalone && digest) return 'standalone ' + standalone[1] + ' ' + digest;
+  const standalonePid = /^Исполнитель TFC: ([1-9]\d*)\.$/.exec(sdk)?.[1];
+  if (standalone && digest && standalonePid) return 'standalone ' + standalone[1] + ' ' + digest + ' ' + standalonePid;
   const checkout =
     /^Runtime очереди: актуален — HEAD ([a-f0-9]{8}), origin\/main \1, ветка main, впереди 0, позади 0, изменения нет$/.exec(
       line,
     );
-  if (checkout) return 'checkout ' + checkout[1];
+  const loaded = /^Исполнитель ([1-9]\d*) загрузил ([a-f0-9]{8})\.$/.exec(hash);
+  if (checkout && loaded && loaded[2] === checkout[1]) return 'checkout ' + checkout[1] + ' ' + loaded[1];
   return null;
 }
 
@@ -93,7 +95,8 @@ function queueEvidence(lines) {
   if (!line.startsWith(prefix)) return null;
   try {
     const status = JSON.parse(line.slice(prefix.length));
-    if (status?.ok !== true || status.bridge) return null;
+    if (status?.ok !== true || status.bridge || !Number.isSafeInteger(status.worker?.pid) || status.worker.pid <= 0)
+      return null;
     if (status.standalone === true) {
       const identity = status.identity;
       if (
@@ -102,19 +105,20 @@ function queueEvidence(lines) {
         !/^([a-f0-9]{64})$/.test(identity.sha256)
       )
         return null;
-      return 'standalone ' + identity.version + ' ' + identity.sha256;
+      return 'standalone ' + identity.version + ' ' + identity.sha256 + ' ' + status.worker.pid;
     }
     if (
       typeof status.head === 'string' &&
       /^[a-f0-9]{40}$/.test(status.head) &&
       status.head === status.upstream &&
+      status.worker.head === status.head &&
       status.branch === 'main' &&
       status.dirty === false &&
       !status.indexLock &&
       status.ahead === 0 &&
       status.behind === 0
     )
-      return 'checkout ' + status.head.slice(0, 8);
+      return 'checkout ' + status.head.slice(0, 8) + ' ' + status.worker.pid;
   } catch {
     // Неизвестный формат очереди не доказывает готовность.
   }

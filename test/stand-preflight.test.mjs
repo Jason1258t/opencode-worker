@@ -95,8 +95,8 @@ test('две неудачи чтения не мешают второму инс
 test('самостоятельный стенд и checkout сверяются с JSON второй строки очереди', async (t) => {
   const queue = (status) => 'стенд свободен\nRuntime очереди: актуален — ' + JSON.stringify(status) + '\nзаданий нет';
   const sha256 = 'a'.repeat(64);
-  const runtime = 'Самостоятельный стенд 0.13.0: готов.\nSHA256 выпуска: ' + sha256 + '.';
-  const standalone = { ok: true, standalone: true, identity: { version: '0.13.0', sha256 } };
+  const runtime = 'Самостоятельный стенд 0.13.0: готов.\nSHA256 выпуска: ' + sha256 + '.\nИсполнитель TFC: 42.';
+  const standalone = { ok: true, standalone: true, worker: { pid: 42 }, identity: { version: '0.13.0', sha256 } };
   assert.equal((await probe(t, runtime, queue(standalone))).result.ok, true);
   assert.equal(
     (await probe(t, runtime, queue({ ...standalone, identity: { version: '0.13.0', sha256: 'b'.repeat(64) } }))).result
@@ -104,10 +104,27 @@ test('самостоятельный стенд и checkout сверяются �
     false,
   );
   const head = 'a'.repeat(40);
-  const checkout = { ok: true, head, upstream: head, branch: 'main', dirty: false, ahead: 0, behind: 0 };
+  const checkout = {
+    ok: true,
+    worker: { pid: 42, head },
+    head,
+    upstream: head,
+    branch: 'main',
+    dirty: false,
+    ahead: 0,
+    behind: 0,
+  };
   const text =
-    'Runtime очереди: актуален — HEAD aaaaaaaa, origin/main aaaaaaaa, ветка main, впереди 0, позади 0, изменения нет';
+    'Runtime очереди: актуален — HEAD aaaaaaaa, origin/main aaaaaaaa, ветка main, впереди 0, позади 0, изменения нет\nИсполнитель 42 загрузил aaaaaaaa.';
   assert.equal((await probe(t, text, queue(checkout))).result.ok, true);
+  assert.equal((await probe(t, text, queue({ ...checkout, worker: null }))).result.ok, false);
+  assert.equal((await probe(t, runtime, queue({ ...standalone, worker: null }))).result.ok, false);
+  assert.equal(
+    (await probe(t, text.replace('Исполнитель 42 загрузил aaaaaaaa.', 'Исполнитель не запущен.'), queue(checkout)))
+      .result.ok,
+    false,
+  );
+  assert.equal((await probe(t, text, queue({ ...checkout, worker: { pid: 43, head } }))).result.ok, false);
   assert.equal(
     (await probe(t, text, queue({ ...checkout, head: 'b'.repeat(40), upstream: 'b'.repeat(40) }))).result.ok,
     false,
