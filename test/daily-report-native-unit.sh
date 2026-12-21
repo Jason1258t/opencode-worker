@@ -21,7 +21,7 @@ cleanup() {
   trap - EXIT
   sudo systemctl stop "$unit.path" "$unit.service" >/dev/null 2>&1 || true
   sudo systemctl reset-failed "$unit.service" >/dev/null 2>&1 || true
-  sudo rm -f -- "/etc/systemd/system/$unit.path" "/etc/systemd/system/$unit.service"
+  sudo systemctl disable --runtime "$unit.path" "$unit.service" >/dev/null 2>&1 || true
   sudo systemctl daemon-reload >/dev/null 2>&1 || true
   [[ "$fixture_root" =~ ^/var/lib/ocw-daily-native\.[a-zA-Z0-9]+$ ]] && sudo rm -rf -- "$fixture_root"
   if test "$runner_created" = 1; then sudo userdel "$runner" >/dev/null 2>&1 || true; fi
@@ -76,8 +76,9 @@ Unit=$unit.service
 TriggerLimitIntervalSec=30s
 TriggerLimitBurst=8
 UNIT
-sudo install -o root -g root -m 0644 "$stage/$unit.service" "$stage/$unit.path" /etc/systemd/system/
-sudo systemd-analyze verify "/etc/systemd/system/$unit.path" "/etc/systemd/system/$unit.service"
+sudo install -o root -g root -m 0644 "$stage/$unit.service" "$stage/$unit.path" "$fixture_root/"
+sudo systemd-analyze verify "$fixture_root/$unit.path" "$fixture_root/$unit.service"
+sudo systemctl link --runtime "$fixture_root/$unit.path" "$fixture_root/$unit.service"
 sudo systemctl daemon-reload
 sudo systemctl start "$unit.path"
 run_controller() {
