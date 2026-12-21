@@ -1,0 +1,69 @@
+// Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
+import { generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { verifyOrdinaryEdits } from '../ordinary-execute.mjs';
+import { mkdtemp, readFile, writeFile, rm, realpath } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+
+const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+const invocation = randomUUID();
+process.send({ invocation, key: publicKey.export({ format: 'pem', type: 'spki' }) });
+const [start] = await once(process, 'message');
+const workspace = await realpath(await mkdtemp(join(tmpdir(), 'edit-observer-')));
+try {
+  const before = 'export const value = 1;';
+  const file = 'value.js';
+  const expected = 'export const value = 2;';
+  await writeFile(join(workspace, file), before);
+  // Фиксированный локальный исполнитель без модели, учётных данных или внешней доставки.
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--permission',
+      '--allow-fs-write=' + workspace,
+      '-e',
+      "require('node:fs').writeFileSync('value.js','export const value = 2;')",
+    ],
+    { cwd: workspace, env: {}, timeout: 5000 },
+  );
+  assert.equal(child.status, 0, child.stderr.toString());
+  const review = await verifyOrdinaryEdits({
+    workspace,
+    commit: start.commit,
+    inputs: new Map([[file, createHash('sha256').update(before).digest('hex')]]),
+  });
+  assert.equal(review.changes[0].content, expected);
+  process.send({ review });
+  const [binding] = await once(process, 'message');
+  assert.deepEqual(binding.start, start.receipt);
+  const db = new DatabaseSync(start.packFile, { readOnly: true });
+  const report = db
+    .prepare("select text from notes where id=? and task_id=? and kind='report'")
+    .get(binding.reportId, start.receipt.devId);
+  db.close();
+  const bytes = JSON.stringify(review);
+  const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(bytes).digest('hex');
+  if (report?.text !== text || (await readFile(start.artifact, 'utf8')) !== bytes) process.send({ held: true });
+  else {
+    const issuedAt = Date.now();
+    const record = {
+      binding,
+      invocation,
+      issuedAt,
+      validUntil: issuedAt + 30000,
+      outcome: 'success',
+      noIrreversibleEffect: true,
+      acceptance: 'verified',
+      requiredDelivery: 'verified',
+    };
+    const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'witness', record });
+    process.send({ payload, signature: sign(null, Buffer.from(payload), privateKey).toString('base64') });
+  }
+} finally {
+  await rm(workspace, { recursive: true, force: true });
+  process.disconnect();
+}

@@ -23,7 +23,7 @@ const identities = {
   operator: { via: 'key', role: 'admin', name: 'operator', id: 'operator-fixture' },
 };
 
-export async function fixture(t, { enabled = true, orderedControl = false, native = false } = {}) {
+export async function fixture(t, { enabled = true, orderedControl = false, native = false, evidence, admission } = {}) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'tfc-1048-paired-'));
   const packPath = path.join(temp, 'pack');
   const dbPath = path.join(temp, 'completion.db');
@@ -32,25 +32,28 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     ? {
         authorizeReconciliationController: (who) => who.id === identities.controller.id,
         ...(orderedControl && { authorizeReconciliationControl: (who) => who.id === identities.controller.id }),
-        verifyReconciliationAuthority: ({ principal, start, completionId, fence, reportId }) => {
-          const expected = authority.get(completionId);
-          if (
-            principal !== identities.controller.id ||
-            expected?.devId !== start.devId ||
-            expected?.claimIdentity !== start.claimIdentity ||
-            expected?.queueId !== start.queueId ||
-            expected?.generation !== start.generation ||
-            expected?.attempt !== start.attempt ||
-            expected?.baseRev !== start.committedRev ||
-            expected?.fence !== fence ||
-            expected?.reportId !== reportId
-          )
-            return null;
-          return expected.proof;
-        },
+        verifyReconciliationAuthority:
+          evidence?.verify ??
+          (({ principal, start, completionId, fence, reportId }) => {
+            const expected = authority.get(completionId);
+            if (
+              principal !== identities.controller.id ||
+              expected?.devId !== start.devId ||
+              expected?.claimIdentity !== start.claimIdentity ||
+              expected?.queueId !== start.queueId ||
+              expected?.generation !== start.generation ||
+              expected?.attempt !== start.attempt ||
+              expected?.baseRev !== start.committedRev ||
+              expected?.fence !== fence ||
+              expected?.reportId !== reportId
+            )
+              return null;
+            return expected.proof;
+          }),
       }
     : {};
   let pack = openDev(packPath, options);
+  evidence?.open(packPath);
   if (native) {
     // Match the existing fixed native runner admission. This is a new disposable database.
     const seed = new DatabaseSync(path.join(packPath, 'dev.db'));
@@ -139,6 +142,7 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     outbox.close();
+    evidence?.close();
     pack.close();
     await rm(temp, { recursive: true, force: true });
   });
@@ -198,9 +202,15 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
       executorId: 'main',
       profileId: 'ordinary-fixture',
     };
+    if (admission) {
+      const taskRow = admission(task);
+      start.queueId = taskRow.id;
+      start.executorId = 'freellmapi';
+      start.profileId = taskRow.profileId;
+    }
     const published = await send('PUT', 'worker', {
       currentByExecutor: {
-        main: {
+        [start.executorId]: {
           devId: task.id,
           queueId: start.queueId,
           queueGeneration: start.generation,
@@ -209,7 +219,7 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
           executorId: start.executorId,
           executionProfileId: start.profileId,
         },
-        freellmapi: null,
+        [start.executorId === 'main' ? 'freellmapi' : 'main']: null,
       },
       waiting: [],
     });
@@ -267,7 +277,9 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     restart() {
       pack.close();
       outbox.close();
+      evidence?.close();
       pack = openDev(packPath, options);
+      evidence?.open(packPath);
       outbox = openTerminalReconciliationOutbox(dbPath);
     },
   };

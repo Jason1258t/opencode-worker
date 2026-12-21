@@ -1,0 +1,33 @@
+name: Ordinary evidence
+on:
+  pull_request:
+    paths:
+      - reconciliation-ordinary.mjs
+      - ordinary-tracker-admission.mjs
+      - test/local-edit-observer.mjs
+      - test/ordinary-evidence-pack-proof.mjs
+      - test/reconciliation-pack-http-fixture.mjs
+      - .github/workflows/ordinary-evidence.yml
+permissions:
+  contents: read
+jobs:
+  signed-pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: worker
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-server
+          ref: 3d2bbd10f53b133777ef5e375268df84fb569c73
+          path: pack
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: |
+          test "$(git -C pack rev-parse HEAD)" = 3d2bbd10f53b133777ef5e375268df84fb569c73
+          OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/ordinary-evidence-pack-proof.mjs worker/test/ordinary-tracker-admission.test.mjs

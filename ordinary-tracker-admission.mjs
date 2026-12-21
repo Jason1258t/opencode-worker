@@ -5,7 +5,7 @@ import { isBoundedDocs, qualifiesBoundedDocs } from './ordinary-execution.mjs';
  * The caller owns the tracker capability and must not serialize it into an
  * isolated runner's handoff.
  */
-export async function claimOrdinaryBrief({ tracker, task, attempt, profile }) {
+export async function readOrdinaryBrief({ tracker, task, attempt, profile }) {
   if (!tracker) throw new Error('ordinaryFree: трекер недоступен');
   const { task: latest } = await tracker.request('GET', `tasks/${task.devId}`);
   const proof = attempt.ordinaryAdmission;
@@ -22,6 +22,12 @@ export async function claimOrdinaryBrief({ tracker, task, attempt, profile }) {
   const brief = [latest.title, latest.body].filter((x) => typeof x === 'string').join('\n\n');
   if (!brief.trim() || Buffer.byteLength(brief, 'utf8') > 8 * 1024)
     throw new Error('ordinaryFree: нужен краткий публичный текст задачи');
+  return brief;
+}
+
+export async function claimOrdinaryBrief({ tracker, task, attempt, profile }) {
+  const brief = await readOrdinaryBrief({ tracker, task, attempt, profile });
+  const proof = attempt.ordinaryAdmission;
   // CAS is an explicit, mandatory route version. Old tracker rejects the top-level discriminator.
   await tracker.request('POST', `tasks/${task.devId}/start`, {
     executorAdmission: true,

@@ -1,0 +1,7 @@
+# Ordinary attempt evidence in the isolated local review profile
+
+Run the signed-pair workflow against its pinned Pack source. The controller checks the ordinary contract and bounded brief, then uses ordered exact admission. Only a local code review is eligible. The compatibility runner, scheduler and production tracker retain their existing behavior.
+
+The fixture uses Store, Worker.finalizeAttempt and an isolated Pack HTTP server. The fixture supplies the ordinary release hold, scheduler publication and checklist. The hold stays intact. A controller statement confirms local finalization and absence of competing rows in the single private Store. It cannot certify acceptance. A separate observer creates a short-lived signing key, supervises a fixed local edit without model credentials, verifies the exact change and compares the saved artifact with its report in the disposable Pack database. The test reopens both the evidence ledger and completion outbox before delivery and after a dropped reply.
+
+The runner is fixed test code. Process separation here does not establish OS account separation, key provisioning, a real model run or reliable monitoring of arbitrary external effects. The isolated profile has no push or deploy requirement. Do not mount this adapter on a live scheduler. Shared scheduling needs atomic admission exclusion until commit or confirmed revocation, protected independent observers, immutable artifact custody and authorization for the exact deployment. Missing evidence leaves the card unchanged.
