@@ -193,6 +193,9 @@ create table if not exists ordinary_terminal_lock(
  dev_id integer not null, queue_id text not null, claim text primary key,
  completion text unique not null, record text not null, stopping integer not null default 0, decision text
 );
+create table if not exists ordinary_terminal_send(
+ claim text primary key not null references ordinary_terminal_lock(claim)
+);
 create unique index if not exists ordinary_terminal_active on ordinary_terminal_lock(dev_id) where decision is null;
 create trigger if not exists ordinary_terminal_insert_v2 before insert on tasks
 when ${inconsistentIdentity('new')} or exists(select 1 from ordinary_terminal_lock where decision is null and (dev_id=new.dev_id or queue_id=new.id))
@@ -215,10 +218,15 @@ export function openOrdinaryReservations(store, client) {
   const insert = db.prepare(
     'insert into ordinary_terminal_lock(dev_id,queue_id,claim,completion,record) values(?,?,?,?,?)',
   );
+  // Только новая резервация получает право на одну отправку. Старые записи остаются на сверке.
+  const grant = db.prepare('insert into ordinary_terminal_send values(?)');
+  const consume = db.prepare(`delete from ordinary_terminal_send where claim=? and exists(
+    select 1 from ordinary_terminal_lock where claim=ordinary_terminal_send.claim
+    and record=? and stopping=0 and decision is null)`);
   const settle = db.prepare(
     'update ordinary_terminal_lock set decision=? where claim=? and record=? and decision is null',
   );
-  return {
+  const controller = {
     reserve(binding, invocation) {
       const { start, completionId, fence } = binding;
       terminalIntent(start, fence, completionId);
@@ -239,7 +247,10 @@ export function openOrdinaryReservations(store, client) {
           if (db.prepare(`select 1 from tasks where ${inconsistentIdentity('tasks')} limit 1`).get())
             throw new Error('Несогласованные данные очереди');
           record = localControllerRecord(store, binding, invocation);
-          if (record) insert.run(start.devId, start.queueId, start.claimIdentity, completionId, JSON.stringify(record));
+          if (record) {
+            insert.run(start.devId, start.queueId, start.claimIdentity, completionId, JSON.stringify(record));
+            grant.run(start.claimIdentity);
+          }
         }
         db.exec('COMMIT');
         return record;
@@ -267,7 +278,19 @@ export function openOrdinaryReservations(store, client) {
         return decision.state === 'committed' ? decision : { state: 'held' };
       }
       if (row.stopping) return { state: 'held' };
-      return client.deliver(sealed);
+      if (!consume.run(start.claimIdentity, row.record).changes) return controller.resolve(start.claimIdentity);
+      const result = await client.deliver(sealed);
+      return result.state === 'committed' ? controller.resolve(start.claimIdentity) : result;
+    },
+    async resume(claim) {
+      const row = find.get(claim);
+      if (!row) return { state: 'held' };
+      if (row.stopping || row.decision !== null) return controller.resolve(claim);
+      const {
+        binding: { start, fence, completionId },
+      } = JSON.parse(row.record);
+      if (start.claimIdentity !== claim) return { state: 'conflict' };
+      return controller.deliver(terminalIntent(start, fence, completionId));
     },
     async resolve(claim, { cancel = false } = {}) {
       // Фиксируем остановку до сети. После сбоя можно только подтвердить исход или повторить отзыв.
@@ -291,4 +314,5 @@ export function openOrdinaryReservations(store, client) {
       return JSON.parse(find.get(claim).decision);
     },
   };
+  return controller;
 }

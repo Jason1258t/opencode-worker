@@ -9,6 +9,7 @@ on:
       - test/ordinary-linux-*
       - test/ordinary-hosted*
       - test/ordinary-evidence-pack-proof.mjs
+      - test/ordinary-crash-before-send.mjs
       - test/reconciliation-pack-http-fixture.mjs
       - .github/workflows/ordinary-evidence.yml
 permissions:

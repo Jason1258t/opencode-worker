@@ -1,0 +1,13 @@
+import { Store } from '../store.mjs';
+import { openOrdinaryReservations } from '../reconciliation-ordinary.mjs';
+
+// Завершаем отдельный контроллер после расходования разрешения и до первого сетевого запроса.
+const [, , path, claim] = process.argv;
+const unexpected = () => {
+  throw new Error('Неожиданный вызов Pack');
+};
+await openOrdinaryReservations(new Store(path), {
+  revoke: unexpected,
+  readReceipt: unexpected,
+  deliver: () => process.exit(73),
+}).resume(claim);

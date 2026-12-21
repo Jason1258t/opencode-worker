@@ -28,6 +28,7 @@ const { openOrdinaryCheck } = await import(
   join(dirname(process.env.OCW_PACK_DEV_MODULE), 'ordinary-check-approval.mjs')
 );
 const scenarios = [
+  'crash-before-send',
   'provider-mismatch',
   'success',
   'tamper',
@@ -486,7 +487,6 @@ for (const scenario of selected)
       assert.throws(() => ledger.append('witness', payload, signature));
       ledger.append('controller', payload, signature);
       assert.equal(ledger.verify(binding), null);
-      f.outbox.enqueue(intent);
       f.restart();
       observer.send(binding);
       const [proof] = await once(observer, 'message');
@@ -515,10 +515,27 @@ for (const scenario of selected)
         });
         assert.equal(await readFile(join(project.repo, 'value.js'), 'utf8'), 'uncommitted');
       }
+      if (scenario === 'crash-before-send') {
+        const child = fork(
+          new URL('./ordinary-crash-before-send.mjs', import.meta.url),
+          [join(root, 'queue.db'), receipt.claimIdentity],
+          { env: {} },
+        );
+        assert.deepEqual(await once(child, 'exit'), [73, null]);
+        assert.equal((await other.resume(receipt.claimIdentity)).state, 'unknown');
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.throws(retry);
+        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
+        assert.equal((await other.resume(receipt.claimIdentity)).state, 'revoked');
+        assert.equal((await f.send('GET', route)).body.task.status, 'doing');
+        return;
+      }
       if (scenario === 'new-claim') {
         const gate = f.pauseTerminal();
         const pending = reservations.deliver(intent);
         await gate.arrived;
+        assert.equal((await other.resume(receipt.claimIdentity)).state, 'unknown');
+        assert.equal(f.counters.terminalWrites, 1);
         let next;
         try {
           next = await f.queue(a);
@@ -567,7 +584,7 @@ for (const scenario of selected)
         assert.throws(() => reservations.reserve(binding, invocation));
         assert.equal((await reservations.deliver(intent)).state, 'held');
         assert.equal(f.counters.terminalWrites, 0);
-        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
+        assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'revoked');
         store.update(task.id, { cancelRequested: true });
         f.restart();
         assert.equal((await reservations.deliver(intent)).state, 'held');
@@ -579,25 +596,26 @@ for (const scenario of selected)
       f.restart();
       f.faults.terminalReply = true;
       f.faults.receiptOffline = true;
-      assert.equal((await reservations.deliver(f.outbox.pending()[0])).state, 'unknown');
+      assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'unknown');
       f.restart();
       store.close();
       store = new Store(join(root, 'queue.db'));
       assert.equal(store.attemptResult(task.id, 1).outcome, failed ? 'failed' : 'completed');
       reservations = openOrdinaryReservations(store, f.client);
       assert.deepEqual(reservations.pending(), [record]);
-      assert.equal((await reservations.resolve(receipt.claimIdentity)).state, 'unknown');
+      assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'unknown');
+      assert.equal(f.counters.terminalWrites, 1);
       assert.throws(retry);
       f.faults.receiptOffline = false;
       assert.equal((await f.client.revoke(receipt)).state, 'committed');
-      const final = await reservations.deliver(f.outbox.pending()[0]);
+      const final = await reservations.resume(receipt.claimIdentity);
       assert.equal(final.state, 'committed');
-      f.outbox.settle(intent, final.receipt);
       assert.equal(final.receipt.status, status);
       assert.deepEqual(await reservations.resolve(receipt.claimIdentity), final);
       assert.deepEqual(other.pending(), []);
       assert.throws(() => other.reserve(binding, invocation));
       assert.ok(retry());
+      assert.deepEqual(await other.resume(receipt.claimIdentity), final);
       assert.equal(f.counters.starts, 1);
       assert.equal(f.counters.terminalWrites, 1);
       assert.equal(store.attemptRelease(task.id, 1)?.ready, failed ? undefined : false);
