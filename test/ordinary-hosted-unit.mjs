@@ -28,6 +28,26 @@ class HostedExecutor extends Executor {
   constructor() {
     super({}, { runnerPath: path('worker', 'test', 'ordinary-hosted-editor.mjs') });
   }
+  startEvidence(attempt, state) {
+    if (!/^[1-9][0-9]*$/.test(state.MainPID) || state.MainPID !== state.ExecMainPID) return false;
+    const command = [process.execPath, this.runnerPath, join(attempt.dir, 'input.json')];
+    const expected = ['/usr/bin/setpriv', '--reuid=10483', '--regid=10483', '--clear-groups', ...command];
+    if (
+      (state.ExecStart.match(/argv\[\]=/g) ?? []).length !== 1 ||
+      /path=([^;]+)/.exec(state.ExecStart)?.[1]?.trim() !== expected[0] ||
+      /argv\[\]=([^;]+)/.exec(state.ExecStart)?.[1]?.trim() !== expected.join(' ')
+    )
+      return false;
+    const proc = '/proc/' + state.MainPID;
+    const status = readFileSync(proc + '/status', 'utf8');
+    return (
+      /^Uid:\s+10483\s+10483\s+10483\s+10483$/m.test(status) &&
+      /^Gid:\s+10483\s+10483\s+10483\s+10483$/m.test(status) &&
+      /^CapEff:\s+0+$/m.test(status) &&
+      /^NoNewPrivs:\s+1$/m.test(status) &&
+      readFileSync(proc + '/cmdline', 'utf8') === command.join('\0') + '\0'
+    );
+  }
   async inspect(unit) {
     assert.match(unit, /^ocw-[a-f0-9]{32}-1\.service$/);
     const properties =
@@ -64,14 +84,12 @@ function exact(state, unit) {
       state.Id,
       state.LoadState,
       state.ActiveState,
-      state.User,
-      state.Group,
       state.PrivateNetwork,
       state.NoNewPrivileges,
       state.RemainAfterExit,
       state.ExitType,
     ],
-    [unit, 'loaded', 'active', '10483', '10483', 'yes', 'yes', 'yes', 'cgroup'],
+    [unit, 'loaded', 'active', 'yes', 'yes', 'yes', 'cgroup'],
   );
   assert.match(state.InvocationID, /^[a-f0-9]{32}$/);
   if (state.SubState === 'running') assert.ok(state.ControlGroup.endsWith('/' + unit));
