@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { constants, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -77,6 +78,24 @@ export function createDailyReportTransport({ origin, credential, fetcher = fetch
   };
 }
 
+// В копии systemd групповые биты могут задавать маску ACL. Проверяем тот же открытый файл.
+function privateCredential(fd, stat) {
+  if ((stat.mode & 0o077) === 0) return true;
+  if (process.platform !== 'linux' || stat.uid !== 0 || stat.gid !== 0 || (stat.mode & 0o7777) !== 0o440) return false;
+  const uid = process.getuid();
+  if (!uid) return false;
+  const result = spawnSync('/usr/bin/getfacl', ['-cnE', '--', '/proc/self/fd/3'], {
+    stdio: ['ignore', 'pipe', 'ignore', fd],
+    env: { LC_ALL: 'C' },
+    encoding: 'utf8',
+    timeout: 2000,
+    maxBuffer: 4096,
+  });
+  return (
+    result.status === 0 && result.stdout.trim() === `user::r--\nuser:${uid}:r--\ngroup::---\nmask::r--\nother::---`
+  );
+}
+
 function readCredential(directory) {
   if (!isAbsolute(directory ?? '')) throw new Error('systemd credentials directory required');
   const fd = openSync(
@@ -85,7 +104,7 @@ function readCredential(directory) {
   );
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.size < 10 || stat.size > 128)
+    if (!stat.isFile() || !privateCredential(fd, stat) || stat.size < 10 || stat.size > 128)
       throw new Error('Invalid scoped credential file');
     const buf = Buffer.alloc(129);
     const n = readSync(fd, buf, 0, buf.length, null);
