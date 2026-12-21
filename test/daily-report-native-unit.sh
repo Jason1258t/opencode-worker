@@ -162,6 +162,7 @@ sed -e "s|/etc/ocw-daily-publisher|$fixture_root|g" \
     deploy/daily-report/ocw-daily-publisher.service >"$stage/$publication"
 cat >>"$stage/$publication" <<UNIT
 PrivateNetwork=yes
+ExecStartPre=/usr/bin/stat -c %%a-%%u-%%g %d/pack-daily-reports
 ExecStartPre=/usr/bin/test -r %d/pack-daily-reports
 ExecStartPost=/usr/bin/sleep 8
 UNIT
@@ -186,13 +187,20 @@ for _ in {1..100}; do
   sleep 0.1
 done
 pid="$(systemctl show -p ControlPID --value "$publication")"
-test "$pid" -gt 1
+if test "$pid" -le 1; then
+  sudo journalctl -u "$publication" -o cat --no-pager | grep -E '^[0-9]+-[0-9]+-[0-9]+$|status=[0-9]+|^daily-report-publisher: unavailable$' || true
+  exit 1
+fi
 copy="/proc/$pid/root/run/credentials/$publication/pack-daily-reports"
 sudo cmp "$source_file" "$copy"
+check_copy() {
+  sudo nsenter --target "$pid" --mount -- setpriv --reuid "$1" --regid "$1" --clear-groups /usr/bin/test "${@:2}" "/run/credentials/$publication/pack-daily-reports"
+}
+check_copy "$publisher" -r
 sudo test -s "$db"
 for account in "$controller" "$runner"; do
   sudo -u "$account" test ! -r "$source_file"
-  sudo -u "$account" test ! -r "$copy"
+  check_copy "$account" ! -r
   sudo -u "$account" test ! -r "$db"
 done
 sudo -u "$runner" test ! -x "$fixture_root/inbox"
