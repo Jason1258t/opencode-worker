@@ -5,6 +5,9 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { git } from '../process.mjs';
+import { readJournal } from '../journal.mjs';
+import { Store } from '../store.mjs';
+import { Worker } from '../worker.mjs';
 import {
   LOCAL_CODE_PROFILE,
   BOUNDED_DOCS_PROFILE,
@@ -18,6 +21,7 @@ const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ocw-ordinary-native-'));
 const repo = path.join(dir, 'source'),
   attemptDir = path.join(dir, 'attempt');
 const docs = process.env.OCW_TEST_BOUNDED_DOCS === '1';
+const badReceipt = process.env.OCW_TEST_BAD_ADMISSION_RECEIPT === '1';
 const selectedProfile = docs ? BOUNDED_DOCS_PROFILE : LOCAL_CODE_PROFILE;
 const filename = docs ? 'src/public.md' : 'src/public.ts',
   route = docs ? 'auto:ocworker-free' : 'auto:fixture-code';
@@ -55,8 +59,8 @@ const tracker = http.createServer(async (req, res) => {
     JSON.stringify({
       task: {
         id: 124,
-        project: 'synthetic',
-        rev: 9,
+        project: badReceipt && req.method === 'POST' && status === 200 ? 'other-private-marker' : 'synthetic',
+        rev: req.method === 'POST' && status === 200 ? 10 : 9,
         queueGeneration: 7,
         status: req.method === 'POST' && status === 200 ? 'doing' : 'queued',
         workerMayTake: true,
@@ -196,27 +200,61 @@ try {
   const exit = await new Promise((ok) => child.on('close', ok));
   clearTimeout(timer);
   const output = JSON.parse(await fs.readFile(path.join(attemptDir, 'result.json'), 'utf8'));
-  assert.equal(exit, 0, JSON.stringify({ output, claims, modelCalls, toolNames }));
-  assert.equal(output.ok, true);
-  if (docs) {
-    assert.equal(output.ordinaryDocsReview, 'ordinary-docs-review.md');
-    assert.equal(await fs.readFile(path.join(attemptDir, output.ordinaryDocsReview), 'utf8'), edited);
-    assert.equal(output.ordinaryDocsArtifact.file, 'review.md');
+  if (badReceipt) {
+    assert.equal(exit, 1);
+    assert.equal(output.ok, false);
+    assert.notEqual(output.pre, true);
+    assert.equal(output.agentStarted, false);
+    assert.equal(output.retryable, false);
+    assert.equal(output.resumeable, false);
+    assert.deepEqual(output.stageEvidence, { stage: 'tracker-claim', claimOutcomeUncertain: true });
+    assert.ok(!JSON.stringify(output).includes('other-private-marker'));
+    assert.ok(readJournal(attemptDir).some((entry) => entry.event === 'error'));
+    assert.ok(!readJournal(attemptDir).some((entry) => entry.event === 'error' && entry.pre === true));
+    assert.equal(claims, 1);
+    assert.equal(modelCalls, 0);
+    let store = new Store(path.join(dir, 'history.db'));
+    const previous = store.add(task.project, 'Dev-задача #124', Date.now(), 7);
+    store.update(previous.id, {
+      status: 'failed',
+      attempts: [{ number: 1, dir: attemptDir, ordinaryAdmission: input.attempt.ordinaryAdmission }],
+    });
+    store.finalizeAttempt(previous.id, 1, { outcome: 'failed', result: output });
+    store.close();
+    store = new Store(path.join(dir, 'history.db'));
+    try {
+      const next = store.add(task.project, 'Dev-задача #124', Date.now(), 8);
+      const worker = Object.assign(Object.create(Worker.prototype), { store });
+      assert.equal(worker.boundedReviewHistoryClear(next), false);
+    } finally {
+      store.close();
+    }
+    console.log(
+      'PASS неопределённый bounded claim: один POST, ноль моделей, нет pre-proof, SQLite/restart удерживает новое поколение',
+    );
   } else {
-    assert.equal(output.ordinaryReview, 'ordinary-review.json');
-    const review = JSON.parse(await fs.readFile(path.join(attemptDir, output.ordinaryReview), 'utf8'));
-    assert.equal(review.changes[0].content, edited);
-    assert.equal(review.changes[0].file, filename);
+    assert.equal(exit, 0, JSON.stringify({ output, claims, modelCalls, toolNames }));
+    assert.equal(output.ok, true);
+    if (docs) {
+      assert.equal(output.ordinaryDocsReview, 'ordinary-docs-review.md');
+      assert.equal(await fs.readFile(path.join(attemptDir, output.ordinaryDocsReview), 'utf8'), edited);
+      assert.equal(output.ordinaryDocsArtifact.file, 'review.md');
+    } else {
+      assert.equal(output.ordinaryReview, 'ordinary-review.json');
+      const review = JSON.parse(await fs.readFile(path.join(attemptDir, output.ordinaryReview), 'utf8'));
+      assert.equal(review.changes[0].content, edited);
+      assert.equal(review.changes[0].file, filename);
+    }
+    assert.equal(await fs.readFile(path.join(repo, filename), 'utf8'), rootDoc);
+    await assert.rejects(fs.access(marker));
+    assert.equal(claims, 1);
+    assert.equal(modelCalls, 2);
+    console.log(
+      docs
+        ? 'PASS actual bounded-docs runner/OpenCode: one Markdown artifact, inputs untouched, no Bash/MCP or credential transfer'
+        : 'PASS actual ordinary runner/OpenCode: strict admission, one scoped edit, no Bash/MCP, no credential transfer',
+    );
   }
-  assert.equal(await fs.readFile(path.join(repo, filename), 'utf8'), rootDoc);
-  await assert.rejects(fs.access(marker));
-  assert.equal(claims, 1);
-  assert.equal(modelCalls, 2);
-  console.log(
-    docs
-      ? 'PASS actual bounded-docs runner/OpenCode: one Markdown artifact, inputs untouched, no Bash/MCP or credential transfer'
-      : 'PASS actual ordinary runner/OpenCode: strict admission, one scoped edit, no Bash/MCP, no credential transfer',
-  );
 } finally {
   for (const s of [tracker, provider]) if (s.listening) await new Promise((ok) => s.close(ok));
   await fs.rm(dir, { recursive: true, force: true });
