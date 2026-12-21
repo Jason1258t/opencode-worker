@@ -369,3 +369,74 @@ test('effect for another invocation or unapproved delivery cannot issue a reques
   assert.equal((await f.controller.tick()).reason, 'effect-receipt-mismatch');
   assert.equal(f.calls.length, 0);
 });
+
+test('ordered stop is durable before I/O, blocks sends and remains unconfirmed until Pack revoke', async (t) => {
+  let decision = 'unknown';
+  let revokes = 0;
+  const f = await fixture(t, {
+    options: { orderedControl: true },
+    tracker: {
+      async revoke(x) {
+        assert.deepEqual(x, start);
+        revokes++;
+        return { state: decision };
+      },
+    },
+  });
+  f.controller.recordAdmission(f.spec);
+  f.prove();
+  assert.deepEqual(await f.controller.stop(), { state: 'stopping', attempts: 0, reason: 'operator-request' });
+  assert.equal(revokes, 1);
+  f.restart();
+  assert.deepEqual(await f.controller.tick(), { state: 'stopping', attempts: 0, reason: 'operator-request' });
+  assert.equal(revokes, 1);
+  assert.equal(f.calls.length, 0);
+  decision = 'revoked';
+  assert.deepEqual(await f.controller.stop(), { state: 'held', attempts: 0, reason: 'ordered-revoked' });
+  assert.equal(revokes, 2);
+});
+
+test('in-flight terminal result cannot overwrite a stopping ledger; exact Pack winner resolves it', async (t) => {
+  let enter,
+    release,
+    sent,
+    decision = 'unknown';
+  const starting = new Promise((resolve) => {
+    enter = resolve;
+  });
+  const halted = new Promise((resolve) => {
+    release = resolve;
+  });
+  const f = await fixture(t, {
+    options: { orderedControl: true },
+    tracker: {
+      async deliver(i) {
+        sent = i;
+        enter();
+        await halted;
+        return { state: 'committed', receipt: receipt(i) };
+      },
+      async revoke() {
+        return { state: decision };
+      },
+      async readReceipt(i) {
+        assert.deepEqual(i, sent);
+        return receipt(i);
+      },
+    },
+  });
+  f.controller.recordAdmission(f.spec);
+  f.prove();
+  const running = f.controller.tick();
+  await starting;
+  try {
+    assert.equal((await f.controller.stop()).state, 'stopping');
+  } finally {
+    release();
+  }
+  assert.equal((await running).state, 'stopping');
+  assert.equal(f.box.pending().length, 1);
+  decision = 'committed';
+  assert.deepEqual(await f.controller.stop(), { state: 'committed', attempts: 1, reason: 'terminal-won-order' });
+  assert.deepEqual(f.box.pending(), []);
+});

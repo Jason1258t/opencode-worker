@@ -25,7 +25,7 @@ jobs:
         with:
           repository: Jason1258t/tfc-server
           # Exact public stage-2 Pack, independent of concurrently deployed main.
-          ref: b70f9e55fa538e22df68048f0a145db54b24ebd9
+          ref: e4ef491cf070721b70e7c638e576672abae75ab2
           persist-credentials: false
           path: pack
       - uses: actions/setup-node@v4
@@ -34,5 +34,5 @@ jobs:
       - name: Verify the paired revision and test isolated HTTP/SQLite
         shell: bash
         run: |
-          test "$(git -C pack rev-parse HEAD)" = b70f9e55fa538e22df68048f0a145db54b24ebd9
+          test "$(git -C pack rev-parse HEAD)" = e4ef491cf070721b70e7c638e576672abae75ab2
           OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/terminal-reconciliation-pack-proof.mjs worker/test/reconciliation-controller.test.mjs

@@ -191,6 +191,7 @@ export function openReconciliationController({
   readEffectReceipt,
   outbox,
   tracker,
+  orderedControl = false,
   now = Date.now,
   timeoutMs = 20 * 60_000,
   leaseMs = 120_000,
@@ -206,6 +207,7 @@ export function openReconciliationController({
     typeof now !== 'function' ||
     !['enqueue', 'settle', 'hold'].every((k) => typeof outbox?.[k] === 'function') ||
     !['deliver', 'readReceipt'].every((k) => typeof tracker?.[k] === 'function') ||
+    (orderedControl && typeof tracker.revoke !== 'function') ||
     !positive(timeoutMs) ||
     timeoutMs > 30 * 60_000 ||
     !positive(leaseMs) ||
@@ -216,7 +218,9 @@ export function openReconciliationController({
   )
     throw new TypeError('Dedicated fixed canary, authority readers and private stores are required');
   scope = Object.freeze({ ...scope });
-  const scopeBytes = JSON.stringify(Object.fromEntries(SCOPE.split(',').map((k) => [k, scope[k]])));
+  // The protocol family is durable: a guarded store must not reopen in v1.
+  const scopeFields = Object.fromEntries(SCOPE.split(',').map((k) => [k, scope[k]]));
+  const scopeBytes = JSON.stringify(orderedControl ? { ...scopeFields, control: 'server-cas-v1' } : scopeFields);
   // Composition must supply a private controller-owned db path; neither runner paths nor arbitrary
   // production env are consulted. One retained row per controller DB, with no automatic purge/reuse.
   initializePrivateLedger(filename);
@@ -242,9 +246,17 @@ export function openReconciliationController({
   const take = db.prepare(`update canary set attempts=attempts+?,lease=?,lease_until=?
     where id=1 and state='sealed' and attempts=? and next_at<=? and (lease_until is null or lease_until<=?)`);
   const finish = db.prepare(
-    'update canary set state=?,reason=?,outcome=?,lease=null,lease_until=null where id=1 and lease=?',
+    "update canary set state=?,reason=?,outcome=?,lease=null,lease_until=null where id=1 and state='sealed' and lease=?",
   );
-  const wait = db.prepare('update canary set lease=null,lease_until=null,next_at=? where id=1 and lease=?');
+  const wait = db.prepare(
+    "update canary set lease=null,lease_until=null,next_at=? where id=1 and state='sealed' and lease=?",
+  );
+  const beginStop = db.prepare(
+    "update canary set state='stopping',reason=? where id=1 and state in ('admitted','sealed')",
+  );
+  const settleStop = db.prepare(
+    "update canary set state=?,reason=?,outcome=?,lease=null,lease_until=null where id=1 and state='stopping'",
+  );
 
   function recordAdmission(spec) {
     const t = now();
@@ -295,6 +307,35 @@ export function openReconciliationController({
     if (row.state === 'held') outbox.hold(intent, token[row.reason] ?? token.proofHold);
   }
 
+  async function stop(reason = 'operator-request') {
+    // The local state first disables sends and resealing, but is not a successful stop
+    // acknowledgement. Only Pack can order the stop against an in-flight terminal POST.
+    beginStop.run(reason);
+    let row = get();
+    if (row?.state !== 'stopping') return summary(row);
+    let control;
+    try {
+      control = await tracker.revoke(proof(row).receipt);
+    } catch {
+      /* Leave a durable unconfirmed stop. An explicit retry is the same exact revoke. */
+    }
+    if (control?.state === 'revoked') {
+      settleStop.run('held', 'ordered-revoked', null);
+    } else if (control?.state === 'committed' && row.intent) {
+      const intent = intentFor(row);
+      let receipt;
+      try {
+        receipt = validateTerminalReconciliationReceipt(await tracker.readReceipt(intent), intent);
+      } catch {
+        /* Keep stopping until exact historical receipt is available. */
+      }
+      if (receipt?.status === row.expected) settleStop.run('committed', 'terminal-won-order', JSON.stringify(receipt));
+    }
+    row = get();
+    flush(row);
+    return summary(row);
+  }
+
   async function tick() {
     let row = await seal();
     if (!row) return summary(row);
@@ -322,10 +363,13 @@ export function openReconciliationController({
     if (receipt?.status === row.expected) {
       finish.run('committed', null, JSON.stringify(receipt), lease);
     } else if (response?.state === 'committed') {
+      if (orderedControl) return stop('unexpected-receipt-status');
       finish.run('held', 'unexpected-receipt-status', null, lease);
     } else if (['conflict', 'held', 'rejected'].includes(response?.state)) {
+      if (orderedControl) return stop(response.state);
       finish.run('held', response.state, null, lease);
     } else if (readOnly) {
+      if (orderedControl) return stop('attempt-budget-exhausted');
       finish.run('held', 'attempt-budget-exhausted', null, lease);
     } else wait.run(now() + retryDelayMs, lease);
     row = get();
@@ -333,5 +377,11 @@ export function openReconciliationController({
     return summary(row);
   }
 
-  return { recordAdmission, tick, status: () => summary(get()), close: () => db.close() };
+  return {
+    recordAdmission,
+    tick,
+    ...(orderedControl && { stop: () => stop() }),
+    status: () => summary(get()),
+    close: () => db.close(),
+  };
 }
