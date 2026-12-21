@@ -60,7 +60,9 @@ try {
     calls = model?.finish();
     assert.equal(signal, null);
     if (editorProcesses().length) {
-      process.send({ held: true, reason: 'editor-active' });
+      await new Promise((resolve, reject) => {
+        process.send({ held: true, reason: 'editor-active' }, (error) => (error ? reject(error) : resolve()));
+      });
       process.disconnect();
       process.exit(0);
     }
