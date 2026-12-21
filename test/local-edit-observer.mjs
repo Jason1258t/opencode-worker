@@ -1,3 +1,5 @@
+import { hosted, hostedChannel } from './ordinary-hosted-channel.mjs';
+import { observeHosted } from './ordinary-hosted-unit.mjs';
 import { inspectAcceptance } from './ordinary-acceptance.mjs';
 import { observeUnit } from './ordinary-unit-proof.mjs';
 // Отдельный одноразовый наблюдатель. Секрет подписи не пересекает границу процесса.
@@ -19,12 +21,14 @@ const runner = linux
   ? fork(new URL('./ordinary-linux-edit.mjs', import.meta.url), [], { uid: 10483, gid: 10483, env: {}, execArgv: [] })
   : null;
 if (linux) dropFixtureRole(10482);
-const privateMarker = linux ? '/tmp/observer-only' : undefined;
-if (linux) await writeFile(privateMarker, 'fixture', { mode: 0o600, flag: 'wx' });
+const ipc = hosted ? await hostedChannel(true) : process;
+const isolated = linux || Boolean(hosted);
+const privateMarker = hosted ? join(hosted, 'witness', 'marker') : linux ? '/tmp/observer-only' : undefined;
+if (isolated) await writeFile(privateMarker, 'fixture', { mode: 0o600, flag: 'wx' });
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const invocation = randomUUID();
-process.send({ privateMarker, invocation, key: publicKey.export({ format: 'pem', type: 'spki' }) });
-const [start] = await once(process, 'message');
+ipc.send({ privateMarker, invocation, key: publicKey.export({ format: 'pem', type: 'spki' }) });
+const [start] = await once(ipc, 'message');
 const workspace = start.unitProof
   ? join(start.unitProof.dir, 'edit')
   : linux
@@ -38,7 +42,14 @@ try {
   assert.equal(start.input, before);
   assert.match(start.commit, /^[a-f0-9]{40}$/);
   let child, native, calls, systemd;
-  if (start.unitProof) {
+  if (hosted) {
+    assert.equal(start.scenario, 'hosted');
+    await assert.rejects(readFile(start.queue), { code: 'EACCES' });
+    await assert.rejects(open(start.packFile, 'r+'), { code: 'EACCES' });
+    ({ native, systemd, calls } = await observeHosted(start, invocation));
+    assert.deepEqual(editorProcesses(), []);
+    child = { status: 0, stderr: '' };
+  } else if (start.unitProof) {
     assert.equal(start.scenario, 'systemd');
     assert.equal(linux, false);
     systemd = await observeUnit(start, invocation);
@@ -75,9 +86,9 @@ try {
     assert.equal(signal, null);
     if (editorProcesses().length) {
       await new Promise((resolve, reject) => {
-        process.send({ held: true, reason: 'editor-active' }, (error) => (error ? reject(error) : resolve()));
+        ipc.send({ held: true, reason: 'editor-active' }, (error) => (error ? reject(error) : resolve()));
       });
-      process.disconnect();
+      ipc.disconnect();
       process.exit(0);
     }
     child = { status, stderr: '' };
@@ -115,7 +126,7 @@ try {
           ? 'success'
           : null;
   assert.ok(outcome);
-  if (start.scenario === 'opencode') {
+  if (hosted || start.scenario === 'opencode') {
     assert.equal(calls, 3);
     assert.deepEqual(native?.artifact, review);
     assert.deepEqual(native.result, {
@@ -124,24 +135,22 @@ try {
       changed: ['value.js'],
     });
   }
-  process.send({ review, execution: native?.result, calls });
+  ipc.send({ review, execution: native?.result, calls });
   let approved, ticket;
   if (outcome === 'success') {
-    const [request] = await once(process, 'message');
+    const [request] = await once(ipc, 'message');
     approved = await inspectAcceptance(start, invocation, request.reportId, review, false);
-    if (!approved || (linux && editorProcesses().length !== 0)) {
-      await new Promise((resolve, reject) =>
-        process.send({ held: true }, (error) => (error ? reject(error) : resolve())),
-      );
-      process.disconnect();
+    if (!approved || (isolated && editorProcesses().length !== 0)) {
+      await new Promise((resolve, reject) => ipc.send({ held: true }, (error) => (error ? reject(error) : resolve())));
+      ipc.disconnect();
       process.exit(0);
     }
     const issuedAt = Date.now();
     const scope = { ...approved, issuedAt, validUntil: issuedAt + 10000 };
     ticket = { scope, signature: sign(null, Buffer.from(JSON.stringify(scope)), privateKey).toString('base64') };
-    process.send(ticket);
+    ipc.send(ticket);
   }
-  const [binding] = await once(process, 'message');
+  const [binding] = await once(ipc, 'message');
   assert.deepEqual(binding.start, start.receipt);
   const db = new DatabaseSync(start.packFile, { readOnly: true });
   const report = db
@@ -156,7 +165,7 @@ try {
   const bytes = JSON.stringify(review);
   const text = 'ordinary-review.json sha256 ' + createHash('sha256').update(bytes).digest('hex');
   if (
-    (linux && editorProcesses().length !== 0) ||
+    (isolated && editorProcesses().length !== 0) ||
     (approved &&
       (saved?.operator !== 'operator-fixture' ||
         saved.task_id !== start.receipt.devId ||
@@ -169,7 +178,7 @@ try {
     report?.text !== text ||
     (await readFile(start.artifact, 'utf8')) !== bytes
   )
-    process.send({ held: true });
+    ipc.send({ held: true });
   else {
     const issuedAt = Date.now();
     const record = {
@@ -181,16 +190,18 @@ try {
       artifact: review,
       systemd,
       acceptedCheck: approved,
-      isolation: linux ? { editorUid: 10483, remaining: 0, externalNetwork: false, modelCalls: calls ?? 0 } : undefined,
+      isolation: isolated
+        ? { editorUid: 10483, remaining: 0, externalNetwork: false, modelCalls: calls ?? 0 }
+        : undefined,
       noIrreversibleEffect: true,
       acceptance: outcome === 'success' ? 'verified' : 'incomplete',
       requiredDelivery: outcome === 'success' ? 'verified' : 'none-pending',
       safeRemainder: outcome !== 'success',
     };
     const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'witness', record });
-    process.send({ payload, signature: sign(null, Buffer.from(payload), privateKey).toString('base64') });
+    ipc.send({ payload, signature: sign(null, Buffer.from(payload), privateKey).toString('base64') });
   }
 } finally {
   if (!linux && !start.unitProof) await rm(workspace, { recursive: true, force: true });
-  process.disconnect();
+  ipc.disconnect();
 }

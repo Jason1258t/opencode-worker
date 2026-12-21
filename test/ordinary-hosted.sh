@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Только одноразовая VM GitHub. Все три процесса запускаются без привилегий.
+set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
+test "${OCW_RUNNER_KIND:-}" = github-hosted
+test "$(uname -m)" = x86_64
+test "$(ps -p 1 -o comm=)" = systemd
+test "$(git -C "$1" rev-parse HEAD)" = b572ba8893efb1b43c98ae8db6938283688f8f31
+for id in 10481 10482 10483; do
+  if getent passwd "$id" || getent group "$id" || pgrep -u "$id"; then exit 1; fi
+done
+archive="$RUNNER_TEMP/opencode-linux-x64.tar.gz"
+printf '%s  %s\n' 66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e "$archive" | shasum -a 256 -c -
+stage="$(mktemp -d "$RUNNER_TEMP/combined.XXXXXXXX")"
+git archive --prefix=worker/ HEAD | tar -xf - -C "$stage"
+git -C "$1" archive --prefix=pack/ HEAD pack-server | tar -xf - -C "$stage"
+tar -xzf "$archive" -C "$stage" opencode
+node_bin="$(command -v node)"
+root="$(sudo mktemp -d /opt/ocw-pair.XXXXXXXX)"
+suffix=${root##*.}
+observer="ordinary-observer-$suffix.service"
+controller="ordinary-controller-$suffix.service"
+editor=''
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ $status != 0 ]]; then
+    sudo journalctl -u "$observer" -u "$controller" -n 40 --no-pager || true
+    if [[ -n $editor ]]; then sudo journalctl -u "$editor" -n 25 --no-pager || true; fi
+  fi
+  if [[ -n $editor ]]; then sudo systemctl stop "$editor" || true; fi
+  sudo systemctl stop "$observer" "$controller" || true
+  if [[ $root =~ ^/opt/ocw-pair\.[a-zA-Z0-9]{8}$ ]]; then sudo rm -rf -- "$root"; fi
+  exit "$status"
+}
+trap cleanup EXIT
+sudo cp -a --no-preserve=ownership "$stage/." "$root/"
+sudo chmod 0755 "$root"
+sudo install -d -o 10481 -g 10482 -m 0700 "$root/control"
+sudo install -d -o 10481 -g 10482 -m 0750 "$root/shared"
+sudo install -d -o 10481 -g 10482 -m 0755 "$root/input"
+sudo install -d -o 10482 -g 10482 -m 0711 "$root/witness"
+sudo install -d -o 10482 -g 10483 -m 2750 "$root/grant"
+sudo install -d -o 10483 -g 10482 -m 2750 "$root/output"
+base=(--quiet --service-type=exec --property=PrivateNetwork=yes --property=PrivateTmp=yes
+  --property=ProtectHome=yes --property=ProtectSystem=strict --property=NoNewPrivileges=yes
+  --property=CapabilityBoundingSet= --property=PrivateDevices=yes --property=RestrictSUIDSGID=yes
+  --property=TasksMax=256 --property=RuntimeMaxSec=110 --property=MemoryMax=2G
+  --setenv=OCW_UNIT_ROOT="$root" --working-directory="$root")
+sudo systemd-run "${base[@]}" --unit="$observer" -p User=10482 -p Group=10482 \
+  -p "ReadWritePaths=$root/witness $root/grant" "$node_bin" "$root/worker/test/local-edit-observer.mjs"
+wait_path() {
+  for i in {1..300}; do
+    if test -e "$1"; then return; fi
+    sleep .1
+  done
+  echo "Не получен сигнал ${1##*/}" >&2
+  exit 1
+}
+wait_path "$root/witness/proof.sock"
+sudo systemd-run "${base[@]}" --unit="$controller" -p User=10481 -p Group=10482 \
+  -p "ReadWritePaths=$root/control $root/input $root/shared" --setenv=HOME="$root/control" \
+  --setenv=OCW_PACK_DEV_MODULE="$root/pack/pack-server/lib/dev.mjs" --wait --pipe \
+  "$node_bin" --test "$root/worker/test/ordinary-evidence-pack-proof.mjs" &
+pid=$!
+wait_path "$root/input/unit"
+name=$(cat "$root/input/unit")
+[[ $name =~ ^ocw-[0-9a-f]{32}-1\.service$ ]]
+if systemctl is-active --quiet "$name"; then exit 1; fi
+sudo systemd-run "${base[@]}" --unit="$name" -p User=10483 -p Group=10483 \
+  -p "JoinsNamespaceOf=$observer" -p "ReadWritePaths=$root/output" -p "InaccessiblePaths=/run" \
+  -p RemainAfterExit=yes -p ExitType=cgroup \
+  "$node_bin" "$root/worker/test/ordinary-hosted-editor.mjs" "$root/input/input.json"
+editor=$name
+sudo touch "$root/started"
+wait_path "$root/input/stop"
+id=$(cat "$root/input/stop")
+[[ $id =~ ^[0-9a-f]{32}$ ]]
+test "$(systemctl show -p InvocationID --value "$editor")" = "$id"
+test "$(systemctl show -p SubState --value "$editor")" = exited
+sudo systemctl stop "$editor"
+test "$(systemctl show -p ActiveState --value "$editor" || true)" = inactive
+printf %s "$id" | sudo tee "$root/stopped" >/dev/null
+wait "$pid"

@@ -23,7 +23,13 @@ export function editorProcesses() {
   const found = [];
   for (const name of readdirSync('/proc')) {
     if (!/^\d+$/.test(name)) continue;
-    const status = readFileSync('/proc/' + name + '/status', 'utf8');
+    let status;
+    try {
+      status = readFileSync('/proc/' + name + '/status', 'utf8');
+    } catch (error) {
+      if (['ENOENT', 'ESRCH'].includes(error.code)) continue;
+      throw error;
+    }
     const ids = status.match(/^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$/m);
     assert.ok(ids);
     if (ids.slice(1).includes('10483')) {

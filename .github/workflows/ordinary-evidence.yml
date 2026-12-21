@@ -7,6 +7,7 @@ on:
       - test/local-edit-observer.mjs
       - test/ordinary-acceptance.mjs
       - test/ordinary-linux-*
+      - test/ordinary-hosted*
       - test/ordinary-evidence-pack-proof.mjs
       - test/reconciliation-pack-http-fixture.mjs
       - .github/workflows/ordinary-evidence.yml
@@ -14,7 +15,7 @@ permissions:
   contents: read
 jobs:
   signed-pair:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -37,3 +38,8 @@ jobs:
         run: cd worker && bash test/ordinary-linux-pair.sh ../pack
       - name: Штатный OpenCode с локальной моделью в одноразовом контейнере
         run: cd worker && bash test/ordinary-linux-native.sh ../pack
+
+      - name: Одна попытка под systemd с тремя UID и нативным OpenCode
+        env:
+          OCW_RUNNER_KIND: ${{ runner.environment }}
+        run: cd worker && bash test/ordinary-hosted.sh ../pack
