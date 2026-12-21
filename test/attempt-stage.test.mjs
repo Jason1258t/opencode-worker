@@ -303,6 +303,7 @@ test('сокращённый idle не возвращает неоднознач
       assert.equal(read().status, 'failed');
       assert.equal(read().recovery, null);
       assert.equal(worker.store.attemptResult(id, 1).result.interruption.nextAction, 'manual-session-review');
+      assert.notEqual(read().trackerOutcome, 'release');
       await worker.flushTracker();
       assert.deepEqual(writes, []);
     });
@@ -350,6 +351,7 @@ test('после потери контроллера слот остаётся �
     assert.equal(read().status, presence === null ? 'running' : 'failed');
   }
   assert.equal(read().recovery, null);
+  assert.notEqual(read().trackerOutcome, 'release');
   await worker.flushTracker();
   assert.deepEqual(writes, []);
 });
@@ -389,6 +391,7 @@ test('сбой единственного продолжения до запус
   assert.equal(read().status, 'failed');
   assert.equal(read().recovery, null);
   assert.equal(read().retryCount, 1);
+  assert.notEqual(read().trackerOutcome, 'release');
   await worker.flushTracker();
   assert.deepEqual(writes, []);
 });
@@ -428,6 +431,7 @@ test('таймаут активного продолжения по памяти
   assert.equal(read().status, 'failed');
   assert.equal(read().recovery, null);
   assert.equal(read().retryCount, 1);
+  assert.notEqual(read().trackerOutcome, 'release');
   await worker.flushTracker();
   assert.deepEqual(writes, []);
 });
