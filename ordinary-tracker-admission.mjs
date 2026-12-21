@@ -13,6 +13,9 @@ export async function readOrdinaryBrief({ tracker, task, attempt, profile }) {
     latest?.id !== task.devId ||
     latest.project !== task.project ||
     latest.rev !== proof.trackerRev ||
+    !Number.isSafeInteger(latest.rev) ||
+    latest.rev < 1 ||
+    !Number.isSafeInteger(latest.rev + 1) ||
     latest.queueGeneration !== task.queueGeneration ||
     latest.status !== 'queued' ||
     latest.workerMayTake !== true ||
@@ -29,7 +32,7 @@ export async function claimOrdinaryBrief({ tracker, task, attempt, profile }) {
   const brief = await readOrdinaryBrief({ tracker, task, attempt, profile });
   const proof = attempt.ordinaryAdmission;
   // CAS is an explicit, mandatory route version. Old tracker rejects the top-level discriminator.
-  await tracker.request('POST', `tasks/${task.devId}/start`, {
+  const started = await tracker.request('POST', `tasks/${task.devId}/start`, {
     executorAdmission: true,
     queueClaim: {
       id: task.id,
@@ -44,5 +47,20 @@ export async function claimOrdinaryBrief({ tracker, task, attempt, profile }) {
     },
     note: 'Изолированное выполнение кода без публикации.',
   });
+  // Общая проверка транспорта не связывает ответ с точным проектом и ревизией допуска.
+  // Несовпадение после POST не доказывает откат: без повторного claim и выдачи задания.
+  const receipt = started?.task;
+  if (
+    receipt?.id !== task.devId ||
+    receipt.project !== task.project ||
+    receipt.queueGeneration !== task.queueGeneration ||
+    receipt.status !== 'doing' ||
+    receipt.rev !== latest.rev + 1 ||
+    (isBoundedDocs(profile) && !qualifiesBoundedDocs(receipt))
+  )
+    throw Object.assign(new Error('ordinaryFree: не подтверждён точный результат захвата'), {
+      code: 'ORDINARY_ADMISSION_INVALID_RECEIPT',
+      delivery: 'unknown',
+    });
   return brief;
 }
