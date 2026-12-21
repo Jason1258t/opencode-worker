@@ -40,7 +40,7 @@ try {
 }
 const worker = new Worker(config, undefined, undefined, tracker);
 worker.store.lock();
-const scheduler = new Scheduler(config);
+const scheduler = new Scheduler(config, () => worker.store.list());
 const server = createApi(worker, scheduler);
 await new Promise((resolve, reject) => {
   server.once('error', reject);
