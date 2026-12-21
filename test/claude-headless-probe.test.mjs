@@ -12,6 +12,8 @@ const expected = 'mock-sse-accepted';
 async function fixture(t, scenario, onRequest = () => {}) {
   const observed = [];
   const failures = [];
+  let finishRequest;
+  const requestClosed = new Promise((resolve) => (finishRequest = resolve));
   const server = http.createServer(async (req, res) => {
     try {
       assert.equal(req.method, 'POST');
@@ -27,6 +29,7 @@ async function fixture(t, scenario, onRequest = () => {}) {
       const messages = JSON.stringify(data.messages);
       assert.ok(messages.includes(prompt));
       observed.push(data);
+      if (scenario === 'hanging') res.once('close', finishRequest);
       onRequest();
       if (scenario === 'hanging') return;
       if (scenario === 'error') {
@@ -66,7 +69,7 @@ async function fixture(t, scenario, onRequest = () => {}) {
     server.closeAllConnections();
     return new Promise((resolve) => server.close(resolve));
   });
-  return { observed, failures, baseUrl: `http://127.0.0.1:${server.address().port}` };
+  return { observed, failures, requestClosed, baseUrl: `http://127.0.0.1:${server.address().port}` };
 }
 
 test('probe rejects non-loopback, non-root path, credentials and pre-aborted input without execution', async () => {
@@ -111,7 +114,8 @@ test('native Claude CLI terminal API error does not become success', { skip: !bi
   const f = await fixture(t, 'error');
   await assert.rejects(runClaudeHeadlessProbe({ binary, baseUrl: f.baseUrl, prompt }), /claude-probe-reported-error/);
   assert.deepEqual(f.failures, []);
-  assert.equal(f.observed.length, 1);
+  // Pin the real client's internal retry behavior; the adapter started one process and never replays it.
+  assert.equal(f.observed.length, 3);
 });
 
 test('native Claude CLI can be aborted after Messages starts', { skip: !binary }, async (t) => {
@@ -123,4 +127,15 @@ test('native Claude CLI can be aborted after Messages starts', { skip: !binary }
   );
   assert.deepEqual(f.failures, []);
   assert.equal(f.observed.length, 1);
+  let closeTimer;
+  try {
+    await Promise.race([
+      f.requestClosed,
+      new Promise((_, reject) => {
+        closeTimer = setTimeout(() => reject(new Error('CLI did not close its request on abort')), 3_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(closeTimer);
+  }
 });

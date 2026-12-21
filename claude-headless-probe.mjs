@@ -19,7 +19,12 @@ export async function runClaudeHeadlessProbe({ binary, baseUrl, prompt, signal, 
   if (signal?.aborted) throw new Error('claude-probe-aborted');
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ocw-claude-probe-'));
   try {
-    return await collect({ binary, home, baseUrl: url.origin, prompt, signal, timeoutMs });
+    const result = await collect({ binary, home, baseUrl: url.origin, prompt, signal, timeoutMs });
+    const files = await fs.readdir(home, { recursive: true });
+    if (files.some((file) => file.startsWith('projects/') && file.endsWith('.jsonl'))) {
+      throw new Error('claude-probe-unexpected-transcript');
+    }
+    return result;
   } finally {
     await fs.rm(home, { recursive: true, force: true });
   }
