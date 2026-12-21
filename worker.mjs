@@ -4122,8 +4122,8 @@ export class Worker {
           }),
         });
         this.store.update(task.id, { attempts: failed.attempts, result: failed.result, error: failed.error });
-        // Упавшая задача возвращается в «Надо», даже если агент уже начал работу — иначе она остаётся «В работе»
-        this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
+        // После единственного продолжения нужна ручная сверка, включая жёсткий таймаут.
+        if (!attempt.recovery?.memoryIdle) this.trackOutcome(failed, this.agentStarted(attempt), { dropped: true });
         await this.afterFailure(failed, attempt);
       } else this.store.update(task.id, { attempts: task.attempts });
       return;

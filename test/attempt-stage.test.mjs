@@ -377,3 +377,42 @@ test('сбой единственного продолжения до запус
   await worker.flushTracker();
   assert.deepEqual(writes, []);
 });
+
+test('таймаут активного продолжения по памяти не возвращает задачу в «Надо»', async (t) => {
+  const { worker, read, id, writes } = await interrupted(t, { memory: true });
+  const first = read().attempts[0];
+  const dir = path.join(first.dir, 'next-timeout');
+  fs.mkdirSync(dir);
+  const attempt = {
+    number: 2,
+    dir,
+    unit: 'next',
+    startedAt: Date.now() - 50,
+    activeMs: worker.config.timeoutMs + 1,
+    provider: first.provider,
+    model: first.model,
+    recovery: read().recovery,
+    branch: first.branch,
+    worktree: first.worktree,
+  };
+  worker.store.update(id, { status: 'running', attempts: [first, attempt], recovery: null });
+  worker.sample.mode = 'normal';
+  let stops = 0;
+  worker.executor.inspect = async () => ({
+    LoadState: 'loaded',
+    ActiveState: 'active',
+    SubState: 'running',
+    MainPID: '123',
+    MemoryCurrent: '1000000',
+  });
+  worker.executor.stop = async () => {
+    stops++;
+  };
+  await worker.reconcile(read());
+  assert.equal(stops, 1);
+  assert.equal(read().status, 'failed');
+  assert.equal(read().recovery, null);
+  assert.equal(read().retryCount, 1);
+  await worker.flushTracker();
+  assert.deepEqual(writes, []);
+});

@@ -110,8 +110,8 @@ export function watchMemoryStop(dir, nativeSession) {
   const observeStop = () => {
     if (stopping) return;
     try {
-      const stat = fs.lstatSync(requestFile);
-      if (!stat.isFile() || stat.size !== 32) return;
+      const stat = fs.lstatSync(requestFile, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size !== 32) return;
       const nonce = fs.readFileSync(requestFile, 'utf8');
       if (!/^[a-f0-9]{32}$/.test(nonce)) return;
       stopping = nativeSession.interruptForMemory().then(
@@ -122,10 +122,11 @@ export function watchMemoryStop(dir, nativeSession) {
       /* Нет подтверждения — нет продолжения. */
     }
   };
-  fs.watchFile(requestFile, { interval: 250, persistent: false }, observeStop);
+  const timer = setInterval(observeStop, 250);
+  timer.unref();
   return {
     close() {
-      fs.unwatchFile(requestFile, observeStop);
+      clearInterval(timer);
       return stopping;
     },
   };
