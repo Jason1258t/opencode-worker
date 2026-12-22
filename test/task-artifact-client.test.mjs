@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, symlinkSync, linkSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -82,6 +82,11 @@ test('Оператор переносит байты отдельным ключ
       return;
     }
     res.setHeader('Task-Service-Version', 'v1');
+    if (mode === 'null') {
+      req.resume();
+      res.end('null');
+      return;
+    }
     if (req.method === 'POST') {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -114,9 +119,14 @@ test('Оператор переносит байты отдельным ключ
   assert.equal(result.artifact.sha256, digest);
   assert.equal(posts, 1);
   assert.equal(gets, 1);
-  for (mode of ['403', '404', 'redirect', 'drop', 'sha', 'ref', 'corrupt']) {
+  for (mode of ['403', '404', 'redirect', 'drop', 'sha', 'ref', 'corrupt', 'null']) {
     const before = posts;
-    await assert.rejects(uploadTaskArtifact(options));
+    const beforeGets = gets;
+    await assert.rejects(
+      uploadTaskArtifact(options),
+      mode === 'null' ? /Квитанция вложения не подтверждена/ : undefined,
+    );
+    if (mode === 'null') assert.equal(gets, beforeGets);
     assert.equal(posts, before + 1);
   }
   mode = 'ok';
@@ -153,4 +163,34 @@ test('Оператор переносит байты отдельным ключ
   writeFileSync(file, Buffer.alloc(8 * 1024 * 1024 + 1));
   await assert.rejects(uploadTaskArtifact(options), /лимита/);
   assert.equal(posts, before);
+});
+
+test('Ключ, его ссылки, копии, буквальное содержимое и имя отвергаются до сети', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ocw-artifact-key-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const token = 'ocwa_' + randomBytes(32).toString('base64url'),
+    tokenFile = join(dir, 'key');
+  writeFileSync(tokenFile, token + '\n', { mode: 0o600 });
+  const symbolic = join(dir, 'symbolic'),
+    hard = join(dir, 'hard'),
+    copy = join(dir, 'copy'),
+    embedded = join(dir, 'embedded'),
+    named = join(dir, token + '.bin');
+  symlinkSync(tokenFile, symbolic);
+  linkSync(tokenFile, hard);
+  copyFileSync(tokenFile, copy);
+  writeFileSync(embedded, Buffer.concat([Buffer.from([0, 255]), Buffer.from(token), Buffer.from('tail')]));
+  writeFileSync(named, 'safe bytes');
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('Недопустимый сетевой запрос'));
+  for (const file of [tokenFile, symbolic, hard, copy, embedded, named]) {
+    await assert.rejects(
+      uploadTaskArtifact({ url: 'https://example.invalid', ref: 'tfc:pack/pack:42', file, tokenFile }),
+      (error) => {
+        assert.match(error.message, /содержит ключ/);
+        assert.ok(!error.message.includes(token));
+        return true;
+      },
+    );
+  }
+  assert.equal(fetch.mock.callCount(), 0);
 });

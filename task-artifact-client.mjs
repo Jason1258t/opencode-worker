@@ -56,6 +56,7 @@ export async function uploadTaskArtifact({ url, ref, file, tokenFile }) {
   if (!/^ocwa_[A-Za-z0-9_-]{43}$/.test(token)) throw Error('Нужен отдельный токен переноса вложений');
   const bytes = await readFile(file, max),
     digest = sha(bytes);
+  if (bytes.includes(Buffer.from(token)) || name.includes(token)) throw Error('Файл содержит ключ переноса вложений');
   const path = '/tasks/' + encodeURIComponent(ref) + '/artifacts/';
   async function request(suffix, options) {
     let response;
@@ -95,6 +96,8 @@ export async function uploadTaskArtifact({ url, ref, file, tokenFile }) {
   } catch {
     throw Error('Квитанция вложения не подтверждена, запись могла состояться');
   }
+  if (!result || typeof result !== 'object' || Array.isArray(result))
+    throw Error('Квитанция вложения не подтверждена, запись могла состояться');
   const artifact = result.artifact;
   if (
     result.id !== ref ||
