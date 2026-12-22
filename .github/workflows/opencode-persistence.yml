@@ -1,0 +1,37 @@
+name: Приватный persistence entrypoint OpenCode
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - name: Проверить dispatcher без SDK и раннюю остановку
+        run: node --test test/opencode-persistence-dispatch.test.mjs test/opencode-persistence-check.test.mjs
+      - name: Собрать отдельный закреплённый компонент в новом каталоге
+        run: node tools/opencode-persistence/build.mjs "$RUNNER_TEMP/opencode-persistence"
+      - name: Проверить platform manifest
+        run: node tools/opencode-persistence/check.mjs "$RUNNER_TEMP/opencode-persistence"
+      - name: Проверить настоящие SDK и CLI без модели
+        run: node test/opencode-persistence-linux.mjs "$RUNNER_TEMP/opencode-persistence"
+        env:
+          OCW_PERSISTENCE_PROOF: ${{ runner.temp }}/opencode-persistence-proof.json
+      - name: Проверить неизменность компонента после proof
+        run: node tools/opencode-persistence/check.mjs "$RUNNER_TEMP/opencode-persistence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencode-persistence-proof-linux-x64
+          path: |
+            ${{ runner.temp }}/opencode-persistence/manifest.json
+            ${{ runner.temp }}/opencode-persistence-proof.json
+          if-no-files-found: warn
