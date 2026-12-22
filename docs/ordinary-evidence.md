@@ -166,9 +166,9 @@ invocation и обеих частей ответа. При `terminal=revoked` д
 ## Интеграционная проверка v3
 
 Проверки `ordinary-evidence.yml`, `trusted-unit-lifecycle.yml` и `task-service-v3.yml` закрепляют
-одну ревизию сервера `ad53cc5d494b75d26ee1160d1e7f29cca05343e5`. Сценарии Linux сверяют полный SHA
+одну ревизию сервера `2cac59f20334e4d55fd71043a2b057ebc3a2cc6d`. Сценарии Linux сверяют полный SHA
 до запуска. Только отдельная проверка адресного протокола включает `OCW_TEST_TASK_V3=1`
-и `OCW_EXPECT_REVOKE_OUTCOME=1`.
+вместе с `OCW_EXPECT_REVOKE_OUTCOME=1` и `OCW_EXPECT_LEGACY_RESERVATION=1`.
 Изолированный HTTP-адаптер не подтверждает эксплуатационное исключение конкурентов.
 Строгий режим панели включается отдельно через `strictDirectPanel`, по умолчанию false.
 
