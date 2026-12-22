@@ -311,6 +311,7 @@ export class Instance {
             environmentFile: config.environmentFile,
             ordinaryTaskService: config.ordinaryTaskService,
             freellmapiUrl: config.freellmapiUrl,
+            ...(config.passiveQuotaJournal === true && { passiveQuotaJournal: true }),
             opencode: config.opencode,
             agentName: config.agentName,
             freellmapiEnabled: config.freellmapiEnabled,

@@ -105,6 +105,7 @@ export function loadConfig(file = defaultConfigPath()) {
     freellmapiCooldownMs: 60000,
     /** Третий слот Ollama: по умолчанию выключен — локальный бэкенд подключается только по флагу. */
     ollamaEnabled: false,
+    passiveQuotaJournal: false,
     /** Базовый URL Ollama (OpenAI-совместимый эндпоинт, по умолчанию localhost:11434). */
     ollamaUrl: 'http://localhost:11434',
     /** Ключ Ollama: обычно не требуется на loopback, читается из OLLAMA_API_KEY или ollamaKey. */
@@ -165,6 +166,7 @@ export function loadConfig(file = defaultConfigPath()) {
       token: typeof config.v1Diagnostic.token === 'string' ? config.v1Diagnostic.token : '',
     };
   }
+  if (typeof config.passiveQuotaJournal !== 'boolean') throw Error('passiveQuotaJournal: boolean');
   if (typeof config.strictDirectPanel !== 'boolean') throw Error('strictDirectPanel: boolean');
   if (!['127.0.0.1', '::1'].includes(config.host) && !/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(config.host))
     throw new Error('HTTP разрешён только на loopback или IPv4 Tailscale');

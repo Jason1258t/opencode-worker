@@ -1,3 +1,4 @@
+import { meterExchange } from './quota-monitor.mjs';
 import { randomUUID as telemetryUUID } from 'node:crypto';
 /**
  * Модель NVIDIA для worker: актуальный каталог провайдера, выбор coding-модели и контрольный запрос.
@@ -568,11 +569,14 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
     if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
       context.mark('response-headers');
       // Редирект — ответ текущего адреса, не разрешение переслать заголовки или повторить POST.
-      const response = await fetch(url, { method, headers, body, signal: context.signal, redirect: 'manual' });
-      context.mark('response-body');
-      const text = await response.text();
-      context.mark();
-      return { status: response.status, body: text, headers: response.headers };
+      return await meterExchange('nvidia', method, body, 'fetch', async (observation) => {
+        const response = await fetch(url, { method, headers, body, signal: context.signal, redirect: 'manual' });
+        observation?.headers(response);
+        context.mark('response-body');
+        const text = await response.text();
+        context.mark();
+        return { status: response.status, body: text, headers: response.headers };
+      });
     }
     const port = Number(target.port || 443);
     const pool = proxyPool(proxyUrl);
@@ -582,7 +586,9 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
       try {
         const release = await reserveProxyRequest(pool, origin, context);
         try {
-          return await proxyRequest({ target, agent: pool.agent, port, method, headers, body, context });
+          return await meterExchange('nvidia', method, body, 'proxy', (observation) =>
+            proxyRequest({ observation, target, agent: pool.agent, port, method, headers, body, context }),
+          );
         } finally {
           release();
         }
@@ -607,7 +613,7 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
   }
 }
 
-function proxyRequest({ target, agent, port, method, headers, body, context }) {
+function proxyRequest({ observation, target, agent, port, method, headers, body, context }) {
   context.mark('agent-queue');
   return new Promise((resolve, reject) => {
     const signal = context.signal;
@@ -653,6 +659,7 @@ function proxyRequest({ target, agent, port, method, headers, body, context }) {
     });
     request.once('information', markResponseBytes);
     request.once('response', (incoming) => {
+      observation?.headers(incoming);
       res = incoming;
       context.sawResponse = true;
       const chunks = [];
