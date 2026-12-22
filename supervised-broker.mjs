@@ -425,6 +425,39 @@ export function stableBrokerLaunch(first, second, cgroup) {
     first.ControlGroup === cgroup
   );
 }
+export function emptyUnitJob(text) {
+  return typeof text === 'string' && text.trim() === '(uo) 0 "/"';
+}
+export function resetAfterAcknowledgedStop(saved, state, noJob) {
+  return (
+    saved?.stop_ack === 1 &&
+    ['stop-acked', 'drained-held'].includes(saved.state) &&
+    noJob === true &&
+    state.ActiveState === 'inactive' &&
+    state.SubState === 'dead' &&
+    state.InvocationID === '' &&
+    state.MainPID === '0' &&
+    state.ExecMainPID === '0' &&
+    state.ControlGroup === ''
+  );
+}
+function noUnitJob(unit) {
+  const text = execFileSync(
+    '/usr/bin/busctl',
+    [
+      '--system',
+      '--no-pager',
+      '--timeout=5s',
+      'get-property',
+      'org.freedesktop.systemd1',
+      supervisedUnitBusPath(unit),
+      'org.freedesktop.systemd1.Unit',
+      'Job',
+    ],
+    { encoding: 'utf8', timeout: 5000, maxBuffer: 1024, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } },
+  );
+  return emptyUnitJob(text);
+}
 export function openSupervisedBroker(id) {
   if (process.platform !== 'linux' || process.getuid() !== 0) fail();
   const initial = loadDispatchEnrollment(id);
@@ -449,12 +482,19 @@ export function openSupervisedBroker(id) {
   db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS broker_profile(id TEXT PRIMARY KEY,scopeHash TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS broker_grant(claim TEXT PRIMARY KEY,invocation TEXT NOT NULL UNIQUE,owner TEXT NOT NULL UNIQUE);
-    CREATE TABLE IF NOT EXISTS broker_dispatch(id TEXT PRIMARY KEY,scope TEXT NOT NULL,boot TEXT NOT NULL,state TEXT NOT NULL,manager TEXT,pid TEXT);
+    CREATE TABLE IF NOT EXISTS broker_dispatch(id TEXT PRIMARY KEY,scope TEXT NOT NULL,boot TEXT NOT NULL,state TEXT NOT NULL,manager TEXT,pid TEXT,stop_ack INTEGER NOT NULL DEFAULT 0 CHECK(stop_ack IN (0,1)));
     CREATE TABLE IF NOT EXISTS broker_lane(runner INTEGER PRIMARY KEY,id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS broker_mode(id TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS broker_nonce(nonce TEXT PRIMARY KEY,id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS broker_journal(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,state TEXT NOT NULL);
     `);
+  if (
+    !db
+      .prepare('PRAGMA table_info(broker_dispatch)')
+      .all()
+      .some((column) => column.name === 'stop_ack')
+  )
+    db.exec('ALTER TABLE broker_dispatch ADD COLUMN stop_ack INTEGER NOT NULL DEFAULT 0 CHECK(stop_ack IN (0,1))');
   db.exec('BEGIN IMMEDIATE');
   try {
     // Старые tombstone без постоянного ограничения допуска не мигрируются догадкой.
@@ -509,43 +549,69 @@ export function openSupervisedBroker(id) {
     pinned(s, e, unit);
     if (!saved) return { state: 'not-dispatched' };
     if (saved.scope !== scope || saved.boot !== boot()) return { state: 'held-identity' };
+    if (saved.state === 'released') return { state: 'released', boot: saved.boot, managerInvocation: saved.manager };
     if (!saved.manager)
       return {
         state: ['reserved', 'released'].includes(saved.state) ? saved.state : 'dispatch-unknown',
         boot: saved.boot,
         laneOwner: db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id ?? null,
       };
-    if (
-      saved.manager !== s.InvocationID ||
-      saved.pid !== s.ExecMainPID ||
-      !['', '/system.slice/' + unit].includes(s.ControlGroup)
-    )
-      return { state: 'held-identity' };
+    const preserved =
+      saved.manager === s.InvocationID &&
+      saved.pid === s.ExecMainPID &&
+      ['', '/system.slice/' + unit].includes(s.ControlGroup);
+    const reset = !preserved && resetAfterAcknowledgedStop(saved, s, noUnitJob(unit));
+    if (!preserved && !reset) return { state: 'held-identity' };
+    const validateCancellation = () => {
+      const expected = {
+        schema: 1,
+        scopeHash: dispatchScopeHash(e),
+        boot: saved.boot,
+        managerInvocation: saved.manager,
+      };
+      if (!isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), expected)) fail();
+    };
+    if (reset) {
+      validateCancellation();
+      if (db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id)
+        return { state: 'held-identity' };
+      assertRunnerAbsent(e.runnerUid);
+    }
     const present = populated('/system.slice/' + unit);
     const again = manager(unit);
     pinned(again, e, unit);
     revalidate();
     if (!isDeepStrictEqual(s, again) || saved.boot !== boot()) return { state: 'held-identity' };
+    if (
+      reset &&
+      (!resetAfterAcknowledgedStop(saved, again, noUnitJob(unit)) ||
+        db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id)
+    )
+      return { state: 'held-identity' };
+    if (reset) {
+      validateCancellation();
+      assertRunnerAbsent(e.runnerUid);
+    }
     const drained =
       s.MainPID === '0' &&
       !present &&
       ['inactive', 'failed'].includes(s.ActiveState) &&
       ['dead', 'failed'].includes(s.SubState);
-    if (drained && saved.state === 'stop-intent')
+    if (drained && ['stop-intent', 'stop-acked'].includes(saved.state))
       tx(() => {
         if (db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id) fail();
         if (
           db
             .prepare(
-              "UPDATE broker_dispatch SET state='drained-held' WHERE id=? AND state='stop-intent' AND scope=? AND boot=? AND manager=?",
+              "UPDATE broker_dispatch SET state='drained-held' WHERE id=? AND state=? AND scope=? AND boot=? AND manager=?",
             )
-            .run(id, scope, saved.boot, saved.manager).changes !== 1
+            .run(id, saved.state, scope, saved.boot, saved.manager).changes !== 1
         )
           fail();
         log('drained-held');
       });
     return {
-      state: drained && saved.state === 'stop-intent' ? 'drained-held' : saved.state,
+      state: drained && ['stop-intent', 'stop-acked'].includes(saved.state) ? 'drained-held' : saved.state,
       drained,
       managerInvocation: saved.manager,
       boot: saved.boot,
@@ -590,7 +656,7 @@ export function openSupervisedBroker(id) {
       if (request.op === 'inspect') return inspect();
       if (request.op === 'stop') {
         const saved = row();
-        if (saved?.state === 'drained-held') return inspect();
+        if (['drained-held', 'stop-acked'].includes(saved?.state)) return inspect();
         if (saved?.state === 'released')
           return { state: 'released', boot: saved.boot, managerInvocation: saved.manager };
         if (!saved || !saved.manager || saved.scope !== scope || saved.boot !== boot()) fail();
@@ -637,10 +703,41 @@ export function openSupervisedBroker(id) {
             fail();
           log('stop-intent');
         });
-        execFileSync('/usr/bin/systemctl', ['stop', '--no-block', unit], {
+        execFileSync('/usr/bin/systemctl', ['stop', unit], {
           timeout: 5000,
           maxBuffer: 1024,
           env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+        });
+        revalidate();
+        tx(() => {
+          const current = row();
+          if (
+            !current ||
+            current.state !== 'stop-intent' ||
+            current.scope !== scope ||
+            current.boot !== saved.boot ||
+            current.manager !== saved.manager ||
+            current.pid !== saved.pid ||
+            current.boot !== boot() ||
+            db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id
+          )
+            fail();
+          const expected = {
+            schema: 1,
+            scopeHash: dispatchScopeHash(e),
+            boot: saved.boot,
+            managerInvocation: saved.manager,
+          };
+          if (!isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), expected)) fail();
+          if (
+            db
+              .prepare(
+                "UPDATE broker_dispatch SET state='stop-acked',stop_ack=1 WHERE id=? AND state='stop-intent' AND scope=? AND boot=? AND manager=? AND pid=?",
+              )
+              .run(id, scope, saved.boot, saved.manager, saved.pid).changes !== 1
+          )
+            fail();
+          log('stop-acked');
         });
         return inspect();
       }
@@ -735,7 +832,12 @@ export function openSupervisedBroker(id) {
             fail();
           // Один допуск не переносится в другой профиль или UID даже после освобождения ресурса.
           db.prepare('INSERT INTO broker_grant VALUES (?,?,?)').run(e.request.claimIdentity, e.request.invocation, id);
-          db.prepare('INSERT INTO broker_dispatch VALUES (?,?,?,?,NULL,NULL)').run(id, scope, boot(), 'reserved');
+          db.prepare('INSERT INTO broker_dispatch(id,scope,boot,state,manager,pid) VALUES (?,?,?,?,NULL,NULL)').run(
+            id,
+            scope,
+            boot(),
+            'reserved',
+          );
           db.prepare('INSERT INTO broker_lane VALUES (?,?)').run(e.runnerUid, id);
           log('reserved');
         });

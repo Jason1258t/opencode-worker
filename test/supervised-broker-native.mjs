@@ -186,6 +186,7 @@ try {
     return service;
   };
   const first = await startServer(ids[0]);
+  let currentFirst = first;
   await startServer(ids[1]);
   const r = records[0];
   assert.notEqual(call(ids[0], 'reserve').status, 0); // Исходный режим hold.
@@ -469,12 +470,29 @@ try {
   const manager = started.managerInvocation;
   assert.equal(ok('replay', call(ids[0], 'start')).managerInvocation, manager);
   await stopService(first);
-  await startServer(ids[0]);
+  currentFirst = await startServer(ids[0]);
   assert.equal(ok('restart-replay', call(ids[0], 'start')).managerInvocation, manager);
   assert.deepEqual(fs.readFileSync(r.root + '/enrollment.json'), enrolled);
   capture('kernel-before-stop', run('/usr/bin/systemctl', ['show', r.unit]));
   const stopping = ok('stop', call(ids[0], 'stop'));
   capture('kernel-after-stop', run('/usr/bin/systemctl', ['show', r.unit]));
+  capture(
+    'kernel-after-stop-job',
+    spawnSync(
+      '/usr/bin/busctl',
+      [
+        '--system',
+        '--no-pager',
+        '--timeout=5s',
+        'get-property',
+        'org.freedesktop.systemd1',
+        supervisedUnitBusPath(r.unit),
+        'org.freedesktop.systemd1.Unit',
+        'Job',
+      ],
+      { encoding: 'utf8', timeout: 5000 },
+    ),
+  );
   const cancellation = JSON.parse(fs.readFileSync(r.root + '/cancelled', 'utf8'));
   assert.equal(cancellation.managerInvocation, manager);
   const reader = ok(
@@ -484,7 +502,7 @@ try {
   assert.equal(reader.evidence.phase, 'held-cancelled-unconfirmed');
   assert.notEqual(capture('post-stop-live-denied', liveRead()).status, 0);
 
-  assert.ok(['stop-intent', 'drained-held'].includes(stopping.state));
+  assert.ok(['stop-intent', 'stop-acked', 'drained-held'].includes(stopping.state));
   let drained;
   for (let n = 0; n < 40; n++) {
     drained = ok('drain-' + n, call(ids[0], 'inspect'));
@@ -492,6 +510,46 @@ try {
     await new Promise((r) => setTimeout(r, 50));
   }
   assert.equal(drained.state, 'drained-held');
+  // Только fixture: моделируем crash после физического stop, но до durable stop acknowledgement.
+  await stopService(currentFirst);
+  const recoveryDb = new DatabaseSync(base + '/supervisor.db');
+  let acknowledged;
+  try {
+    acknowledged = recoveryDb.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[0]);
+    assert.equal(acknowledged.stop_ack, 1);
+    recoveryDb
+      .prepare(
+        "UPDATE broker_dispatch SET state='stop-intent',stop_ack=0 WHERE id=? AND scope=? AND boot=? AND manager=? AND pid=?",
+      )
+      .run(ids[0], acknowledged.scope, acknowledged.boot, acknowledged.manager, acknowledged.pid);
+  } finally {
+    recoveryDb.close();
+  }
+  capture('fixture-crash-before-ack', {
+    fixtureOnly: true,
+    originalState: acknowledged.state,
+    originalAck: acknowledged.stop_ack,
+    simulatedState: 'stop-intent',
+    simulatedAck: 0,
+  });
+  currentFirst = await startServer(ids[0]);
+  assert.equal(ok('missing-ack-reset-holds', call(ids[0], 'inspect')).state, 'held-identity');
+  assert.notEqual(call(ids[0], 'stop').status, 0);
+  await stopService(currentFirst);
+  const restoreDb = new DatabaseSync(base + '/supervisor.db');
+  try {
+    assert.equal(restoreDb.prepare('SELECT id FROM broker_lane WHERE runner=?').get(r.e.runnerUid).id, ids[0]);
+    restoreDb
+      .prepare(
+        "UPDATE broker_dispatch SET state=?,stop_ack=1 WHERE id=? AND state='stop-intent' AND stop_ack=0 AND scope=? AND boot=? AND manager=? AND pid=?",
+      )
+      .run(acknowledged.state, ids[0], acknowledged.scope, acknowledged.boot, acknowledged.manager, acknowledged.pid);
+  } finally {
+    restoreDb.close();
+  }
+  currentFirst = await startServer(ids[0]);
+  assert.equal(ok('durable-ack-reset-recovery', call(ids[0], 'inspect')).state, 'drained-held');
+
   assert.notEqual(call(ids[1], 'reserve').status, 0);
   assert.notEqual(call(ids[0], 'release').status, 0);
   fs.writeFileSync(
@@ -501,7 +559,14 @@ try {
   );
   const beforeReleaseRogue = await rogue();
   assert.notEqual(capture('rogue-release-denied', call(ids[0], 'release')).status, 0);
-  assert.equal(ok('rogue-release-lane-held', call(ids[0], 'inspect')).state, 'drained-held');
+  capture('rogue-release-inspect-holds', call(ids[0], 'inspect'));
+  const heldDb = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  try {
+    assert.equal(heldDb.prepare('SELECT state FROM broker_dispatch WHERE id=?').get(ids[0]).state, 'drained-held');
+    assert.equal(heldDb.prepare('SELECT id FROM broker_lane WHERE runner=?').get(r.e.runnerUid).id, ids[0]);
+  } finally {
+    heldDb.close();
+  }
   await stopService(beforeReleaseRogue);
   assert.equal(ok('release', call(ids[0], 'release')).state, 'released');
   assert.notEqual(capture('grant-alias-after-release', call(ids[3], 'reserve')).status, 0);
@@ -652,6 +717,20 @@ try {
             ...supervisedServiceHooks,
           ],
           { encoding: 'utf8', timeout: 2000, maxBuffer: 8192 },
+        ),
+        unitJob: spawnSync(
+          '/usr/bin/busctl',
+          [
+            '--system',
+            '--no-pager',
+            '--timeout=2s',
+            'get-property',
+            'org.freedesktop.systemd1',
+            supervisedUnitBusPath(record.unit),
+            'org.freedesktop.systemd1.Unit',
+            'Job',
+          ],
+          { encoding: 'utf8', timeout: 2000, maxBuffer: 2048 },
         ),
         events: safeRead('/sys/fs/cgroup/system.slice/' + record.unit + '/cgroup.events'),
         pids: safeRead('/sys/fs/cgroup/system.slice/' + record.unit + '/cgroup.procs'),

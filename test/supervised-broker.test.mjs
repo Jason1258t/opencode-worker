@@ -9,6 +9,8 @@ import {
   dispatchScopeHash,
   parseEmptyServiceHooks,
   stableBrokerLaunch,
+  emptyUnitJob,
+  resetAfterAcknowledgedStop,
   supervisedUnitBusPath,
   supervisedServiceHooks,
   assertFencedDispatches,
@@ -169,4 +171,37 @@ test('original start must observe a stable complete positive pair', () => {
   ])
     assert.equal(stableBrokerLaunch(state, { ...state, ...change }, group), false);
   assert.equal(stableBrokerLaunch({ ...state, MainPID: '0' }, { ...state, MainPID: '0' }, group), false);
+});
+
+test('reset drain needs a durable acknowledged stop and positive empty Unit.Job', () => {
+  const reset = {
+    ActiveState: 'inactive',
+    SubState: 'dead',
+    InvocationID: '',
+    MainPID: '0',
+    ExecMainPID: '0',
+    ControlGroup: '',
+  };
+  const saved = { state: 'stop-acked', stop_ack: 1 };
+  assert.equal(emptyUnitJob('(uo) 0 "/"\n'), true);
+  for (const value of ['', 'Job=', '(uo) 1 "/org/freedesktop/systemd1/job/1"', 'u 0', '(uo) 0 "/other"'])
+    assert.equal(emptyUnitJob(value), false);
+  assert.equal(resetAfterAcknowledgedStop(saved, reset, true), true);
+  assert.equal(resetAfterAcknowledgedStop({ ...saved, state: 'drained-held' }, reset, true), true);
+  for (const changed of [
+    { state: 'stop-intent', stop_ack: 0 },
+    { state: 'dispatch-unknown', stop_ack: 0 },
+    { state: 'stop-acked', stop_ack: 0 },
+  ])
+    assert.equal(resetAfterAcknowledgedStop(changed, reset, true), false);
+  assert.equal(resetAfterAcknowledgedStop(saved, reset, false), false);
+  for (const change of [
+    { InvocationID: 'a'.repeat(32) },
+    { MainPID: '42' },
+    { ExecMainPID: '42' },
+    { ControlGroup: '/other' },
+    { ActiveState: 'active' },
+    { SubState: 'running' },
+  ])
+    assert.equal(resetAfterAcknowledgedStop(saved, { ...reset, ...change }, true), false);
 });
