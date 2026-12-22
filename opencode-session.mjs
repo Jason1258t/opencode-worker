@@ -70,7 +70,7 @@ export const readInstructions = `Для чтения сборки использ
 return await tools["tfc-pack-read"].code({code:'const tags=async id=>(await tags_of({id})).items;const a=await tags("minecraft:iron_ingot"),b=await tags("minecraft:gold_ingot");return a.filter(t=>b.includes(t))'})
 Функции чтения глобальны только внутри строки code. Сигнатуры при необходимости — code({code:""}). Не вызывай pack_code. Запись и dev вызывай отдельными инструментами.`;
 
-export function readProfile(project, attempt, env, server) {
+export function readProfile(project, attempt, env, server, { installedScripts = false } = {}) {
   if (
     project !== 'tfc-plans' ||
     attempt.pilot ||
@@ -83,7 +83,10 @@ export function readProfile(project, attempt, env, server) {
   if (
     server?.type !== 'local' ||
     server.enabled === false ||
-    JSON.stringify(server.command) !== JSON.stringify(['node', 'scripts/mcp/server-read.mjs'])
+    JSON.stringify(server.command) !==
+      JSON.stringify(
+        installedScripts ? ['node', 'scripts/run.mjs', 'mcp/server-read.mjs'] : ['node', 'scripts/mcp/server-read.mjs'],
+      )
   )
     return null;
   // В inline-конфигурации OpenCode 2.1 нужен плоский mcp, в проектном файле — mcp.servers.

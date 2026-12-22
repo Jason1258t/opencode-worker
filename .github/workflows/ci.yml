@@ -62,3 +62,20 @@ jobs:
         with:
           node-version: 24
       - run: bash test/daily-report-native-unit.sh
+  installed-scripts-site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-plans
+          ref: 2c302a9bb16d95bc9325bac00e440cba927cab01
+          path: .site-scripts-release-fixture
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node test/installed-scripts-site-proof.mjs .site-scripts-release-fixture
