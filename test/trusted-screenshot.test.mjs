@@ -54,10 +54,15 @@ const approval = {
 
 for (const scenario of process.env.OCW_REAL_FIXTURE_ID
   ? [fixtureId]
-  : ['freellmapi-mobile', 'freellmapi-mobile-loading']) {
+  : ['freellmapi-mobile', 'freellmapi-mobile-loading', 'worker-dashboard', 'freellmapi-auth-emulator']) {
   test(`${scenario}: точное разрешение, Unix socket, PNG и границы доступа`, async (t) => {
     const fixtureId = scenario;
-    const [width, height] = fixtureId === 'worker-dashboard' ? [1440, 900] : [390, 844];
+    const [width, height] =
+      fixtureId === 'worker-dashboard'
+        ? [1440, 900]
+        : fixtureId === 'freellmapi-auth-emulator'
+          ? [1440, 1200]
+          : [390, 844];
     const scenarioApproval = { ...approval, fixtureId };
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'ocwshot-'));
     t.after(() => fs.rm(temp, { recursive: true, force: true }));

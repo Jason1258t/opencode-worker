@@ -5,6 +5,7 @@ const fixtures = Object.freeze({
   'freellmapi-mobile': [390, 844],
   'freellmapi-mobile-loading': [390, 844],
   'worker-dashboard': [1440, 900],
+  'freellmapi-auth-emulator': [1440, 1200],
 });
 const signature = Buffer.from('89504e470d0a1a0a', 'hex');
 const iend = Buffer.from('0000000049454e44ae426082', 'hex');
@@ -224,7 +225,9 @@ export class TrustedScreenshot {
         : existing.status === 'captured'
           ? { status: 'captured', ...JSON.parse(existing.receipt) }
           : { status: 'unavailable' }; // On restart pending is uncertain; never resend.
-    const ms = legacy ? approval.expiresAt - this.now() : 20_000;
+    // Эмуляторы запускаются с нуля в отдельной сетевой среде на каждый снимок.
+    const timeout = approval.fixtureId === 'freellmapi-auth-emulator' ? 80_000 : 20_000;
+    const ms = legacy ? approval.expiresAt - this.now() : timeout;
     if (ms <= 0 || ms > 86_400_000) return null; // Only short-lived, explicitly approved captures.
     const requestId = randomUUID();
     const started = this.db
@@ -237,7 +240,7 @@ export class TrustedScreenshot {
     if (!started.changes) return { status: 'unavailable' };
     const payload = { version: 1, requestId, fixtureId: approval.fixtureId, manifestSha256: approval.manifestSha256 };
     try {
-      const captured = await this.capture(payload, { signal: AbortSignal.timeout(Math.min(ms, 20_000)) });
+      const captured = await this.capture(payload, { signal: AbortSignal.timeout(Math.min(ms, timeout)) });
       if (legacy && this.now() >= approval.expiresAt) throw new Error('expired-receipt');
       this.db
         .prepare(
