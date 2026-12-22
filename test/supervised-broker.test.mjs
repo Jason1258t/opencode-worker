@@ -205,3 +205,19 @@ test('reset drain needs a durable acknowledged stop and positive empty Unit.Job'
   ])
     assert.equal(resetAfterAcknowledgedStop(saved, { ...reset, ...change }, true), false);
 });
+
+test('optional authority metadata is atomic and note freezes into new scope without defaulting old scopes', () => {
+  assert.deepEqual(validateDispatchEnrollment(enrollment, id), enrollment);
+  const configured = {
+    ...enrollment,
+    taskServiceOrigin: 'https://task.example',
+    taskServiceStateVersion: 7,
+    request: { ...enrollment.request, note: 'Аудит' },
+  };
+  assert.deepEqual(validateDispatchEnrollment(configured, id), configured);
+  assert.notEqual(dispatchScopeHash(configured), dispatchScopeHash(enrollment));
+  assert.throws(() => validateDispatchEnrollment({ ...enrollment, taskServiceOrigin: 'https://task.example' }, id));
+  assert.throws(() =>
+    validateDispatchEnrollment({ ...configured, request: { ...configured.request, note: 'x'.repeat(2401) } }, id),
+  );
+});

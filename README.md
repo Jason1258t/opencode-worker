@@ -2051,3 +2051,7 @@ ocw artifact upload /exports/attempt.tar.gz --artifact-url https://ocw.example -
 The explicit default-off [root supervisor broker](docs/supervised-broker.md) reserves one runner lane and dispatches only after an independently provisioned consume permit. It provides no production permit generator or automatic activation.
 
 The explicit default-off [root reservation observer](docs/supervised-reservation-observer.md) gives a separate UID a fresh read-only snapshot of mechanical root reservation facts. It grants no launch, exclusion lease or effect approval.
+
+The explicit root-only [dispatch permit preparation](docs/supervised-dispatch-permit.md) verifies a generic TaskService HTTPS consumed-receipt response and publishes one protected permit. It does not activate or start an executor.
+
+The separate manual [release permit preparation](docs/supervised-release-permit.md) combines canonical closed history with an exact root-held drained or cancelled-unused attempt. It prepares acknowledgement only; broker release remains an explicit signed operation.

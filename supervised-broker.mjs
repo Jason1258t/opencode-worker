@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import * as fs from 'node:fs';
+import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
+
 import { join, dirname } from 'node:path';
 import { createHash, randomBytes, createPublicKey, verify } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -60,6 +62,7 @@ export function validateDispatchEnrollment(e, id) {
       'unitSha256',
       'unitCommandSha256',
       'supervisorControlPublicKey',
+      ...taskAuthorityKeys(e),
     ])
   )
     fail();
@@ -82,6 +85,7 @@ export function validateDispatchEnrollment(e, id) {
       'profileId',
       'branch',
       'invocation',
+      ...requestNoteKeys(r),
     ]) ||
     ![r.queueId, r.claimIdentity, r.invocation].every((v) => typeof v === 'string' && uuid.test(v)) ||
     !Number.isSafeInteger(r.expectedRev) ||
@@ -175,7 +179,7 @@ export function loadDispatchEnrollment(id) {
     enrollment: validateDispatchEnrollment(parse(readFile(join(root, 'dispatch-enrollment.json'), 0o444)), id),
   };
 }
-function writeOnce(dir, name, value, mode = 0o444) {
+export function writeOnce(dir, name, value, mode = 0o444) {
   const temp = join(dir, '.stage-' + randomBytes(8).toString('hex'));
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
@@ -205,6 +209,8 @@ export const supervisedBrokerProperties = Object.freeze([
   'User',
   'DynamicUser',
   'Restart',
+  'Type',
+  'RemainAfterExit',
   'DropInPaths',
   'FragmentPath',
   'NeedDaemonReload',
@@ -312,6 +318,8 @@ function pinned(state, e, unit) {
     state.User !== String(e.runnerUid) ||
     state.DynamicUser !== 'no' ||
     state.Restart !== 'no' ||
+    state.Type !== 'exec' ||
+    state.RemainAfterExit !== 'yes' ||
     state.NeedDaemonReload !== 'no' ||
     state.Transient !== 'no' ||
     state.NoNewPrivileges !== 'yes' ||
@@ -458,6 +466,135 @@ function noUnitJob(unit) {
   );
   return emptyUnitJob(text);
 }
+// Чистое чтение постоянных fences: expiry и mode не отменяют уже закрытую историю.
+export function releaseSnapshot(db, e, id, currentBoot) {
+  const saved = db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(id);
+  const grant = db.prepare('SELECT * FROM broker_grant WHERE owner=?').get(id);
+  if (
+    e.admission.id !== id ||
+    typeof currentBoot !== 'string' ||
+    !uuid.test(currentBoot) ||
+    db.prepare('SELECT scopeHash FROM broker_profile WHERE id=?').get(id)?.scopeHash !== dispatchScopeHash(e) ||
+    saved?.id !== id ||
+    saved.scope !== JSON.stringify(e) ||
+    saved.boot !== currentBoot ||
+    db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id ||
+    grant?.owner !== id ||
+    grant.claim !== e.request.claimIdentity ||
+    grant.invocation !== e.request.invocation
+  )
+    fail();
+  const unused =
+    saved.state === 'reserved' &&
+    saved.manager === null &&
+    saved.pid === null &&
+    saved.stop_ack === 0 &&
+    db.prepare("SELECT count(*) n FROM broker_journal WHERE id=? AND state='dispatch-unknown'").get(id).n === 0;
+  const drained =
+    saved.state === 'drained-held' &&
+    typeof saved.manager === 'string' &&
+    hex.test(saved.manager) &&
+    typeof saved.pid === 'string' &&
+    /^[1-9][0-9]*$/.test(saved.pid) &&
+    [0, 1].includes(saved.stop_ack);
+  if (!unused && !drained) fail();
+  return {
+    scopeHash: dispatchScopeHash(e),
+    boot: currentBoot,
+    managerInvocation: saved.manager,
+    purpose: unused ? 'unused-revocation' : 'terminal-or-revocation',
+    saved: { ...saved },
+  };
+}
+// Не открывает broker handle и не выполняет бизнес-записей или переходов состояния.
+export function readSupervisedReleaseObservation(id) {
+  if (process.platform !== 'linux' || process.getuid() !== 0) fail();
+  const initial = loadDispatchEnrollment(id),
+    { root, enrollment: e } = initial;
+  const path = join(base, 'supervisor.db'),
+    unit = 'ocw-supervised-' + id + '.service';
+  const custody = () => {
+    const st = fs.lstatSync(path);
+    if (!st.isFile() || st.uid !== 0 || st.nlink !== 1 || (st.mode & 0o7777) !== 0o600) fail();
+    return st;
+  };
+  const before = custody(),
+    currentBoot = boot();
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const frame = releaseSnapshot(db, e, id, currentBoot),
+      saved = frame.saved;
+    const cancellation = () => {
+      if (
+        !isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), {
+          schema: 1,
+          scopeHash: frame.scopeHash,
+          boot: currentBoot,
+          managerInvocation: saved.manager,
+        })
+      )
+        fail();
+    };
+    const check = () => {
+      const state = manager(unit);
+      pinned(state, e, unit);
+      if (frame.purpose === 'unused-revocation') {
+        cancellation();
+        if (
+          state.ActiveState !== 'inactive' ||
+          state.SubState !== 'dead' ||
+          state.InvocationID !== '' ||
+          state.MainPID !== '0' ||
+          state.ExecMainPID !== '0' ||
+          state.ControlGroup !== ''
+        )
+          fail();
+      } else {
+        const preserved =
+          state.InvocationID === saved.manager &&
+          state.ExecMainPID === saved.pid &&
+          ['', '/system.slice/' + unit].includes(state.ControlGroup);
+        if (!preserved) {
+          if (!resetAfterAcknowledgedStop(saved, state, noUnitJob(unit))) fail();
+          cancellation();
+        }
+        if (
+          state.MainPID !== '0' ||
+          !(
+            (state.ActiveState === 'inactive' && state.SubState === 'dead') ||
+            (state.ActiveState === 'failed' && state.SubState === 'failed') ||
+            (preserved && state.ActiveState === 'active' && state.SubState === 'exited')
+          )
+        )
+          fail();
+      }
+      if (!noUnitJob(unit) || populated('/system.slice/' + unit)) fail();
+      assertRunnerAbsent(e.runnerUid);
+      return state;
+    };
+    const first = check(),
+      second = check();
+    const after = custody();
+    if (
+      !isDeepStrictEqual(first, second) ||
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      currentBoot !== boot() ||
+      !isDeepStrictEqual(initial, loadDispatchEnrollment(id)) ||
+      !isDeepStrictEqual(frame, releaseSnapshot(db, e, id, currentBoot))
+    )
+      fail();
+    db.exec('COMMIT');
+    // Новый snapshot видит чужой COMMIT, выполненный во время kernel-чтений в WAL.
+    db.exec('BEGIN');
+    if (!isDeepStrictEqual(frame, releaseSnapshot(db, e, id, currentBoot))) fail();
+    db.exec('COMMIT');
+    return frame;
+  } finally {
+    db.close();
+  }
+}
 export function openSupervisedBroker(id) {
   if (process.platform !== 'linux' || process.getuid() !== 0) fail();
   const initial = loadDispatchEnrollment(id);
@@ -528,6 +665,27 @@ export function openSupervisedBroker(id) {
   const revalidate = () => {
     if (!isDeepStrictEqual(initial, loadDispatchEnrollment(id))) fail();
   };
+  const markCancelled = (saved) => {
+    const cancellation = {
+      schema: 1,
+      scopeHash: dispatchScopeHash(e),
+      boot: saved.boot,
+      managerInvocation: saved.manager,
+    };
+    try {
+      writeOnce(root, 'cancelled', cancellation);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (!isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), cancellation)) fail();
+    }
+    // Восстановление после writer crash до fsync каталога не создаёт новое право.
+    const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
   function permit(name, managerInvocation, boundBoot, purpose) {
     const value = parse(readFile(join(dir, name), 0o444));
     if (
@@ -578,6 +736,17 @@ export function openSupervisedBroker(id) {
       assertRunnerAbsent(e.runnerUid);
     }
     const present = populated('/system.slice/' + unit);
+    const natural =
+      preserved &&
+      ['dispatched', 'drained-held'].includes(saved.state) &&
+      s.MainPID === '0' &&
+      !present &&
+      ((s.ActiveState === 'active' && s.SubState === 'exited') ||
+        (s.ActiveState === 'failed' && s.SubState === 'failed'));
+    if (natural) {
+      if (!noUnitJob(unit)) return { state: 'held-identity' };
+      assertRunnerAbsent(e.runnerUid);
+    }
     const again = manager(unit);
     pinned(again, e, unit);
     revalidate();
@@ -592,12 +761,19 @@ export function openSupervisedBroker(id) {
       validateCancellation();
       assertRunnerAbsent(e.runnerUid);
     }
+    if (natural) {
+      if (!noUnitJob(unit)) return { state: 'held-identity' };
+      assertRunnerAbsent(e.runnerUid);
+    }
     const drained =
-      s.MainPID === '0' &&
-      !present &&
-      ['inactive', 'failed'].includes(s.ActiveState) &&
-      ['dead', 'failed'].includes(s.SubState);
-    if (drained && ['stop-intent', 'stop-acked'].includes(saved.state))
+      natural ||
+      (s.MainPID === '0' &&
+        !present &&
+        ['inactive', 'failed'].includes(s.ActiveState) &&
+        ['dead', 'failed'].includes(s.SubState));
+    const transition =
+      drained && ((natural && saved.state === 'dispatched') || ['stop-intent', 'stop-acked'].includes(saved.state));
+    if (transition)
       tx(() => {
         if (db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id) fail();
         if (
@@ -611,7 +787,7 @@ export function openSupervisedBroker(id) {
         log('drained-held');
       });
     return {
-      state: drained && ['stop-intent', 'stop-acked'].includes(saved.state) ? 'drained-held' : saved.state,
+      state: transition ? 'drained-held' : saved.state,
       drained,
       managerInvocation: saved.manager,
       boot: saved.boot,
@@ -659,6 +835,50 @@ export function openSupervisedBroker(id) {
         if (['drained-held', 'stop-acked'].includes(saved?.state)) return inspect();
         if (saved?.state === 'released')
           return { state: 'released', boot: saved.boot, managerInvocation: saved.manager };
+        if (saved?.state === 'reserved' && saved.manager === null && saved.pid === null) {
+          return tx(() => {
+            const current = row();
+            if (
+              !current ||
+              current.state !== 'reserved' ||
+              current.manager !== null ||
+              current.pid !== null ||
+              current.scope !== scope ||
+              current.boot !== boot() ||
+              db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id ||
+              db.prepare("SELECT count(*) n FROM broker_journal WHERE id=? AND state='dispatch-unknown'").get(id).n !==
+                0
+            )
+              fail();
+            assertRunnerAbsent(e.runnerUid);
+            const first = manager(unit);
+            pinned(first, e, unit);
+            if (
+              first.ActiveState !== 'inactive' ||
+              first.SubState !== 'dead' ||
+              first.MainPID !== '0' ||
+              first.ExecMainPID !== '0' ||
+              first.InvocationID !== '' ||
+              first.ControlGroup !== '' ||
+              populated('/system.slice/' + unit) ||
+              !noUnitJob(unit)
+            )
+              fail();
+            const again = manager(unit);
+            pinned(again, e, unit);
+            assertRunnerAbsent(e.runnerUid);
+            revalidate();
+            if (!isDeepStrictEqual(first, again) || current.boot !== boot()) fail();
+            markCancelled(current);
+            log('cancelled-reserved');
+            return {
+              state: 'cancelled-reserved-held',
+              boot: current.boot,
+              managerInvocation: null,
+              neverDispatched: true,
+            };
+          });
+        }
         if (!saved || !saved.manager || saved.scope !== scope || saved.boot !== boot()) fail();
         const s = manager(unit);
         pinned(s, e, unit);
@@ -674,25 +894,7 @@ export function openSupervisedBroker(id) {
             liveRow.manager !== saved.manager
           )
             fail();
-          const cancellation = {
-            schema: 1,
-            scopeHash: dispatchScopeHash(e),
-            boot: saved.boot,
-            managerInvocation: saved.manager,
-          };
-          try {
-            writeOnce(root, 'cancelled', cancellation);
-          } catch (error) {
-            if (error.code !== 'EEXIST') throw error;
-            if (!isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), cancellation)) fail();
-          }
-          // После EEXIST ссылка могла остаться от writer, упавшего до синхронизации каталога.
-          const cancellationDirectory = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-          try {
-            fs.fsyncSync(cancellationDirectory);
-          } finally {
-            fs.closeSync(cancellationDirectory);
-          }
+          markCancelled(saved);
           if (
             db
               .prepare(
@@ -866,6 +1068,7 @@ export function openSupervisedBroker(id) {
       tx(() => {
         if (
           db.prepare('SELECT value FROM broker_mode WHERE id=?').get(id).value !== 'normal' ||
+          fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }) ||
           db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id
         )
           fail();

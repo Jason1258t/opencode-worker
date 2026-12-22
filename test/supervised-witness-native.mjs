@@ -96,6 +96,7 @@ try {
   fs.mkdirSync(source, { mode: 0o755 });
   for (const file of [
     'supervised-process-witness.mjs',
+    'supervised-task-authority-config.mjs',
     'supervised-witness-cli.mjs',
     'supervised-evidence.mjs',
     'supervised-live-witness.mjs',

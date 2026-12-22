@@ -36,3 +36,64 @@ jobs:
         with:
           name: supervised-broker-kernel-evidence
           path: native-broker-evidence/
+  native-permit-tls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Disposable root permit TLS fixture
+        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-dispatch-permit-native.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supervised-dispatch-permit-tls-evidence
+          path: native-permit-evidence/
+  native-taskservice-composition:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-server
+          ref: bd1d7e808cfd3007614dfa680156ec7cf03c043d
+          path: server-authority-fixture
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Actual TaskService authority composition without process dispatch
+        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-taskservice-composition-native.mjs "$GITHUB_WORKSPACE/server-authority-fixture" bd1d7e808cfd3007614dfa680156ec7cf03c043d
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supervised-taskservice-composition-evidence
+          path: native-taskservice-composition-evidence/
+  native-release-composition:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        closure-kind: [stopped, terminal]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-server
+          ref: 39d0d23046e911c4580d172bddf1798aa9cdef81
+          path: server-closure-fixture
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Actual TaskService closure and root release composition
+        env:
+          CLOSURE_KIND: ${{ matrix.closure-kind }}
+        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-release-composition-native.mjs "$GITHUB_WORKSPACE/server-closure-fixture" 39d0d23046e911c4580d172bddf1798aa9cdef81 "$CLOSURE_KIND"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supervised-release-composition-evidence-${{ matrix.closure-kind }}
+          path: native-release-composition-evidence-${{ matrix.closure-kind }}/
