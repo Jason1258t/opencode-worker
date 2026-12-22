@@ -1,3 +1,8 @@
+import {
+  simulateLegacyWrite,
+  assertLeaseRejectedOrWritten,
+  hasLegacyReservationGuard,
+} from './ordinary-adversarial-write.mjs';
 import { modelTiers } from '../model-tiers.mjs';
 import { hosted, hostedChannel } from './ordinary-hosted-channel.mjs';
 import { launchHosted } from './ordinary-hosted-unit.mjs';
@@ -901,10 +906,14 @@ for (const scenario of selected)
             );
           else if (scenario === 'lease-race') {
             // Только временная SQLite. Имитируем чужую аренду даже без изменения rev.
-            const changed = db
-              .prepare('update tasks set claim_id=?,claim_expires_at=?,claim_ttl=60000 where id=? and rev=?')
-              .run(randomUUID(), Date.now() + 60000, a.devId, receipt.committedRev);
-            assert.equal(changed.changes, 1);
+            const foreign = randomUUID();
+            const write = () =>
+              db
+                .prepare('update tasks set claim_id=?,claim_expires_at=?,claim_ttl=60000 where id=? and rev=?')
+                .run(foreign, Date.now() + 60000, a.devId, receipt.committedRev);
+            if (assertLeaseRejectedOrWritten(db, write))
+              await simulateLegacyWrite(db, () => assert.equal(write().changes, 1));
+            assert.equal(db.prepare('select claim_id from tasks where id=?').get(a.devId).claim_id, foreign);
           } else
             assert.equal(
               (await f.send('POST', route + '/checks', { add: ['Другая проверка'] }, 'operator')).status,
@@ -1271,7 +1280,14 @@ for (const scenario of selected)
         assert.equal(f.counters.terminalWrites, 1);
         let next;
         try {
-          next = await f.queue(a);
+          const before = db.prepare('select * from tasks where id=?').get(a.devId);
+          const response = await f.send('POST', route + '/requeue', {}, 'operator');
+          const guarded = hasLegacyReservationGuard(db);
+          assert.equal(response.status, guarded ? 409 : 200);
+          if (guarded) assert.equal(response.body.error, 'Запуск уже зарезервирован или не подтверждён');
+          if (guarded) assert.deepEqual(db.prepare('select * from tasks where id=?').get(a.devId), before);
+          // Продолжаем реальную гонку со сменённым назначением на обеих версиях Pack.
+          next = guarded ? await simulateLegacyWrite(db, () => f.queue(a)) : await f.queue(a, { prepared: response });
           assert.ok(next.generation > a.generation);
           assert.notEqual((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
         } finally {
@@ -1502,7 +1518,28 @@ if (!hosted && !systemd && !process.env.OCW_ORDINARY_DISPOSABLE) {
       (await f.client.revoke(receipt, invocation)).state,
       (await f.client.negotiate(true)) === 'v3' ? 'stop-pending' : 'unknown',
     );
-    const next = await f.queue(expected);
+    const before = (await f.send('GET', 'tasks/' + expected.devId)).body.task;
+    const response = await f.send('POST', 'tasks/' + expected.devId + '/requeue', {}, 'operator');
+    if (process.env.OCW_EXPECT_LEGACY_RESERVATION !== undefined)
+      assert.equal(response.status, process.env.OCW_EXPECT_LEGACY_RESERVATION === '1' ? 409 : 200);
+    if (response.status === 409) {
+      assert.equal(response.body.error, 'Запуск уже зарезервирован или не подтверждён');
+      assert.deepEqual((await f.send('GET', 'tasks/' + expected.devId)).body.task, before);
+      assert.notEqual(
+        (
+          await f.client.startExclusive(
+            { ...expected, claimIdentity: randomUUID() },
+            'feat/later',
+            randomUUID(),
+            () => true,
+          )
+        ).state,
+        'started',
+      );
+      return;
+    }
+    assert.equal(response.status, 200);
+    const next = await f.queue(expected, { prepared: response });
     assert.notEqual((await f.client.startExclusive(next, 'feat/later', randomUUID(), () => true)).state, 'started');
   });
   test('Другой профиль или исполнитель не расходует прежнюю квитанцию', async (t) => {

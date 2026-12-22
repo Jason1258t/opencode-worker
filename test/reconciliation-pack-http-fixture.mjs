@@ -301,20 +301,22 @@ export async function fixture(
         send,
       });
   const idle = () => send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
-  async function queue(previous = null, { deferSnapshot = false } = {}) {
-    const t = previous
-      ? await send('POST', `tasks/${previous.devId}/requeue`, {}, 'operator')
-      : await send(
-          'POST',
-          'tasks',
-          {
-            title: 'fixture only',
-            project: native ? 'fixture-site' : 'isolated-testing',
-            status: 'queued',
-            checklist: [evidence?.criterion ?? 'Verify checkout evidence'],
-          },
-          'operator',
-        );
+  async function queue(previous = null, { deferSnapshot = false, prepared } = {}) {
+    const t =
+      prepared ??
+      (previous
+        ? await send('POST', `tasks/${previous.devId}/requeue`, {}, 'operator')
+        : await send(
+            'POST',
+            'tasks',
+            {
+              title: 'fixture only',
+              project: native ? 'fixture-site' : 'isolated-testing',
+              status: 'queued',
+              checklist: [evidence?.criterion ?? 'Verify checkout evidence'],
+            },
+            'operator',
+          ));
     assert.equal(t.status, previous ? 200 : 201);
     let { task } = t.body;
     if (native && task.id === 71002) {
