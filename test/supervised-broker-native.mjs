@@ -44,9 +44,10 @@ const capture = (name, value) => {
   fs.writeFileSync(join(evidence, name + '.json'), JSON.stringify(value, null, 2));
   return value;
 };
-const as = (user, args) =>
-  spawnSync('/usr/sbin/runuser', ['-u', user, '--', process.execPath, ...args], { encoding: 'utf8', timeout: 20000 });
-const call = (id, op, mode) => as(users[0], [source + '/supervised-broker-cli.mjs', op, id, ...(mode ? [mode] : [])]);
+const as = (user, args, timeout = 20000) =>
+  spawnSync('/usr/sbin/runuser', ['-u', user, '--', process.execPath, ...args], { encoding: 'utf8', timeout });
+const call = (id, op, mode, timeout = 20000) =>
+  as(users[0], [source + '/supervised-broker-cli.mjs', op, id, ...(mode ? [mode] : [])], timeout);
 const ok = (name, result) => {
   capture(name, result);
   assert.equal(result.status, 0, result.stderr);
@@ -105,16 +106,20 @@ try {
   for (const file of [
     'supervised-broker.mjs',
     'supervised-broker-cli.mjs',
+    'supervised-reservation-observer.mjs',
     'supervised-process-witness.mjs',
     'supervised-witness-cli.mjs',
     'supervised-evidence.mjs',
     'supervised-live-witness.mjs',
+    'protected-socket-publication.mjs',
   ])
     fs.copyFileSync(resolve(file), join(source, file));
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   for (const id of ids) {
     const root = join(base, id);
     fs.mkdirSync(root, { mode: 0o755 });
+    fs.mkdirSync(root + '/observer', { mode: 0o750 });
+    fs.chownSync(root + '/observer', 0, witnessGid);
     fs.mkdirSync(root + '/supervisor', { mode: 0o750 });
     fs.chownSync(root + '/supervisor', 0, gid);
     fs.mkdirSync(root + '/witness', { mode: 0o750 });
@@ -189,6 +194,15 @@ try {
   let currentFirst = first;
   await startServer(ids[1]);
   const r = records[0];
+  const observer = spawn(process.execPath, [source + '/supervised-reservation-observer.mjs', 'serve', ids[0]], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  services.push(observer);
+  for (let n = 0; n < 40 && !fs.existsSync(r.root + '/observer/reservation.sock'); n++)
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  const observe = (user = users[2]) => as(user, [source + '/supervised-reservation-observer.mjs', 'read', ids[0]]);
+  assert.notEqual(capture('observer-before-reserve', observe()).status, 0);
+
   assert.notEqual(call(ids[0], 'reserve').status, 0); // Исходный режим hold.
   ok('mode-normal', call(ids[0], 'mode', 'normal'));
   const nonceCount = () => {
@@ -361,6 +375,41 @@ try {
   assert.notEqual(capture('rogue-reserve-denied', call(ids[0], 'reserve')).status, 0);
   await stopService(beforeReserveRogue);
   assert.equal(ok('reserve', call(ids[0], 'reserve')).state, 'reserved');
+  const observerChanges = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  let rowsBefore;
+  try {
+    rowsBefore = observerChanges.prepare('SELECT count(*) AS n FROM broker_nonce').get().n;
+  } finally {
+    observerChanges.close();
+  }
+  const observation = ok('observer-reserved', observe());
+  assert.equal(observation.owner, ids[0]);
+  assert.deepEqual(observation.binding, r.e.request);
+  const observerAfter = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  try {
+    assert.equal(observerAfter.prepare('SELECT count(*) AS n FROM broker_nonce').get().n, rowsBefore);
+  } finally {
+    observerAfter.close();
+  }
+  ok('observer-mode-hold', call(ids[0], 'mode', 'hold'));
+  assert.notEqual(capture('observer-hold-denied', observe()).status, 0);
+  ok('observer-mode-normal', call(ids[0], 'mode', 'normal'));
+  fs.writeFileSync(
+    source + '/observer-raw.mjs',
+    `import net from 'node:net';const socket=net.createConnection(${JSON.stringify(r.root + '/observer/reservation.sock')});let data='';socket.setTimeout(3000,()=>process.exit(2));socket.on('error',()=>process.exit(3));socket.on('connect',()=>socket.write(JSON.stringify({protocol:'ocw-root-reservation/v1',id:process.argv[2],nonce:process.argv[3],op:'read-reservation'})+'\\n'));socket.on('data',d=>data+=d);socket.on('end',()=>console.log(data));`,
+    { mode: 0o644 },
+  );
+  const rawController = ok(
+    'observer-controller-raw-group-read',
+    as(users[0], [source + '/observer-raw.mjs', ids[0], randomUUID()]),
+  );
+  assert.deepEqual(rawController.frame.binding, r.e.request);
+  assert.notEqual(capture('observer-runner-denied', observe(users[1])).status, 0);
+  assert.notEqual(capture('observer-controller-cli-role-denied', observe(users[0])).status, 0);
+  fs.writeFileSync(r.root + '/cancelled', 'fixture', { mode: 0o444 });
+  assert.notEqual(capture('observer-cancelled', observe()).status, 0);
+  fs.unlinkSync(r.root + '/cancelled');
+
   await startServer(ids[3]);
   ok('grant-alias-mode', call(ids[3], 'mode', 'normal'));
   assert.notEqual(capture('grant-alias-before-release', call(ids[3], 'reserve')).status, 0);
@@ -394,7 +443,176 @@ try {
   assert.notEqual(capture('rogue-start-denied', call(ids[0], 'start')).status, 0);
   assert.equal(ok('rogue-start-lane-held', call(ids[0], 'inspect')).state, 'reserved');
   await stopService(beforeStartRogue);
-  const started = ok('one-start', call(ids[0], 'start'));
+  // Только native fixture: новый control nonce допустим, пока physical dispatch CAS доказанно не потрачен.
+  const startDeadline = Date.now() + 5000;
+  const startScope = JSON.stringify(r.e),
+    startBoot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  const startSnapshot = () => {
+    const db = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+    db.exec('BEGIN');
+    try {
+      const result = {
+        profile: db.prepare('SELECT * FROM broker_profile WHERE id=?').get(ids[0]),
+        dispatch: db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[0]),
+        grant: db.prepare('SELECT * FROM broker_grant WHERE owner=?').get(ids[0]),
+        lane: db.prepare('SELECT * FROM broker_lane WHERE runner=?').get(r.e.runnerUid),
+        mode: db.prepare('SELECT * FROM broker_mode WHERE id=?').get(ids[0]),
+        journal: db.prepare('SELECT seq,state FROM broker_journal WHERE id=? ORDER BY seq').all(ids[0]),
+      };
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      db.close();
+    }
+  };
+  const unspent = (snapshot) =>
+    snapshot.profile?.scopeHash === dispatchScopeHash(r.e) &&
+    snapshot.dispatch?.id === ids[0] &&
+    snapshot.dispatch.scope === startScope &&
+    snapshot.dispatch.boot === startBoot &&
+    snapshot.dispatch.state === 'reserved' &&
+    snapshot.dispatch.manager === null &&
+    snapshot.dispatch.pid === null &&
+    snapshot.dispatch.stop_ack === 0 &&
+    snapshot.grant?.owner === ids[0] &&
+    snapshot.grant.claim === r.e.request.claimIdentity &&
+    snapshot.grant.invocation === r.e.request.invocation &&
+    snapshot.lane?.id === ids[0] &&
+    snapshot.lane.runner === r.e.runnerUid &&
+    snapshot.mode?.value === 'normal' &&
+    snapshot.journal.filter((entry) => entry.state === 'dispatch-unknown' || entry.state === 'dispatched').length === 0;
+  const runnerSnapshot = () => {
+    const result = { processes: [], unknown: [], truncated: false };
+    for (const pid of fs.readdirSync('/proc').filter((p) => /^[1-9][0-9]*$/.test(p))) {
+      if (Date.now() >= startDeadline) {
+        result.truncated = true;
+        break;
+      }
+      try {
+        const text = fs.readFileSync('/proc/' + pid + '/status', 'utf8');
+        const ids = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(text);
+        if (!ids) {
+          result.unknown.push({ pid, error: 'missing-uid' });
+          continue;
+        }
+        if (ids.slice(1).map(Number).includes(r.e.runnerUid))
+          result.processes.push({
+            pid,
+            status: text
+              .split('\n')
+              .filter((line) => /^(Name|State|Pid|PPid|Uid):/.test(line))
+              .join('\n'),
+            stat: fs.readFileSync('/proc/' + pid + '/stat', 'utf8'),
+          });
+      } catch (error) {
+        result.unknown.push({ pid, error: error.code ?? 'unknown' });
+      }
+    }
+    return result;
+  };
+  let startReply,
+    controlAttempts = 0;
+  for (let attempt = 1; attempt <= 5 && Date.now() < startDeadline; attempt++) {
+    controlAttempts = attempt;
+    startReply = capture(
+      'one-start-control-' + attempt,
+      call(ids[0], 'start', undefined, Math.max(1, startDeadline - Date.now())),
+    );
+    if (startReply.status === 0) {
+      try {
+        if (JSON.parse(startReply.stdout).state === 'dispatched') break;
+      } catch {
+        /* Неопределённый ответ не разрешает ещё один start. */
+      }
+    }
+    let diagnostics;
+    try {
+      const before = startSnapshot();
+      const kernel = spawnSync(
+        '/usr/bin/systemctl',
+        ['show', '--all', '--no-pager', '--property=' + supervisedBrokerProperties.join(','), r.unit],
+        { encoding: 'utf8', timeout: Math.max(1, Math.min(1000, startDeadline - Date.now())), maxBuffer: 32768 },
+      );
+      const parsed = Object.fromEntries(
+        (kernel.stdout ?? '')
+          .trimEnd()
+          .split('\n')
+          .map((line) => {
+            const i = line.indexOf('=');
+            return [line.slice(0, i), line.slice(i + 1)];
+          }),
+      );
+      const runners = runnerSnapshot();
+      const after = startSnapshot();
+      const cancelled = Boolean(fs.lstatSync(r.root + '/cancelled', { throwIfNoEntry: false }));
+      const sameBoot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() === startBoot;
+      const inactive =
+        kernel.status === 0 &&
+        parsed.Id === r.unit &&
+        parsed.LoadState === 'loaded' &&
+        parsed.ActiveState === 'inactive' &&
+        parsed.SubState === 'dead' &&
+        parsed.MainPID === '0' &&
+        parsed.ExecMainPID === '0' &&
+        parsed.ControlGroup === '';
+      const mayRetry =
+        startReply.status !== 0 &&
+        unspent(before) &&
+        unspent(after) &&
+        inactive &&
+        sameBoot &&
+        !cancelled &&
+        Date.now() < startDeadline;
+      diagnostics = {
+        fixtureOnly: true,
+        reply: startReply,
+        before,
+        after,
+        kernel,
+        parsed,
+        runners,
+        cancelled,
+        sameBoot,
+        inactive,
+        mayRetry,
+        remainingMs: Math.max(0, startDeadline - Date.now()),
+      };
+      capture('one-start-rejected-' + attempt, diagnostics);
+      if (!mayRetry) {
+        capture('one-start-readonly-after-hold', call(ids[0], 'inspect'));
+        break;
+      }
+    } catch (error) {
+      capture('one-start-rejected-' + attempt, {
+        fixtureOnly: true,
+        reply: startReply,
+        error: error.code ?? 'unknown',
+        mayRetry: false,
+      });
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(50, startDeadline - Date.now()))));
+  }
+  const started = ok(
+    'one-start',
+    startReply ?? { status: 1, stderr: 'Fixture control budget expired before first request' },
+  );
+  const acceptedSnapshot = startSnapshot();
+  capture('one-start-accepted-control', {
+    fixtureOnly: true,
+    controlAttempts,
+    snapshot: acceptedSnapshot,
+    acceptedManager: started.managerInvocation,
+  });
+  assert.equal(acceptedSnapshot.journal.filter((entry) => entry.state === 'dispatch-unknown').length, 1);
+  assert.equal(acceptedSnapshot.journal.filter((entry) => entry.state === 'dispatched').length, 1);
+  assert.equal(acceptedSnapshot.dispatch.state, 'dispatched');
+  assert.equal(acceptedSnapshot.dispatch.manager, started.managerInvocation);
+  assert.match(acceptedSnapshot.dispatch.manager, /^[a-f0-9]{32}$/);
+
   const readDiagnostic = (path) => {
     try {
       return { value: fs.readFileSync(path, 'utf8') };
@@ -569,6 +787,7 @@ try {
   }
   await stopService(beforeReleaseRogue);
   assert.equal(ok('release', call(ids[0], 'release')).state, 'released');
+  assert.notEqual(capture('observer-after-release', observe()).status, 0);
   assert.notEqual(capture('grant-alias-after-release', call(ids[3], 'reserve')).status, 0);
   aliasAbsent();
   assert.equal(fs.existsSync(r.root + '/cancelled'), true);
@@ -756,6 +975,15 @@ finally:
     raceDb.close();
   }
 
+  const collision = spawnSync(process.execPath, [source + '/supervised-reservation-observer.mjs', 'serve', ids[0]], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.notEqual(capture('observer-socket-collision', collision).status, 0);
+  fs.renameSync(r.root + '/observer/reservation.sock', r.root + '/observer/retired.sock');
+  fs.writeFileSync(r.root + '/observer/reservation.sock', 'replacement sentinel', { mode: 0o600 });
+  await stopService(observer);
+  assert.equal(fs.readFileSync(r.root + '/observer/reservation.sock', 'utf8'), 'replacement sentinel');
   capture('verdict', {
     passed: true,
     raceObservedState: final.state,
