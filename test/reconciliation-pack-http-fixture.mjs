@@ -176,6 +176,7 @@ export async function fixture(
           assert.equal(role, op === 'inspect-start' ? 'controller' : 'launcher');
           const { claimIdentity, invocation } = body;
           assert.ok(invocation);
+          if (op === 'start-receipt' && faults.admissionOffline) return finish(503, {});
           const starting = op === 'start';
           if (!starting) assert.deepEqual(admissions.get(claimIdentity), body);
           else startingRequest = body;
@@ -197,6 +198,7 @@ export async function fixture(
             }
           }
           if (op === 'reconcile-launch') {
+            await faults.beforeConsume?.();
             const [status, grant] = await pack.route(
               'POST',
               parts,
@@ -204,6 +206,7 @@ export async function fixture(
               { claimIdentity, invocation, stateVersion: 1, expiresAt: Date.now() + 14000 },
               identities.controller,
             );
+            if (status === 200) await faults.afterConsume?.();
             if (status === 200 && faults.launchReply) {
               faults.launchReply = false;
               res.destroy();

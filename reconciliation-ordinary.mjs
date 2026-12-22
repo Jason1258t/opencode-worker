@@ -11,7 +11,92 @@ const startSchema = `create table if not exists ordinary_start_scope(
   create table if not exists ordinary_start_intent(
     queue_id text not null, attempt integer not null, claim text unique not null,
     invocation text unique not null, admission text not null, receipt text, granted integer not null default 0,
-    primary key(queue_id,attempt))`;
+    primary key(queue_id,attempt));
+  create table if not exists ordinary_launch_stop(
+    claim text not null, principal text not null, invocation text not null, primary key(claim,principal,invocation)
+  );
+  create table if not exists ordinary_launch_reservation(
+    claim text primary key not null, invocation text unique not null, principal text not null,
+    dev_id integer not null, queue_id text not null, slot text not null,
+    stopping integer not null default 0, decision text
+  );
+  create unique index if not exists ordinary_launch_dev on ordinary_launch_reservation(dev_id) where decision is null;
+  create unique index if not exists ordinary_launch_queue on ordinary_launch_reservation(queue_id) where decision is null;
+  create unique index if not exists ordinary_launch_slot on ordinary_launch_reservation(slot) where decision is null;`;
+
+function transaction(db, fn) {
+  requireAutocommit(db);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const value = fn();
+    db.exec('COMMIT');
+    return value;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function exactStop(outcome, start, invocation) {
+  if (
+    outcome?.terminal !== 'revoked' ||
+    outcome.launch?.claimIdentity !== start.claimIdentity ||
+    outcome.launch.invocation !== invocation
+  )
+    return 'unknown';
+  if (outcome.state === 'revoked' && outcome.launch.state === 'unused') return 'unused';
+  if (outcome.state === 'stopped' && outcome.launch.state === 'stopped') return 'stopped';
+  if (outcome.state === 'stop-pending' && outcome.launch.state === 'consumed') return 'stop-pending';
+  return 'unknown';
+}
+
+// Только ещё не переданная исполнителю попытка. После выдачи требуется сверка terminal.
+export async function stopOrdinaryLaunch(store, client, { principal, claimIdentity, invocation }) {
+  const { db } = store;
+  requireAutocommit(db);
+  db.exec(startSchema);
+  const key = [claimIdentity, principal, invocation];
+  const row = transaction(db, () => {
+    // Отмена может опередить завершение чтения карточки.
+    db.prepare('insert or ignore into ordinary_launch_stop values(?,?,?)').run(...key);
+    const saved = db
+      .prepare(
+        `select r.stopping,r.dev_id,r.queue_id,i.attempt,i.receipt from ordinary_launch_reservation r join ordinary_start_intent i using(claim,invocation)
+   where r.claim=? and r.principal=? and r.invocation=? and r.decision is null and i.granted=0`,
+      )
+      .get(...key);
+    if (saved)
+      db.prepare(
+        'update ordinary_launch_reservation set stopping=1 where claim=? and principal=? and invocation=?',
+      ).run(...key);
+    return saved;
+  });
+  if (!row?.receipt) return { state: 'held' };
+  const start = JSON.parse(row.receipt);
+  if (
+    start.claimIdentity !== claimIdentity ||
+    start.devId !== row.dev_id ||
+    start.queueId !== row.queue_id ||
+    start.attempt !== row.attempt
+  )
+    return { state: 'unknown' };
+  let outcome;
+  try {
+    outcome = await client.revoke(start, invocation, Boolean(row.stopping));
+  } catch {
+    return { state: 'unknown' };
+  }
+  const state = exactStop(outcome, start, invocation);
+  if (state !== 'unused' && state !== 'stopped') return { state };
+  requireAutocommit(db);
+  const changed = db
+    .prepare(
+      `update ordinary_launch_reservation set decision=? where claim=? and principal=? and invocation=? and stopping=1 and decision is null
+ and exists(select 1 from ordinary_start_intent where claim=? and invocation=? and receipt=? and granted=0)`,
+    )
+    .run(state, ...key, claimIdentity, invocation, row.receipt);
+  return { state: changed.changes === 1 ? state : 'held' };
+}
 
 function attemptQuotas(db, id, number) {
   return db
@@ -48,22 +133,54 @@ export async function startOrdinaryReconciliation({
     throw new Error('Нет текущей обычной попытки');
   // Адресный допуск не заменяет проверку фактического провайдера планировщика.
   if (attempt.provider !== admission.executorId) throw Error('Нет точной квитанции запуска: провайдер не совпадает');
-  const { brief, rev } = await readOrdinaryBrief({ tracker, task, attempt, profile });
+
   const { db } = store;
   requireAutocommit(db);
   db.exec(startSchema);
-  if (!isDeepStrictEqual(task, store.get(task.id))) throw new Error('Локальное назначение изменилось');
-  db.prepare('insert into ordinary_start_intent(queue_id,attempt,claim,invocation,admission) values(?,?,?,?,?)').run(
-    task.id,
-    attempt.number,
-    claimIdentity,
-    invocation,
-    JSON.stringify(admission),
-  );
-  // Worker.launch записывает ссылку в попытку только после возврата исполнителя.
-  const quotas = attemptQuotas(db, task.id, attempt.number);
-  if (quotas.length > 1 || (quotas.length === 1 && quotas[0].status !== 'active'))
-    throw Error('Неоднозначный резерв попытки');
+  // Ошибка чтения до первого изменяющего запроса не должна занимать слот.
+  const { brief, rev } = await readOrdinaryBrief({ tracker, task, attempt, profile });
+  const quotas = transaction(db, () => {
+    if (
+      db
+        .prepare('select 1 from ordinary_launch_stop where claim=? and principal=? and invocation=?')
+        .get(claimIdentity, principal, invocation)
+    )
+      throw Error('Запуск остановлен');
+    if (
+      db
+        .prepare(
+          'select 1 from ordinary_start_intent i left join ordinary_launch_reservation r using(claim,invocation) where r.claim is null limit 1',
+        )
+        .get()
+    )
+      throw Error('Нужна сверка прежних попыток');
+
+    db.prepare(
+      'insert into ordinary_launch_reservation(claim,invocation,principal,dev_id,queue_id,slot) values(?,?,?,?,?,?)',
+    ).run(claimIdentity, invocation, principal, task.devId, task.id, attempt.executorId);
+    if (!isDeepStrictEqual(task, store.get(task.id))) throw new Error('Локальное назначение изменилось');
+    db.prepare('insert into ordinary_start_intent(queue_id,attempt,claim,invocation,admission) values(?,?,?,?,?)').run(
+      task.id,
+      attempt.number,
+      claimIdentity,
+      invocation,
+      JSON.stringify(admission),
+    );
+    // Worker.launch записывает ссылку в попытку только после возврата исполнителя.
+    const quotas = attemptQuotas(db, task.id, attempt.number);
+    if (quotas.length > 1 || (quotas.length === 1 && quotas[0].status !== 'active'))
+      throw Error('Неоднозначный резерв попытки');
+    return quotas;
+  });
+  const active = () =>
+    db
+      .prepare(
+        'select 1 from ordinary_launch_reservation where claim=? and invocation=? and principal=? and stopping=0 and decision is null',
+      )
+      .get(claimIdentity, invocation, principal);
+
+  requireAutocommit(db);
+  if (!active() || !isDeepStrictEqual(task, store.get(task.id))) throw Error('Запуск остановлен');
   const started = await client.startExclusive(
     {
       devId: task.devId,
@@ -79,21 +196,22 @@ export async function startOrdinaryReconciliation({
     },
     branch,
     invocation,
-    (receipt) => {
-      requireAutocommit(db);
-      if (!isDeepStrictEqual(task, store.get(task.id))) return false;
-      return (
-        db
-          .prepare('update ordinary_start_intent set receipt=? where claim=? and invocation=? and receipt is null')
-          .run(JSON.stringify(receipt), claimIdentity, invocation).changes === 1
-      );
-    },
+    (receipt) =>
+      transaction(db, () => {
+        if (!active() || !isDeepStrictEqual(task, store.get(task.id))) return false;
+        return (
+          db
+            .prepare('update ordinary_start_intent set receipt=? where claim=? and invocation=? and receipt is null')
+            .run(JSON.stringify(receipt), claimIdentity, invocation).changes === 1
+        );
+      }),
   );
   if (started.state !== 'started') throw new Error('Нет точной квитанции запуска');
   db.exec('BEGIN IMMEDIATE');
   try {
     if (
       !isDeepStrictEqual(task, store.get(task.id)) ||
+      !active() ||
       !isDeepStrictEqual(quotas, attemptQuotas(db, task.id, attempt.number)) ||
       db
         .prepare(
@@ -467,29 +585,59 @@ export function openOrdinaryReservations(store, client, { tracker, principal, si
     },
     async resolve(claim, { cancel = false } = {}) {
       requireAutocommit(db);
-      // Фиксируем остановку до сети. После сбоя можно только подтвердить исход или повторить отзыв.
-      if (cancel)
-        db.prepare('update ordinary_terminal_lock set stopping=1 where claim=? and decision is null and ' + own).run(
-          claim,
-          principal,
-        );
+      // Фиксируем остановку до сети. После сбоя читаем исход без повторного запуска или отправки.
+      const requested =
+        cancel &&
+        transaction(db, () => {
+          const changed = db
+            .prepare(
+              'update ordinary_terminal_lock set stopping=1 where claim=? and stopping=0 and decision is null and ' +
+                own,
+            )
+            .run(claim, principal);
+          if (changed.changes)
+            db.prepare(
+              'update ordinary_launch_reservation set stopping=1 where claim=? and principal=? and decision is null',
+            ).run(claim, principal);
+          return changed.changes === 1;
+        });
       const row = find(claim);
       if (!row) throw new Error('Нет резервирования попытки');
-      if (row.decision !== null) return JSON.parse(row.decision);
+      if (row.decision !== null) {
+        const saved = JSON.parse(row.decision);
+        return saved.state === 'revoked' ? { state: 'unknown' } : saved;
+      }
       const {
         binding: { start, completionId, fence },
+        invocation,
       } = JSON.parse(row.record);
       const intent = terminalIntent(start, fence, completionId);
       let decision;
-      if (row.stopping && (await client.revoke(start)).state === 'revoked') decision = { state: 'revoked' };
-      else {
+      let state = 'unknown';
+      if (row.stopping) {
+        let outcome;
+        try {
+          outcome = await client.revoke(start, invocation, !requested);
+        } catch {
+          /* Проверяем историческую квитанцию. */
+        }
+        state = exactStop(outcome, start, invocation);
+        // Для granted=1 ответ unused противоречит уже подтверждённому расходу.
+        if (state === 'stopped') decision = { state: 'stopped' };
+      }
+      if (!decision) {
         const receipt = validateTerminalReconciliationReceipt(await client.readReceipt(intent), intent);
-        if (!receipt) return { state: 'unknown' };
+        if (!receipt) return { state: state === 'stop-pending' ? state : 'unknown' };
         decision = { state: 'committed', receipt };
       }
-      requireAutocommit(db);
-      settle.run(JSON.stringify(decision), claim, row.record);
-      return JSON.parse(find(claim).decision);
+      return transaction(db, () => {
+        if (settle.run(JSON.stringify(decision), claim, row.record).changes) {
+          db.prepare(
+            'update ordinary_launch_reservation set decision=? where claim=? and invocation=? and principal=? and decision is null',
+          ).run(decision.state, claim, invocation, principal);
+        }
+        return JSON.parse(find(claim).decision);
+      });
     },
   };
   return controller;

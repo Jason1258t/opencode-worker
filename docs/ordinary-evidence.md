@@ -24,7 +24,7 @@ The isolated client requires `signedEvidence: true` and the v3 capability `signe
 
 On delivery the controller reconstructs the exact intent from the private Store. A new reservation creates one send permit in the same transaction. One connection consumes it after checking the pair and before the terminal request. Delivery and resolution require SQLite autocommit so an outer rollback cannot restore a consumed permit or undo a stop. Concurrent calls, legacy rows without a permit and restarts after consumption can only read the receipt or finish an already requested revoke. Even a crash before sending requires explicit resolution if no receipt exists. A successful response also requires receipt readback. The decision and lock release are one SQLite update.
 
-Use `pending()` to recover the original record after restart. Never renew the evidence lifetime. Only the exact sealed intent can use `deliver`. Call `resolve(claimIdentity)` to read back the exact Pack receipt. For cancellation, call `resolve(claimIdentity, { cancel: true })` before updating the local task. This persists the stop before sending the ordered revoke. An unknown reply keeps the lock and prevents new delivery after a stop. A later resolve resumes revocation. A confirmed revoke or verified commit releases the local reservation and retains the decision for replay. Expiry alone cannot release it. A claim from a different Store is subject to the same Pack admission transaction.
+Use `pending()` to recover the original record after restart. Never renew the evidence lifetime. Only the exact sealed intent can use `deliver`. Call `resolve(claimIdentity)` to read back the exact Pack receipt. For cancellation, call `resolve(claimIdentity, { cancel: true })` before updating the local task. This persists the stop before sending the ordered revoke. An unknown reply keeps the lock and prevents new delivery after a stop. A later resolve reads back the control state and exact receipt. A verified commit or independently confirmed stop releases the terminal reservation. Revocation alone never proves that execution did not start. Expiry alone cannot release it. A claim from a different Store is subject to the same Pack admission transaction.
 
 ## Disposable Linux boundary
 
@@ -133,3 +133,32 @@ node ordinary-launch-diagnostics.mjs /copies/queue.db "$QUEUE_UUID" "$ATTEMPT" /
 Если конфликт появился при ожидании ACK, воркер отправляет исправленный снимок. Уже доставленный
 снимок может оставаться видимым до его замены. Поэтому проверка исключения конкурента на сервере
 нужна и при старте, и при расходе разрешения, и при фиксации результата.
+
+## Резерв запуска и отзыв (#1105)
+
+В изолированном контроллере чтение карточки предшествует резервированию. При ошибке чтения
+слот остаётся свободен. Перед отправкой контроллер повторно проверяет назначение и в одной
+транзакции сохраняет намерение и резерв задачи, очереди и слота. После отправки отсутствие
+квитанции не доказывает отсутствие запуска. Резерв сохраняется при рестарте, без освобождения
+по времени. Старые намерения без отдельного резерва требуют сверки перед новыми запусками.
+
+До локальной выдачи вызов `stopOrdinaryLaunch(store, client, { principal, claimIdentity, invocation })`
+фиксирует запрет в SQLite. Запрет во время чтения исключает отправку с той же привязкой.
+Поздний ответ не проходит проверку внутри транзакции выдачи. Если нет точной квитанции старта,
+контроллер оставляет резерв до ручной сверки. После выдачи требуется отдельное подтверждение
+остановки у супервизора. При наличии резерва завершения используется `resolve(claim, { cancel: true })`.
+
+Для раздельного отзыва клиент требует `revokeOutcome=terminal-launch-v1`, совпадение claimIdentity,
+invocation и обеих частей ответа. При `terminal=revoked` действуют следующие правила.
+
+| Ответ и состояние запуска                    | Действие                                          |
+| -------------------------------------------- | ------------------------------------------------- |
+| revoked / unused                             | Освободить только ещё не выданный локально резерв |
+| stop-pending / consumed                      | Сохранить резерв до подтверждения остановки       |
+| stopped / stopped                            | Освободить после независимого подтверждения Pack  |
+| Неизвестный, противоречивый или старый ответ | Удерживать резерв                                 |
+
+После потери ответа контроллер читает состояние отзыва и точную квитанцию завершения.
+При победе завершения используется проверенная историческая квитанция. Статус карточки
+автоматически не откатывается. Изолированная база не исключает стороннего исполнителя
+на другом хосте. Единый владелец права запуска и защита супервизора остаются в #1082.

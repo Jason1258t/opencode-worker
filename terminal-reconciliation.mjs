@@ -88,56 +88,78 @@ export function createTerminalReconciliation({
   if (exclusiveLaunch && !orderedControl) throw new TypeError('Нужен упорядоченный протокол');
   const supported = exclusiveLaunch ? 'v3' : orderedControl ? 'v2' : 'v1';
   const suffix = orderedControl ? '-ordered' : '';
-  function controlState(body) {
+  function controlState(body, invocation) {
     const x = body?.control;
     if (x?.state === 'armed' && uuid(x.completionId) && positive(x.expiresAt))
       return { state: 'armed', completionId: x.completionId, expiresAt: x.expiresAt };
+    if (exclusiveLaunch && ['revoked', 'stop-pending', 'stopped'].includes(x?.state)) {
+      const expected = { revoked: 'unused', 'stop-pending': 'consumed', stopped: 'stopped' }[x.state];
+      if (
+        !invocation ||
+        x.terminal !== 'revoked' ||
+        x.launch?.state !== expected ||
+        x.launch.claimIdentity !== invocation.claimIdentity ||
+        x.launch.invocation !== invocation.invocation
+      )
+        return result('unknown');
+      return { state: x.state, terminal: 'revoked', launch: { ...x.launch } };
+    }
     if (['revoked', 'expired', 'committed'].includes(x?.state)) return result(x.state);
     return result('unknown');
   }
-  async function readControl({ devId, claimIdentity }) {
+  async function readControl({ devId, claimIdentity }, invocation) {
     try {
       const r = await get(`tasks/${devId}/reconciliation-control?claimIdentity=${claimIdentity}`);
-      return r.status === 200 ? controlState(r.body) : result('unknown');
+      return r.status === 200 ? controlState(r.body, invocation) : result('unknown');
     } catch {
       return result('unknown');
     }
   }
-  async function mutateControl(binding, action, body) {
+  async function mutateControl(binding, action, body, invocation) {
     let r;
     try {
       r = await post(`tasks/${binding.devId}/reconciliation-${action}`, body);
     } catch {
       /* Read back the exact server guard after an uncertain transition. */
     }
-    if (r?.status === 200) return controlState(r.body);
-    const current = await readControl(binding);
-    if (current.state === 'committed' || current.state === 'revoked' || current.state === 'expired') return current;
+    if (r?.status === 200) return controlState(r.body, invocation);
+    const current = await readControl(binding, invocation);
+    if (['committed', 'revoked', 'expired', 'stop-pending', 'stopped'].includes(current.state)) return current;
     if (r?.status === 409) return result('conflict');
     if ([400, 401, 403, 404].includes(r?.status)) return result('held');
     return current;
   }
-  async function revoke(receipt) {
+  async function revoke(receipt, invocation, readOnly = false) {
     if (!startReceipt({ startReceipt: receipt }, receipt)) throw new TypeError('Invalid exact stop authority');
     const { claimIdentity, queueId, generation, attempt, committedRev } = receipt;
-    const r = await mutateControl(receipt, 'revoke', {
-      claimIdentity,
-      queueId,
-      generation,
-      attempt,
-      baseRev: committedRev,
-    });
+    const scope =
+      exclusiveLaunch && uuid(invocation) && (await negotiate(true)) === 'v3' ? { claimIdentity, invocation } : null;
+    const r = readOnly
+      ? await readControl(receipt, scope)
+      : await mutateControl(
+          receipt,
+          'revoke',
+          {
+            claimIdentity,
+            queueId,
+            generation,
+            attempt,
+            baseRev: committedRev,
+          },
+          scope,
+        );
     // "armed" and expiry are not acknowledgements of a durable revocation.
-    return ['revoked', 'committed'].includes(r.state) ? r : result('unknown');
+    return ['revoked', 'committed', 'stop-pending', 'stopped'].includes(r.state) ? r : result('unknown');
   }
 
-  async function negotiate() {
+  async function negotiate(requireOutcome = false) {
     try {
       const r = await get('worker/reconciliation-capability');
       const c = r.body?.reconciliation;
       if (
         r.status === 200 &&
         c?.exactStartReceipt === true &&
+        (!requireOutcome || c.revokeOutcome === 'terminal-launch-v1') &&
         (!signedEvidence || c.evidence === 'signed-pair-v1') &&
         c?.terminalReceipt === true &&
         (exclusiveLaunch

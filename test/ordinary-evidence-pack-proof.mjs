@@ -32,7 +32,11 @@ import { OrdinaryRecoveryWorker } from '../ordinary-recovery-worker.mjs';
 import { runnerAdmission } from './ordinary-linux-admission.mjs';
 import { Instance } from '../instance.mjs';
 import { LOCAL_CODE_PROFILE, probeOrdinaryToolRoute } from '../ordinary-execution.mjs';
-import { startOrdinaryReconciliation, openOrdinaryReservations } from '../reconciliation-ordinary.mjs';
+import {
+  startOrdinaryReconciliation,
+  openOrdinaryReservations,
+  stopOrdinaryLaunch,
+} from '../reconciliation-ordinary.mjs';
 import { createTerminalReconciliation, terminalIntent } from '../terminal-reconciliation.mjs';
 
 const { openOrdinaryEvidence } = await import(
@@ -44,6 +48,9 @@ const scenarios = [
   'crash-before-send',
   'provider-mismatch',
   'lost-launch',
+  ...(process.env.OCW_TEST_TASK_V3 === '1'
+    ? ['revoke-first', 'consume-first', 'stop-before-start', 'unknown-start', 'brief-error']
+    : []),
   'success',
   'variable',
   'variable-changed',
@@ -189,6 +196,17 @@ for (const scenario of selected)
         }),
       });
       const a = await f.queue(null, { deferSnapshot: true });
+      const detailed = (await f.client.negotiate(true)) === 'v3';
+      if (process.env.OCW_EXPECT_REVOKE_OUTCOME !== undefined)
+        assert.equal(detailed, process.env.OCW_EXPECT_REVOKE_OUTCOME === '1');
+      const stopping = detailed ? 'stop-pending' : 'unknown';
+      const stopKey = { principal: 'controller-uid-fixture', invocation, claimIdentity: a.claimIdentity };
+      let stopReply;
+      const stop = async () => {
+        stopReply = await stopOrdinaryLaunch(peer, f.client, stopKey);
+      };
+      if (scenario === 'revoke-first') f.faults.beforeConsume = stop;
+      if (scenario === 'consume-first') f.faults.afterConsume = stop;
       const key = randomUUID();
       const profile = {
         profile: LOCAL_CODE_PROFILE,
@@ -378,7 +396,7 @@ for (const scenario of selected)
         assert.equal(before.activeByProvider[attempt.provider].queueId, a.queueId);
         f.faults.launchReply = scenario === 'lost-launch';
         f.faults.startReply = scenario !== 'provider-mismatch';
-        const begin = () =>
+        const begin = (source = tracker) =>
           startOrdinaryReconciliation({
             config,
             project,
@@ -387,13 +405,49 @@ for (const scenario of selected)
             slot: a.executorId,
             key,
             client: f.client,
-            tracker,
+            tracker: source,
             principal: 'controller-uid-fixture',
             claimIdentity: a.claimIdentity,
             store,
             invocation,
             branch: 'feat/fixture',
           });
+        if (scenario === 'brief-error') {
+          await assert.rejects(
+            begin({
+              request: async () => {
+                throw Error('Ошибка чтения');
+              },
+            }),
+            /Ошибка чтения/,
+          );
+          await assert.rejects(
+            begin({
+              request: async (...args) => {
+                const latest = await tracker.request(...args);
+                peer.update(task.id, { cancelRequested: true });
+                return latest;
+              },
+            }),
+            /Локальное назначение изменилось/,
+          );
+          task = peer.update(task.id, { cancelRequested: false });
+          for (const table of ['ordinary_launch_reservation', 'ordinary_start_intent'])
+            assert.equal(peer.db.prepare('select count(*) n from ' + table).get().n, 0);
+          assert.equal(f.counters.starts, 0);
+        }
+        if (scenario === 'stop-before-start') {
+          await assert.rejects(
+            begin({
+              request: async (...args) => {
+                await stop();
+                return tracker.request(...args);
+              },
+            }),
+            /Запуск остановлен/,
+          );
+        }
+        if (scenario === 'unknown-start') f.faults.admissionOffline = true;
         const input = await readFile(join(snapshot.workspace, 'value.js'), 'utf8');
         const digest = snapshot.inputs.get('value.js');
         let grant,
@@ -527,6 +581,74 @@ for (const scenario of selected)
         assert.equal(f.counters.starts, 0);
         assert.equal(f.counters.terminalWrites, 0);
         assert.equal(db.prepare('select count(*) as n from ordinary_launch').get().n, 0);
+        return;
+      }
+      if (['stop-before-start', 'unknown-start'].includes(scenario)) {
+        const sent = scenario === 'unknown-start';
+        assert.ok(launchError);
+        assert.equal(launched, undefined);
+        assert.equal(f.counters.starts, sent ? 1 : 0);
+        assert.equal(f.counters.terminalWrites, 0);
+        store.close();
+        store = new Store(join(root, 'queue.db'));
+        const count = (table) => store.db.prepare('select count(*) n from ' + table).get().n;
+        assert.equal(count('ordinary_launch_reservation'), sent ? 1 : 0);
+        assert.equal(count('ordinary_launch_stop'), sent ? 0 : 1);
+        if (sent) {
+          assert.equal((await stopOrdinaryLaunch(peer, f.client, stopKey)).state, 'held');
+          assert.equal(store.db.prepare('select decision from ordinary_launch_reservation').get().decision, null);
+          assert.equal(store.db.prepare('select receipt from ordinary_start_intent').get().receipt, null);
+          assert.throws(
+            () =>
+              peer.db
+                .prepare(
+                  'insert into ordinary_launch_reservation(claim,invocation,principal,dev_id,queue_id,slot) values(?,?,?,?,?,?)',
+                )
+                .run(randomUUID(), randomUUID(), 'other', 99999, randomUUID(), 'freellmapi'),
+            /UNIQUE/,
+          );
+        }
+        return;
+      }
+      if (['consume-first', 'revoke-first'].includes(scenario)) {
+        const consumed = scenario === 'consume-first';
+        assert.ok(launchError);
+        assert.equal(launched, undefined);
+        assert.equal(stopReply.state, detailed ? (consumed ? 'stop-pending' : 'unused') : 'unknown');
+        assert.equal(f.counters.starts, 1);
+        assert.equal(f.counters.terminalWrites, 0);
+        const remote = db.prepare('select consumed from ordinary_launch where claim=?').get(a.claimIdentity);
+        assert.equal(remote.consumed > 0, consumed);
+        f.restart();
+        store.close();
+        store = new Store(join(root, 'queue.db'));
+        const row = store.db
+          .prepare(
+            'select granted,stopping,decision from ordinary_start_intent join ordinary_launch_reservation using(claim) where claim=?',
+          )
+          .get(a.claimIdentity);
+        assert.equal(row.granted, 0);
+        assert.equal(row.stopping, 1);
+        assert.equal(row.decision, !consumed && detailed ? 'unused' : null);
+        if (!row.decision) {
+          const probe = {
+            revoke: async (receipt, id, readOnly) => {
+              assert.equal(readOnly, true);
+              return f.client.revoke(receipt, id, readOnly);
+            },
+          };
+          assert.equal((await stopOrdinaryLaunch(store, probe, stopKey)).state, stopReply.state);
+          assert.throws(
+            () =>
+              peer.db
+                .prepare(
+                  'insert into ordinary_launch_reservation(claim,invocation,principal,dev_id,queue_id,slot) values(?,?,?,?,?,?)',
+                )
+                .run(randomUUID(), randomUUID(), 'other', a.devId, randomUUID(), 'main'),
+            /UNIQUE/,
+          );
+        }
+        assert.equal((await f.send('GET', 'tasks/' + a.devId)).body.task.status, 'doing');
         return;
       }
       if (scenario === 'lost-launch') {
@@ -1103,13 +1225,13 @@ for (const scenario of selected)
             ...f.client,
             async publishEvidence(...args) {
               const reply = await f.client.publishEvidence(...args);
-              assert.equal((await reservations.resolve(claim, { cancel: true })).state, 'revoked');
+              assert.equal((await reservations.resolve(claim, { cancel: true })).state, stopping);
               return reply;
             },
           },
           scopeOptions,
         );
-        assert.equal((await race.resume(claim)).state, 'revoked');
+        assert.equal((await race.resume(claim)).state, stopping);
         assert.equal(f.counters.terminalWrites, 0);
         assert.equal((await f.send('GET', route)).body.task.status, 'doing');
         return;
@@ -1136,8 +1258,8 @@ for (const scenario of selected)
         assert.equal((await other.resume(receipt.claimIdentity)).state, 'unknown');
         assert.equal(f.counters.terminalWrites, 0);
         assert.throws(retry);
-        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
-        assert.equal((await other.resume(receipt.claimIdentity)).state, 'revoked');
+        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, stopping);
+        assert.equal((await other.resume(receipt.claimIdentity)).state, stopping);
         assert.equal((await f.send('GET', route)).body.task.status, 'doing');
         return;
       }
@@ -1159,9 +1281,15 @@ for (const scenario of selected)
         const current = (await f.send('GET', route)).body.task;
         assert.equal(current.status, 'queued');
         assert.throws(() => ledger.confirmStopped(binding));
-        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
+        assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, stopping);
         assert.notEqual((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
+        assert.throws(retry);
         ledger.confirmStopped(binding);
+        assert.equal((await reservations.resume(claim)).state, detailed ? 'stopped' : 'unknown');
+        if (!detailed) {
+          assert.throws(retry);
+          return;
+        }
         assert.equal((await f.client.startExclusive(next, 'feat/new', randomUUID(), () => true)).state, 'started');
         return;
       }
@@ -1170,8 +1298,8 @@ for (const scenario of selected)
         const pending = reservations.deliver(intent);
         await gate.arrived;
         try {
-          assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, 'revoked');
-          store.update(task.id, { cancelRequested: true });
+          assert.equal((await reservations.resolve(receipt.claimIdentity, { cancel: true })).state, stopping);
+          assert.throws(() => store.update(task.id, { cancelRequested: true }), /решение Pack/);
         } finally {
           gate.release();
         }
@@ -1199,8 +1327,8 @@ for (const scenario of selected)
         assert.equal(await reservations.prepare(claim), null);
         assert.equal((await reservations.deliver(intent)).state, 'held');
         assert.equal(f.counters.terminalWrites, 0);
-        assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'revoked');
-        store.update(task.id, { cancelRequested: true });
+        assert.equal((await reservations.resume(receipt.claimIdentity)).state, 'unknown');
+        assert.throws(() => store.update(task.id, { cancelRequested: true }), /решение Pack/);
         f.restart();
         assert.equal((await reservations.deliver(intent)).state, 'held');
         assert.equal(f.counters.terminalWrites, 0);
@@ -1242,7 +1370,7 @@ for (const scenario of selected)
       assert.equal(f.counters.terminalWrites, 1);
       assert.throws(retry);
       f.faults.receiptOffline = false;
-      const final = await tick();
+      const final = scenario === 'success' ? await reservations.resolve(claim, { cancel: true }) : await tick();
       assert.equal((await f.client.revoke(receipt)).state, 'committed');
       assert.equal((await tick()).state, 'idle');
       assert.equal(final.state, 'committed');
@@ -1370,7 +1498,10 @@ if (!hosted && !systemd && !process.env.OCW_ORDINARY_DISPOSABLE) {
     f.restart();
     assert.deepEqual(await f.client.readStart(expected), receipt);
     assert.equal((await f.client.startExclusive(expected, 'feat/lost', invocation, () => true)).state, 'held');
-    assert.equal((await f.client.revoke(receipt)).state, 'revoked');
+    assert.equal(
+      (await f.client.revoke(receipt, invocation)).state,
+      (await f.client.negotiate(true)) === 'v3' ? 'stop-pending' : 'unknown',
+    );
     const next = await f.queue(expected);
     assert.notEqual((await f.client.startExclusive(next, 'feat/later', randomUUID(), () => true)).state, 'started');
   });
