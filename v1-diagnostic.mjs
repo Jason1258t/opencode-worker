@@ -1,13 +1,12 @@
 import http from 'node:http';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { timingSafeEqual, createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { run } from './process.mjs';
 import { workerVersion, readRevisionFile } from './worker.mjs';
 import { providerOfModel } from './model-picker.mjs';
 import { redactStream } from './stream-redaction.mjs';
-import { artifactList } from './artifacts.mjs';
 
 /** Схема DTO диагностического API v1. */
 export const DIAGNOSTIC_SCHEMA_VERSION = '1';
@@ -20,21 +19,25 @@ const ARCHIVE_LIMIT = 5 * 1024 * 1024;
 /** Разрешённые диагностические потоки попытки. */
 const DIAG_STREAMS = new Set(['output', 'journal', 'tools', 'system']);
 
-/** Имена файлов, допускаемые в диагностический архив (allowlist). */
-const ARCHIVE_ALLOWLIST = new Set([
-  'output.log',
-  'journal.jsonl',
-  'tools.jsonl',
-  'system.log',
-  'progress.json',
-  'usage.json',
-  'result.json',
-  'input.json',
-  'prompt.txt',
-  'base.txt',
-  'ordinary-review.json',
-  'ordinary-docs-review.md',
-]);
+/** Минимальный DTO: никаких строк, путей или содержимого файлов попытки. */
+export function diagnosticArchiveDto(attempt) {
+  const counter = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  return {
+    schemaVersion: 1,
+    outcome: ['completed', 'failed', 'cancelled', 'running'].includes(attempt.outcome) ? attempt.outcome : null,
+    number: counter(attempt.number),
+    startedAt: counter(attempt.startedAt),
+    finishedAt: counter(attempt.finishedAt),
+    activeMs: counter(attempt.activeMs),
+    steps: counter(attempt.steps),
+    toolCalls: counter(attempt.toolCalls),
+  };
+}
+
+/** Лимит применяется и до сжатия, и к готовому архиву. */
+export function checkDiagnosticArchiveSize(bytes) {
+  if (bytes > ARCHIVE_LIMIT) throw Object.assign(new Error('Архив превышает лимит 5 MiB'), { statusCode: 413 });
+}
 
 /** Ключи, которые никогда не попадают в отчёт/архив. */
 const SENSITIVE_KEYS = new Set([
@@ -437,39 +440,42 @@ export function createV1DiagnosticApi(worker, { startedAt = Date.now() } = {}) {
     };
   }
 
-  /** Создать временный архив с manifest и вернуть { file, bytes, manifest } или выбросить ошибку размера. */
-  async function buildArchive(attemptDir) {
-    const files = artifactList(attemptDir).filter((f) => ARCHIVE_ALLOWLIST.has(f.name));
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-v1-archive-'));
-    try {
-      const archivePath = path.join(tmpDir, 'diagnostic.tar.gz');
-      const fileArgs = files.map((f) => f.name);
-      await run('tar', ['-czf', archivePath, '-C', attemptDir, ...fileArgs], { timeout: 300000 });
-      const stat = fs.statSync(archivePath);
-      if (stat.size > ARCHIVE_LIMIT) {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-        throw Object.assign(new Error(`Архив превышает лимит ${Math.round(ARCHIVE_LIMIT / 1024 / 1024)} MiB`), {
-          statusCode: 413,
-        });
-      }
-      const digest = createHash('sha256').update(fs.readFileSync(archivePath)).digest('hex');
-      const manifest = {
-        schemaVersion: DIAGNOSTIC_SCHEMA_VERSION,
-        generatedAt: Date.now(),
-        format: 'application/gzip',
-        totalBytes: stat.size,
-        digest,
-        files: files.map((f) => ({ name: f.name, bytes: f.bytes, at: f.at })),
-      };
-      return { file: archivePath, tmpDir, bytes: stat.size, manifest };
-    } catch (e) {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        /* ignore */
-      }
-      throw e;
-    }
+  /** Единственный tar entry создаётся в памяти, без путей и метаданных владельца хоста. */
+  function buildArchive(attempt) {
+    const content = Buffer.from(JSON.stringify(diagnosticArchiveDto(attempt)) + '\n');
+    checkDiagnosticArchiveSize(content.length);
+    const name = 'diagnostic.json';
+    const header = Buffer.alloc(512);
+    const octal = (value, offset, length) =>
+      header.write(value.toString(8).padStart(length - 1, '0') + '\0', offset, length, 'ascii');
+    header.write(name);
+    octal(0o600, 100, 8);
+    octal(0, 108, 8);
+    octal(0, 116, 8);
+    octal(content.length, 124, 12);
+    octal(0, 136, 12);
+    header.fill(0x20, 148, 156);
+    header.write('0', 156);
+    header.write('ustar\0', 257);
+    header.write('00', 263);
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+    const padding = Buffer.alloc((512 - (content.length % 512)) % 512);
+    const tar = Buffer.concat([header, content, padding, Buffer.alloc(1024)]);
+    checkDiagnosticArchiveSize(tar.length);
+    const body = gzipSync(tar);
+    checkDiagnosticArchiveSize(body.length);
+    const digest = createHash('sha256').update(body).digest('hex');
+    const manifest = {
+      schemaVersion: DIAGNOSTIC_SCHEMA_VERSION,
+      generatedAt: Date.now(),
+      format: 'application/gzip',
+      totalBytes: body.length,
+      digest,
+      payloadVersion: 1,
+      files: [{ name, bytes: content.length, at: 0, digest: createHash('sha256').update(content).digest('hex') }],
+    };
+    return { body, manifest };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -519,13 +525,7 @@ export function createV1DiagnosticApi(worker, { startedAt = Date.now() } = {}) {
               if (!taskAttempt || !taskAttempt.dir) {
                 return reply(res, 404, { error: 'Каталог попытки не найден' });
               }
-              const built = await buildArchive(taskAttempt.dir);
-              const body = fs.readFileSync(built.file);
-              try {
-                fs.rmSync(built.tmpDir, { recursive: true, force: true });
-              } catch {
-                /* ignore */
-              }
+              const built = buildArchive(taskAttempt);
               res.writeHead(200, {
                 'Content-Type': 'application/gzip',
                 'Cache-Control': 'no-store',
@@ -533,7 +533,7 @@ export function createV1DiagnosticApi(worker, { startedAt = Date.now() } = {}) {
                 'X-Diagnostic-Manifest': JSON.stringify(built.manifest),
                 'X-Diagnostic-Digest': built.manifest.digest,
               });
-              return res.end(body);
+              return res.end(built.body);
             }
           } catch (e) {
             const status = e.statusCode ?? 500;
