@@ -800,6 +800,35 @@ export class Store {
     const row = this.db.prepare('SELECT receipt FROM attempt_release WHERE task_id=? AND number=?').get(taskId, number);
     return row ? JSON.parse(row.receipt) : null;
   }
+  // Ограниченное чтение доверенных итогов для снимка, без N+1 запросов.
+  recentWorkspaceReports(limit = 40) {
+    const bounded = Number.isSafeInteger(limit) ? Math.min(40, Math.max(1, limit)) : 40;
+    return this.db
+      .prepare(
+        `WITH recent AS MATERIALIZED (
+      SELECT task_id,number FROM attempt_results ORDER BY finalized_at DESC,task_id,number DESC LIMIT ?
+    ), reports AS MATERIALIZED (
+      SELECT recent.task_id,recent.number,CASE WHEN json_valid(r.result) THEN json_extract(r.result,'$.workspaceHygiene') END AS audit, CASE WHEN json_valid(r.result) THEN substr(json_extract(r.result,'$.provenance.queueId'),1,101) END AS queue_id, CASE WHEN json_valid(r.result) THEN CASE WHEN typeof(json_extract(r.result,'$.provenance.attemptNumber'))='integer' THEN json_extract(r.result,'$.provenance.attemptNumber') END END AS attempt_number, CASE WHEN json_valid(r.result) THEN CASE WHEN typeof(json_extract(r.result,'$.provenance.queueGeneration'))='integer' THEN json_extract(r.result,'$.provenance.queueGeneration') END END AS generation FROM recent JOIN attempt_results r ON r.task_id=recent.task_id AND r.number=recent.number
+    ) SELECT task_id,number,queue_id,attempt_number,generation,CASE WHEN typeof(audit)='text' AND length(CAST(audit AS BLOB))<=16384 THEN audit END AS audit FROM reports`,
+      )
+      .all(bounded)
+      .map((row) => {
+        let audit = null;
+        try {
+          audit = row.audit ? JSON.parse(row.audit) : null;
+        } catch {
+          /* Неизвестный отчёт не публикуется. */
+        }
+        return {
+          taskId: row.task_id,
+          number: row.number,
+          result: {
+            workspaceHygiene: audit,
+            provenance: { queueId: row.queue_id, attemptNumber: row.attempt_number, queueGeneration: row.generation },
+          },
+        };
+      });
+  }
   attemptResult(taskId, number) {
     const row = this.db
       .prepare('SELECT outcome,reason,result,finalized_at FROM attempt_results WHERE task_id=? AND number=?')
