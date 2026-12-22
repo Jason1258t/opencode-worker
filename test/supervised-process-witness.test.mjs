@@ -50,7 +50,7 @@ test('historical frames reject symlinks, hardlinks, changed scope and wrong mode
     ref: 'tfc:test/example:1',
     request: { invocation: launch.invocation },
   };
-  // Unit-test kernel only; production constructor has no injection or path override.
+  // Только проверка ядра: у рабочего конструктора нет внедрения зависимостей или подмены пути.
   const witness = Object.assign(Object.create(SupervisedProcessWitness.prototype), {
     dir,
     uid: process.getuid(),

@@ -1,4 +1,4 @@
-// Production process witness. No launch, scheduler or effect authority.
+// Независимый наблюдатель процесса. Полномочий на запуск и подтверждение результата нет.
 import * as fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
@@ -227,7 +227,7 @@ export class SupervisedProcessWitness {
   }
 
   status() {
-    // All argv are checked-in constants or derived from the exact root-owned enrollment.
+    // Аргументы заданы кодом либо точной защищённой конфигурацией владельца.
     const stdout = execFileSync(
       '/usr/bin/systemctl',
       ['show', '--no-pager', '--property=' + fields.join(','), this.unit],
@@ -347,8 +347,8 @@ export class SupervisedProcessWitness {
       events = fs.readFileSync(join(cgroup, 'cgroup.events'), 'utf8');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      // Linux removes the exact, previously observed cgroup only when empty.
-      // An unknown parent/mount or a surviving directory is not absence proof.
+      // Linux удаляет прежде наблюдавшуюся cgroup только после её опустошения.
+      // Неизвестный родитель, mount или сохранившийся каталог не доказывают отсутствие процесса.
       if (
         fs.statfsSync('/sys/fs/cgroup').type !== 0x63677270 ||
         !fs.lstatSync('/sys/fs/cgroup/system.slice').isDirectory() ||

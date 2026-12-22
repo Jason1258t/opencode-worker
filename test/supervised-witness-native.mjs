@@ -1,5 +1,5 @@
-// Disposable GH-hosted Linux acceptance only. Never invoke against an installed worker.
-import { execFileSync, spawnSync } from 'node:child_process';
+// Одноразовая приёмка GitHub-hosted Linux. На установленном воркере не запускать.
+import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -26,7 +26,7 @@ fs.mkdirSync(evidence, { recursive: true });
 const run = (cmd, args) =>
   execFileSync(cmd, args, { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } }).trim();
 const as = (uid, args) =>
-  spawnSync('/usr/sbin/runuser', ['-u', uid, '--', process.execPath, ...args], { encoding: 'utf8', timeout: 10000 });
+  spawnSync('/usr/sbin/runuser', ['-u', uid, '--', process.execPath, ...args], { encoding: 'utf8', timeout: 20000 });
 const cli = (op) => as(users[2], [join(source, 'supervised-witness-cli.mjs'), op, id]);
 const capture = (name, result) => {
   fs.writeFileSync(join(evidence, name + '.json'), JSON.stringify(result, null, 2));
@@ -35,6 +35,7 @@ const capture = (name, result) => {
 const extraResources = [];
 const controller = (op, target = id) =>
   as(users[0], [join(source, 'supervised-evidence.mjs'), op, target, 'project-checker']);
+let liveService;
 let parentCreated = false;
 try {
   run('/usr/sbin/groupadd', [group]);
@@ -55,11 +56,20 @@ try {
   fs.writeFileSync(root + '/controller/fake-secret', 'fixture', { mode: 0o600 });
   fs.chownSync(root + '/controller/fake-secret', uids[0], controllerGid);
   fs.mkdirSync(source, { mode: 0o755 });
-  for (const file of ['supervised-process-witness.mjs', 'supervised-witness-cli.mjs', 'supervised-evidence.mjs'])
+  for (const file of [
+    'supervised-process-witness.mjs',
+    'supervised-witness-cli.mjs',
+    'supervised-evidence.mjs',
+    'supervised-live-witness.mjs',
+    'task-service-reconciliation.mjs',
+    'task-service-client.mjs',
+    'terminal-reconciliation.mjs',
+    'reconciliation-controller.mjs',
+  ])
     fs.copyFileSync(resolve(file), join(source, file));
   fs.writeFileSync(
     unitFile,
-    `[Unit]\nDescription=Disposable OCW witness proof\n[Service]\nType=oneshot\nRemainAfterExit=yes\nUser=${uids[1]}\nDynamicUser=no\nExecStart=/usr/bin/sleep 8\nNoNewPrivileges=yes\nKillMode=control-group\nPrivateNetwork=yes\nRuntimeMaxSec=20\nTimeoutStartSec=15\n`,
+    `[Unit]\nDescription=Disposable OCW witness proof\n[Service]\nType=oneshot\nRemainAfterExit=yes\nUser=${uids[1]}\nDynamicUser=no\nExecStart=/usr/bin/sleep 20\nNoNewPrivileges=yes\nKillMode=control-group\nPrivateNetwork=yes\nRuntimeMaxSec=30\nTimeoutStartSec=25\n`,
   );
   run('/usr/bin/systemctl', ['daemon-reload']);
   run('/usr/bin/systemctl', ['start', '--no-block', unit]);
@@ -106,6 +116,69 @@ try {
     witnessReadGid: gid,
   };
   fs.writeFileSync(root + '/enrollment.json', JSON.stringify(enrollment), { mode: 0o444 });
+  liveService = spawn(
+    '/usr/sbin/runuser',
+    ['-u', users[2], '--', process.execPath, join(source, 'supervised-live-witness.mjs'), 'serve', id],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const liveRead = (user) => as(user, [join(source, 'supervised-live-witness.mjs'), 'read', id]);
+  for (let n = 0; n < 40 && !fs.existsSync(root + '/witness/live.sock'); n++)
+    await new Promise((r) => setTimeout(r, 25));
+  const live = capture('live-controller', liveRead(users[0]));
+  assert.equal(live.status, 0, live.stderr);
+  assert.deepEqual(JSON.parse(live.stdout).request, request);
+  fs.writeFileSync(
+    source + '/consumer.mjs',
+    `import {createSupervisedLiveReader} from './supervised-live-witness.mjs';
+import {registerTaskServiceAdmission} from './task-service-reconciliation.mjs';
+import {loadSupervisedEnrollment} from './supervised-process-witness.mjs';
+const id=process.argv[2];const {enrollment:e}=loadSupervisedEnrollment(id,'controller');let reads=0,inspections=0,records=0;
+const live=createSupervisedLiveReader(id);
+const result=await registerTaskServiceAdmission({readTrustedLaunch:async()=>{reads++;return live();},taskService:{inspectStart:async()=>{inspections++;const r=e.request;return {recoveryOnly:true,startReceipt:{schema:1,state:'current',holder:'ocworker',devId:e.devId,project:r.project,queueId:r.queueId,generation:r.generation,attempt:r.attempt,claimIdentity:r.claimIdentity,committedRev:r.expectedRev+1}};}},controller:{recordAdmission(spec){records++;if(spec.launch.invocation!==e.managerInvocation)throw Error('wrong manager');return {state:'admitted'};}}});
+console.log(JSON.stringify({result,reads,inspections,records,receiptSource:'fixture-not-PackHTTP'}));
+`,
+    { mode: 0o644 },
+  );
+  const consumer = capture('native-register-admission', as(users[0], [source + '/consumer.mjs', id]));
+  assert.equal(consumer.status, 0, consumer.stderr);
+  assert.deepEqual(JSON.parse(consumer.stdout), {
+    result: { state: 'admitted' },
+    reads: 2,
+    inspections: 1,
+    records: 1,
+    receiptSource: 'fixture-not-PackHTTP',
+  });
+
+  const collision = as(users[2], [join(source, 'supervised-live-witness.mjs'), 'serve', id]);
+  capture('live-collision', collision);
+  assert.notEqual(collision.status, 0);
+  assert.equal(fs.lstatSync(root + '/witness/live.sock').nlink, 1);
+  fs.writeFileSync(root + '/cancelled', 'fixture', { mode: 0o444 });
+  assert.notEqual(capture('live-cancelled-running', liveRead(users[0])).status, 0);
+  fs.unlinkSync(root + '/cancelled');
+  const raw = (payload) =>
+    as(users[0], [
+      '--input-type=module',
+      '-e',
+      `import net from 'node:net';const c=net.createConnection(${JSON.stringify(root + '/witness/live.sock')});let data='';c.setTimeout(2000,()=>process.exit(2));c.on('error',()=>process.exit(3));c.on('connect',()=>c.write(${JSON.stringify(payload)}));c.on('data',d=>data+=d);c.on('end',()=>{console.log(data);});`,
+    ]);
+  const nonce = randomUUID();
+  const valid = { protocol: 'ocw-live-witness/v1', id, nonce, op: 'live-launch' };
+  const first = capture('native-nonce-first', raw(JSON.stringify(valid) + '\n'));
+  assert.equal(first.status, 0, first.stderr);
+  assert.ok(JSON.parse(first.stdout).frame);
+  for (const [name, payload] of [
+    ['nonce', JSON.stringify(valid) + '\n'],
+    ['op', JSON.stringify({ ...valid, nonce: randomUUID(), op: 'stop' }) + '\n'],
+    ['malformed', '{bad}\n'],
+    ['cap', 'x'.repeat(600) + '\n'],
+  ]) {
+    const result = capture('reject-protocol-' + name, raw(payload));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).error, 'held');
+  }
+
+  assert.notEqual(capture('live-runner-denied', liveRead(users[1])).status, 0);
   const launch = capture('launch', cli('launch'));
   assert.equal(launch.status, 0, launch.stderr);
   const frame = JSON.parse(launch.stdout);
@@ -129,7 +202,11 @@ try {
   check(users[1], `require('fs').readFileSync('${root}/witness/launch.json')`, false);
   check(users[1], `require('fs').writeFileSync('${root}/witness/unauthorized','x')`, false);
   fs.writeFileSync(root + '/cancelled', 'fixture', { mode: 0o444 });
-  await new Promise((r) => setTimeout(r, 8500));
+  for (let n = 0; n < 250; n++) {
+    if (run('/usr/bin/systemctl', ['show', '--value', '--property=SubState', unit]) === 'exited') break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.notEqual(capture('live-after-exit', liveRead(users[0])).status, 0);
   const cancelled = capture('cancelled', cli('terminal'));
   assert.equal(cancelled.status, 0, cancelled.stderr);
   assert.match(cancelled.stdout, /held-cancelled/);
@@ -171,12 +248,13 @@ try {
   run('/usr/bin/systemctl', ['restart', '--no-block', unit]);
   await new Promise((r) => setTimeout(r, 200));
   assert.notEqual(cli('launch').status, 0);
+  assert.notEqual(capture('live-replaced', liveRead(users[0])).status, 0);
   const restarted = capture('restart', cli('terminal'));
   assert.equal(restarted.status, 0, restarted.stderr);
   assert.equal(JSON.parse(restarted.stdout).phase, 'held-invocation');
   assert.deepEqual(fs.readFileSync(saved), receiptBytes);
 
-  // A second disposable manager keeps a child alive after its main process exits.
+  // Второй одноразовый unit сохраняет дочерний процесс после выхода основного.
   const childId = randomBytes(16).toString('hex');
   const childRoot = '/var/lib/ocw-supervised/' + childId;
   const childUnit = 'ocw-supervised-' + childId + '.service';
@@ -223,6 +301,14 @@ try {
   const childEvents = fs.readFileSync('/sys/fs/cgroup/system.slice/' + childUnit + '/cgroup.events', 'utf8');
   assert.match(childEvents, /^populated 1$/m);
 
+  fs.renameSync(root + '/witness/live.sock', root + '/witness/retired.sock');
+  fs.writeFileSync(root + '/witness/live.sock', 'replacement sentinel', { mode: 0o600 });
+  liveService.kill('SIGTERM');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fs.readFileSync(root + '/witness/live.sock', 'utf8'), 'replacement sentinel');
+  assert.ok(liveService.exitCode !== null || liveService.signalCode !== null);
+  liveService = undefined;
+
   fs.writeFileSync(
     join(evidence, 'verdict.json'),
     JSON.stringify({
@@ -231,6 +317,10 @@ try {
     }),
   );
 } finally {
+  if (liveService) {
+    liveService.kill('SIGTERM');
+    await new Promise((r) => setTimeout(r, 150));
+  }
   for (const resource of extraResources) {
     spawnSync('/usr/bin/systemctl', ['stop', resource.unit], { timeout: 10000 });
     fs.rmSync(resource.file, { force: true });
