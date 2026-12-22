@@ -424,8 +424,8 @@ async function main() {
       assert(typeof manifest.digest === 'string', 'archive manifest digest');
       assert(Array.isArray(manifest.files), 'archive manifest files array');
       const fileNames = manifest.files.map((f) => f.name);
-      assert(fileNames.includes('output.log'), 'archive contains output.log');
-      assert(fileNames.includes('progress.json'), 'archive contains progress.json');
+      assert(!fileNames.includes('output.log'), 'archive excludes raw output.log');
+      assertEqual(fileNames.join(','), 'diagnostic.json', 'archive contains DTO only');
       assert(!fileNames.includes('secret.env'), 'archive excludes secret.env');
       assert(!fileNames.includes('link-to-passwd'), 'archive excludes symlink');
       // Временный архив удаляется: сервер должен отвечать на следующий запрос.
