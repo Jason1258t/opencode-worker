@@ -108,6 +108,7 @@ try {
     'supervised-broker-cli.mjs',
     'supervised-reservation-observer.mjs',
     'supervised-dispatch-permit.mjs',
+    'supervised-authority-transport.mjs',
     'supervised-process-witness.mjs',
     'supervised-task-authority-config.mjs',
     'supervised-witness-cli.mjs',

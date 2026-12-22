@@ -466,6 +466,132 @@ function noUnitJob(unit) {
   );
   return emptyUnitJob(text);
 }
+// Чистое чтение постоянных fences: expiry и mode не отменяют уже закрытую историю.
+export function releaseSnapshot(db, e, id, currentBoot) {
+  const saved = db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(id);
+  const grant = db.prepare('SELECT * FROM broker_grant WHERE owner=?').get(id);
+  if (
+    e.admission.id !== id ||
+    typeof currentBoot !== 'string' ||
+    !uuid.test(currentBoot) ||
+    db.prepare('SELECT scopeHash FROM broker_profile WHERE id=?').get(id)?.scopeHash !== dispatchScopeHash(e) ||
+    saved?.id !== id ||
+    saved.scope !== JSON.stringify(e) ||
+    saved.boot !== currentBoot ||
+    db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id ||
+    grant?.owner !== id ||
+    grant.claim !== e.request.claimIdentity ||
+    grant.invocation !== e.request.invocation
+  )
+    fail();
+  const unused =
+    saved.state === 'reserved' &&
+    saved.manager === null &&
+    saved.pid === null &&
+    saved.stop_ack === 0 &&
+    db.prepare("SELECT count(*) n FROM broker_journal WHERE id=? AND state='dispatch-unknown'").get(id).n === 0;
+  const drained =
+    saved.state === 'drained-held' &&
+    typeof saved.manager === 'string' &&
+    hex.test(saved.manager) &&
+    typeof saved.pid === 'string' &&
+    /^[1-9][0-9]*$/.test(saved.pid) &&
+    [0, 1].includes(saved.stop_ack);
+  if (!unused && !drained) fail();
+  return {
+    scopeHash: dispatchScopeHash(e),
+    boot: currentBoot,
+    managerInvocation: saved.manager,
+    purpose: unused ? 'unused-revocation' : 'terminal-or-revocation',
+    saved: { ...saved },
+  };
+}
+// Не открывает broker handle и не выполняет бизнес-записей или переходов состояния.
+export function readSupervisedReleaseObservation(id) {
+  if (process.platform !== 'linux' || process.getuid() !== 0) fail();
+  const initial = loadDispatchEnrollment(id),
+    { root, enrollment: e } = initial;
+  const path = join(base, 'supervisor.db'),
+    unit = 'ocw-supervised-' + id + '.service';
+  const custody = () => {
+    const st = fs.lstatSync(path);
+    if (!st.isFile() || st.uid !== 0 || st.nlink !== 1 || (st.mode & 0o7777) !== 0o600) fail();
+    return st;
+  };
+  const before = custody(),
+    currentBoot = boot();
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const frame = releaseSnapshot(db, e, id, currentBoot),
+      saved = frame.saved;
+    const cancellation = () => {
+      if (
+        !isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), {
+          schema: 1,
+          scopeHash: frame.scopeHash,
+          boot: currentBoot,
+          managerInvocation: saved.manager,
+        })
+      )
+        fail();
+    };
+    const check = () => {
+      const state = manager(unit);
+      pinned(state, e, unit);
+      if (frame.purpose === 'unused-revocation') {
+        cancellation();
+        if (
+          state.ActiveState !== 'inactive' ||
+          state.SubState !== 'dead' ||
+          state.InvocationID !== '' ||
+          state.MainPID !== '0' ||
+          state.ExecMainPID !== '0' ||
+          state.ControlGroup !== ''
+        )
+          fail();
+      } else {
+        const preserved =
+          state.InvocationID === saved.manager &&
+          state.ExecMainPID === saved.pid &&
+          ['', '/system.slice/' + unit].includes(state.ControlGroup);
+        if (!preserved) {
+          if (!resetAfterAcknowledgedStop(saved, state, noUnitJob(unit))) fail();
+          cancellation();
+        }
+        if (
+          state.MainPID !== '0' ||
+          !['inactive', 'failed'].includes(state.ActiveState) ||
+          !['dead', 'failed'].includes(state.SubState)
+        )
+          fail();
+      }
+      if (!noUnitJob(unit) || populated('/system.slice/' + unit)) fail();
+      assertRunnerAbsent(e.runnerUid);
+      return state;
+    };
+    const first = check(),
+      second = check();
+    const after = custody();
+    if (
+      !isDeepStrictEqual(first, second) ||
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      currentBoot !== boot() ||
+      !isDeepStrictEqual(initial, loadDispatchEnrollment(id)) ||
+      !isDeepStrictEqual(frame, releaseSnapshot(db, e, id, currentBoot))
+    )
+      fail();
+    db.exec('COMMIT');
+    // Новый snapshot видит чужой COMMIT, выполненный во время kernel-чтений в WAL.
+    db.exec('BEGIN');
+    if (!isDeepStrictEqual(frame, releaseSnapshot(db, e, id, currentBoot))) fail();
+    db.exec('COMMIT');
+    return frame;
+  } finally {
+    db.close();
+  }
+}
 export function openSupervisedBroker(id) {
   if (process.platform !== 'linux' || process.getuid() !== 0) fail();
   const initial = loadDispatchEnrollment(id);

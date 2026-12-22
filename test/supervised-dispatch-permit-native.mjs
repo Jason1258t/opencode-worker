@@ -60,6 +60,7 @@ try {
   createdSource = true;
   for (const file of [
     'supervised-dispatch-permit.mjs',
+    'supervised-authority-transport.mjs',
     'supervised-broker.mjs',
     'supervised-process-witness.mjs',
     'supervised-task-authority-config.mjs',
