@@ -1,0 +1,17 @@
+# Одноразовая VM Docker Desktop; никаких каталогов/сокетов рабочего Worker.
+FROM docker.io/library/node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f
+ENV DEBIAN_FRONTEND=noninteractive container=docker
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    systemd systemd-sysv dbus dbus-user-session libpam-systemd git openssh-client \
+    bubblewrap iproute2 procps jq ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd --uid 10421 --create-home --shell /bin/bash native \
+    && mkdir -p /var/lib/systemd/linger \
+    && touch /var/lib/systemd/linger/native
+COPY opencode.tar.gz /tmp/opencode.tar.gz
+# ARM64 — тот же закреплённый выпуск, который используют native fixtures проекта.
+RUN echo '503b9673ef2d38ff0ac9253388b9eb51a239d7d11af2fc8388d9872e0a67bba2  /tmp/opencode.tar.gz' | sha256sum -c - \
+    && tar -xzf /tmp/opencode.tar.gz -C /usr/local/bin \
+    && rm /tmp/opencode.tar.gz
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]
