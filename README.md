@@ -1921,6 +1921,12 @@ qualityMeasured=false и modelQualityScore=null сохраняются для в
 интеграция такого запуска с benchmark pipeline и реальные оценки модели отслеживаются в #1013.
 Существующие demo-adapters не становятся независимыми проверками от наличия этого импорта.
 
+Повторяемая изолированная приёмка: `QC_REPO="$PWD" node test/quality-offline-acceptance.mjs`
+(или `npm run test:quality-offline`). Это 20 групп проверок штатного CLI и локального API;
+временные HOME/SQLite и исходные ответы удаляются также при ошибке. Папка evidence содержит
+только синтетические вердикты, журнал, provenance с SHA/хешами и квитанцию cleanup.
+Процедура и граница synthetic/live — [quality-offline-acceptance](.claude/skills/quality-offline-acceptance/SKILL.md).
+
 ### Журнал изолированного benchmark runner (#1013)
 
 `ocw quality fixture --file scenario.json --db acceptance.db --run-id fixture-1`
