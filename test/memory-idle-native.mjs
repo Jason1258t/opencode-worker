@@ -12,7 +12,7 @@ import { Worker } from '../worker.mjs';
 import { loadConfig } from '../config.mjs';
 import { Executor } from '../executor.mjs';
 import { openNativeRelay } from './memory-idle-nvidia-relay.mjs';
-import { nativeConfig } from './memory-idle-native-config.mjs';
+import { nativeConfig, addNativeTask } from './memory-idle-native-config.mjs';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
 const json = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -182,13 +182,7 @@ async function main() {
   let witness;
   let success = false;
   const deadline = Date.now() + grant.timeoutMs;
-  const task = worker.store.add(
-    'fixture',
-    'Изолированная read-only проверка: без инструментов и внешних действий. Вычисли сумму квадратов целых чисел от 1 до 1000 и объясни формулу.',
-    null,
-    71021,
-  );
-  worker.store.update(task.id, { queueGeneration: 1 });
+  const task = addNativeTask(worker.store);
   const get = () => worker.store.get(task.id);
   const audit = [];
   try {

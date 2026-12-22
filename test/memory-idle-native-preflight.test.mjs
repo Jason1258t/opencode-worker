@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../config.mjs';
-import { nativeConfig } from './memory-idle-native-config.mjs';
+import { nativeConfig, addNativeTask } from './memory-idle-native-config.mjs';
+import { Store } from '../store.mjs';
 
 test('native конфигурация проходит настоящий loadConfig без запуска модели или очереди', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'native-config-'));
@@ -33,4 +34,14 @@ test('native конфигурация проходит настоящий loadCo
   assert.equal(config.projects.fixture.autoDeploySite, false);
   assert.ok(!fs.existsSync(path.join(root, 'control/queue.db')));
   assert.ok(!fs.existsSync(path.join(root, 'agent')));
+  const store = new Store(path.join(root, 'control/queue.db'));
+  try {
+    const task = addNativeTask(store);
+    assert.equal(task.devId, 71021);
+    assert.equal(task.queueGeneration, 1);
+    assert.equal(task.project, 'fixture');
+    assert.deepEqual(task.attempts, []);
+  } finally {
+    store.close();
+  }
 });
