@@ -358,6 +358,24 @@ try {
   assert.notEqual(wires[1].status, 200);
   assert.deepEqual(fs.readFileSync(cacheFile), cacheBytes);
   assert.deepEqual(fs.readFileSync(permitFile), permitBytes);
+  // Отказ свежего prepare сам по себе не отзывает старый permit. Root cancellation — отдельный шаг.
+  const cancelling = openSupervisedBroker(id);
+  try {
+    const stopped = cancelling.handle(envelope('stop'));
+    capture('root-reserved-cancellation', stopped);
+    assert.equal(stopped.state, 'cancelled-reserved-held');
+    assert.equal(stopped.neverDispatched, true);
+    assert.equal(stopped.managerInvocation, null);
+    const inode = fs.lstatSync(root + '/cancelled').ino;
+    assert.deepEqual(cancelling.handle(envelope('stop')), stopped);
+    assert.equal(fs.lstatSync(root + '/cancelled').ino, inode);
+    assert.throws(() => cancelling.handle(envelope('start')));
+    assert.throws(() => cancelling.handle(envelope('release')));
+    assert.deepEqual(fs.readFileSync(permitFile), permitBytes);
+    capture('old-permit-after-root-cancel', { startDenied: true, releaseDenied: true, permitUnchanged: true });
+  } finally {
+    cancelling.close();
+  }
   capture(
     'raw-relay-evidence',
     wires.map((record) => ({
@@ -412,7 +430,7 @@ try {
     actualTaskServiceHTTP: true,
     fixtureExclusionNotProductionLock: true,
     scope:
-      'actual producer→TLS raw-byte relay→actual OCW→actual Pack; fixture attestation; zero physical unit/model starts; no installed runtime acceptance',
+      'actual producer→TLS raw-byte relay→actual OCW→actual Pack; canonical revoke then separate root reserved cancellation blocks old permit; fixture attestation; zero physical unit/model starts; no installed runtime acceptance',
   });
 } finally {
   if (relay) {
