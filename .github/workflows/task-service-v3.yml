@@ -1,0 +1,31 @@
+name: TaskService v3 integration
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  isolated-v3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: worker
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-server
+          ref: 801829eecbe0d7b632232c05fa2191e0b5c88219
+          path: pack
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Изолированные гонки v3 и сохранение резерва
+        env:
+          OCW_TEST_TASK_V3: '1'
+          OCW_EXPECT_REVOKE_OUTCOME: '1'
+        run: |
+          test "$(git -C pack rev-parse HEAD)" = 801829eecbe0d7b632232c05fa2191e0b5c88219
+          OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/ordinary-evidence-pack-proof.mjs worker/test/ordinary-stop.test.mjs worker/test/ordinary-launch-diagnostics.test.mjs worker/test/ordinary-tracker-admission.test.mjs
