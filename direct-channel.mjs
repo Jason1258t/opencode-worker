@@ -1,3 +1,4 @@
+import { startStatistics, statisticsProtocol } from './statistics-channel.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { controlServer, createControl } from './worker-control.mjs';
@@ -78,6 +79,7 @@ export class DirectChannel {
     return new Promise((resolve) => {
       const socket = new WebSocket(this.url, ['ocw', this.token]);
       const deferred = [];
+      let stopStatistics;
       let ready = false,
         finished = false;
       const stop = () => {
@@ -85,6 +87,7 @@ export class DirectChannel {
         finished = true;
         clearTimeout(connectTimer);
         signal.removeEventListener('abort', stop);
+        stopStatistics?.();
         this.send = null;
         this.worker.snapshotFingerprint = null;
         // Отмена и потеря подтверждения снимка не могут разрешить запуск.
@@ -100,6 +103,12 @@ export class DirectChannel {
       };
       const start = (payload) => {
         if (ready || socket.protocol !== 'ocw') throw Error('Неверный handshake OCW');
+        const split =
+          payload.statisticsProtocol === statisticsProtocol &&
+          Boolean(this.worker.store?.file) &&
+          this.worker.store.file !== ':memory:';
+        if (Boolean(this.statisticsProtocol) !== split) this.resetStream();
+        this.statisticsProtocol = split ? statisticsProtocol : undefined;
         this.restore(payload.cursor, socket);
         ready = true;
         clearTimeout(connectTimer);
@@ -139,6 +148,15 @@ export class DirectChannel {
               size,
               type,
               ok: () => {
+                if (!finished && split && type === 'snapshot' && !stopStatistics) {
+                  stopStatistics = startStatistics({
+                    url: this.url,
+                    token: this.token,
+                    file: this.worker.store.file,
+                    workerId: this.workerId,
+                    workerEpoch: this.control.workerEpoch,
+                  });
+                }
                 clearTimeout(timer);
                 ack();
               },
@@ -172,7 +190,11 @@ export class DirectChannel {
     });
   }
   async publish(snapshot) {
-    if (!this.send || snapshot.stateVersion !== this.control.version())
+    if (
+      !this.send ||
+      snapshot.statisticsProtocol !== this.statisticsProtocol ||
+      snapshot.stateVersion !== this.control.version()
+    )
       throw Error('Канал OCW недоступен или снимок устарел');
     await this.send('snapshot', { ...snapshot, workerEpoch: this.control.workerEpoch });
   }

@@ -1248,7 +1248,7 @@ export class Worker {
     if (this.opencodeUpdate.checking) return { kind: 'checking-cli', detail: 'Проверяется версия OpenCode' };
     return null;
   }
-  async snapshot() {
+  async snapshot(statisticsProtocol) {
     const tasks = this.store.list();
     const entry = (t) => ({ devId: t.devId, queueId: t.id, createdAt: t.createdAt, attempts: t.attempts.length });
     const running = tasks.find((t) => t.status === 'running');
@@ -1422,9 +1422,13 @@ export class Worker {
       evaluation: this.lastEvaluation ?? null,
       waiting,
       opencode: this.opencodeUpdateState(),
-      stats: this.store.modelStats(),
-      passiveStats: this.passiveStatsSnapshot(),
-      qualityCases: qualitySummary(this.store.db),
+      ...(statisticsProtocol
+        ? { statisticsProtocol }
+        : {
+            stats: this.store.modelStats(),
+            passiveStats: this.passiveStatsSnapshot(),
+            qualityCases: qualitySummary(this.store.db),
+          }),
       history,
       updatedAt: Date.now(),
     };
@@ -1447,7 +1451,7 @@ export class Worker {
     const publisher = this.directChannel ?? this.tracker;
     if (!publisher || this.stopping) return false;
     const stateVersion = this.directChannel?.control.version();
-    const snapshot = await this.snapshot();
+    const snapshot = await this.snapshot(this.directChannel?.statisticsProtocol);
     if (this.directChannel) Object.assign(snapshot, { stateVersion, manualPaused: this.store.paused() });
     // Отпечаток без updatedAt: меняется только состояние, а не момент публикации
     const fingerprint = JSON.stringify(snapshot, (key, value) => (key === 'updatedAt' ? undefined : value));
