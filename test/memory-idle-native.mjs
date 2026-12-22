@@ -12,6 +12,7 @@ import { Worker } from '../worker.mjs';
 import { loadConfig } from '../config.mjs';
 import { Executor } from '../executor.mjs';
 import { openNativeRelay } from './memory-idle-nvidia-relay.mjs';
+import { nativeConfig } from './memory-idle-native-config.mjs';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
 const json = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -159,28 +160,22 @@ async function main() {
   const configFile = path.join(credentials, 'config.json');
   fs.writeFileSync(
     configFile,
-    JSON.stringify({
-      token,
-      stateDir: control,
-      file: configFile,
-      environmentFile: envFile,
-      agentHome: home,
-      trackerCommand: [process.execPath, fileURLToPath(new URL('./memory-idle-native-tracker.mjs', import.meta.url))],
-      opencode: grant.opencode,
-      model: grant.model,
-      agentName: 'NativeAcceptance',
-      projects: { fixture: { repo, profile: 'preparation', autoPushMain: false, autoDeploySite: false } },
-      disk: null,
-      memoryIdleAutoResume: true,
-      memoryIdleTimeoutMs: grant.memoryIdleTimeoutMs,
-      idleTimeoutMs: grant.timeoutMs,
-      timeoutMs: grant.timeoutMs,
-      pollMs: 100,
-      settleMs: 1000,
-      retryBaseMs: 1000,
-      retryMaxMs: 1000,
-      maxAttempts: 3,
-    }),
+    JSON.stringify(
+      nativeConfig({
+        token,
+        control,
+        configFile,
+        envFile,
+        home,
+        trackerCommand: [process.execPath, fileURLToPath(new URL('./memory-idle-native-tracker.mjs', import.meta.url))],
+        opencode: grant.opencode,
+        model: grant.model,
+        agentName: 'NativeAcceptance',
+        repo,
+        memoryIdleTimeoutMs: grant.memoryIdleTimeoutMs,
+        timeoutMs: grant.timeoutMs,
+      }),
+    ),
   );
   const config = loadConfig(configFile);
   let worker = new Worker(config);
