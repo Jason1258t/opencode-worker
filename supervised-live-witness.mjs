@@ -109,7 +109,10 @@ export async function serveSupervisedLiveWitness(id) {
   // Занятый или старый сокет требует явного восстановления владельцем.
   if (fs.lstatSync(path, { throwIfNoEntry: false })) fail();
   const nonces = new Set();
+  const connections = new Set();
   const server = net.createServer((client) => {
+    connections.add(client);
+    client.once('close', () => connections.delete(client));
     const deadline = setTimeout(() => client.destroy(), 15000);
     client.once('close', () => clearTimeout(deadline));
     const chunks = [];
@@ -192,6 +195,7 @@ export async function serveSupervisedLiveWitness(id) {
   server.on('close', cleanup);
   return {
     close() {
+      for (const client of connections) client.destroy();
       server.close();
     },
   };

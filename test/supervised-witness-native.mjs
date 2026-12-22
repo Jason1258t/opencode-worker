@@ -33,13 +33,51 @@ const capture = (name, result) => {
   return result;
 };
 const extraResources = [];
+const createdUsers = [];
+let groupCreated = false;
 const controller = (op, target = id) =>
   as(users[0], [join(source, 'supervised-evidence.mjs'), op, target, 'project-checker']);
 let liveService;
+let liveStdout = '';
+let liveStderr = '';
+async function stopLiveService(child) {
+  const started = Date.now();
+  const exit = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.removeListener('exit', done);
+      reject(Error('Live service exit deadline'));
+    }, 20000);
+    function done(code, signal) {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    }
+    if (child.exitCode !== null || child.signalCode !== null) done(child.exitCode, child.signalCode);
+    else {
+      child.once('exit', done);
+      child.kill('SIGTERM');
+    }
+  }).catch((error) => {
+    capture('live-shutdown-failed', {
+      stdout: liveStdout,
+      stderr: liveStderr,
+      exitCode: child.exitCode,
+      signalCode: child.signalCode,
+      elapsedMs: Date.now() - started,
+    });
+    throw error;
+  });
+  capture('live-shutdown', { ...exit, stdout: liveStdout, stderr: liveStderr, elapsedMs: Date.now() - started });
+  return exit;
+}
+
 let parentCreated = false;
 try {
   run('/usr/sbin/groupadd', [group]);
-  for (const name of users) run('/usr/sbin/useradd', ['--no-create-home', '--shell', '/usr/sbin/nologin', name]);
+  groupCreated = true;
+  for (const name of users) {
+    run('/usr/sbin/useradd', ['--no-create-home', '--shell', '/usr/sbin/nologin', name]);
+    createdUsers.push(name);
+  }
   for (const name of [users[0], users[2]]) run('/usr/sbin/usermod', ['-a', '-G', group, name]);
   const uids = users.map((name) => Number(run('/usr/bin/id', ['-u', name])));
   const controllerGid = Number(run('/usr/bin/id', ['-g', users[0]]));
@@ -121,6 +159,12 @@ try {
     ['-u', users[2], '--', process.execPath, join(source, 'supervised-live-witness.mjs'), 'serve', id],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
+  liveService.stdout.on('data', (chunk) => {
+    liveStdout = (liveStdout + chunk).slice(-16384);
+  });
+  liveService.stderr.on('data', (chunk) => {
+    liveStderr = (liveStderr + chunk).slice(-16384);
+  });
   const liveRead = (user) => as(user, [join(source, 'supervised-live-witness.mjs'), 'read', id]);
   for (let n = 0; n < 40 && !fs.existsSync(root + '/witness/live.sock'); n++)
     await new Promise((r) => setTimeout(r, 25));
@@ -303,8 +347,7 @@ console.log(JSON.stringify({result,reads,inspections,records,receiptSource:'fixt
 
   fs.renameSync(root + '/witness/live.sock', root + '/witness/retired.sock');
   fs.writeFileSync(root + '/witness/live.sock', 'replacement sentinel', { mode: 0o600 });
-  liveService.kill('SIGTERM');
-  await new Promise((r) => setTimeout(r, 300));
+  await stopLiveService(liveService);
   assert.equal(fs.readFileSync(root + '/witness/live.sock', 'utf8'), 'replacement sentinel');
   assert.ok(liveService.exitCode !== null || liveService.signalCode !== null);
   liveService = undefined;
@@ -318,8 +361,12 @@ console.log(JSON.stringify({result,reads,inspections,records,receiptSource:'fixt
   );
 } finally {
   if (liveService) {
-    liveService.kill('SIGTERM');
-    await new Promise((r) => setTimeout(r, 150));
+    try {
+      await stopLiveService(liveService);
+    } catch {
+      // Только одноразовый UID этого job; отказ наблюдения не отменяет очистку остальных ресурсов.
+      if (createdUsers.includes(users[2])) spawnSync('/usr/bin/pkill', ['-KILL', '-u', users[2]], { timeout: 10000 });
+    }
   }
   for (const resource of extraResources) {
     spawnSync('/usr/bin/systemctl', ['stop', resource.unit], { timeout: 10000 });
@@ -335,6 +382,6 @@ console.log(JSON.stringify({result,reads,inspections,records,receiptSource:'fixt
     try {
       fs.rmdirSync('/var/lib/ocw-supervised');
     } catch {}
-  for (const name of users.reverse()) spawnSync('/usr/sbin/userdel', [name], { timeout: 10000 });
-  spawnSync('/usr/sbin/groupdel', [group], { timeout: 10000 });
+  for (const name of createdUsers.reverse()) spawnSync('/usr/sbin/userdel', [name], { timeout: 10000 });
+  if (groupCreated) spawnSync('/usr/sbin/groupdel', [group], { timeout: 10000 });
 }
