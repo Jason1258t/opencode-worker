@@ -1,0 +1,97 @@
+import { randomUUID } from 'node:crypto';
+
+// Только числовые поля. Не сохраняем URL, произвольные заголовки, промпты, ответы и ключи.
+function count(v) {
+  if (typeof v === 'string' && /^\d{1,16}$/.test(v)) v = Number(v);
+  return Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
+export function quotaMetadata(headers, usage) {
+  const get = (name) => (typeof headers?.get === 'function' ? headers.get(name) : headers?.[name]);
+  const counters = {};
+  for (const unit of [
+    'tokens',
+    'requests',
+    'tokens-minute',
+    'requests-minute',
+    'requests-day',
+    'tokens-day',
+    'user-rpm',
+  ]) {
+    const limit = count(get('x-ratelimit-limit-' + unit));
+    const remaining = count(get('x-ratelimit-remaining-' + unit));
+    const reset = get('x-ratelimit-reset-' + unit);
+    const resetHint =
+      typeof reset === 'string' && reset.length <= 32 && /^[0-9smhd.]{1,32}$/.test(reset) ? reset : null;
+    if (limit !== null || remaining !== null || resetHint !== null) counters[unit] = { limit, remaining, resetHint };
+  }
+  const retryAfterSeconds = count(get('retry-after'));
+  const tokens = count(usage?.total_tokens);
+  return { counters, retryAfterSeconds, tokens };
+}
+
+// Запись намерения до отправки сохраняет неопределённые исходы при рестарте.
+// Журнал не выдаёт полномочия запуска и не меняет trusted_quota_observations.
+export function quotaJournal(db, now = Date.now) {
+  db.exec(`CREATE TABLE IF NOT EXISTS quota_http_calls (
+ id TEXT PRIMARY KEY,provider TEXT NOT NULL,account TEXT NOT NULL,pool TEXT NOT NULL,
+ model TEXT NOT NULL,transport TEXT NOT NULL,origin TEXT NOT NULL,
+ started INTEGER NOT NULL, ended INTEGER, status INTEGER, metadata TEXT)`);
+  const insert = db.prepare(
+    'INSERT INTO quota_http_calls(id,provider,account,pool,model,transport,origin,started) VALUES(?,?,?,?,?,?,?,?)',
+  );
+  const close = db.prepare('UPDATE quota_http_calls SET ended=?,status=?,metadata=? WHERE id=? AND ended IS NULL');
+  return {
+    begin({ provider, account, pool, model, transport, origin }, id = randomUUID()) {
+      if (
+        !['nvidia', 'freellmapi'].includes(provider) ||
+        !['live', 'probe', 'benchmark'].includes(origin) ||
+        ![account, pool, model, transport].every(
+          (x) =>
+            typeof x === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(x) && !/:\/\/|sk-|nvapi-/i.test(x),
+        ) ||
+        typeof id !== 'string' ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)
+      )
+        throw Error('Неверная привязка вызова');
+      insert.run(id, provider, account, pool, model, transport, origin, now());
+      return id;
+    },
+    finish(id, { status, headers, usage }) {
+      if (!Number.isInteger(status) || status < 100 || status > 599) throw Error('Неверный статус');
+      const data = JSON.stringify(quotaMetadata(headers, usage));
+      if (close.run(now(), status, data, id).changes === 1) return true;
+      const previous = db.prepare('SELECT status,metadata FROM quota_http_calls WHERE id=?').get(id);
+      if (previous?.status === status && previous.metadata === data) return false;
+      throw Error('Конфликт квитанции вызова');
+    },
+    report({ provider, account, pool, transport }, from, to) {
+      if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from >= to) throw Error('Неверное окно');
+      const result = db
+        .prepare(
+          `SELECT count(*) attempts,count(ended) responses,
+ count(*)-count(ended) unresolved,count(*) FILTER(WHERE status=429) throttled,
+ count(*) FILTER(WHERE json_extract(metadata,'$.tokens') IS NULL) missingUsage,
+ sum(json_extract(metadata,'$.tokens')) reportedTokens
+ FROM quota_http_calls WHERE provider=? AND account=? AND pool=? AND transport=? AND started>=? AND started<?`,
+        )
+        .get(provider, account, pool, transport, from, to);
+      return { ...result, remainingTokens: null, trust: 'unknown' };
+    },
+  };
+}
+
+// Обёртка одного обмена без внутренних повторов. Ошибка транспорта оставляет запись открытой.
+export async function observeExchange(journal, binding, exchange, id) {
+  const call = journal.begin(binding, id);
+  const response = await exchange();
+  let usage;
+  if (typeof response.body === 'string' && response.body.length <= 1048576) {
+    try {
+      usage = JSON.parse(response.body)?.usage;
+    } catch {
+      /* Для SSE без доверенной последней порции расход неизвестен. */
+    }
+  }
+  journal.finish(call, { status: response.status, headers: response.headers, usage });
+  return response;
+}
