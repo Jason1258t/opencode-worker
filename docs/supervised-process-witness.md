@@ -14,6 +14,8 @@ Exports `loadSupervisedEnrollment(admissionId,expectedRole)` and `readWitnessFra
 
 ## Controller reads
 
+`ref` is an opaque TaskService identifier, bounded to 256 characters without control characters or surrounding whitespace. The witness does not parse a Pack namespace or derive an adapter ID from it. Root enrollment binds `ref` and the numeric reconciliation correlation `devId` explicitly. The existing TFC reconciliation transport may impose its own narrower mapping; this observer does not impose that adapter on SQLite or Supabase consumers. Opaque-ref acceptance is not end-to-end acceptance of those backends.
+
 `supervised-evidence.mjs launch|terminal|effect <admissionId> <checkerId>` runs only as the enrolled controller UID. The command reads the protected enrollment and witness files; its JSON explicitly labels all returned evidence as historical. It never issues a network request or tracker command, launches a process, chooses a unit, reads a credential, or converts a process exit into an accepted effect.
 
 `openSupervisedEvidence(admissionId,checkerId)` supplies `readHistoricalLaunch`, `readWitness(binding)` and `readEffectReceipt(binding)`. The terminal/effect readers require the exact admission, queue, claim, task, project, revision, request profile and manager boot/invocation/cgroup. They revalidate enrollment custody around each read. A changed enrollment or mismatching identity rejects the frame. The root-owned `cancelled` marker returns an unsafe witness and withholds effect evidence, even when historical terminal files remain.

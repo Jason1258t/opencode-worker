@@ -321,6 +321,7 @@ console.log(JSON.stringify({result,reads,inspections,records,receiptSource:'fixt
   const childManager = run('/usr/bin/systemctl', ['show', '--value', '--property=InvocationID', childUnit]);
   const childEnrollment = {
     ...enrollment,
+    ref: 'sqlite:enrolled-' + childId,
     admission: { ...admission, id: childId },
     managerInvocation: childManager,
     request: { ...request, queueId: randomUUID(), claimIdentity: randomUUID(), invocation: randomUUID() },

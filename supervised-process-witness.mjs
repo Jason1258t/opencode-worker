@@ -51,6 +51,16 @@ function checkedAdmission(a) {
 function equalAdmission(a, b) {
   return admissionKeys.every((key) => a[key] === b[key]);
 }
+export function validSupervisedTaskRef(value) {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    value === value.trim() &&
+    !/[\p{C}]/u.test(value) &&
+    !['.', '..', 'capabilities'].includes(value)
+  );
+}
 function read(file, uid, mode, gid = undefined) {
   let fd;
   try {
@@ -153,9 +163,7 @@ export function loadSupervisedEnrollment(admissionId, expectedRole) {
     !['main', 'freellmapi'].includes(r.executorId) ||
     !/^[a-z][a-z0-9-]{0,47}$/.test(r.profileId) ||
     !(typeof r.branch === 'string' && /^[a-zA-Z0-9/_.-]{1,120}$/.test(r.branch)) ||
-    typeof enrollment.ref !== 'string' ||
-    !/^tfc:[\w.-]+\/[\w.-]+:[1-9][0-9]*$/.test(enrollment.ref) ||
-    enrollment.ref.slice(enrollment.ref.lastIndexOf(':') + 1) !== String(a.devId)
+    !validSupervisedTaskRef(enrollment.ref)
   )
     throw Error('Rejected enrollment scope');
   const uids = [enrollment.controllerUid, enrollment.runnerUid, enrollment.witnessUid];

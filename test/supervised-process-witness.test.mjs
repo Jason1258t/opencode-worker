@@ -9,7 +9,15 @@ import {
   loadSupervisedEnrollment,
   sameProcessObservation,
   populatedCgroup,
+  validSupervisedTaskRef,
 } from '../supervised-process-witness.mjs';
+
+test('TaskRef остаётся непрозрачной идентичностью выбранного TaskService', () => {
+  for (const ref of ['tfc:workspace/project:7', 'sqlite:enrolled-task', '7', 'local-task-uuid'])
+    assert.equal(validSupervisedTaskRef(ref), true);
+  for (const ref of ['', '.', '..', 'capabilities', ' task', 'task\n', 'task\u0000other', 'x'.repeat(257), null])
+    assert.equal(validSupervisedTaskRef(ref), false);
+});
 
 test('CLI rejects arbitrary paths/operations without systemctl command surface', () => {
   for (const args of [
