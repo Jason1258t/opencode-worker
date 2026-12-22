@@ -1,0 +1,473 @@
+// Только изолированная GitHub-hosted машина; никаких моделей, Pack HTTP или рабочих задач.
+import * as fs from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { sign } from 'node:crypto';
+import { brokerSigningBytes, dispatchScopeHash } from '../supervised-broker.mjs';
+if (
+  process.platform !== 'linux' ||
+  process.getuid() !== 0 ||
+  process.env.GITHUB_ACTIONS !== 'true' ||
+  process.env.RUNNER_ENVIRONMENT !== 'github-hosted' ||
+  fs.readFileSync('/proc/1/comm', 'utf8').trim() !== 'systemd'
+)
+  throw Error('Только disposable GH systemd root');
+const base = '/var/lib/ocw-supervised';
+if (fs.existsSync(base)) throw Error('Чужой supervisor namespace');
+const tag = 'ocb' + randomBytes(4).toString('hex');
+const users = ['c', 'r', 'w', 'x'].map((s) => tag + s);
+const group = tag + 'g';
+const witnessGroup = tag + 'w';
+const createdUsers = [],
+  createdGroups = [];
+let namespaceCreated = false,
+  sourceCreated = false;
+const ids = [randomBytes(16).toString('hex'), randomBytes(16).toString('hex'), randomBytes(16).toString('hex')];
+const source = '/opt/ocw-broker-source-' + tag;
+const evidence = resolve('native-broker-evidence');
+fs.mkdirSync(evidence, { recursive: true });
+const run = (cmd, args) =>
+  execFileSync(cmd, args, { encoding: 'utf8', timeout: 20000, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } }).trim();
+const records = [];
+const services = [];
+const capture = (name, value) => {
+  fs.writeFileSync(join(evidence, name + '.json'), JSON.stringify(value, null, 2));
+  return value;
+};
+const as = (user, args) =>
+  spawnSync('/usr/sbin/runuser', ['-u', user, '--', process.execPath, ...args], { encoding: 'utf8', timeout: 20000 });
+const call = (id, op, mode) => as(users[0], [source + '/supervised-broker-cli.mjs', op, id, ...(mode ? [mode] : [])]);
+const ok = (name, result) => {
+  capture(name, result);
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+};
+async function stopService(service) {
+  if (service.exitCode !== null || service.signalCode !== null) return;
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('Broker shutdown deadline')), 20000);
+    service.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    service.kill('SIGTERM');
+  });
+}
+try {
+  run('/usr/sbin/groupadd', [group]);
+  createdGroups.push(group);
+  run('/usr/sbin/groupadd', [witnessGroup]);
+  createdGroups.push(witnessGroup);
+  for (const user of users) {
+    run('/usr/sbin/useradd', ['--no-create-home', '--shell', '/usr/sbin/nologin', user]);
+    createdUsers.push(user);
+  }
+  run('/usr/sbin/usermod', ['-a', '-G', group, users[0]]);
+  for (const user of [users[0], users[2]]) run('/usr/sbin/usermod', ['-a', '-G', witnessGroup, user]);
+  const uids = users.map((u) => Number(run('/usr/bin/id', ['-u', u])));
+  const controllerGid = Number(run('/usr/bin/id', ['-g', users[0]]));
+  const gid = Number(run('/usr/bin/getent', ['group', group]).split(':')[2]);
+  const witnessGid = Number(run('/usr/bin/getent', ['group', witnessGroup]).split(':')[2]);
+  const rogue = async () => {
+    const child = spawn('/usr/sbin/runuser', ['-u', users[1], '--', '/usr/bin/sleep', '30'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    services.push(child);
+    await new Promise((r) => setTimeout(r, 150));
+    const found = fs
+      .readdirSync('/proc')
+      .filter((p) => /^[1-9][0-9]*$/.test(p))
+      .some((p) => {
+        try {
+          return new RegExp('^Uid:\\s+' + uids[1] + '\\s', 'm').test(fs.readFileSync('/proc/' + p + '/status', 'utf8'));
+        } catch {
+          return false;
+        }
+      });
+    assert.equal(found, true);
+    return child;
+  };
+
+  fs.mkdirSync(base, { mode: 0o755 });
+  namespaceCreated = true;
+  fs.mkdirSync(source, { mode: 0o755 });
+  sourceCreated = true;
+  for (const file of [
+    'supervised-broker.mjs',
+    'supervised-broker-cli.mjs',
+    'supervised-process-witness.mjs',
+    'supervised-witness-cli.mjs',
+    'supervised-evidence.mjs',
+    'supervised-live-witness.mjs',
+  ])
+    fs.copyFileSync(resolve(file), join(source, file));
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  for (const id of ids) {
+    const root = join(base, id);
+    fs.mkdirSync(root, { mode: 0o755 });
+    fs.mkdirSync(root + '/supervisor', { mode: 0o750 });
+    fs.chownSync(root + '/supervisor', 0, gid);
+    fs.mkdirSync(root + '/witness', { mode: 0o750 });
+    fs.chownSync(root + '/witness', uids[2], witnessGid);
+    fs.mkdirSync(root + '/controller', { mode: 0o700 });
+    fs.chownSync(root + '/controller', uids[0], controllerGid);
+    fs.writeFileSync(root + '/controller/supervisor-key.pem', privateKey.export({ format: 'pem', type: 'pkcs8' }), {
+      mode: 0o600,
+    });
+    fs.chownSync(root + '/controller/supervisor-key.pem', uids[0], controllerGid);
+    const runnerUid = id === ids[2] ? uids[3] : uids[1];
+    const unit = 'ocw-supervised-' + id + '.service';
+    const path = '/run/systemd/system/' + unit;
+    const text = `[Service]\nType=exec\nUser=${runnerUid}\nDynamicUser=no\nRestart=no\nExecStart=${id === ids[1] ? '/usr/bin/false' : '/usr/bin/sleep 30'}\nNoNewPrivileges=yes\nPrivateNetwork=yes\nKillMode=control-group\nRuntimeMaxSec=40\n`;
+    fs.writeFileSync(path, text, { mode: 0o644 });
+    run('/usr/bin/systemctl', ['daemon-reload']);
+    const effective = run('/usr/bin/systemctl', ['show', '--value', '--property=ExecStart', unit]);
+    const commandFingerprint = effective.slice(0, effective.indexOf(' ; start_time='));
+    const e = {
+      admission: {
+        id,
+        project: 'native-broker',
+        devId: 1,
+        generation: 1,
+        attempt: 1,
+        version: 1,
+        expiresAt: Date.now() + 120000,
+      },
+      ref: 'tfc:native/native-broker:1',
+      devId: 1,
+      request: {
+        queueId: randomUUID(),
+        generation: 1,
+        attempt: 1,
+        project: 'native-broker',
+        expectedRev: 1,
+        claimIdentity: randomUUID(),
+        executorId: 'main',
+        profileId: 'native-broker',
+        branch: 'fixture/native',
+        invocation: randomUUID(),
+      },
+      controllerUid: uids[0],
+      runnerUid,
+      witnessUid: uids[2],
+      witnessReadGid: witnessGid,
+      supervisorControlGid: gid,
+      unitSha256: createHash('sha256').update(text).digest('hex'),
+      unitCommandSha256: createHash('sha256').update(commandFingerprint).digest('hex'),
+      supervisorControlPublicKey: publicKey.export({ format: 'pem', type: 'spki' }),
+    };
+    fs.writeFileSync(root + '/dispatch-enrollment.json', JSON.stringify(e), { mode: 0o444 });
+    records.push({ root, unit, path, e });
+  }
+  run('/usr/bin/systemctl', ['daemon-reload']);
+  const startServer = async (id) => {
+    const service = spawn(process.execPath, [source + '/supervised-broker-cli.mjs', 'serve', id], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '',
+      stderr = '';
+    service.stdout.on('data', (d) => (stdout += d));
+    service.stderr.on('data', (d) => (stderr += d));
+    services.push(service);
+    for (let n = 0; n < 100 && !fs.existsSync(join(base, id, 'supervisor/broker.sock')); n++)
+      await new Promise((r) => setTimeout(r, 25));
+    assert.equal(fs.existsSync(join(base, id, 'supervisor/broker.sock')), true, stderr);
+    return service;
+  };
+  const first = await startServer(ids[0]);
+  await startServer(ids[1]);
+  const r = records[0];
+  assert.notEqual(call(ids[0], 'reserve').status, 0); // Исходный режим hold.
+  ok('mode-normal', call(ids[0], 'mode', 'normal'));
+  const nonceCount = () => {
+    const db = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+    try {
+      return db.prepare('SELECT count(*) AS n FROM broker_nonce').get().n;
+    } finally {
+      db.close();
+    }
+  };
+  fs.writeFileSync(
+    source + '/raw.mjs',
+    `import net from 'node:net';const value=JSON.parse(process.argv[2]);const socket=net.createConnection(${JSON.stringify(records[0].root + '/supervisor/broker.sock')});let data='';socket.setTimeout(3000,()=>process.exit(2));socket.on('error',()=>process.exit(3));socket.on('connect',()=>socket.write(JSON.stringify(value)+'\\n'));socket.on('data',d=>data+=d);socket.on('end',()=>console.log(data));`,
+    { mode: 0o644 },
+  );
+
+  const rawEnvelope = {
+    protocol: 'ocw-supervisor/v1',
+    id: ids[0],
+    scopeHash: dispatchScopeHash(r.e),
+    boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+    nonce: randomUUID(),
+    op: 'inspect',
+    mode: null,
+    expiresAt: Date.now() + 15000,
+  };
+  rawEnvelope.signature = sign(null, brokerSigningBytes(ids[0], rawEnvelope), privateKey).toString('base64');
+  const rawCall = (value) => as(users[0], [source + '/raw.mjs', JSON.stringify(value)]);
+  const validRaw = ok('raw-valid', rawCall(rawEnvelope));
+  assert.equal(validRaw.result.state, 'not-dispatched');
+  const beforeWrong = nonceCount();
+  const wrongKey = generateKeyPairSync('ed25519').privateKey;
+  const invalidSigned = { ...rawEnvelope, nonce: randomUUID() };
+  invalidSigned.signature = sign(null, brokerSigningBytes(ids[0], invalidSigned), wrongKey).toString('base64');
+  for (const [name, value] of [
+    ['wrong-key', invalidSigned],
+    ['mutated-op', { ...rawEnvelope, op: 'reserve' }],
+    ['replayed-nonce', rawEnvelope],
+  ]) {
+    const result = ok('raw-' + name, rawCall(value));
+    assert.equal(result.error, 'held');
+  }
+  for (const [name, patch] of [
+    ['scope', { scopeHash: 'd'.repeat(64) }],
+    ['boot', { boot: randomUUID() }],
+  ]) {
+    const changed = { ...rawEnvelope, ...patch, nonce: randomUUID() };
+    changed.signature = sign(null, brokerSigningBytes(ids[0], changed), privateKey).toString('base64');
+    assert.equal(ok('raw-wrong-' + name, rawCall(changed)).error, 'held');
+  }
+  assert.equal(nonceCount(), beforeWrong);
+  const originalUnit = fs.readFileSync(r.path);
+  fs.appendFileSync(r.path, '\n# changed root pin\n');
+  assert.notEqual(call(ids[0], 'reserve').status, 0);
+  fs.writeFileSync(r.path, originalUnit);
+  const changedText = originalUnit.toString().replace('/usr/bin/sleep 30', '/usr/bin/sleep 31');
+  fs.writeFileSync(r.path, changedText);
+  const changedProfile = {
+    ...r.e,
+    unitSha256: createHash('sha256').update(changedText).digest('hex'),
+    unitCommandSha256: createHash('sha256')
+      .update('{ path=/usr/bin/sleep ; argv[]=/usr/bin/sleep 31 ; ignore_errors=no')
+      .digest('hex'),
+  };
+  fs.writeFileSync(r.root + '/dispatch-enrollment.json', JSON.stringify(changedProfile));
+  const staleLoaded = {
+    protocol: 'ocw-supervisor/v1',
+    id: ids[0],
+    scopeHash: dispatchScopeHash(r.e),
+    boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+    nonce: randomUUID(),
+    op: 'reserve',
+    mode: null,
+    expiresAt: Date.now() + 15000,
+  };
+  staleLoaded.scopeHash = dispatchScopeHash(changedProfile);
+  staleLoaded.signature = sign(null, brokerSigningBytes(ids[0], staleLoaded), privateKey).toString('base64');
+  const staleReply = spawnSync(process.execPath, [source + '/supervised-broker.mjs', 'handle', ids[0]], {
+    input: JSON.stringify(staleLoaded),
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  capture('stale-loaded-command-denied', staleReply);
+  assert.notEqual(staleReply.status, 0);
+  const unchangedDb = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  try {
+    assert.equal(unchangedDb.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[0]), undefined);
+  } finally {
+    unchangedDb.close();
+  }
+  fs.writeFileSync(r.path, originalUnit);
+  fs.writeFileSync(r.root + '/dispatch-enrollment.json', JSON.stringify(r.e));
+  run('/usr/bin/systemctl', ['daemon-reload']);
+
+  const beforeReserveRogue = await rogue();
+  assert.notEqual(capture('rogue-reserve-denied', call(ids[0], 'reserve')).status, 0);
+  await stopService(beforeReserveRogue);
+  assert.equal(ok('reserve', call(ids[0], 'reserve')).state, 'reserved');
+  assert.notEqual(call(ids[0], 'start').status, 0); // Нет consume permit.
+  ok('competitor-mode', call(ids[1], 'mode', 'normal'));
+  assert.notEqual(capture('competitor-denied', call(ids[1], 'reserve')).status, 0);
+  for (const user of [users[1], users[2]])
+    assert.notEqual(as(user, [source + '/supervised-broker-cli.mjs', 'inspect', ids[0]]).status, 0);
+  const permit = {
+    schema: 1,
+    scopeHash: createHash('sha256').update(JSON.stringify(r.e)).digest('hex'),
+    boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+    managerInvocation: null,
+    receiptSha256: 'c'.repeat(64),
+    source: 'taskservice-authority',
+    purpose: 'consume',
+  };
+  fs.writeFileSync(r.root + '/supervisor/dispatch-permit.json', JSON.stringify(permit), { mode: 0o444 });
+  const beforeStartRogue = await rogue();
+  assert.notEqual(capture('rogue-start-denied', call(ids[0], 'start')).status, 0);
+  assert.equal(ok('rogue-start-lane-held', call(ids[0], 'inspect')).state, 'reserved');
+  await stopService(beforeStartRogue);
+  const started = ok('one-start', call(ids[0], 'start'));
+  assert.equal(started.state, 'dispatched');
+  const enrolled = fs.readFileSync(r.root + '/enrollment.json');
+  const witnessLaunch = ok(
+    'root-enrollment-witness-launch',
+    as(users[2], [source + '/supervised-witness-cli.mjs', 'launch', ids[0]]),
+  );
+  assert.equal(witnessLaunch.launch.invocation, started.managerInvocation);
+  assert.deepEqual(witnessLaunch.request, r.e.request);
+  const ctrlRead = as(users[0], [
+    '--input-type=module',
+    '-e',
+    `import {readWitnessFrame} from '${source}/supervised-process-witness.mjs';console.log(JSON.stringify(readWitnessFrame('${ids[0]}','launch.json')));`,
+  ]);
+  assert.deepEqual(ok('root-enrollment-controller-read', ctrlRead), witnessLaunch);
+  const liveWitness = spawn(
+    '/usr/sbin/runuser',
+    ['-u', users[2], '--', process.execPath, source + '/supervised-live-witness.mjs', 'serve', ids[0]],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  services.push(liveWitness);
+  for (let n = 0; n < 40 && !fs.existsSync(r.root + '/witness/live.sock'); n++)
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  const liveRead = () => as(users[0], [source + '/supervised-live-witness.mjs', 'read', ids[0]]);
+  assert.equal(ok('pre-stop-live', liveRead()).launch.invocation, started.managerInvocation);
+
+  const manager = started.managerInvocation;
+  assert.equal(ok('replay', call(ids[0], 'start')).managerInvocation, manager);
+  await stopService(first);
+  await startServer(ids[0]);
+  assert.equal(ok('restart-replay', call(ids[0], 'start')).managerInvocation, manager);
+  assert.deepEqual(fs.readFileSync(r.root + '/enrollment.json'), enrolled);
+  capture('kernel-before-stop', run('/usr/bin/systemctl', ['show', r.unit]));
+  const stopping = ok('stop', call(ids[0], 'stop'));
+  capture('kernel-after-stop', run('/usr/bin/systemctl', ['show', r.unit]));
+  const cancellation = JSON.parse(fs.readFileSync(r.root + '/cancelled', 'utf8'));
+  assert.equal(cancellation.managerInvocation, manager);
+  const reader = ok(
+    'post-stop-historical-unsafe',
+    as(users[0], [source + '/supervised-evidence.mjs', 'terminal', ids[0], 'project-checker']),
+  );
+  assert.equal(reader.evidence.phase, 'held-cancelled-unconfirmed');
+  assert.notEqual(capture('post-stop-live-denied', liveRead()).status, 0);
+
+  assert.ok(['stop-intent', 'drained-held'].includes(stopping.state));
+  let drained;
+  for (let n = 0; n < 40; n++) {
+    drained = ok('drain-' + n, call(ids[0], 'inspect'));
+    if (drained.state === 'drained-held') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(drained.state, 'drained-held');
+  assert.notEqual(call(ids[1], 'reserve').status, 0);
+  assert.notEqual(call(ids[0], 'release').status, 0);
+  fs.writeFileSync(
+    r.root + '/supervisor/release-permit.json',
+    JSON.stringify({ ...permit, managerInvocation: manager, purpose: 'terminal-or-revocation' }),
+    { mode: 0o444 },
+  );
+  const beforeReleaseRogue = await rogue();
+  assert.notEqual(capture('rogue-release-denied', call(ids[0], 'release')).status, 0);
+  assert.equal(ok('rogue-release-lane-held', call(ids[0], 'inspect')).state, 'drained-held');
+  await stopService(beforeReleaseRogue);
+  assert.equal(ok('release', call(ids[0], 'release')).state, 'released');
+  assert.equal(fs.existsSync(r.root + '/cancelled'), true);
+  assert.equal(ok('tombstone', call(ids[0], 'start')).state, 'released');
+  assert.equal(ok('competitor-after-release', call(ids[1], 'reserve')).state, 'reserved');
+  const second = records[1];
+  const unknownPermit = { ...permit, scopeHash: createHash('sha256').update(JSON.stringify(second.e)).digest('hex') };
+  fs.writeFileSync(second.root + '/supervisor/dispatch-permit.json', JSON.stringify(unknownPermit), { mode: 0o444 });
+  assert.equal(ok('unknown-start', call(ids[1], 'start')).state, 'dispatch-unknown');
+  const initialAttempt = run('/usr/bin/systemctl', [
+    'show',
+    '--value',
+    '--property=ExecMainStartTimestampMonotonic',
+    second.unit,
+  ]);
+  assert.equal(ok('unknown-replay', call(ids[1], 'start')).state, 'dispatch-unknown');
+  assert.equal(
+    run('/usr/bin/systemctl', ['show', '--value', '--property=ExecMainStartTimestampMonotonic', second.unit]),
+    initialAttempt,
+  );
+  assert.notEqual(call(ids[1], 'release').status, 0);
+  const race = records[2];
+  // Новый ID ещё не имеет profile fence: отказ обязан происходить на реально устаревшем loaded unit.
+  const staleRaceText = fs.readFileSync(race.path, 'utf8').replace('/usr/bin/sleep 30', '/usr/bin/sleep 31');
+  fs.writeFileSync(race.path, staleRaceText);
+  race.e.unitSha256 = createHash('sha256').update(staleRaceText).digest('hex');
+  race.e.unitCommandSha256 = createHash('sha256')
+    .update('{ path=/usr/bin/sleep ; argv[]=/usr/bin/sleep 31 ; ignore_errors=no')
+    .digest('hex');
+  fs.writeFileSync(race.root + '/dispatch-enrollment.json', JSON.stringify(race.e));
+  await startServer(ids[2]);
+  ok('race-mode', call(ids[2], 'mode', 'normal'));
+  assert.notEqual(capture('fresh-profile-stale-loaded-denied', call(ids[2], 'reserve')).status, 0);
+  const untouched = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  try {
+    assert.equal(untouched.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[2]), undefined);
+  } finally {
+    untouched.close();
+  }
+  run('/usr/bin/systemctl', ['daemon-reload']);
+  assert.equal(ok('race-reserve', call(ids[2], 'reserve')).state, 'reserved');
+  const racePermit = { ...permit, scopeHash: createHash('sha256').update(JSON.stringify(race.e)).digest('hex') };
+  fs.writeFileSync(race.root + '/supervisor/dispatch-permit.json', JSON.stringify(racePermit), { mode: 0o444 });
+  fs.writeFileSync(
+    race.root + '/supervisor/release-permit.json',
+    JSON.stringify({ ...racePermit, purpose: 'unused-revocation' }),
+    { mode: 0o444 },
+  );
+  const direct = (op) =>
+    new Promise((resolve) => {
+      const envelope = {
+        protocol: 'ocw-supervisor/v1',
+        id: ids[2],
+        scopeHash: dispatchScopeHash(race.e),
+        boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+        nonce: randomUUID(),
+        op,
+        mode: null,
+        expiresAt: Date.now() + 15000,
+      };
+      envelope.signature = sign(null, brokerSigningBytes(ids[2], envelope), privateKey).toString('base64');
+      const child = spawn(process.execPath, [source + '/supervised-broker.mjs', 'handle', ids[2]], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '',
+        stderr = '';
+      const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
+      child.stdout.on('data', (d) => (stdout += d));
+      child.stderr.on('data', (d) => (stderr += d));
+      child.once('exit', (status, signal) => {
+        clearTimeout(timer);
+        resolve({ status, signal, stdout, stderr });
+      });
+      child.stdin.end(JSON.stringify(envelope));
+    });
+  const results = await Promise.all([direct('start'), direct('release')]);
+  capture('race-root-processes', results);
+  const final = ok('race-final', call(ids[2], 'inspect'));
+  assert.ok(['released', 'dispatched', 'dispatch-unknown'].includes(final.state));
+  const raceDb = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  try {
+    const starts = raceDb
+      .prepare("SELECT count(*) AS n FROM broker_journal WHERE id=? AND state='dispatch-unknown'")
+      .get(ids[2]).n;
+    assert.ok(starts <= 1);
+    const lane = raceDb.prepare('SELECT id FROM broker_lane WHERE runner=?').get(race.e.runnerUid);
+    if (final.state === 'released') {
+      assert.equal(starts, 0);
+      assert.equal(lane, undefined);
+      assert.equal(run('/usr/bin/systemctl', ['show', '--value', '--property=MainPID', race.unit]), '0');
+    } else assert.equal(lane.id, ids[2]);
+  } finally {
+    raceDb.close();
+  }
+
+  capture('verdict', {
+    passed: true,
+    scope:
+      'root broker synthetic process; fixture-not-PackHTTP permits; no actual Pack consume/terminal HTTP or task/model effects',
+  });
+} finally {
+  for (const service of services) await stopService(service).catch(() => {});
+  for (const record of records) {
+    spawnSync('/usr/bin/systemctl', ['stop', record.unit], { timeout: 10000 });
+    fs.rmSync(record.path, { force: true });
+  }
+  spawnSync('/usr/bin/systemctl', ['daemon-reload'], { timeout: 10000 });
+  if (namespaceCreated) fs.rmSync(base, { recursive: true, force: true });
+  if (sourceCreated) fs.rmSync(source, { recursive: true, force: true });
+  for (const user of createdUsers.reverse()) spawnSync('/usr/sbin/userdel', [user], { timeout: 10000 });
+  for (const ownedGroup of createdGroups.reverse()) spawnSync('/usr/sbin/groupdel', [ownedGroup], { timeout: 10000 });
+}

@@ -1,0 +1,759 @@
+#!/usr/bin/env node
+import * as fs from 'node:fs';
+import { join, dirname } from 'node:path';
+import { createHash, randomBytes, createPublicKey, verify } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { validSupervisedTaskRef } from './supervised-process-witness.mjs';
+const base = '/var/lib/ocw-supervised';
+const hex = /^[a-f0-9]{32}$/;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const exact = (v, keys) =>
+  v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).sort().join() === [...keys].sort().join();
+const fail = () => {
+  throw Error('Операция supervisor удержана');
+};
+function ancestors(path) {
+  for (let dir = path; ; dir = dirname(dir)) {
+    const s = fs.lstatSync(dir);
+    if (!s.isDirectory() || s.uid !== 0 || s.mode & 0o022) fail();
+    if (dir === '/') break;
+  }
+}
+function readFile(path, mode) {
+  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const s = fs.fstatSync(fd);
+    if (
+      !s.isFile() ||
+      s.uid !== 0 ||
+      s.nlink !== 1 ||
+      (mode === undefined && s.mode & 0o7022) ||
+      (mode !== undefined && (s.mode & 0o7777) !== mode) ||
+      s.size > 16384
+    )
+      fail();
+    const b = Buffer.alloc(16385);
+    const n = fs.readSync(fd, b);
+    if (n !== s.size) fail();
+    return b.subarray(0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+const parse = (b) => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(b));
+export function validateDispatchEnrollment(e, id) {
+  if (
+    !hex.test(id) ||
+    !exact(e, [
+      'admission',
+      'ref',
+      'devId',
+      'request',
+      'controllerUid',
+      'runnerUid',
+      'witnessUid',
+      'witnessReadGid',
+      'supervisorControlGid',
+      'unitSha256',
+      'unitCommandSha256',
+      'supervisorControlPublicKey',
+    ])
+  )
+    fail();
+  const a = e.admission,
+    r = e.request;
+  if (
+    !exact(a, ['id', 'project', 'devId', 'generation', 'attempt', 'version', 'expiresAt']) ||
+    a.id !== id ||
+    a.version !== 1 ||
+    ![a.devId, a.generation, a.attempt, a.expiresAt].every((v) => Number.isSafeInteger(v) && v > 0) ||
+    e.devId !== a.devId ||
+    !exact(r, [
+      'queueId',
+      'generation',
+      'attempt',
+      'project',
+      'expectedRev',
+      'claimIdentity',
+      'executorId',
+      'profileId',
+      'branch',
+      'invocation',
+    ]) ||
+    ![r.queueId, r.claimIdentity, r.invocation].every((v) => typeof v === 'string' && uuid.test(v)) ||
+    !Number.isSafeInteger(r.expectedRev) ||
+    r.expectedRev < 1 ||
+    !Number.isSafeInteger(r.expectedRev + 1) ||
+    r.project !== a.project ||
+    r.generation !== a.generation ||
+    r.attempt !== a.attempt ||
+    ![r.project, r.profileId].every((v) => typeof v === 'string' && /^[a-z][a-z0-9-]{0,47}$/.test(v)) ||
+    !['main', 'freellmapi'].includes(r.executorId) ||
+    typeof r.branch !== 'string' ||
+    !/^[a-zA-Z0-9/_.-]{1,120}$/.test(r.branch) ||
+    !validSupervisedTaskRef(e.ref) ||
+    typeof e.unitCommandSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(e.unitCommandSha256) ||
+    typeof e.unitSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(e.unitSha256) ||
+    typeof e.supervisorControlPublicKey !== 'string'
+  )
+    fail();
+  const u = [e.controllerUid, e.runnerUid, e.witnessUid];
+  if (
+    !u.every((v) => Number.isSafeInteger(v) && v > 0) ||
+    new Set(u).size !== 3 ||
+    ![e.witnessReadGid, e.supervisorControlGid].every((v) => Number.isSafeInteger(v) && v > 0) ||
+    e.witnessReadGid === e.supervisorControlGid
+  )
+    fail();
+  const key = createPublicKey(e.supervisorControlPublicKey);
+  if (
+    key.asymmetricKeyType !== 'ed25519' ||
+    key.export({ format: 'pem', type: 'spki' }) !== e.supervisorControlPublicKey
+  )
+    fail();
+  return structuredClone(e);
+}
+export function dispatchScopeHash(e) {
+  return createHash('sha256')
+    .update(JSON.stringify(validateDispatchEnrollment(e, e.admission.id)))
+    .digest('hex');
+}
+export function brokerSigningBytes(id, value) {
+  return Buffer.from(
+    JSON.stringify([
+      'ocw-supervisor/v1',
+      id,
+      value.scopeHash,
+      value.boot,
+      value.nonce,
+      value.op,
+      value.mode,
+      value.expiresAt,
+    ]),
+  );
+}
+export function verifyBrokerEnvelope(e, id, value, now = Date.now(), expectedBoot = boot()) {
+  if (
+    !exact(value, ['protocol', 'id', 'scopeHash', 'boot', 'nonce', 'op', 'mode', 'expiresAt', 'signature']) ||
+    value.protocol !== 'ocw-supervisor/v1' ||
+    value.id !== id ||
+    typeof value.scopeHash !== 'string' ||
+    value.scopeHash !== dispatchScopeHash(e) ||
+    typeof value.boot !== 'string' ||
+    !uuid.test(value.boot) ||
+    value.boot !== expectedBoot ||
+    typeof value.nonce !== 'string' ||
+    !uuid.test(value.nonce) ||
+    !['reserve', 'release', 'start', 'inspect', 'stop', 'journal', 'mode'].includes(value.op) ||
+    !(value.op === 'mode' ? ['normal', 'hold'].includes(value.mode) : value.mode === null) ||
+    !Number.isSafeInteger(value.expiresAt) ||
+    value.expiresAt <= now ||
+    value.expiresAt - now > 15000 ||
+    typeof value.signature !== 'string'
+  )
+    fail();
+  const signature = Buffer.from(value.signature, 'base64');
+  if (
+    signature.length !== 64 ||
+    signature.toString('base64') !== value.signature ||
+    !verify(null, brokerSigningBytes(id, value), e.supervisorControlPublicKey, signature)
+  )
+    fail();
+  return value;
+}
+export function loadDispatchEnrollment(id) {
+  if (process.platform !== 'linux' || !hex.test(id)) fail();
+  const root = join(base, id);
+  ancestors(root);
+  return {
+    root,
+    enrollment: validateDispatchEnrollment(parse(readFile(join(root, 'dispatch-enrollment.json'), 0o444)), id),
+  };
+}
+function writeOnce(dir, name, value, mode = 0o444) {
+  const temp = join(dir, '.stage-' + randomBytes(8).toString('hex'));
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(value));
+    fs.fchmodSync(fd, mode);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.linkSync(temp, join(dir, name));
+  } finally {
+    fs.unlinkSync(temp);
+  }
+  const d = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  try {
+    fs.fsyncSync(d);
+  } finally {
+    fs.closeSync(d);
+  }
+}
+const properties = [
+  'Id',
+  'LoadState',
+  'ActiveState',
+  'SubState',
+  'User',
+  'DynamicUser',
+  'Restart',
+  'DropInPaths',
+  'FragmentPath',
+  'NeedDaemonReload',
+  'Transient',
+  'NoNewPrivileges',
+  'ExecStart',
+  'ExecStartPre',
+  'ExecStartPost',
+  'ExecCondition',
+  'ExecStop',
+  'ExecStopPost',
+  'KillMode',
+  'Delegate',
+  'InvocationID',
+  'ControlGroup',
+  'MainPID',
+  'ExecMainPID',
+];
+function manager(unit) {
+  const text = execFileSync('/usr/bin/systemctl', ['show', '--no-pager', '--property=' + properties.join(','), unit], {
+    encoding: 'utf8',
+    timeout: 5000,
+    maxBuffer: 16384,
+    env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+  });
+  const state = Object.fromEntries(
+    text
+      .trimEnd()
+      .split('\n')
+      .map((l) => {
+        const i = l.indexOf('=');
+        return [l.slice(0, i), l.slice(i + 1)];
+      }),
+  );
+  if (!exact(state, properties) || state.Id !== unit || state.LoadState !== 'loaded') fail();
+  return state;
+}
+function pinned(state, e, unit) {
+  if (
+    state.User !== String(e.runnerUid) ||
+    state.DynamicUser !== 'no' ||
+    state.Restart !== 'no' ||
+    state.NeedDaemonReload !== 'no' ||
+    state.Transient !== 'no' ||
+    state.NoNewPrivileges !== 'yes' ||
+    state.ExecStartPre !== '' ||
+    state.ExecStartPost !== '' ||
+    state.ExecCondition !== '' ||
+    state.ExecStop !== '' ||
+    state.ExecStopPost !== '' ||
+    state.KillMode !== 'control-group' ||
+    state.Delegate !== 'no' ||
+    state.DropInPaths !== '' ||
+    !['/etc/systemd/system/' + unit, '/run/systemd/system/' + unit].includes(state.FragmentPath)
+  )
+    fail();
+  const command = state.ExecStart;
+  if (
+    typeof command !== 'string' ||
+    (command.match(/\{ path=/g) || []).length !== 1 ||
+    !command.endsWith(' }') ||
+    !command.includes(' ; start_time=')
+  )
+    fail();
+  const fingerprint = command.slice(0, command.indexOf(' ; start_time='));
+  if (
+    !fingerprint.endsWith(' ; ignore_errors=no') ||
+    createHash('sha256').update(fingerprint).digest('hex') !== e.unitCommandSha256
+  )
+    fail();
+  ancestors(dirname(state.FragmentPath));
+  if (createHash('sha256').update(readFile(state.FragmentPath)).digest('hex') !== e.unitSha256) fail();
+}
+const boot = () => {
+  const v = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  if (!uuid.test(v)) fail();
+  return v;
+};
+function populated(cgroup) {
+  if (fs.statfsSync('/sys/fs/cgroup').type !== 0x63677270) fail();
+  const dir = join('/sys/fs/cgroup', cgroup);
+  try {
+    const events = fs.readFileSync(join(dir, 'cgroup.events'), 'utf8');
+    if (/^populated 1$/m.test(events)) return true;
+    if (/^populated 0$/m.test(events)) return false;
+    fail();
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    if (!fs.lstatSync('/sys/fs/cgroup/system.slice').isDirectory() || fs.lstatSync(dir, { throwIfNoEntry: false }))
+      fail();
+    return false;
+  }
+}
+// Это fail-closed наблюдение, а не блокировка fork/UID: альтернативные launch inputs запрещает host preflight.
+export function assertRunnerAbsent(uid) {
+  if (
+    process.platform !== 'linux' ||
+    process.getuid() !== 0 ||
+    !Number.isSafeInteger(uid) ||
+    uid < 1 ||
+    fs.statfsSync('/proc').type !== 0x9fa0
+  )
+    fail();
+  const pids = () =>
+    fs
+      .readdirSync('/proc')
+      .filter((v) => /^[1-9][0-9]*$/.test(v))
+      .sort();
+  const before = pids();
+  for (const pid of before) {
+    const dir = join('/proc', pid);
+    const status = () => {
+      const text = fs.readFileSync(join(dir, 'status'), 'utf8');
+      const match = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m.exec(text);
+      if (!match) fail();
+      return match.slice(1).map(Number);
+    };
+    const stamp = () => {
+      const text = fs.readFileSync(join(dir, 'stat'), 'utf8');
+      const end = text.lastIndexOf(')');
+      const fields = text
+        .slice(end + 2)
+        .trim()
+        .split(/\s+/);
+      if (end < 1 || !/^\d+$/.test(fields[19] ?? '')) fail();
+      return fields[19];
+    };
+    const start = stamp(),
+      owners = status();
+    if (owners.includes(uid)) fail();
+    if (stamp() !== start || !isDeepStrictEqual(owners, status())) fail();
+  }
+  if (!isDeepStrictEqual(before, pids())) fail();
+}
+
+export function openSupervisedBroker(id) {
+  if (process.platform !== 'linux' || process.getuid() !== 0) fail();
+  const initial = loadDispatchEnrollment(id);
+  const { root, enrollment: e } = initial;
+  const unit = 'ocw-supervised-' + id + '.service';
+  const dir = join(root, 'supervisor');
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory() || st.uid !== 0 || st.gid !== e.supervisorControlGid || (st.mode & 0o7777) !== 0o750) fail();
+  // Глобальная authority: SQLite находится вне каталогов runner/controller, не является очередью задач.
+  const database = join(base, 'supervisor.db');
+  if (!fs.existsSync(database)) {
+    try {
+      const fd = fs.openSync(database, 'wx', 0o600);
+      fs.closeSync(fd);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  const dbStat = fs.lstatSync(database);
+  if (!dbStat.isFile() || dbStat.uid !== 0 || dbStat.nlink !== 1 || (dbStat.mode & 0o7777) !== 0o600) fail();
+  const db = new DatabaseSync(database);
+  db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS broker_profile(id TEXT PRIMARY KEY,scopeHash TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS broker_dispatch(id TEXT PRIMARY KEY,scope TEXT NOT NULL,boot TEXT NOT NULL,state TEXT NOT NULL,manager TEXT,pid TEXT);
+    CREATE TABLE IF NOT EXISTS broker_lane(runner INTEGER PRIMARY KEY,id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS broker_mode(id TEXT PRIMARY KEY,value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS broker_nonce(nonce TEXT PRIMARY KEY,id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS broker_journal(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,state TEXT NOT NULL);
+    `);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('INSERT OR IGNORE INTO broker_profile VALUES (?,?)').run(id, dispatchScopeHash(e));
+    if (db.prepare('SELECT scopeHash FROM broker_profile WHERE id=?').get(id).scopeHash !== dispatchScopeHash(e))
+      fail();
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    db.close();
+    throw error;
+  }
+  db.prepare("INSERT OR IGNORE INTO broker_mode VALUES (?,'hold')").run(id);
+  const scope = JSON.stringify(e);
+  const row = () => db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(id);
+  const log = (state) => db.prepare('INSERT INTO broker_journal(id,state) VALUES (?,?)').run(id, state);
+  const tx = (fn) => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const saved = db.prepare('SELECT scope,boot FROM broker_dispatch WHERE id=?').get(id);
+      if (saved && (saved.scope !== scope || saved.boot !== boot())) fail();
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+  const revalidate = () => {
+    if (!isDeepStrictEqual(initial, loadDispatchEnrollment(id))) fail();
+  };
+  function permit(name, managerInvocation, boundBoot, purpose) {
+    const value = parse(readFile(join(dir, name), 0o444));
+    if (
+      !exact(value, ['schema', 'scopeHash', 'boot', 'managerInvocation', 'receiptSha256', 'source', 'purpose']) ||
+      value.schema !== 1 ||
+      value.scopeHash !== createHash('sha256').update(scope).digest('hex') ||
+      value.boot !== boundBoot ||
+      value.managerInvocation !== managerInvocation ||
+      !/^[a-f0-9]{64}$/.test(value.receiptSha256) ||
+      value.source !== 'taskservice-authority' ||
+      value.purpose !== purpose
+    )
+      fail();
+  }
+  const inspect = () => {
+    revalidate();
+    const saved = row();
+    const s = manager(unit);
+    pinned(s, e, unit);
+    if (!saved) return { state: 'not-dispatched' };
+    if (saved.scope !== scope || saved.boot !== boot()) return { state: 'held-identity' };
+    if (!saved.manager)
+      return {
+        state: ['reserved', 'released'].includes(saved.state) ? saved.state : 'dispatch-unknown',
+        boot: saved.boot,
+        laneOwner: db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id ?? null,
+      };
+    if (
+      saved.manager !== s.InvocationID ||
+      saved.pid !== s.ExecMainPID ||
+      !['', '/system.slice/' + unit].includes(s.ControlGroup)
+    )
+      return { state: 'held-identity' };
+    const present = populated('/system.slice/' + unit);
+    const again = manager(unit);
+    pinned(again, e, unit);
+    revalidate();
+    if (!isDeepStrictEqual(s, again) || saved.boot !== boot()) return { state: 'held-identity' };
+    const drained =
+      s.MainPID === '0' &&
+      !present &&
+      ['inactive', 'failed'].includes(s.ActiveState) &&
+      ['dead', 'failed'].includes(s.SubState);
+    if (drained && saved.state === 'stop-intent')
+      tx(() => {
+        if (db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id) fail();
+        if (
+          db
+            .prepare(
+              "UPDATE broker_dispatch SET state='drained-held' WHERE id=? AND state='stop-intent' AND scope=? AND boot=? AND manager=?",
+            )
+            .run(id, scope, saved.boot, saved.manager).changes !== 1
+        )
+          fail();
+        log('drained-held');
+      });
+    return {
+      state: drained && saved.state === 'stop-intent' ? 'drained-held' : saved.state,
+      drained,
+      managerInvocation: saved.manager,
+      boot: saved.boot,
+      pid: saved.pid,
+      unit,
+    };
+  };
+  return {
+    close() {
+      db.close();
+    },
+    handle(envelope) {
+      revalidate();
+      verifyBrokerEnvelope(e, id, envelope);
+      const existing = row();
+      if (existing && (existing.scope !== scope || existing.boot !== boot())) fail();
+      tx(() => {
+        db.prepare('INSERT INTO broker_nonce VALUES (?,?)').run(envelope.nonce, id);
+      });
+      const request = {
+        op: envelope.op,
+        request: e.request,
+        ...(envelope.op === 'mode' ? { mode: envelope.mode } : {}),
+      };
+      if (!exact(request, ['op', 'request']) && !exact(request, ['op', 'request', 'mode'])) fail();
+      if (
+        !isDeepStrictEqual(request.request, e.request) ||
+        !['reserve', 'release', 'start', 'inspect', 'stop', 'journal', 'mode'].includes(request.op)
+      )
+        fail();
+      if (request.op === 'mode') {
+        if (!exact(request, ['op', 'request', 'mode']) || !['normal', 'hold'].includes(request.mode)) fail();
+        db.prepare('UPDATE broker_mode SET value=? WHERE id=?').run(request.mode, id);
+        log('mode-' + request.mode);
+        return { mode: request.mode };
+      }
+      if (!exact(request, ['op', 'request'])) fail();
+      if (request.op === 'journal')
+        return {
+          journal: db.prepare('SELECT seq,state FROM broker_journal WHERE id=? ORDER BY seq DESC LIMIT 100').all(id),
+        };
+      if (request.op === 'inspect') return inspect();
+      if (request.op === 'stop') {
+        const saved = row();
+        if (saved?.state === 'drained-held') return inspect();
+        if (saved?.state === 'released')
+          return { state: 'released', boot: saved.boot, managerInvocation: saved.manager };
+        if (!saved || !saved.manager || saved.scope !== scope || saved.boot !== boot()) fail();
+        const s = manager(unit);
+        pinned(s, e, unit);
+        if (s.InvocationID !== saved.manager || s.ExecMainPID !== saved.pid) fail();
+        tx(() => {
+          if (db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id) fail();
+          const liveRow = row();
+          if (
+            !liveRow ||
+            !['dispatched', 'stop-intent'].includes(liveRow.state) ||
+            liveRow.scope !== scope ||
+            liveRow.boot !== saved.boot ||
+            liveRow.manager !== saved.manager
+          )
+            fail();
+          const cancellation = {
+            schema: 1,
+            scopeHash: dispatchScopeHash(e),
+            boot: saved.boot,
+            managerInvocation: saved.manager,
+          };
+          try {
+            writeOnce(root, 'cancelled', cancellation);
+          } catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+            if (!isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), cancellation)) fail();
+          }
+          // После EEXIST ссылка могла остаться от writer, упавшего до синхронизации каталога.
+          const cancellationDirectory = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+          try {
+            fs.fsyncSync(cancellationDirectory);
+          } finally {
+            fs.closeSync(cancellationDirectory);
+          }
+          if (
+            db
+              .prepare(
+                "UPDATE broker_dispatch SET state='stop-intent' WHERE id=? AND state IN ('dispatched','stop-intent') AND scope=? AND boot=? AND manager=?",
+              )
+              .run(id, scope, saved.boot, saved.manager).changes !== 1
+          )
+            fail();
+          log('stop-intent');
+        });
+        execFileSync('/usr/bin/systemctl', ['stop', '--no-block', unit], {
+          timeout: 5000,
+          maxBuffer: 1024,
+          env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+        });
+        return inspect();
+      }
+      const known = row();
+      if (request.op === 'release') {
+        const saved = row();
+        if (!saved) fail();
+        if (saved.state === 'released')
+          return { state: 'released', boot: saved.boot, managerInvocation: saved.manager };
+        if (saved.state === 'reserved' && saved.manager === null) {
+          assertRunnerAbsent(e.runnerUid);
+          permit('release-permit.json', null, saved.boot, 'unused-revocation');
+          const first = manager(unit);
+          pinned(first, e, unit);
+          if (
+            first.ActiveState !== 'inactive' ||
+            first.SubState !== 'dead' ||
+            first.MainPID !== '0' ||
+            populated('/system.slice/' + unit)
+          )
+            fail();
+          const again = manager(unit);
+          pinned(again, e, unit);
+          revalidate();
+          if (!isDeepStrictEqual(first, again) || saved.boot !== boot()) fail();
+          tx(() => {
+            if (db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id) fail();
+            if (
+              db
+                .prepare(
+                  "UPDATE broker_dispatch SET state='released' WHERE id=? AND state='reserved' AND manager IS NULL AND scope=? AND boot=?",
+                )
+                .run(id, scope, saved.boot).changes !== 1
+            )
+              fail();
+            db.prepare('DELETE FROM broker_lane WHERE runner=? AND id=?').run(e.runnerUid, id);
+            log('released-unused');
+          });
+          return { state: 'released' };
+        }
+        const observation = inspect();
+        const current = row();
+        if (!observation.drained || current.state !== 'drained-held') fail();
+        assertRunnerAbsent(e.runnerUid);
+        permit('release-permit.json', current.manager, current.boot, 'terminal-or-revocation');
+        tx(() => {
+          if (db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id) fail();
+          if (
+            db
+              .prepare(
+                "UPDATE broker_dispatch SET state='released' WHERE id=? AND state='drained-held' AND scope=? AND boot=? AND manager=?",
+              )
+              .run(id, scope, current.boot, current.manager).changes !== 1
+          )
+            fail();
+          db.prepare('DELETE FROM broker_lane WHERE runner=? AND id=?').run(e.runnerUid, id);
+          log('released');
+        });
+        return { state: 'released' };
+      }
+      if (request.op === 'reserve') {
+        if (known) {
+          if (
+            known.scope !== scope ||
+            (known.state === 'reserved' &&
+              db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id)
+          )
+            fail();
+          return {
+            state: known.state,
+            boot: known.boot,
+            laneOwner: db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id ?? null,
+          };
+        }
+        assertRunnerAbsent(e.runnerUid);
+        const candidate = manager(unit);
+        pinned(candidate, e, unit);
+        if (
+          candidate.ActiveState !== 'inactive' ||
+          candidate.SubState !== 'dead' ||
+          candidate.MainPID !== '0' ||
+          populated('/system.slice/' + unit)
+        )
+          fail();
+        if (e.admission.expiresAt <= Date.now() || fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }))
+          fail();
+        tx(() => {
+          if (
+            db.prepare('SELECT value FROM broker_mode WHERE id=?').get(id).value !== 'normal' ||
+            db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)
+          )
+            fail();
+          db.prepare('INSERT INTO broker_dispatch VALUES (?,?,?,?,NULL,NULL)').run(id, scope, boot(), 'reserved');
+          db.prepare('INSERT INTO broker_lane VALUES (?,?)').run(e.runnerUid, id);
+          log('reserved');
+        });
+        return { state: 'reserved' };
+      }
+      if (!known) fail();
+      if (known.state !== 'reserved') return inspect();
+      if (
+        known.scope !== scope ||
+        known.boot !== boot() ||
+        e.admission.expiresAt <= Date.now() ||
+        fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })
+      )
+        fail();
+      assertRunnerAbsent(e.runnerUid);
+      permit('dispatch-permit.json', null, known.boot, 'consume');
+      const s = manager(unit);
+      pinned(s, e, unit);
+      if (
+        s.ActiveState !== 'inactive' ||
+        s.SubState !== 'dead' ||
+        s.MainPID !== '0' ||
+        populated('/system.slice/' + unit)
+      )
+        fail();
+      tx(() => {
+        if (
+          db.prepare('SELECT value FROM broker_mode WHERE id=?').get(id).value !== 'normal' ||
+          db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id
+        )
+          fail();
+        if (
+          db
+            .prepare(
+              "UPDATE broker_dispatch SET state='dispatch-unknown' WHERE id=? AND state='reserved' AND scope=? AND boot=?",
+            )
+            .run(id, scope, known.boot).changes !== 1
+        )
+          fail();
+        log('dispatch-unknown');
+      });
+      // Неопределённый ответ навсегда оставляет tombstone. Повторный start только читает inspect.
+      execFileSync('/usr/bin/systemctl', ['start', '--no-block', unit], {
+        timeout: 5000,
+        maxBuffer: 1024,
+        env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+      });
+      let live;
+      for (let index = 0; index < 5; index++) {
+        live = manager(unit);
+        pinned(live, e, unit);
+        if (live.MainPID !== '0') break;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+      pinned(live, e, unit);
+      const cgroup = '/system.slice/' + unit;
+      if (
+        !hex.test(live.InvocationID) ||
+        !['active', 'activating'].includes(live.ActiveState) ||
+        live.MainPID === '0' ||
+        live.ExecMainPID !== live.MainPID ||
+        live.ControlGroup !== cgroup ||
+        !populated(cgroup)
+      )
+        return { state: 'dispatch-unknown' };
+      const again = manager(unit);
+      pinned(again, e, unit);
+      revalidate();
+      if (!isDeepStrictEqual(live, again) || row().boot !== boot()) return { state: 'dispatch-unknown' };
+      const {
+        supervisorControlGid: _group,
+        unitSha256: _hash,
+        unitCommandSha256: _cmd,
+        supervisorControlPublicKey: _key,
+        ...witnessEnrollment
+      } = e;
+      try {
+        writeOnce(root, 'enrollment.json', { ...witnessEnrollment, managerInvocation: live.InvocationID });
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        return { state: 'dispatch-unknown' };
+      }
+      tx(() => {
+        db.prepare("UPDATE broker_dispatch SET state='dispatched',manager=?,pid=? WHERE id=? AND manager IS NULL").run(
+          live.InvocationID,
+          live.MainPID,
+          id,
+        );
+        log('dispatched');
+      });
+      return inspect();
+    },
+  };
+}
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  try {
+    const [action, id, ...extra] = process.argv.slice(2);
+    if (action !== 'handle' || extra.length) fail();
+    const input = fs.readFileSync(0);
+    if (input.length > 2048) fail();
+    const broker = openSupervisedBroker(id);
+    try {
+      console.log(JSON.stringify(broker.handle(parse(input))));
+    } finally {
+      broker.close();
+    }
+  } catch {
+    console.error('Операция supervisor удержана');
+    process.exitCode = 1;
+  }
+}
