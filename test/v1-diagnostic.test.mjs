@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createV1DiagnosticApi, DIAGNOSTIC_SCHEMA_VERSION, LOG_PAGE_LIMIT } from '../v1-diagnostic.mjs';
-import { artifactList } from '../artifacts.mjs';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
+import { diagnosticArchiveDto, checkDiagnosticArchiveSize } from '../v1-diagnostic.mjs';
 const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 /** Создать фиктивного worker с заданными задачами и попытками. */
@@ -409,41 +412,6 @@ test('GET /v1/attempts/:id/:attempt/logs — invalid stream rejected', async () 
   }
 });
 
-test('artifactList allowlist excludes secrets and symlinks', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-v1-archive-test-'));
-  try {
-    fs.writeFileSync(path.join(tmpDir, 'output.log'), 'строка лога\n', { mode: 0o600 });
-    fs.writeFileSync(path.join(tmpDir, 'journal.jsonl'), '{"at":1,"stage":"worker"}\n', { mode: 0o600 });
-    fs.writeFileSync(path.join(tmpDir, 'progress.json'), '{"steps":5}\n', { mode: 0o600 });
-    fs.writeFileSync(path.join(tmpDir, 'secret.env'), 'TOKEN=supersecret\n', { mode: 0o600 });
-    fs.symlinkSync('/etc/passwd', path.join(tmpDir, 'link-to-passwd'));
-
-    const ALLOWLIST = new Set([
-      'output.log',
-      'journal.jsonl',
-      'tools.jsonl',
-      'system.log',
-      'progress.json',
-      'usage.json',
-      'result.json',
-      'input.json',
-      'prompt.txt',
-      'base.txt',
-      'ordinary-review.json',
-      'ordinary-docs-review.md',
-    ]);
-    const files = artifactList(tmpDir).filter((f) => ALLOWLIST.has(f.name));
-    const names = files.map((f) => f.name);
-    assert.ok(names.includes('output.log'));
-    assert.ok(names.includes('journal.jsonl'));
-    assert.ok(names.includes('progress.json'));
-    assert.ok(!names.includes('secret.env'));
-    assert.ok(!names.includes('link-to-passwd'));
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
 test('GET /v1/attempts/:id/:attempt/archive — 404 when no attempt dir', async () => {
   const worker = makeWorker({ tasks: [makeTask('task-1', 42, 'tfc-plans', 'completed')] });
   const server = createV1DiagnosticApi(worker, { startedAt: Date.now() });
@@ -481,4 +449,140 @@ test('v1 API — unknown path returns 404, legacy routes not exposed', async () 
     server.close();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('архив: только DTO, без чтения синтетических источников, прежние права и auth', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-1047-synthetic-'));
+  const marker = 'SYNTHETIC_PRIVATE_MARKER_1047';
+  const sources = [
+    'output.log',
+    'journal.jsonl',
+    'tools.jsonl',
+    'system.log',
+    'progress.json',
+    'usage.json',
+    'result.json',
+    'input.json',
+    'prompt.txt',
+    'base.txt',
+    'ordinary-review.json',
+    'ordinary-docs-review.md',
+    'secret.env',
+  ];
+  for (const name of sources)
+    fs.writeFileSync(
+      path.join(dir, name),
+      JSON.stringify({ steps: marker, token: marker, nested: { value: marker } }),
+      { mode: 0o400 },
+    );
+  fs.unlinkSync(path.join(dir, 'progress.json'));
+  fs.symlinkSync('secret.env', path.join(dir, 'progress.json'));
+  fs.unlinkSync(path.join(dir, 'usage.json'));
+  fs.linkSync(path.join(dir, 'secret.env'), path.join(dir, 'usage.json'));
+  fs.symlinkSync('secret.env', path.join(dir, 'link'));
+  fs.linkSync(path.join(dir, 'secret.env'), path.join(dir, 'hardlink'));
+  fs.mkdirSync(path.join(dir, 'suspicious.json'));
+  const before = sources.map((name) => {
+    const stat = fs.statSync(path.join(dir, name));
+    return [stat.mode, stat.size, stat.mtimeMs];
+  });
+  const task = makeTask('synthetic', 1047, 'fixture', 'completed', [
+    { outcome: 'completed', dir, steps: 5, toolCalls: 2, result: { secret: marker }, error: marker },
+  ]);
+  const worker = makeWorker({ tasks: [task] });
+  const queueBefore = JSON.stringify(task);
+  const server = createV1DiagnosticApi(worker);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/v1/attempts/synthetic/1/archive`;
+  const headers = { Authorization: `Bearer ${worker.config.token}` };
+  const readFile = fs.readFileSync;
+  let sourceReads = 0;
+  try {
+    assert.equal((await fetch(url)).status, 401);
+    assert.equal((await fetch(url, { headers: { Authorization: 'Bearer wrong' } })).status, 401);
+    assert.equal((await fetch(url, { method: 'POST', headers })).status, 405);
+    fs.readFileSync = function (file, ...args) {
+      if (String(file).startsWith(dir + path.sep)) {
+        sourceReads++;
+        throw new Error('Чтение источников запрещено');
+      }
+      return readFile.call(this, file, ...args);
+    };
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(url, { headers });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const manifest = JSON.parse(response.headers.get('x-diagnostic-manifest'));
+      assert.equal(manifest.totalBytes, bytes.length);
+      assert.ok(bytes.length <= 5 * 1024 * 1024);
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), manifest.digest);
+      assert.equal(response.headers.get('x-diagnostic-digest'), manifest.digest);
+      assert.equal(manifest.payloadVersion, 1);
+      assert.deepEqual(
+        manifest.files.map((f) => f.name),
+        ['diagnostic.json'],
+      );
+      const tar = gunzipSync(bytes);
+      assert.ok(!tar.includes(Buffer.from(marker)));
+      for (const name of sources) assert.ok(!tar.includes(Buffer.from(name)));
+      const archive = path.join(os.tmpdir(), `ocw-1047-${process.pid}-${i}.tar.gz`);
+      try {
+        fs.writeFileSync(archive, bytes, { mode: 0o600, flag: 'wx' });
+        assert.equal(execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim(), 'diagnostic.json');
+        const content = execFileSync('tar', ['-xOzf', archive, 'diagnostic.json']);
+        assert.equal(content.length, manifest.files[0].bytes);
+        assert.equal(createHash('sha256').update(content).digest('hex'), manifest.files[0].digest);
+        assert.deepEqual(JSON.parse(content), diagnosticArchiveDto(task.attempts[0]));
+        const mode = parseInt(tar.subarray(100, 108).toString().replace(/\0/g, '').trim(), 8);
+        assert.equal(mode, 0o600);
+        assert.ok(tar.subarray(265, 329).every((byte) => byte === 0));
+        assert.equal(parseInt(tar.subarray(108, 116).toString(), 8), 0);
+        assert.equal(parseInt(tar.subarray(116, 124).toString(), 8), 0);
+      } finally {
+        fs.rmSync(archive, { force: true });
+      }
+    }
+    assert.equal(sourceReads, 0);
+    assert.equal(JSON.stringify(task), queueBefore);
+    assert.deepEqual(
+      sources.map((name) => {
+        const stat = fs.statSync(path.join(dir, name));
+        return [stat.mode, stat.size, stat.mtimeMs];
+      }),
+      before,
+    );
+  } finally {
+    fs.readFileSync = readFile;
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DTO исключает неизвестные строки, структуры и сомнительные числа; лимит 5 MiB сохранён', () => {
+  const dto = diagnosticArchiveDto({
+    number: -1,
+    startedAt: NaN,
+    finishedAt: Infinity,
+    steps: 'SECRET',
+    toolCalls: {},
+    activeMs: Number.MAX_SAFE_INTEGER + 1,
+    outcome: 'SECRET',
+    unknown: 'SECRET',
+  });
+  assert.deepEqual(dto, {
+    schemaVersion: 1,
+    outcome: null,
+    number: null,
+    startedAt: null,
+    finishedAt: null,
+    activeMs: null,
+    steps: null,
+    toolCalls: null,
+  });
+  assert.doesNotThrow(() => checkDiagnosticArchiveSize(5 * 1024 * 1024));
+  assert.throws(
+    () => checkDiagnosticArchiveSize(5 * 1024 * 1024 + 1),
+    (e) => e.statusCode === 413,
+  );
 });
