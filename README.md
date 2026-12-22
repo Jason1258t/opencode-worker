@@ -2045,3 +2045,7 @@ ocw artifact upload /exports/attempt.tar.gz --artifact-url https://ocw.example -
 При потере ответа или неверной квитанции запись могла состояться. Автоматического повтора POST
 нет. Оператор сверяет сохранённые вложения отдельно до решения о повторе. Ошибка чтения после
 записи также сохраняет неопределённость доставки, локальный файл не удаляется.
+
+Явно подключаемый [независимый наблюдатель процесса](docs/supervised-process-witness.md) проверяет один запуск Linux по защищённой конфигурации владельца. Подключение к планировщику, проверка результата работы и установка требуют отдельной приёмки.
+
+The explicit default-off [root supervisor broker](docs/supervised-broker.md) reserves one runner lane and dispatches only after an independently provisioned consume permit. It provides no production permit generator or automatic activation.

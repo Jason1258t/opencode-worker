@@ -99,7 +99,7 @@ function witnessState(w, d) {
     !fields(w, { boot: d.boot, invocation: d.invocation, cgroup: d.cgroup })
   )
     return 'mismatch';
-  if (w.phase === 'verified-synthetic-effect' && w.exit === 0) return 'accepted';
+  if (['verified-synthetic-effect', 'process-exited-success'].includes(w.phase) && w.exit === 0) return 'accepted';
   if (w.phase === 'definitive-process-failure' && Number.isSafeInteger(w.exit) && w.exit > 0 && w.exit <= 255)
     return 'releasable';
   return 'mismatch';
