@@ -881,7 +881,10 @@ export class Store {
   }
   /** Агрегированная статистика по моделям: попытки, токены, ошибки, задержки, время. */
   modelStats() {
-    const rows = this.db
+    return Store.readModelStats(this.db);
+  }
+  static readModelStats(db) {
+    const rows = db
       .prepare(
         `SELECT model,
           COUNT(*) AS attempts,
