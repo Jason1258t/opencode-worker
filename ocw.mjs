@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { uploadTaskArtifact } from './task-artifact-client.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { updaterRequest, updaterSocket, validateUpdateRequest, waitUpdateJob } from './updater-client.mjs';
@@ -180,6 +181,7 @@ const help = `Очередь OpenCode Worker
   ocw show ID | logs ID [--attempt N] [--offset B] [--limit B] [--filter TEXT] [--stream S] | cancel ID | retry ID [--resume] [--force]
   ocw diagnose ID — все попытки, последний полезный шаг, активная команда, длительность, артефакты, состояние dev-задачи
   ocw diff ID [--attempt N] — изменения попытки и связанные worktree
+  ocw artifact upload FILE --artifact-url URL --task-ref REF --artifact-token-file FILE — вложение через отдельное право TaskService
   ocw export ID [--attempt N] [--out FILE] [--include-archive] — архив артефактов попытки
   ocw restore ID [--attempt N] — восстановить worktree отменённой попытки из её архива
   ocw model [--check] — модель NVIDIA и каталог провайдера; --check — запустить проверку или присоединиться к ней
@@ -228,6 +230,9 @@ async function main() {
     else if (arg === '--include-archive') flags.includeArchive = true;
     else if (
       [
+        '--artifact-url',
+        '--task-ref',
+        '--artifact-token-file',
         '--project',
         '--text',
         '--file',
@@ -268,6 +273,25 @@ async function main() {
   const [command, id] = positional;
   if (!command) {
     console.log(help);
+    return;
+  }
+  if (command === 'artifact') {
+    if (
+      id !== 'upload' ||
+      positional.length !== 3 ||
+      Object.keys(flags).some((k) => !['artifact-url', 'task-ref', 'artifact-token-file', 'json'].includes(k)) ||
+      !flags['artifact-url'] ||
+      !flags['task-ref'] ||
+      !flags['artifact-token-file']
+    )
+      throw Error('Нужны artifact upload FILE --artifact-url URL --task-ref REF --artifact-token-file FILE');
+    const result = await uploadTaskArtifact({
+      url: flags['artifact-url'],
+      ref: flags['task-ref'],
+      file: positional[2],
+      tokenFile: flags['artifact-token-file'],
+    });
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
   if (command === 'quota') {
