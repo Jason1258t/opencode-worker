@@ -468,6 +468,7 @@ export class Worker {
       trustedQuota: this.trustedQuota?.snapshot() ?? { routingEnabled: false, slots: {} },
       // Решение владельца отделено от наблюдений провайдера; само не включает bounded runtime.
       nvidiaUnlimitedAdmission: this.config.nvidiaUnlimitedAdmission ?? null,
+      freellmapiTaskBudgetAdmission: this.config.freellmapiTaskBudgetAdmission ?? null,
       opencode: this.opencodeUpdateState(),
       speedProbe: this.speedProbeStatus(),
     };
