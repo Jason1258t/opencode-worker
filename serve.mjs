@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { installQuotaMonitor } from './quota-monitor.mjs';
 import { loadConfig, readEnvironment } from './config.mjs';
 import { ordinaryTaskService, fenceOrdinarySource } from './ordinary-task-service.mjs';
 import { configuredChannel } from './direct-channel.mjs';
@@ -53,6 +54,7 @@ if (config.ordinaryTaskService !== undefined) {
   }
 const worker = new Worker(config, undefined, undefined, tracker, { directChannel });
 worker.store.lock();
+if (config.passiveQuotaJournal === true) installQuotaMonitor(worker.store.db);
 fenceOrdinarySource(worker.store, config.ordinaryTaskService);
 await directChannel?.start(worker, process.env);
 const operator = config.strictDirectPanel ? await startOperatorControl(config.stateDir, directChannel) : null;

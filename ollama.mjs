@@ -1,3 +1,4 @@
+import { meterExchange } from './quota-monitor.mjs';
 /**
  * Модель Ollama для worker: локальный бесплатный бэкенд OpenCode (localhost:11434/v1).
  * Модуль без зависимостей — worker ставится копированием папки.
@@ -443,15 +444,26 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
   const target = new URL(url);
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
   if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
-    const response = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
-    return { status: response.status, body: await response.text(), headers: response.headers };
+    return await meterExchange('ollama', method, body, 'fetch', async (observation) => {
+      const response = await fetch(url, {
+        method,
+        headers,
+        body,
+        ...(observation && { redirect: 'manual' }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      observation?.headers(response);
+      return { status: response.status, body: await response.text(), headers: response.headers };
+    });
   }
   const port = Number(target.port || 443);
   // Прокси изредка не поднимает туннель с первого раза: одна попытка повтора без ответа провайдера.
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      return await proxyRequest({ target, port, method, headers, body, timeoutMs });
+      return await meterExchange('ollama', method, body, 'proxy', (observation) =>
+        proxyRequest({ observation, target, port, method, headers, body, timeoutMs }),
+      );
     } catch (e) {
       lastError = e;
       await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -461,7 +473,7 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
 }
 
 /** Один запрос через туннель прокси. */
-function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
+function proxyRequest({ observation, target, port, method, headers, body, timeoutMs }) {
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
   return new Promise((resolve, reject) => {
     const request = https.request({
@@ -474,6 +486,7 @@ function proxyRequest({ target, port, method, headers, body, timeoutMs }) {
     });
     request.setTimeout(timeoutMs, () => request.destroy(new Error('таймаут запроса провайдера')));
     request.on('response', (res) => {
+      observation?.headers(res);
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {

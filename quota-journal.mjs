@@ -26,7 +26,15 @@ export function quotaMetadata(headers, usage) {
   }
   const retryAfterSeconds = count(get('retry-after'));
   const tokens = count(usage?.total_tokens);
-  return { counters, retryAfterSeconds, tokens };
+  // Маршрут из ответа не определяет аккаунт. Сохраняем только известный формат и провайдера.
+  const via = get('x-routed-via');
+  const routedVia =
+    typeof via === 'string' &&
+    /^(?:aihorde|cloudflare|google|groq|openrouter|ovh|unorouter|nvidia)\/[a-z0-9._:/-]{1,110}$/i.test(via) &&
+    !/sk-|nvapi-|:\/\/|[a-z0-9_]{35}/i.test(via)
+      ? via
+      : null;
+  return { counters, retryAfterSeconds, tokens, ...(routedVia && { routedVia }) };
 }
 
 // Запись намерения до отправки сохраняет неопределённые исходы при рестарте.
@@ -39,12 +47,15 @@ export function quotaJournal(db, now = Date.now) {
   const insert = db.prepare(
     'INSERT INTO quota_http_calls(id,provider,account,pool,model,transport,origin,started) VALUES(?,?,?,?,?,?,?,?)',
   );
+  const partial = db.prepare(
+    'UPDATE quota_http_calls SET status=?,metadata=? WHERE id=? AND status IS NULL AND ended IS NULL',
+  );
   const close = db.prepare('UPDATE quota_http_calls SET ended=?,status=?,metadata=? WHERE id=? AND ended IS NULL');
   return {
     begin({ provider, account, pool, model, transport, origin }, id = randomUUID()) {
       if (
-        !['nvidia', 'freellmapi'].includes(provider) ||
-        !['live', 'probe', 'benchmark'].includes(origin) ||
+        !['nvidia', 'freellmapi', 'ollama'].includes(provider) ||
+        !['live', 'probe', 'benchmark', 'metadata'].includes(origin) ||
         ![account, pool, model, transport].every(
           (x) =>
             typeof x === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(x) && !/:\/\/|sk-|nvapi-/i.test(x),
@@ -56,9 +67,16 @@ export function quotaJournal(db, now = Date.now) {
       insert.run(id, provider, account, pool, model, transport, origin, now());
       return id;
     },
+    headers(id, { status, headers }) {
+      if (!Number.isInteger(status) || status < 100 || status > 599) throw Error('Неверный статус');
+      return partial.run(status, JSON.stringify({ ...quotaMetadata(headers), observedAt: now() }), id).changes === 1;
+    },
     finish(id, { status, headers, usage }) {
       if (!Number.isInteger(status) || status < 100 || status > 599) throw Error('Неверный статус');
-      const data = JSON.stringify(quotaMetadata(headers, usage));
+      const first = db.prepare('SELECT status,metadata FROM quota_http_calls WHERE id=?').get(id);
+      if (first?.status != null && first.status !== status) throw Error('Конфликт квитанции вызова');
+      const observedAt = first?.metadata ? JSON.parse(first.metadata).observedAt : undefined;
+      const data = JSON.stringify({ ...quotaMetadata(headers, usage), observedAt });
       if (close.run(now(), status, data, id).changes === 1) return true;
       const previous = db.prepare('SELECT status,metadata FROM quota_http_calls WHERE id=?').get(id);
       if (previous?.status === status && previous.metadata === data) return false;
@@ -68,10 +86,10 @@ export function quotaJournal(db, now = Date.now) {
       if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from >= to) throw Error('Неверное окно');
       const result = db
         .prepare(
-          `SELECT count(*) attempts,count(ended) responses,
+          `SELECT count(*) attempts,count(ended) responses,count(*) FILTER(WHERE origin='metadata') metadataRequests,
  count(*)-count(ended) unresolved,count(*) FILTER(WHERE status=429) throttled,
- count(*) FILTER(WHERE json_extract(metadata,'$.tokens') IS NULL) missingUsage,
- sum(json_extract(metadata,'$.tokens')) reportedTokens
+ count(*) FILTER(WHERE origin!='metadata' AND json_extract(metadata,'$.tokens') IS NULL) missingUsage,
+ sum(CASE WHEN origin!='metadata' THEN json_extract(metadata,'$.tokens') END) reportedTokens
  FROM quota_http_calls WHERE provider=? AND account=? AND pool=? AND transport=? AND started>=? AND started<?`,
         )
         .get(provider, account, pool, transport, from, to);
@@ -82,7 +100,7 @@ export function quotaJournal(db, now = Date.now) {
 
 // Учитываем только одну итоговую запись OpenAI SSE перед [DONE].
 // Незавершённый поток, неоднозначная сумма или чужой формат оставляют расход неизвестным.
-function finalUsage(body) {
+export function finalUsage(body) {
   if (typeof body !== 'string' || body.length > 1048576) return;
   try {
     if (body.trimStart().startsWith('{')) return JSON.parse(body)?.usage;

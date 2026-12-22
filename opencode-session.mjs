@@ -1,3 +1,4 @@
+import { openQuotaSession } from './quota-opencode.mjs';
 import { memoryReplay } from './interruption-recovery.mjs';
 /** Приватный сервер OpenCode по штатному stdio lease; CLI сохраняет выполнение и headless permissions. */
 import { spawn } from 'node:child_process';
@@ -117,6 +118,7 @@ export async function waitForRead(request, cwd, timeout = 8000) {
 }
 
 export async function startOpenCodeSession({
+  quota,
   command,
   cwd,
   env,
@@ -135,13 +137,20 @@ export async function startOpenCodeSession({
   childIdleTimeoutMs = 600000,
 }) {
   const password = randomBytes(32).toString('base64url');
-  const childEnv = { ...env, OPENCODE_PASSWORD: password };
+  const monitor = quota ? await openQuotaSession(quota, env) : null;
+  const childEnv = { ...(monitor?.env ?? env), OPENCODE_PASSWORD: password };
   const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
-  const server = spawn(command, ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'], {
-    cwd,
-    env: childEnv,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  let server;
+  try {
+    server = spawn(command, ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'], {
+      cwd,
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    await monitor?.close();
+    throw error;
+  }
   // Пароль/Basic используются только в этом процессе, в журнал не передаются ни URL auth, ни окружение.
   let exited = false;
   server.on('exit', () => {
@@ -190,6 +199,7 @@ export async function startOpenCodeSession({
       }
     }
     lines.close();
+    await monitor?.close();
     await liveLoop;
   };
   const request = async (endpoint, options = {}) => {

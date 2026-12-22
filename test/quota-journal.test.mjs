@@ -69,6 +69,7 @@ test('Рестарт, потерянный ответ, повтор и запо�
   await observeExchange(j, { ...a, model: 'other', origin: 'probe' }, async () => ({ status: 429, body: '{}' }));
   assert.deepEqual(j.report(a, 100, 102), {
     attempts: 2,
+    metadataRequests: 0,
     responses: 2,
     unresolved: 0,
     throttled: 1,

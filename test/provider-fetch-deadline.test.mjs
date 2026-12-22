@@ -1,3 +1,5 @@
+import { DatabaseSync } from 'node:sqlite';
+import { installQuotaMonitor } from '../quota-monitor.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -219,6 +221,12 @@ test('wait for an agent socket is bounded independently of other active requests
 });
 
 test('one safe retry shares the same deadline, but no POST or partial provider response is retried', async (t) => {
+  const db = new DatabaseSync(':memory:');
+  installQuotaMonitor(db);
+  t.after(() => {
+    installQuotaMonitor(null);
+    db.close();
+  });
   let count = 0;
   const target = await tlsTarget(t, (req, res) => {
     count++;
@@ -243,6 +251,16 @@ test('one safe retry shares the same deadline, but no POST or partial provider r
     checkStage('ECONNRESET', 'proxy-connect'),
   );
   assert.equal(reset.arrivals.length, 1, 'POST must not be retried before response either');
+  const calls = db.prepare('select origin,status from quota_http_calls order by rowid').all();
+  assert.deepEqual(
+    calls.map((x) => [x.origin, x.status]),
+    [
+      ['metadata', null],
+      ['metadata', 200],
+      ['metadata', null],
+      ['probe', null],
+    ],
+  );
 });
 
 test('retry delay and a second hanging CONNECT share the first monotonic deadline', async (t) => {

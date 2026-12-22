@@ -1,3 +1,4 @@
+import { monitorCall } from './quota-monitor.mjs';
 import { randomUUID as telemetryUUID } from 'node:crypto';
 /**
  * Зонд скорости моделей (#673): стрим-бенч по каждой разрешённой модели.
@@ -307,6 +308,7 @@ export class SpeedProbe {
     let errorMessage = null;
     let httpStatus = null;
     let physicalCallId = null;
+    let observation;
 
     if (!key) {
       errorClass = 'auth';
@@ -319,6 +321,7 @@ export class SpeedProbe {
         const timeout = AbortSignal.timeout(Math.max(100, Math.min(20_000, config.modelControlTimeoutMs ?? 20_000)));
         const signal = this._cancellation ? AbortSignal.any([timeout, this._cancellation.signal]) : timeout;
         physicalCallId = telemetryUUID();
+        observation = monitorCall(this.providerId, model, 'speed', 'benchmark');
         response = await this.fetcher(this.endpoint, {
           method: 'POST',
           redirect: 'error',
@@ -335,8 +338,10 @@ export class SpeedProbe {
           }),
           signal,
         });
+        observation?.headers(response);
         httpStatus = response.status ?? null;
         if (!response.ok || !response.body) {
+          observation?.finish(response, null);
           errorClass =
             httpStatus === 401 || httpStatus === 403
               ? 'auth'
@@ -360,7 +365,11 @@ export class SpeedProbe {
         let buffer = '';
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            observation?.finish(response);
+            break;
+          }
+          observation?.chunk(value);
           const now = this.monotonicNow();
           buffer += decoder.decode(value, { stream: true });
           // Обрабатываем完整ные SSE-строки.
