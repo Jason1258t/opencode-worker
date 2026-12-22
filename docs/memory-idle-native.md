@@ -73,3 +73,19 @@ pre/post гигиена и сохранность обоих деревьев. �
 артефактов владельцу нужно исключить environment, input.json и ключи; они не являются публичным отчётом.
 Успешная изолированная проверка не включает production opt-in и не закрывает сетевую, инструментальную
 и сервисную приёмку #1083.
+
+## Условие совместимости журнала OpenCode
+
+У CLI OpenCode 2.1.4 `serve --stdio` сохранение EventTable по умолчанию выключено.
+Счётчик последовательности при этом существует, и endpoint журнала может вернуть только `log.synced`.
+Один такой маркер не доказывает историю исполнения и не разрешает resume. Этот блокер отслеживается в #1021.
+Штатный server/SDK API имеет параметр `events.persist`, но CLI этой версии его не предоставляет:
+[bus options](https://github.com/anomalyco/opencode/blob/68bc26b7da1990ce10ffecfbc1e09eb13aa5d824/packages/core/src/bus.ts#L208),
+[CLI server launch](https://github.com/anomalyco/opencode/blob/68bc26b7da1990ce10ffecfbc1e09eb13aa5d824/packages/cli/src/server-process.ts#L100).
+Нужен отдельно принятый persistence-capable запуск настоящего OpenCode с той же привязкой сессии,
+а не разрешение по terminal metadata или подстановка фиктивного журнала.
+
+Начальный курсор полного replay не задаётся: событие с seq=0 должно попасть в проверку.
+Приёмка требует непрерывной последовательности, точного aggregateID и завершающего `log.synced`
+с watermark, равным последнему полученному seq. Пустая история, чужая сессия, разрыв, повтор маркера
+и события после него отклоняются. Контракт — [EventLog.Synced](https://github.com/anomalyco/opencode/blob/68bc26b7da1990ce10ffecfbc1e09eb13aa5d824/packages/schema/src/event-log.ts).
