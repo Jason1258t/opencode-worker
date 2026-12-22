@@ -291,6 +291,7 @@ async function run(root) {
         model: 'freellmapi/' + a.route,
         freellmapiUrl: bridge.url,
         childIdleTimeoutMs: 20000,
+        passiveQuotaJournal: true,
       },
       profile: { profile: BOUNDED_DOCS_PROFILE, requiredTools: ['read', 'edit'], expectedFile: a.expectedFile },
       snapshot: { workspace, commit: a.sourceCommit, inputs },

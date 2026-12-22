@@ -182,8 +182,8 @@ Controller-owned retry loops supply a shared logical UUID and explicit ordinal.
 Ordinary OpenCode logicalRequestId/retryIndex remain null: the installed V2 hooks
 identify a session/model, but do not expose a request-specific retry identity.
 A sequential fixture alone cannot prove concurrent request ownership. No session,
-body, hash, timing proximity or caller-supplied header is used to infer it. Exact
-ordinary retry lineage remains an acceptance requirement of #1070. These are
+body, hash, timing proximity or caller-supplied header is used to infer it. Each physical call and refusal is counted independently; optional logical lineage
+is not required for acceptance. OpenCode itself does not need modification. These are
 diagnostic runner-side observations, not trusted quota or authenticated billing
 evidence. Gateway internal attempts still need independent correlation; they are
 not added as extra worker calls.
@@ -192,3 +192,17 @@ The native loopback fixture accepts `OCW_SYNTHETIC_RETRY=1` to exercise a synthe
 503 followed by a retry and a new tool-result turn. Run it with the installed
 OpenCode binary and optionally `OCW_GLOBAL_FIXTURE=1`; it must not contact a real
 model endpoint. This fixture does not consume the separately authorized #1070 smoke.
+
+The report's `calls` groups are flat per provider/model/transport/purpose and reported
+gateway route. They distinguish confirmed dispatches, HTTP statuses/refusals, 429,
+transport failures, cancellation, incomplete/open streams and known/unknown usage.
+Monotonic duration/TTFT/first-visible-text summaries include their sample counts;
+missing timing is not zero. Older ledgers without physical observations remain
+readable, with physical termination/timing unknown. Duplicate snapshots are not
+added, and conflicting observations for the same physical ID are rejected.
+
+The compatibility ordinary wrapper propagates the controller's passive-accounting
+flag into its reduced execution config. The separately enrolled fixed bounded-docs
+unit always records its own inference calls in its private runner directory. These
+runner-side databases remain untrusted input for privileged operators; accounting
+does not change admission, credentials, scope or publication permissions.
