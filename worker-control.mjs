@@ -62,6 +62,7 @@ export function parseRequest(data) {
 }
 
 export function createControl(worker, workerId) {
+  const strict = worker.config?.strictDirectPanel === true;
   const { store } = worker,
     { db } = store;
   // Даже локальная команда через CLI делает ранее показанную версию устаревшей.
@@ -106,11 +107,13 @@ export function createControl(worker, workerId) {
       )
       .digest('hex');
     const reject = (error) => [id, 1, id, null, version(), error];
-    // Старый клиент передаёт пустое тело или объект без эпохи. Повреждённое тело не даёт такого права.
+    // Проверяем до выдачи сохранённого APPLIED. Для истории есть GetCommandResult.
+    if (strict && !payload?.length) return reject('missing_epoch');
     if (payload?.length) {
       try {
         const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload));
         if (!body || typeof body !== 'object' || Array.isArray(body)) return reject('invalid_payload');
+        if (strict && !Object.hasOwn(body, 'expectedWorkerEpoch')) return reject('missing_epoch');
         if (Object.hasOwn(body, 'expectedWorkerEpoch') && body.expectedWorkerEpoch !== workerEpoch)
           return reject('stale_epoch');
       } catch {

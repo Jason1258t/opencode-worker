@@ -56,6 +56,11 @@ export class TrackerClient {
     return null;
   }
 
+  /** Требуется ли публикация снимка именно в этот трекер для допуска к запуску. */
+  requiresAdmissionSnapshot(_config) {
+    return false;
+  }
+
   /** Опубликовать живой снимок воркера */
   async publish(_snapshot) {
     return null;

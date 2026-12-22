@@ -28,6 +28,17 @@ export class TfcPlansTracker extends TrackerClient {
     this.enabled = Boolean(enabled && url && token);
   }
 
+  requiresAdmissionSnapshot({ agentName, projects }) {
+    if (!this.enabled) return false;
+    // Без точного имени нельзя исключить queueClaim. У ordinaryFree свой допуск по слоту.
+    const needsClaim = (name) => typeof name !== 'string' || !name.trim() || name.trim().toLowerCase() === 'ocworker';
+    return (
+      needsClaim(this.agentName) ||
+      needsClaim(agentName) ||
+      Object.values(projects).some((project) => project.ordinaryFree)
+    );
+  }
+
   async request(method, endpoint, body) {
     method = method.toUpperCase();
     const target = this.url + '/dev/' + endpoint;

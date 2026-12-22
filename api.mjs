@@ -150,6 +150,14 @@ export function createApi(worker, scheduler = null) {
         }
       }
       if (req.method === 'POST') {
+        const scopedControl = /^\/executors\/(main|freellmapi)\/(pause|resume)$/.exec(url.pathname);
+        // Локальный прокси не отличим от оператора по адресу. Произвольная команда
+        // от UID службы также могла бы обратиться к аварийному сокету.
+        if (
+          config.strictDirectPanel &&
+          (scopedControl || ['/pause', '/resume', '/run', '/schedule'].includes(url.pathname))
+        )
+          return reply(403, { error: 'Команда недоступна в строгом режиме прямой панели' });
         if (url.pathname === '/run') {
           const data = await body(req);
           const args = data?.args ?? [];
@@ -225,7 +233,6 @@ export function createApi(worker, scheduler = null) {
           }
           return reply(201, store.add(data.project, data.text));
         }
-        const scopedControl = /^\/executors\/(main|freellmapi)\/(pause|resume)$/.exec(url.pathname);
         if (scopedControl) {
           const [, id, action] = scopedControl;
           return reply(200, worker.setExecutorPaused(id, action === 'pause'));

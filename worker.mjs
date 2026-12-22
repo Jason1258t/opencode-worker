@@ -190,6 +190,10 @@ export class Worker {
       (!(isolatedCanary instanceof IsolatedControllerCanary) || tracker || directChannel)
     )
       throw new Error('The isolated canary requires the dedicated tracker-free fixture');
+    if (config.strictDirectPanel && !directChannel) throw Error('strictDirectPanel требует прямой канал OCW');
+    // Прямой канал заменяет публикацию в трекер. Проверяем до открытия и восстановления queue.db.
+    if (directChannel && tracker?.requiresAdmissionSnapshot?.(config))
+      throw Error('Прямой канал OCW несовместим с запуском по снимку трекера');
     if (isolatedCanary) isolatedCanaries.set(this, isolatedCanary);
     this.config = config;
     this.executor = executor;

@@ -3,6 +3,7 @@ import { loadConfig, readEnvironment } from './config.mjs';
 import { ordinaryTaskService, fenceOrdinarySource } from './ordinary-task-service.mjs';
 import { configuredChannel } from './direct-channel.mjs';
 import { Worker } from './worker.mjs';
+import { startOperatorControl } from './operator-control.mjs';
 import { createApi } from './api.mjs';
 import { createV1DiagnosticApi } from './v1-diagnostic.mjs';
 import { applyProxyEnv } from './model.mjs';
@@ -54,6 +55,8 @@ const worker = new Worker(config, undefined, undefined, tracker, { directChannel
 worker.store.lock();
 fenceOrdinarySource(worker.store, config.ordinaryTaskService);
 await directChannel?.start(worker, process.env);
+const operator = config.strictDirectPanel ? await startOperatorControl(config.stateDir, directChannel) : null;
+if (operator) console.log('Локальное аварийное управление:', operator.address());
 const scheduler = new Scheduler(config, () => worker.store.list());
 const server = createApi(worker, scheduler);
 await new Promise((resolve, reject) => {
@@ -190,6 +193,7 @@ async function shutdown() {
   if (closing) return;
   closing = true;
   worker.stopping = true;
+  operator?.close();
   directChannel?.server.stop();
   clearTimeout(timer);
   clearTimeout(trackerTimer);
