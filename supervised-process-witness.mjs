@@ -1,5 +1,7 @@
 // Независимый наблюдатель процесса. Полномочий на запуск и подтверждение результата нет.
 import * as fs from 'node:fs';
+import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
+
 import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -131,6 +133,7 @@ export function loadSupervisedEnrollment(admissionId, expectedRole) {
       'runnerUid',
       'witnessUid',
       'witnessReadGid',
+      ...taskAuthorityKeys(enrollment),
     ])
   )
     throw Error('Rejected enrollment schema');
@@ -150,6 +153,7 @@ export function loadSupervisedEnrollment(admissionId, expectedRole) {
       'profileId',
       'branch',
       'invocation',
+      ...requestNoteKeys(r),
     ]) ||
     !hex32.test(enrollment.managerInvocation) ||
     !uuid.test(r.queueId) ||

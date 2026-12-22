@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import * as fs from 'node:fs';
+import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
+
 import { join, dirname } from 'node:path';
 import { createHash, randomBytes, createPublicKey, verify } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -60,6 +62,7 @@ export function validateDispatchEnrollment(e, id) {
       'unitSha256',
       'unitCommandSha256',
       'supervisorControlPublicKey',
+      ...taskAuthorityKeys(e),
     ])
   )
     fail();
@@ -82,6 +85,7 @@ export function validateDispatchEnrollment(e, id) {
       'profileId',
       'branch',
       'invocation',
+      ...requestNoteKeys(r),
     ]) ||
     ![r.queueId, r.claimIdentity, r.invocation].every((v) => typeof v === 'string' && uuid.test(v)) ||
     !Number.isSafeInteger(r.expectedRev) ||
@@ -175,7 +179,7 @@ export function loadDispatchEnrollment(id) {
     enrollment: validateDispatchEnrollment(parse(readFile(join(root, 'dispatch-enrollment.json'), 0o444)), id),
   };
 }
-function writeOnce(dir, name, value, mode = 0o444) {
+export function writeOnce(dir, name, value, mode = 0o444) {
   const temp = join(dir, '.stage-' + randomBytes(8).toString('hex'));
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
