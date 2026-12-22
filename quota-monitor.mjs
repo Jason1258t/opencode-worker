@@ -1,3 +1,4 @@
+import { physicalFailure } from './physical-call.mjs';
 import { quotaJournal, finalUsage } from './quota-journal.mjs';
 
 // Только статистика. В отсутствие авторитетной привязки не угадываем аккаунт или пул.
@@ -17,7 +18,7 @@ export function eventModel(body) {
     return undefined;
   }
 }
-export function monitorCall(provider, model, transport, origin = 'probe', journal = controller) {
+export function monitorCall(provider, model, transport, origin = 'probe', journal = controller, lineage) {
   if (!journal) return;
   try {
     if (
@@ -27,17 +28,48 @@ export function monitorCall(provider, model, transport, origin = 'probe', journa
     )
       model = 'unidentified';
     const id = journal.begin({ provider, account: 'unbound', pool: 'unbound', model, transport, origin });
+    const physical = journal.physical(id, lineage);
     let size = 0,
       chunks = [];
     return {
+      id,
+      delivery(outcome) {
+        try {
+          physical.delivery(outcome);
+        } catch {
+          missed();
+        }
+      },
+      dispatch() {
+        try {
+          physical.dispatch();
+        } catch {
+          missed();
+        }
+      },
+      failure(error) {
+        try {
+          const reason = physicalFailure(error);
+          physical.end(reason, reason);
+        } catch {
+          missed();
+        }
+        chunks = null;
+      },
       headers(res) {
         try {
+          physical.headers(res.headers);
           journal.headers(id, { status: res.status ?? res.statusCode, headers: res.headers });
         } catch {
           missed();
         }
       },
       chunk(bytes) {
+        try {
+          physical.chunk(bytes);
+        } catch {
+          missed();
+        }
         if (!chunks) return;
         size += bytes.length;
         if (size > 1048576) {
@@ -57,6 +89,12 @@ export function monitorCall(provider, model, transport, origin = 'probe', journa
                   : undefined;
             usage = finalUsage(text);
           }
+          if (typeof response.body === 'string' && !size) physical.chunk(Buffer.from(response.body));
+          physical.end(
+            'eof',
+            response.status >= 400 ? 'http' : null,
+            Number.isSafeInteger(usage?.total_tokens) && usage.total_tokens >= 0 ? 'reported' : 'unknown',
+          );
           journal.finish(id, { status: response.status, headers: response.headers, usage });
         } catch {
           missed();
@@ -70,15 +108,40 @@ export function monitorCall(provider, model, transport, origin = 'probe', journa
 }
 
 // Оборачиваем именно обмен внутри повтора. Ошибка сети оставляет незакрытое намерение.
-export async function meterExchange(provider, method, body, transport, send) {
+export async function meterExchange(provider, method, body, transport, send, lineage) {
   if (!controller) return send();
   const call = monitorCall(
     provider,
     method === 'GET' ? 'catalog' : eventModel(body),
     transport,
     method === 'GET' ? 'metadata' : 'probe',
+    controller,
+    lineage,
   );
-  const response = await send(call);
-  call?.finish(response);
-  return response;
+  try {
+    const response = await send(call);
+    call?.finish(response);
+    return response;
+  } catch (error) {
+    call?.failure(error);
+    throw error;
+  }
+}
+
+// Читаем те же байты в том же обмене, без clone/tee и повторной сети.
+export async function observedText(response, observation) {
+  if (!observation || !response.body?.getReader) return response.text();
+  const reader = response.body.getReader(),
+    chunks = [];
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      observation.chunk(value);
+      chunks.push(Buffer.from(value));
+    }
+    return new TextDecoder().decode(Buffer.concat(chunks));
+  } finally {
+    reader.releaseLock();
+  }
 }

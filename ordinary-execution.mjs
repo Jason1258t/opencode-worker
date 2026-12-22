@@ -1,5 +1,5 @@
-import { monitorCall } from './quota-monitor.mjs';
-import { createHash } from 'node:crypto';
+import { monitorCall, observedText } from './quota-monitor.mjs';
+import { createHash, randomUUID } from 'node:crypto';
 import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 
@@ -173,10 +173,14 @@ export function ordinaryCandidate(profile, task, assignment, legacyPilot) {
 /** Inference-only forced tool-call smoke; never forwards project/task material. */
 export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetch }) {
   if (!key || !routeName.test(route) || reserved.has(route.slice(5))) return false;
+  let observation;
   try {
     const target = new URL(url);
     if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) return false;
-    const observation = monitorCall('freellmapi', route, 'tool-check');
+    observation = monitorCall('freellmapi', route, 'tool-check', 'probe', undefined, {
+      logicalRequestId: randomUUID(),
+      retryIndex: 0,
+    });
     const r = await fetchImpl(`${url.replace(/\/+$/, '')}/v1/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -200,12 +204,10 @@ export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetc
       }),
     });
     observation?.headers(r);
-    if (!r.ok) {
-      observation?.finish(r, null);
-      return false;
-    }
-    const body = await r.json();
-    observation?.finish(r, body?.usage);
+    const text = await observedText(r, observation);
+    observation?.finish({ status: r.status, headers: r.headers, body: text });
+    if (!r.ok) return false;
+    const body = JSON.parse(text);
     const tools = body.choices?.[0]?.message?.tool_calls;
     return (
       Array.isArray(tools) &&
@@ -213,7 +215,8 @@ export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetc
       tools[0].function?.name === 'local_probe' &&
       JSON.parse(tools[0].function.arguments).ready === true
     );
-  } catch {
+  } catch (error) {
+    observation?.failure(error);
     return false;
   }
 }

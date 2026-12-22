@@ -1,3 +1,4 @@
+import { physicalCall } from './physical-call.mjs';
 import { randomUUID } from 'node:crypto';
 
 // Только числовые поля. Не сохраняем URL, произвольные заголовки, промпты, ответы и ключи.
@@ -52,6 +53,9 @@ export function quotaJournal(db, now = Date.now) {
   );
   const close = db.prepare('UPDATE quota_http_calls SET ended=?,status=?,metadata=? WHERE id=? AND ended IS NULL');
   return {
+    physical(id, lineage, clock) {
+      return physicalCall(db, id, lineage, clock);
+    },
     begin({ provider, account, pool, model, transport, origin }, id = randomUUID()) {
       if (
         !['nvidia', 'freellmapi', 'ollama'].includes(provider) ||

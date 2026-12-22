@@ -164,3 +164,31 @@ node quota-report.mjs "$from" "$to" "$controller" "$attempt"
 Время отбора — начало вызова. Незакрытые вызовы до окна идут в priorUnresolved.
 reportedTokens суммирует только полученные итоги, missingUsage показывает пропуски.
 Запись намерения не доказывает доставку. Сводка не вычисляет доступный остаток.
+
+### Physical stream observations
+
+When passive accounting is enabled, `physical_call_observations` joins the existing
+ledger by `physicalCallId = quota_http_calls.id`. It contains monotonic offsets
+from the local intent: request-finish dispatch, response headers, first bytes,
+first recognized model event, first generated token (reasoning or text), first
+visible text and upstream end. Request-finish proves the Node client boundary,
+not provider receipt. Fetch without that boundary leaves dispatch time unknown;
+response headers are recorded as separate evidence. Old ledger rows have no
+retrospective physical proof. EOF, protocol completion, capped/tool finish reasons,
+local delivery and reported/unknown usage are separate fields. Missing usage is
+never zero and these observations do not produce quota admission.
+
+Controller-owned retry loops supply a shared logical UUID and explicit ordinal.
+Ordinary OpenCode logicalRequestId/retryIndex remain null: the installed V2 hooks
+identify a session/model, but do not expose a request-specific retry identity.
+A sequential fixture alone cannot prove concurrent request ownership. No session,
+body, hash, timing proximity or caller-supplied header is used to infer it. Exact
+ordinary retry lineage remains an acceptance requirement of #1070. These are
+diagnostic runner-side observations, not trusted quota or authenticated billing
+evidence. Gateway internal attempts still need independent correlation; they are
+not added as extra worker calls.
+
+The native loopback fixture accepts `OCW_SYNTHETIC_RETRY=1` to exercise a synthetic
+503 followed by a retry and a new tool-result turn. Run it with the installed
+OpenCode binary and optionally `OCW_GLOBAL_FIXTURE=1`; it must not contact a real
+model endpoint. This fixture does not consume the separately authorized #1070 smoke.

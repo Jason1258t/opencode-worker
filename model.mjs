@@ -1,4 +1,4 @@
-import { meterExchange } from './quota-monitor.mjs';
+import { meterExchange, observedText } from './quota-monitor.mjs';
 import { randomUUID as telemetryUUID } from 'node:crypto';
 /**
  * Модель NVIDIA для worker: актуальный каталог провайдера, выбор coding-модели и контрольный запрос.
@@ -562,6 +562,7 @@ function waitBeforeRetry(context, delayMs) {
 
 /** Последовательный повтор только для безопасного чтения без полученного ответа. */
 export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000 } = {}) {
+  const logicalRequestId = telemetryUUID();
   const target = new URL(url);
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
   const context = providerDeadline(timeoutMs);
@@ -569,14 +570,21 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
     if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
       context.mark('response-headers');
       // Редирект — ответ текущего адреса, не разрешение переслать заголовки или повторить POST.
-      return await meterExchange('nvidia', method, body, 'fetch', async (observation) => {
-        const response = await fetch(url, { method, headers, body, signal: context.signal, redirect: 'manual' });
-        observation?.headers(response);
-        context.mark('response-body');
-        const text = await response.text();
-        context.mark();
-        return { status: response.status, body: text, headers: response.headers };
-      });
+      return await meterExchange(
+        'nvidia',
+        method,
+        body,
+        'fetch',
+        async (observation) => {
+          const response = await fetch(url, { method, headers, body, signal: context.signal, redirect: 'manual' });
+          observation?.headers(response);
+          context.mark('response-body');
+          const text = await observedText(response, observation);
+          context.mark();
+          return { status: response.status, body: text, headers: response.headers };
+        },
+        { logicalRequestId, retryIndex: 0 },
+      );
     }
     const port = Number(target.port || 443);
     const pool = proxyPool(proxyUrl);
@@ -586,8 +594,14 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
       try {
         const release = await reserveProxyRequest(pool, origin, context);
         try {
-          return await meterExchange('nvidia', method, body, 'proxy', (observation) =>
-            proxyRequest({ observation, target, agent: pool.agent, port, method, headers, body, context }),
+          return await meterExchange(
+            'nvidia',
+            method,
+            body,
+            'proxy',
+            (observation) =>
+              proxyRequest({ observation, target, agent: pool.agent, port, method, headers, body, context }),
+            { logicalRequestId, retryIndex: attempt },
           );
         } finally {
           release();
@@ -674,7 +688,10 @@ function proxyRequest({ observation, target, agent, port, method, headers, body,
         finish(error);
         return;
       }
-      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('data', (chunk) => {
+        observation?.chunk(chunk);
+        chunks.push(chunk);
+      });
       res.once('end', () => {
         try {
           context.mark();
@@ -685,6 +702,7 @@ function proxyRequest({ observation, target, agent, port, method, headers, body,
       });
     });
     // Агент может сообщить ошибку поздно, уже после уничтожения ожидающего запроса.
+    request.once('finish', () => observation?.dispatch());
     request.on('error', finish);
     request.once('close', close);
     signal.addEventListener('abort', abort, { once: true });

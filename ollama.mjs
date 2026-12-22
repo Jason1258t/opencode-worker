@@ -1,4 +1,5 @@
-import { meterExchange } from './quota-monitor.mjs';
+import { randomUUID as telemetryUUID } from 'node:crypto';
+import { meterExchange, observedText } from './quota-monitor.mjs';
 /**
  * Модель Ollama для worker: локальный бесплатный бэкенд OpenCode (localhost:11434/v1).
  * Модуль без зависимостей — worker ставится копированием папки.
@@ -441,28 +442,41 @@ function proxyAgent(proxyUrl) {
 
 /** Запрос к Ollama: напрямую или через CONNECT proxy из worker.env. Поддерживает loopback (http://localhost:11434). */
 export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000 } = {}) {
+  const logicalRequestId = telemetryUUID();
   const target = new URL(url);
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
   if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
-    return await meterExchange('ollama', method, body, 'fetch', async (observation) => {
-      const response = await fetch(url, {
-        method,
-        headers,
-        body,
-        ...(observation && { redirect: 'manual' }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      observation?.headers(response);
-      return { status: response.status, body: await response.text(), headers: response.headers };
-    });
+    return await meterExchange(
+      'ollama',
+      method,
+      body,
+      'fetch',
+      async (observation) => {
+        const response = await fetch(url, {
+          method,
+          headers,
+          body,
+          ...(observation && { redirect: 'manual' }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        observation?.headers(response);
+        return { status: response.status, body: await observedText(response, observation), headers: response.headers };
+      },
+      { logicalRequestId, retryIndex: 0 },
+    );
   }
   const port = Number(target.port || 443);
   // Прокси изредка не поднимает туннель с первого раза: одна попытка повтора без ответа провайдера.
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      return await meterExchange('ollama', method, body, 'proxy', (observation) =>
-        proxyRequest({ observation, target, port, method, headers, body, timeoutMs }),
+      return await meterExchange(
+        'ollama',
+        method,
+        body,
+        'proxy',
+        (observation) => proxyRequest({ observation, target, port, method, headers, body, timeoutMs }),
+        { logicalRequestId, retryIndex: attempt },
       );
     } catch (e) {
       lastError = e;
@@ -488,13 +502,17 @@ function proxyRequest({ observation, target, port, method, headers, body, timeou
     request.on('response', (res) => {
       observation?.headers(res);
       const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('data', (chunk) => {
+        observation?.chunk(chunk);
+        chunks.push(chunk);
+      });
       res.on('end', () => {
         request.setTimeout(0);
         resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), headers: res.headers });
       });
       res.on('error', reject);
     });
+    request.once('finish', () => observation?.dispatch());
     request.on('error', reject);
     if (body) request.write(body);
     request.end();

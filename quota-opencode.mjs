@@ -46,7 +46,8 @@ export async function openQuotaSession({ provider, dir, config }, env) {
     new URL(configured.replace(/\/+$/, '') + '/chat/completions').href !== target.href
   )
     throw Error('Адрес провайдера OpenCode не совпал с настройками слота');
-  const path = join(mkdtempSync(join(dir, 'quota-')), 'calls.db');
+  const sessionDir = mkdtempSync(join(dir, 'quota-'));
+  const path = join(sessionDir, 'calls.db');
   const db = new DatabaseSync(path);
   const journal = quotaJournal(db);
   const prefix = '/' + randomBytes(24).toString('hex') + '/v1';
@@ -93,6 +94,8 @@ export async function openQuotaSession({ provider, dir, config }, env) {
       if (abort.signal.aborted) return;
       const call = monitorCall(provider, model, 'opencode', 'live', journal);
       const upstream = client.request(target, { method: 'POST', agent, headers, signal: abort.signal });
+      upstream.once('finish', () => call?.dispatch());
+      upstream.once('error', (error) => call?.failure(error));
       const received = once(upstream, 'response').then(([response]) => {
         call?.headers(response);
         return response;
@@ -127,7 +130,14 @@ export async function openQuotaSession({ provider, dir, config }, env) {
           cb();
         },
       });
-      await pipeline(response, tap, res);
+      try {
+        await pipeline(response, tap, res);
+        call?.delivery('complete');
+      } catch (error) {
+        call?.delivery('failed');
+        call?.failure(error);
+        throw error;
+      }
     }
     const done = exchange()
       .catch(() => {
