@@ -197,7 +197,7 @@ function writeOnce(dir, name, value, mode = 0o444) {
     fs.closeSync(d);
   }
 }
-const properties = [
+export const supervisedBrokerProperties = Object.freeze([
   'Id',
   'LoadState',
   'ActiveState',
@@ -222,14 +222,19 @@ const properties = [
   'ControlGroup',
   'MainPID',
   'ExecMainPID',
-];
+]);
+const properties = supervisedBrokerProperties;
 function manager(unit) {
-  const text = execFileSync('/usr/bin/systemctl', ['show', '--no-pager', '--property=' + properties.join(','), unit], {
-    encoding: 'utf8',
-    timeout: 5000,
-    maxBuffer: 16384,
-    env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
-  });
+  const text = execFileSync(
+    '/usr/bin/systemctl',
+    ['show', '--all', '--no-pager', '--property=' + properties.join(','), unit],
+    {
+      encoding: 'utf8',
+      timeout: 5000,
+      maxBuffer: 16384,
+      env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+    },
+  );
   const state = Object.fromEntries(
     text
       .trimEnd()
@@ -363,6 +368,7 @@ export function openSupervisedBroker(id) {
   const db = new DatabaseSync(database);
   db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS broker_profile(id TEXT PRIMARY KEY,scopeHash TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS broker_grant(claim TEXT PRIMARY KEY,invocation TEXT NOT NULL UNIQUE,owner TEXT NOT NULL UNIQUE);
     CREATE TABLE IF NOT EXISTS broker_dispatch(id TEXT PRIMARY KEY,scope TEXT NOT NULL,boot TEXT NOT NULL,state TEXT NOT NULL,manager TEXT,pid TEXT);
     CREATE TABLE IF NOT EXISTS broker_lane(runner INTEGER PRIMARY KEY,id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS broker_mode(id TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -645,6 +651,8 @@ export function openSupervisedBroker(id) {
             db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)
           )
             fail();
+          // Один допуск не переносится в другой профиль или UID даже после освобождения ресурса.
+          db.prepare('INSERT INTO broker_grant VALUES (?,?,?)').run(e.request.claimIdentity, e.request.invocation, id);
           db.prepare('INSERT INTO broker_dispatch VALUES (?,?,?,?,NULL,NULL)').run(id, scope, boot(), 'reserved');
           db.prepare('INSERT INTO broker_lane VALUES (?,?)').run(e.runnerUid, id);
           log('reserved');

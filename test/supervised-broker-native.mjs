@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { sign } from 'node:crypto';
-import { brokerSigningBytes, dispatchScopeHash } from '../supervised-broker.mjs';
+import { brokerSigningBytes, dispatchScopeHash, supervisedBrokerProperties } from '../supervised-broker.mjs';
 if (
   process.platform !== 'linux' ||
   process.getuid() !== 0 ||
@@ -25,7 +25,7 @@ const createdUsers = [],
   createdGroups = [];
 let namespaceCreated = false,
   sourceCreated = false;
-const ids = [randomBytes(16).toString('hex'), randomBytes(16).toString('hex'), randomBytes(16).toString('hex')];
+const ids = Array.from({ length: 4 }, () => randomBytes(16).toString('hex'));
 const source = '/opt/ocw-broker-source-' + tag;
 const evidence = resolve('native-broker-evidence');
 fs.mkdirSync(evidence, { recursive: true });
@@ -118,7 +118,7 @@ try {
       mode: 0o600,
     });
     fs.chownSync(root + '/controller/supervisor-key.pem', uids[0], controllerGid);
-    const runnerUid = id === ids[2] ? uids[3] : uids[1];
+    const runnerUid = [ids[2], ids[3]].includes(id) ? uids[3] : uids[1];
     const unit = 'ocw-supervised-' + id + '.service';
     const path = '/run/systemd/system/' + unit;
     const text = `[Service]\nType=exec\nUser=${runnerUid}\nDynamicUser=no\nRestart=no\nExecStart=${id === ids[1] ? '/usr/bin/false' : '/usr/bin/sleep 30'}\nNoNewPrivileges=yes\nPrivateNetwork=yes\nKillMode=control-group\nRuntimeMaxSec=40\n`;
@@ -159,6 +159,7 @@ try {
       unitCommandSha256: createHash('sha256').update(commandFingerprint).digest('hex'),
       supervisorControlPublicKey: publicKey.export({ format: 'pem', type: 'spki' }),
     };
+    if (id === ids[3]) e.request = structuredClone(records[0].e.request);
     fs.writeFileSync(root + '/dispatch-enrollment.json', JSON.stringify(e), { mode: 0o444 });
     records.push({ root, unit, path, e });
   }
@@ -208,8 +209,62 @@ try {
   };
   rawEnvelope.signature = sign(null, brokerSigningBytes(ids[0], rawEnvelope), privateKey).toString('base64');
   const rawCall = (value) => as(users[0], [source + '/raw.mjs', JSON.stringify(value)]);
+  const beforeRawNonce = nonceCount();
   const validRaw = ok('raw-valid', rawCall(rawEnvelope));
-  assert.equal(validRaw.result.state, 'not-dispatched');
+  const afterRawNonce = nonceCount();
+  const defaultShow = run('/usr/bin/systemctl', [
+    'show',
+    '--no-pager',
+    '--property=' + supervisedBrokerProperties.join(','),
+    r.unit,
+  ]);
+  const allShow = run('/usr/bin/systemctl', [
+    'show',
+    '--all',
+    '--no-pager',
+    '--property=' + supervisedBrokerProperties.join(','),
+    r.unit,
+  ]);
+  const parsed = Object.fromEntries(
+    allShow.split('\n').map((line) => {
+      const i = line.indexOf('=');
+      return [line.slice(0, i), line.slice(i + 1)];
+    }),
+  );
+  const prefix = parsed.ExecStart?.slice(0, parsed.ExecStart.indexOf(' ; start_time='));
+  capture('raw-valid-diagnostics', {
+    beforeRawNonce,
+    afterRawNonce,
+    profile: r.e,
+    defaultShow,
+    allShow,
+    parsed,
+    missingDefault: supervisedBrokerProperties.filter(
+      (key) => !defaultShow.split('\n').some((line) => line.startsWith(key + '=')),
+    ),
+    missingAll: supervisedBrokerProperties.filter((key) => !(key in parsed)),
+    staticPrefix: prefix,
+    staticHash: prefix && createHash('sha256').update(prefix).digest('hex'),
+    expectedHash: r.e.unitCommandSha256,
+    labels: {
+      uid: parsed.User === String(r.e.runnerUid),
+      dynamic: parsed.DynamicUser === 'no',
+      restart: parsed.Restart === 'no',
+      reload: parsed.NeedDaemonReload === 'no',
+      transient: parsed.Transient === 'no',
+      noNewPrivileges: parsed.NoNewPrivileges === 'yes',
+      killMode: parsed.KillMode === 'control-group',
+      delegate: parsed.Delegate === 'no',
+      hooksEmpty: ['ExecStartPre', 'ExecStartPost', 'ExecCondition', 'ExecStop', 'ExecStopPost'].every(
+        (key) => parsed[key] === '',
+      ),
+    },
+  });
+  assert.equal(
+    validRaw.result?.state,
+    'not-dispatched',
+    'См. raw-valid-diagnostics: authentication nonce и exact manager properties',
+  );
   const beforeWrong = nonceCount();
   const wrongKey = generateKeyPairSync('ed25519').privateKey;
   const invalidSigned = { ...rawEnvelope, nonce: randomUUID() };
@@ -278,6 +333,20 @@ try {
   assert.notEqual(capture('rogue-reserve-denied', call(ids[0], 'reserve')).status, 0);
   await stopService(beforeReserveRogue);
   assert.equal(ok('reserve', call(ids[0], 'reserve')).state, 'reserved');
+  await startServer(ids[3]);
+  ok('grant-alias-mode', call(ids[3], 'mode', 'normal'));
+  assert.notEqual(capture('grant-alias-before-release', call(ids[3], 'reserve')).status, 0);
+  const aliasAbsent = () => {
+    const db = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[3]), undefined);
+      assert.equal(db.prepare('SELECT * FROM broker_lane WHERE runner=?').get(records[3].e.runnerUid), undefined);
+    } finally {
+      db.close();
+    }
+  };
+  aliasAbsent();
+
   assert.notEqual(call(ids[0], 'start').status, 0); // Нет consume permit.
   ok('competitor-mode', call(ids[1], 'mode', 'normal'));
   assert.notEqual(capture('competitor-denied', call(ids[1], 'reserve')).status, 0);
@@ -361,6 +430,8 @@ try {
   assert.equal(ok('rogue-release-lane-held', call(ids[0], 'inspect')).state, 'drained-held');
   await stopService(beforeReleaseRogue);
   assert.equal(ok('release', call(ids[0], 'release')).state, 'released');
+  assert.notEqual(capture('grant-alias-after-release', call(ids[3], 'reserve')).status, 0);
+  aliasAbsent();
   assert.equal(fs.existsSync(r.root + '/cancelled'), true);
   assert.equal(ok('tombstone', call(ids[0], 'start')).state, 'released');
   assert.equal(ok('competitor-after-release', call(ids[1], 'reserve')).state, 'reserved');
