@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig, readEnvironment } from './config.mjs';
+import { ordinaryTaskService, fenceOrdinarySource } from './ordinary-task-service.mjs';
 import { configuredChannel } from './direct-channel.mjs';
 import { Worker } from './worker.mjs';
 import { createApi } from './api.mjs';
@@ -26,22 +27,32 @@ if (!env.TFC_PACK_URL) env.TFC_PACK_URL = process.env.TFC_PACK_URL;
 if (!env.TFC_PACK_TOKEN) env.TFC_PACK_TOKEN = process.env.TFC_PACK_TOKEN;
 applyProxyEnv(env);
 // Очередь задач живёт в dev-трекере; без worker.env (TFC_PACK_URL/TFC_PACK_TOKEN) — только локальная очередь
-let tracker = null;
-try {
-  tracker = createTfcPlansTracker({
-    url: env.TFC_PACK_URL,
-    token: env.TFC_PACK_TOKEN,
-    agentName: config.agentName,
-    siteUrl: config.trackerSiteUrl,
-    privateRoute: config.trackerPrivateRoute,
-  });
-} catch (error) {
-  if (config.trackerPrivateRoute !== undefined) throw error;
-  console.error(`Не удалось подключить трекер: только локальная очередь`);
-}
 const directChannel = configuredChannel(process.env);
+let tracker = null;
+if (config.ordinaryTaskService !== undefined) {
+  if (
+    !directChannel ||
+    Object.keys(config.projects).length !== 1 ||
+    !config.projects[config.ordinaryTaskService?.project]?.ordinaryFree
+  )
+    throw Error('Нужны WSS и единственный проект ordinaryFree');
+  tracker = ordinaryTaskService(config, env);
+} else
+  try {
+    tracker = createTfcPlansTracker({
+      url: env.TFC_PACK_URL,
+      token: env.TFC_PACK_TOKEN,
+      agentName: config.agentName,
+      siteUrl: config.trackerSiteUrl,
+      privateRoute: config.trackerPrivateRoute,
+    });
+  } catch (error) {
+    if (config.trackerPrivateRoute !== undefined) throw error;
+    console.error(`Не удалось подключить трекер: только локальная очередь`);
+  }
 const worker = new Worker(config, undefined, undefined, tracker, { directChannel });
 worker.store.lock();
+fenceOrdinarySource(worker.store, config.ordinaryTaskService);
 await directChannel?.start(worker, process.env);
 const scheduler = new Scheduler(config, () => worker.store.list());
 const server = createApi(worker, scheduler);

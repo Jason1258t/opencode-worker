@@ -372,7 +372,7 @@ async function standSelfCheck(attempt, workflowRepo, env) {
 async function main() {
   if (Object.hasOwn(attempt, 'ordinaryAdmission')) {
     const fileEnv = readOptionalEnvironment(config.environmentFile);
-    secrets = [fileEnv.FREELLMAPI_API_KEY, fileEnv.TFC_PACK_TOKEN].filter(Boolean);
+    secrets = [fileEnv.FREELLMAPI_API_KEY, fileEnv.TFC_PACK_TOKEN, fileEnv.OCW_TASK_TOKEN].filter(Boolean);
     const review = await runOrdinaryCode({
       config,
       project,

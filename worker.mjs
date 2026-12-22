@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { qualitySummary } from './quality-cases.mjs';
 import { TrustedQuota } from './trusted-quota.mjs';
@@ -3680,6 +3681,14 @@ export class Worker {
       return;
     }
     const ordinary = provider === SLOT_FREELLM ? this.ordinaryFreeCandidate(task) : null;
+    if (
+      this.config.ordinaryTaskService &&
+      (!ordinary ||
+        !this.tracker?.taskService ||
+        !this.directChannel ||
+        task.project !== this.config.ordinaryTaskService.project)
+    )
+      return;
     let ordinaryAdmission = null;
     if (ordinary || task.queueAssignment?.queueGeneration === task.queueGeneration) {
       try {
@@ -3699,6 +3708,7 @@ export class Worker {
           const route = this.ordinaryRouteState(ordinary);
           if (!route?.fingerprint) return;
           ordinaryAdmission = {
+            ...(this.config.ordinaryTaskService && { claimIdentity: randomUUID() }),
             queueId: task.id,
             devId: task.devId,
             project: task.project,

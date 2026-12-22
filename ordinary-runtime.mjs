@@ -1,3 +1,4 @@
+import { ordinaryTaskService } from './ordinary-task-service.mjs';
 import { ordinaryContract } from './ordinary-execution.mjs';
 import { createTfcPlansTracker } from './tracker-tfc-plans.mjs';
 import { claimOrdinaryBrief } from './ordinary-tracker-admission.mjs';
@@ -22,12 +23,19 @@ export async function runOrdinaryCode({
   const key = fileEnv.FREELLMAPI_API_KEY;
   const profile = ordinaryContract({ config, project, task, attempt, slot, key });
   const snapshot = await ordinaryWorkspace({ project, attempt, profile });
-  const tracker = createTfcPlansTracker({
-    url: fileEnv.TFC_PACK_URL,
-    token: fileEnv.TFC_PACK_TOKEN,
-    agentName: config.agentName,
-  });
-  const brief = await claimOrdinaryBrief({ tracker, task, attempt, profile });
+  let admission;
+  if (config.ordinaryTaskService || attempt.ordinaryAdmission.claimIdentity) {
+    const { taskService, ref } = ordinaryTaskService(config, fileEnv);
+    admission = { taskService, taskRef: ref(task.devId), claimIdentity: attempt.ordinaryAdmission.claimIdentity };
+  } else
+    admission = {
+      tracker: createTfcPlansTracker({
+        url: fileEnv.TFC_PACK_URL,
+        token: fileEnv.TFC_PACK_TOKEN,
+        agentName: config.agentName,
+      }),
+    };
+  const brief = await claimOrdinaryBrief({ ...admission, task, attempt, profile });
   const execution = {
     opencode: config.opencode,
     model: config.model,

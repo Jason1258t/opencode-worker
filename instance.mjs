@@ -309,6 +309,7 @@ export class Instance {
             provider: config.provider,
             model: config.model,
             environmentFile: config.environmentFile,
+            ordinaryTaskService: config.ordinaryTaskService,
             freellmapiUrl: config.freellmapiUrl,
             opencode: config.opencode,
             agentName: config.agentName,
