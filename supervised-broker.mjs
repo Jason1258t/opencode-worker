@@ -561,8 +561,11 @@ export function readSupervisedReleaseObservation(id) {
         }
         if (
           state.MainPID !== '0' ||
-          !['inactive', 'failed'].includes(state.ActiveState) ||
-          !['dead', 'failed'].includes(state.SubState)
+          !(
+            (state.ActiveState === 'inactive' && state.SubState === 'dead') ||
+            (state.ActiveState === 'failed' && state.SubState === 'failed') ||
+            (preserved && state.ActiveState === 'active' && state.SubState === 'exited')
+          )
         )
           fail();
       }
@@ -733,6 +736,17 @@ export function openSupervisedBroker(id) {
       assertRunnerAbsent(e.runnerUid);
     }
     const present = populated('/system.slice/' + unit);
+    const natural =
+      preserved &&
+      ['dispatched', 'drained-held'].includes(saved.state) &&
+      s.MainPID === '0' &&
+      !present &&
+      ((s.ActiveState === 'active' && s.SubState === 'exited') ||
+        (s.ActiveState === 'failed' && s.SubState === 'failed'));
+    if (natural) {
+      if (!noUnitJob(unit)) return { state: 'held-identity' };
+      assertRunnerAbsent(e.runnerUid);
+    }
     const again = manager(unit);
     pinned(again, e, unit);
     revalidate();
@@ -747,12 +761,19 @@ export function openSupervisedBroker(id) {
       validateCancellation();
       assertRunnerAbsent(e.runnerUid);
     }
+    if (natural) {
+      if (!noUnitJob(unit)) return { state: 'held-identity' };
+      assertRunnerAbsent(e.runnerUid);
+    }
     const drained =
-      s.MainPID === '0' &&
-      !present &&
-      ['inactive', 'failed'].includes(s.ActiveState) &&
-      ['dead', 'failed'].includes(s.SubState);
-    if (drained && ['stop-intent', 'stop-acked'].includes(saved.state))
+      natural ||
+      (s.MainPID === '0' &&
+        !present &&
+        ['inactive', 'failed'].includes(s.ActiveState) &&
+        ['dead', 'failed'].includes(s.SubState));
+    const transition =
+      drained && ((natural && saved.state === 'dispatched') || ['stop-intent', 'stop-acked'].includes(saved.state));
+    if (transition)
       tx(() => {
         if (db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id) fail();
         if (
@@ -766,7 +787,7 @@ export function openSupervisedBroker(id) {
         log('drained-held');
       });
     return {
-      state: drained && ['stop-intent', 'stop-acked'].includes(saved.state) ? 'drained-held' : saved.state,
+      state: transition ? 'drained-held' : saved.state,
       drained,
       managerInvocation: saved.manager,
       boot: saved.boot,

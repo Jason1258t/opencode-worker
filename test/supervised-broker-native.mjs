@@ -532,6 +532,11 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
     ok('natural-restarted-terminal-reader', as(users[2], [source + '/supervised-witness-cli.mjs', 'readback', ids[6]])),
     naturalTerminal,
   );
+  const naturalDrain = ok('natural-signed-drain-inspect', call(ids[6], 'inspect'));
+  assert.equal(naturalDrain.state, 'drained-held');
+  assert.equal(naturalDrain.drained, true);
+  assert.equal(naturalDrain.managerInvocation, naturalStart.managerInvocation);
+  assert.deepEqual(ok('natural-repeated-drain-inspect', call(ids[6], 'inspect')), naturalDrain);
   assert.notEqual(capture('natural-no-domain-release', call(ids[6], 'release')).status, 0);
   const naturalDb = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
   try {
