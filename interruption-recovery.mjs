@@ -58,6 +58,29 @@ export function safeStreamRecovery(task, attempt, result) {
 
 // До первого внешнего действия разрешаем только одно подтверждённое прерывание.
 // Пропуск в журнале или неизвестная фаза инструмента снимают разрешение.
+const memoryReplayVersions = new Map([
+  ['created', 1],
+  ['agent.selected', 1],
+  ['model.selected', 1],
+  ['inbox.enqueued', 1],
+  ['inbox.delivered', 1],
+  ['execution.started', 1],
+  ['execution.interrupted', 1],
+  ['instructions.updated', 2],
+  ['step.started', 1],
+  ['step.streamed', 1],
+  ['step.ended', 1],
+  ['step.failed', 1],
+  ['text.started', 1],
+  ['text.ended', 1],
+  ['reasoning.started', 1],
+  ['reasoning.ended', 1],
+  ['tool.input.started', 1],
+  ['tool.input.ended', 1],
+  ['tool.called', 1],
+  ['tool.success', 2],
+]);
+
 export function memoryReplay(sessionId) {
   let seq = -1,
     synced = false,
@@ -86,7 +109,8 @@ export function memoryReplay(sessionId) {
         !valid ||
         synced ||
         durable?.aggregateID !== sessionId ||
-        durable.version !== 1 ||
+        !memoryReplayVersions.has(type) ||
+        durable.version !== memoryReplayVersions.get(type) ||
         data?.sessionID !== sessionId ||
         typeof type !== 'string' ||
         durable?.seq !== ++seq ||
@@ -109,9 +133,8 @@ export function memoryReplay(sessionId) {
       if (!started || interrupted || typeof id !== 'string' || !id || calls.size > 256) valid = false;
       else if (type === 'tool.input.started' && !phase && safeReadTools.has(data.name))
         calls.set(id, { phase: 'input', name: data.name });
-      else if (phase === 'input' && ['tool.input.delta', 'tool.input.ended'].includes(type)) return;
+      else if (phase === 'input' && type === 'tool.input.ended') return;
       else if (phase === 'input' && type === 'tool.called') calls.get(id).phase = 'running';
-      else if (phase === 'running' && type === 'tool.progress') return;
       else if (phase === 'running' && type === 'tool.success') calls.get(id).phase = 'done';
       else valid = false;
     },

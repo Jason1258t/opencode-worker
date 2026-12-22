@@ -39,7 +39,11 @@ test('memory-idle требует непрерывного журнала исх�
     events.forEach(([type, fields = {}, seq], index) =>
       proof.accept({
         type,
-        durable: { aggregateID: 'ses_root', version: 1, seq: seq ?? index },
+        durable: {
+          aggregateID: 'ses_root',
+          version: type.replace(/^session\./, '') === 'tool.success' ? 2 : 1,
+          seq: seq ?? index,
+        },
         data: { sessionID: 'ses_root', ...fields },
       }),
     );
@@ -50,7 +54,7 @@ test('memory-idle требует непрерывного журнала исх�
     stop = ['session.execution.interrupted'];
   const input = ['tool.input.started', { name: 'read', id: 'r' }],
     call = ['tool.called', { id: 'r' }],
-    done = ['tool.success', { id: 'r' }];
+    done = ['tool.success', { id: 'r', content: [{ type: 'text', text: 'Read complete' }], executed: true }];
   assert.equal(replay([start, stop]), true);
   assert.equal(replay([start, input, call, done, stop]), true);
   for (const events of [
@@ -209,5 +213,93 @@ test('официальная форма session.created seq0 сохраняет 
     const proof = memoryReplay('ses_root');
     [{ ...created, durable: { ...created.durable, version } }, start, stop, marker].forEach(proof.accept);
     assert.equal(proof.complete(), version === 1);
+  }
+});
+
+test('реальный OpenCode 2.1.4 replay включает instructions.updated v2 и прерванный model step', () => {
+  const types = [
+    'created',
+    'model.selected',
+    'inbox.enqueued',
+    'execution.started',
+    'instructions.updated',
+    'inbox.delivered',
+    'step.started',
+    'reasoning.started',
+    'reasoning.ended',
+    'step.streamed',
+    'step.failed',
+    'execution.interrupted',
+  ];
+  const events = types.map((type, seq) => ({
+    type: 'session.' + type,
+    durable: { aggregateID: 'ses_root', seq, version: type === 'instructions.updated' ? 2 : 1 },
+    data: {
+      sessionID: 'ses_root',
+      ...(type === 'instructions.updated' ? { delta: {} } : {}),
+      ...(type === 'execution.interrupted' ? { reason: 'user' } : {}),
+    },
+  }));
+  const marker = { type: 'log.synced', aggregateID: 'ses_root', seq: 11 };
+  const verify = (rows) => {
+    const proof = memoryReplay('ses_root');
+    [...rows, marker].forEach(proof.accept);
+    return proof.complete();
+  };
+  assert.equal(verify(events), true);
+  for (const version of [1, 3, undefined]) {
+    assert.equal(verify(events.map((e, i) => (i === 4 ? { ...e, durable: { ...e.durable, version } } : e))), false);
+  }
+  assert.equal(verify(events.map((e, i) => (i === 3 ? { ...e, durable: { ...e.durable, version: 2 } } : e))), false);
+  assert.equal(verify(events.filter((_, i) => i !== 4)), false);
+  assert.equal(verify(events.map((e, i) => (i === 4 ? { ...e, type: 'session.execution.failed' } : e))), false);
+});
+
+test('только официальный tool.success v2 завершает безопасное чтение', () => {
+  const types = ['execution.started', 'tool.input.started', 'tool.called', 'tool.success', 'execution.interrupted'];
+  for (const version of [1, 2, 3, undefined]) {
+    const proof = memoryReplay('ses_root');
+    types.forEach((type, seq) =>
+      proof.accept({
+        type: 'session.' + type,
+        durable: { aggregateID: 'ses_root', seq, version: type === 'tool.success' ? version : 1 },
+        data: {
+          sessionID: 'ses_root',
+          ...(type.startsWith('tool.')
+            ? { id: 'read1', name: 'read', content: [{ type: 'text', text: 'Read complete' }], executed: true }
+            : {}),
+        },
+      }),
+    );
+    proof.accept({ type: 'log.synced', aggregateID: 'ses_root', seq: 4 });
+    assert.equal(proof.complete(), version === 2);
+  }
+});
+
+test('неизвестные, изменяющие состояние и ephemeral типы не входят в durable allowlist', () => {
+  for (const type of [
+    'unknown',
+    'shell.started',
+    'revert.committed',
+    'retry.started',
+    'compaction.started',
+    'deleted',
+    'forked',
+    'tool.failed',
+    'text.delta',
+    'reasoning.delta',
+    'tool.input.delta',
+    'tool.progress',
+  ]) {
+    const proof = memoryReplay('ses_root');
+    ['execution.started', type, 'execution.interrupted'].forEach((kind, seq) =>
+      proof.accept({
+        type: 'session.' + kind,
+        durable: { aggregateID: 'ses_root', seq, version: 1 },
+        data: { sessionID: 'ses_root' },
+      }),
+    );
+    proof.accept({ type: 'log.synced', aggregateID: 'ses_root', seq: 2 });
+    assert.equal(proof.complete(), false, type);
   }
 });
