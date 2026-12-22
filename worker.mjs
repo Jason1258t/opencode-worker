@@ -451,6 +451,7 @@ export class Worker {
     return {
       version: workerVersion(),
       update: this.workerUpdateState(),
+      ...(this.config.strictDirectPanel && { updatePauseEpoch: this.directChannel.control.workerEpoch }),
       paused: this.store.paused() || Boolean(this.model.waiting),
       resources: this.sample,
       error: this.error,

@@ -41,6 +41,7 @@ const REQUIRED = [
   'self-update.sh',
   'updater.mjs',
   'worker-files.mjs',
+  'update-pause.mjs',
   'updater-client.mjs',
   'updater-install.sh',
   'tools.json',

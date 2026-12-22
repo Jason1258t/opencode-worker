@@ -159,7 +159,46 @@ export function createControl(worker, workerId) {
     void worker.publishSnapshot().catch(() => {});
     return [id, 3, id, result, version()];
   }
-  return { invoke, workerEpoch, version };
+  // Только локальный сокет. Право снять нашу паузу переживает перезапуск, но
+  // не повторную запись паузы оператором (даже того же значения).
+  function updatePause(action, id) {
+    if (
+      !strict ||
+      worker.stopping ||
+      !['acquire', 'restore'].includes(action) ||
+      typeof id !== 'string' ||
+      !/^[a-f0-9]{32}$/.test(id)
+    )
+      throw Error('Нет допуска к паузе обновления');
+    db.exec('BEGIN IMMEDIATE');
+    let outcome;
+    try {
+      const current = db.prepare('SELECT epoch,version FROM control_state WHERE id=1').get();
+      if (current.epoch !== workerEpoch) throw Error('Эпоха изменилась');
+      if (action === 'acquire') {
+        if (store.paused()) outcome = 'preserved';
+        else {
+          store.pause(true);
+          db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES ('update-pause',?)").run(id + ':' + version());
+          outcome = 'owned';
+        }
+      } else {
+        const owner = db.prepare("SELECT value FROM settings WHERE key='update-pause'").get();
+        if (!store.paused() || owner?.value !== id + ':' + current.version)
+          throw Error('Не подтверждена пауза обновления');
+        store.pause(false);
+        db.exec("DELETE FROM settings WHERE key='update-pause'");
+        outcome = 'restored';
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    if (outcome !== 'preserved') void worker.publishSnapshot().catch(() => {});
+    return outcome;
+  }
+  return { invoke, workerEpoch, version, updatePause };
 }
 
 export function controlServer(control, { key, cert, ca }) {
