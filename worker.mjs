@@ -190,6 +190,10 @@ export class Worker {
       (!(isolatedCanary instanceof IsolatedControllerCanary) || tracker || directChannel)
     )
       throw new Error('The isolated canary requires the dedicated tracker-free fixture');
+    if (config.strictDirectPanel && !directChannel) throw Error('strictDirectPanel требует прямой канал OCW');
+    // Прямой канал заменяет публикацию в трекер. Проверяем до открытия и восстановления queue.db.
+    if (directChannel && tracker?.requiresAdmissionSnapshot?.(config))
+      throw Error('Прямой канал OCW несовместим с запуском по снимку трекера');
     if (isolatedCanary) isolatedCanaries.set(this, isolatedCanary);
     this.config = config;
     this.executor = executor;
@@ -1278,7 +1282,7 @@ export class Worker {
     if (this.opencodeUpdate.checking) return { kind: 'checking-cli', detail: 'Проверяется версия OpenCode' };
     return null;
   }
-  async snapshot() {
+  async snapshot(statisticsProtocol) {
     const tasks = this.store.list();
     const entry = (t) => ({ devId: t.devId, queueId: t.id, createdAt: t.createdAt, attempts: t.attempts.length });
     const running = tasks.find((t) => t.status === 'running');
@@ -1452,9 +1456,13 @@ export class Worker {
       evaluation: this.lastEvaluation ?? null,
       waiting,
       opencode: this.opencodeUpdateState(),
-      stats: this.store.modelStats(),
-      passiveStats: this.passiveStatsSnapshot(),
-      qualityCases: qualitySummary(this.store.db),
+      ...(statisticsProtocol
+        ? { statisticsProtocol }
+        : {
+            stats: this.store.modelStats(),
+            passiveStats: this.passiveStatsSnapshot(),
+            qualityCases: qualitySummary(this.store.db),
+          }),
       history,
       updatedAt: Date.now(),
     };
@@ -1478,7 +1486,7 @@ export class Worker {
     const publisher = this.directChannel ?? this.tracker;
     if (!publisher || this.stopping) return false;
     const stateVersion = this.directChannel?.control.version();
-    const snapshot = await this.snapshot();
+    const snapshot = await this.snapshot(this.directChannel?.statisticsProtocol);
     if (this.directChannel) Object.assign(snapshot, { stateVersion, manualPaused: this.store.paused() });
     // Проверяем заново после асинхронного сбора и после подтверждения публикации.
     const conflict = () => this.conflictingSlots(this.store.runningTasks());

@@ -67,6 +67,7 @@ test('WSS ждёт ack конкретного снимка и отклоняет
   socket.onmessage({ data: JSON.stringify({ type: 'hello', payload: { cursor: null } }) });
   const pending = channel.publish({ stateVersion: 2 });
   assert.equal(socket.last.type, 'snapshot');
+  assert.equal(socket.last.payload.workerEpoch, 123);
   assert.equal(socket.last.seq, 1);
   socket.onmessage({ data: JSON.stringify({ type: 'ack', seq: 1 }) });
   await pending;
@@ -95,4 +96,48 @@ test('WSS ждёт ack конкретного снимка и отклоняет
   await assert.rejects(final);
   await done;
   await assert.rejects(channel.publish({ stateVersion: 2 }));
+});
+
+test('Эпоха отделяет повтор команды от нового запуска с той же версией', (t) => {
+  const store = new Store(':memory:'),
+    worker = { store, model: {}, publishSnapshot: async () => {} };
+  t.after(() => store.close());
+  const first = createControl(worker, 'main'),
+    ts = Date.now();
+  const command = (epoch, id = 'cmd', version = 1) => [
+    null,
+    id,
+    'main',
+    '',
+    '',
+    '',
+    version,
+    ts,
+    ts + 10000,
+    'operator',
+    '',
+    Buffer.from(JSON.stringify({ expectedWorkerEpoch: epoch })),
+  ];
+  const prior = command(first.workerEpoch);
+  const result = first.invoke('PauseExecutor', prior);
+  assert.equal(JSON.parse(result[3]).workerEpoch, first.workerEpoch);
+  assert.deepEqual(first.invoke('PauseExecutor', prior), result);
+  const second = createControl(worker, 'main');
+  assert.equal(second.version(), 2);
+  assert.equal(first.invoke('ResumeExecutor', command(first.workerEpoch, 'late', 2))[5], 'stale_epoch');
+  assert.equal(second.invoke('PauseExecutor', prior)[5], 'stale_epoch');
+  assert.equal(second.invoke('GetCommandResult', prior)[2], result[3]);
+  assert.equal(second.invoke('PauseExecutor', command(second.workerEpoch))[5], 'command_conflict');
+  for (const epoch of [first.workerEpoch, null, 0, -1, 1.5, String(second.workerEpoch), Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(second.invoke('ResumeExecutor', command(epoch, 'next', 2))[5], 'stale_epoch');
+  }
+  const bad = command(second.workerEpoch, 'next', 2);
+  bad[11] = Buffer.from('{');
+  assert.equal(second.invoke('ResumeExecutor', bad)[5], 'invalid_payload');
+  assert.equal(second.invoke('WorkerEpochV1', command(second.workerEpoch, 'next', 2))[5], 'invalid_target');
+  assert.equal(store.paused(), true);
+  assert.equal(second.version(), 2);
+  const current = second.invoke('ResumeExecutor', command(second.workerEpoch, 'next', 2));
+  assert.equal(JSON.parse(current[3]).workerEpoch, second.workerEpoch);
+  assert.equal(store.paused(), false);
 });

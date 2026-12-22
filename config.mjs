@@ -23,6 +23,7 @@ export function loadConfig(file = defaultConfigPath()) {
   const config = {
     host: '127.0.0.1',
     port: 8790,
+    strictDirectPanel: false,
     pollMs: 3000,
     /** Попытка + до трёх автоповторов: повторяется любая ошибка до внешних действий агента */
     maxAttempts: 4,
@@ -164,6 +165,7 @@ export function loadConfig(file = defaultConfigPath()) {
       token: typeof config.v1Diagnostic.token === 'string' ? config.v1Diagnostic.token : '',
     };
   }
+  if (typeof config.strictDirectPanel !== 'boolean') throw Error('strictDirectPanel: boolean');
   if (!['127.0.0.1', '::1'].includes(config.host) && !/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(config.host))
     throw new Error('HTTP разрешён только на loopback или IPv4 Tailscale');
   if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('Неверный порт');

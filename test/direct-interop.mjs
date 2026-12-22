@@ -12,7 +12,7 @@ test('OCW API — mTLS, командная квитанция и WSS с подт
   const { createGrpcClient } = await import(dir + '/lib/grpc-client.mjs');
   const { createWsServer } = await import(dir + '/lib/ws-server.mjs');
   const store = new Store(':memory:'),
-    worker = { store, model: {}, publishSnapshot: async () => {} };
+    worker = { config: { strictDirectPanel: true }, store, model: {}, publishSnapshot: async () => {} };
   t.after(() => store.db.close());
   const tls = { cert: file(cert), ca: file(ca), key: file(key) };
   const control = createControl(worker, 'main');
@@ -24,14 +24,27 @@ test('OCW API — mTLS, командная квитанция и WSS с подт
   const client = createGrpcClient({ ...endpoint, clientCert: cert, clientKey: key });
   const state = await client.getState();
   assert.equal(state.workerEpoch, control.workerEpoch);
+  assert.ok((await client.getCapabilities()).methods.includes('WorkerEpochV1'));
   const request = {
+    payload: JSON.stringify({ expectedWorkerEpoch: state.workerEpoch }),
     commandId: 'a',
     workerId: 'main',
     expectedStateVersion: 1,
     actor: 'admin',
     expiresAt: Date.now() + 10000,
   };
+  for (const payload of ['', '{}']) {
+    assert.equal((await client.pauseExecutor({ ...request, payload })).error, 'missing_epoch');
+    assert.equal((await client.resumeExecutor({ ...request, payload })).error, 'missing_epoch');
+  }
+  const stale = await client.pauseExecutor({
+    ...request,
+    payload: JSON.stringify({ expectedWorkerEpoch: state.workerEpoch - 1 }),
+  });
+  assert.equal(stale.error, 'stale_epoch');
+  assert.equal(control.version(), 1);
   const response = await client.pauseExecutor(request);
+  assert.equal(JSON.parse(response.result).workerEpoch, state.workerEpoch);
   assert.equal(response.state, 'APPLIED');
   assert.equal(JSON.parse(response.result).manualPaused, true);
   assert.equal((await client.getCommandResult(request)).stateVersion, 2);
