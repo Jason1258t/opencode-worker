@@ -35,13 +35,25 @@ test('OCW API — mTLS, командная квитанция и WSS с подт
   assert.equal(response.state, 'APPLIED');
   assert.equal(JSON.parse(response.result).manualPaused, true);
   assert.equal((await client.getCommandResult(request)).stateVersion, 2);
+  const { openEvents } = await import(dir + '/lib/event-store.mjs');
+  const receipts = openEvents(store.db);
+  let transport;
   const web = createServer(tls),
     events = [];
   const ws = createWsServer({
     server: web,
     config: { workerKey: 'test', maxMessageSize: 8 * 1024 * 1024 },
-    emitEvent: (event) => events.push(event),
-    onConnect: (_, send) => send('hello', { watch: [1] }),
+    emitEvent: (event) => {
+      const seq = receipts.apply(event, () => {
+        events.push(event);
+      });
+      if (seq === 3) transport.destroy();
+      return seq;
+    },
+    onConnect: (socket, send) => {
+      transport = socket;
+      send('hello', { watch: [1], cursor: receipts.cursor() });
+    },
   });
   await new Promise((r) => web.listen(0, 'localhost', r));
   t.after(() => {
@@ -59,11 +71,22 @@ test('OCW API — mTLS, командная квитанция и WSS с подт
   await Promise.race([started.promise, done]);
   await channel.publish({ stateVersion: 2, manualPaused: true });
   await channel.request('POST', 'worker/session', { devId: 1, log: 'a'.repeat(300000) });
-  assert.deepEqual(subscribed, [['hello', { watch: [1] }]]);
+  assert.deepEqual(subscribed, [['hello', { watch: [1], cursor: null }]]);
   assert.deepEqual(
     events.map((x) => x.type),
     ['snapshot', 'event'],
   );
-  abort.abort();
+  const lost = channel.request('POST', 'worker/session', { devId: 1, events: [] });
   await done;
+  assert.equal(receipts.cursor().seq, 3);
+  const restored = channel.stream('', () => {}, abort.signal);
+  await lost;
+  await channel.publish({ stateVersion: 2, manualPaused: true });
+  assert.deepEqual(
+    events.map((x) => x.seq),
+    [1, 2, 3, 4],
+  );
+  assert.equal(new Set(events.map((x) => x.streamId)).size, 1);
+  abort.abort();
+  await restored;
 });

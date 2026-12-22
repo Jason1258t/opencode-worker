@@ -64,17 +64,35 @@ test('WSS ждёт ack конкретного снимка и отклоняет
     events = [];
   const done = channel.stream('', (...args) => events.push(args), abort.signal);
   socket.onopen();
+  socket.onmessage({ data: JSON.stringify({ type: 'hello', payload: { cursor: null } }) });
   const pending = channel.publish({ stateVersion: 2 });
   assert.equal(socket.last.type, 'snapshot');
   assert.equal(socket.last.seq, 1);
   socket.onmessage({ data: JSON.stringify({ type: 'ack', seq: 1 }) });
   await pending;
   socket.onmessage({ data: JSON.stringify({ type: 'watch', payload: { devId: 1 } }) });
-  assert.deepEqual(events, [['watch', { devId: 1 }]]);
+  assert.deepEqual(events, [
+    ['hello', { cursor: null }],
+    ['watch', { devId: 1 }],
+  ]);
   const request = channel.request('POST', 'worker/session', {});
   assert.equal(socket.last.type, 'event');
+  const sent = socket.last;
+  socket.onclose();
+  await done;
+  const next = channel.stream('', () => {}, abort.signal);
+  socket.onopen();
+  const cursor = { workerId: 'main', workerEpoch: 123, streamId: sent.streamId, seq: 1 };
+  socket.onmessage({ data: JSON.stringify({ type: 'hello', payload: { cursor } }) });
+  assert.deepEqual(socket.last, sent);
+  const another = channel.request('POST', 'worker/session', { events: [] });
+  assert.equal(socket.last.seq, 3);
+  socket.onmessage({ data: JSON.stringify({ type: 'ack', seq: 3 }) });
+  await Promise.all([request, another]);
+  const final = channel.request('POST', 'worker/session', {});
   abort.abort();
-  await assert.rejects(request);
+  await next;
+  await assert.rejects(final);
   await done;
   await assert.rejects(channel.publish({ stateVersion: 2 }));
 });

@@ -37,12 +37,48 @@ export class DirectChannel {
       this.server.listen(port, env.OCW_CONTROL_HOST || '127.0.0.1', resolve);
     });
   }
+  // Окно повторов живёт в памяти процесса. После перезапуска меняется эпоха.
+  pending = new Map();
+  bytes = 0;
+  seq = 0;
+  acknowledged = 0;
+  resetStream() {
+    for (const entry of this.pending.values()) entry.fail();
+    this.pending.clear();
+    this.bytes = this.seq = this.acknowledged = 0;
+    this.streamId = randomUUID();
+  }
+  acknowledge(seq) {
+    if (!Number.isSafeInteger(seq) || seq < 0 || seq > this.seq) throw Error('Неверная позиция OCW');
+    if (seq <= this.acknowledged) return;
+    for (const [number, entry] of this.pending) {
+      if (number > seq) break;
+      this.bytes -= entry.size;
+      entry.ok();
+      this.pending.delete(number);
+    }
+    this.acknowledged = seq;
+  }
+  restore(cursor, socket) {
+    if (cursor && (cursor.workerId !== this.workerId || cursor.workerEpoch > this.control.workerEpoch))
+      throw Error('Другой воркер или новая эпоха OCW');
+    if (
+      !cursor ||
+      cursor.workerEpoch !== this.control.workerEpoch ||
+      cursor.streamId !== this.streamId ||
+      cursor.seq < this.acknowledged
+    ) {
+      this.resetStream();
+      return;
+    }
+    this.acknowledge(cursor.seq);
+    for (const entry of this.pending.values()) socket.send(entry.body);
+  }
   stream(_, command, signal) {
     return new Promise((resolve) => {
       const socket = new WebSocket(this.url, ['ocw', this.token]);
-      const pending = new Map(),
-        streamId = randomUUID();
-      let seq = 0,
+      const deferred = [];
+      let ready = false,
         finished = false;
       const stop = () => {
         if (finished) return;
@@ -51,7 +87,8 @@ export class DirectChannel {
         signal.removeEventListener('abort', stop);
         this.send = null;
         this.worker.snapshotFingerprint = null;
-        for (const { fail } of pending.values()) fail();
+        // Отмена и потеря подтверждения снимка не могут разрешить запуск.
+        for (const entry of this.pending.values()) if (signal.aborted || entry.type === 'snapshot') entry.fail();
         socket.close();
         resolve();
       };
@@ -59,39 +96,60 @@ export class DirectChannel {
       signal.addEventListener('abort', stop, { once: true });
       socket.onclose = socket.onerror = stop;
       socket.onopen = () => {
-        if (finished || socket.protocol !== 'ocw') return stop();
+        if (socket.protocol !== 'ocw') stop();
+      };
+      const start = (payload) => {
+        if (ready || socket.protocol !== 'ocw') throw Error('Неверный handshake OCW');
+        this.restore(payload.cursor, socket);
+        ready = true;
         clearTimeout(connectTimer);
-        this.send = (type, payload) =>
+        this.send = (type, data) =>
           new Promise((ack, nack) => {
-            if (pending.size >= 32 || socket.bufferedAmount > 8 * 1024 * 1024) throw Error('Очередь OCW переполнена');
-            const n = seq + 1;
+            const max = 8 * 1024 * 1024;
+            if (this.pending.size >= 32 || socket.bufferedAmount > max || (!this.seq && type !== 'snapshot'))
+              throw Error('Очередь OCW недоступна');
+            const seq = this.seq + 1;
             const body = JSON.stringify({
               schemaVersion: 1,
               workerId: this.workerId,
               workerEpoch: this.control.workerEpoch,
-              streamId,
-              seq: n,
+              streamId: this.streamId,
+              seq,
               eventId: randomUUID(),
               occurredAt: Date.now(),
               stateVersion: this.control.version(),
               type,
-              payload,
+              payload: data,
             });
-            if (Buffer.byteLength(body) > 8 * 1024 * 1024) throw Error('Слишком большое сообщение OCW');
+            const size = Buffer.byteLength(body);
+            if (size > max || size + this.bytes > 2 * max) throw Error('Окно повторов OCW переполнено');
             socket.send(body);
-            seq = n;
-            const timer = setTimeout(stop, 8000);
-            pending.set(n, {
+            this.seq = seq;
+            this.bytes += size;
+            const fail = () => {
+              clearTimeout(timer);
+              nack(Error('Нет подтверждения OCW'));
+            };
+            const timer = setTimeout(() => {
+              fail();
+              stop();
+            }, 8000);
+            this.pending.set(seq, {
+              body,
+              size,
+              type,
               ok: () => {
                 clearTimeout(timer);
                 ack();
               },
-              fail: () => {
-                clearTimeout(timer);
-                nack(Error('Нет подтверждения OCW'));
-              },
+              fail,
             });
+            if (seq === 1) {
+              command('hello', payload);
+              for (const msg of deferred.splice(0)) command(msg.type, msg.payload);
+            }
           });
+        if (this.seq) command('hello', payload);
         this.worker.snapshotFingerprint = null;
         void this.worker.publishSnapshot().catch(() => {});
       };
@@ -99,10 +157,14 @@ export class DirectChannel {
         if (finished) return;
         try {
           const msg = JSON.parse(data);
-          if (msg.type === 'ack') {
-            pending.get(msg.seq)?.ok();
-            pending.delete(msg.seq);
-          } else if (['hello', 'watch', 'request'].includes(msg.type)) command(msg.type, msg.payload);
+          if (msg.type === 'hello') start(msg.payload);
+          else if (!ready) stop();
+          else if (msg.type === 'ack') this.acknowledge(msg.seq);
+          else if (['watch', 'request'].includes(msg.type)) {
+            if (this.seq) command(msg.type, msg.payload);
+            else if (deferred.length < 128) deferred.push(msg);
+            else stop();
+          }
         } catch {
           stop();
         }
