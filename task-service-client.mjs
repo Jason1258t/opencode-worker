@@ -1,4 +1,3 @@
-import { BOUNDED_DOCS_PROFILE, LOCAL_CODE_PROFILE } from './ordinary-execution.mjs';
 // Изолированный клиент контракта task-service/v1. Не заменяет допуск исполнителя.
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const version = 'task-service/v1';
@@ -37,8 +36,8 @@ async function readJson(response) {
 // Точные протокольные сочетания; это не runtime или разрешение исполнения.
 export function isTaskServiceInvocationScope(executorId, profileId) {
   return (
-    (executorId === 'freellmapi' && profileId === LOCAL_CODE_PROFILE) ||
-    (['main', 'freellmapi'].includes(executorId) && profileId === BOUNDED_DOCS_PROFILE)
+    (executorId === 'freellmapi' && profileId === 'ordinary-local-code-v1') ||
+    (['main', 'freellmapi'].includes(executorId) && profileId === 'bounded-docs-review-v1')
   );
 }
 
