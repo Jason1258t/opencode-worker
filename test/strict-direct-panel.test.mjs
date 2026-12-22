@@ -182,6 +182,8 @@ test('Старое управление → строгая панель → от
         assert.equal(store.executorPaused('main'), false);
         continue;
       }
+      for (const path of ['/admin/update', '/admin/self-update']) assert.equal(await http(path), 403);
+      for (const path of ['/update/acquire', '/update/restore']) assert.equal(await http(path), 404);
       const version = control.version();
       assert.equal(control.invoke('PauseExecutor', prior)[5], 'missing_epoch');
       for (const action of ['pause', 'resume']) {

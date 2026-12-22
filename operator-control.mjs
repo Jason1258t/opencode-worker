@@ -13,6 +13,20 @@ export async function startOperatorControl(stateDir, { control, workerId }) {
   const path = join(stateDir, 'operator-' + control.workerEpoch + '.sock');
   if (Buffer.byteLength(path) > 103) throw Error('Слишком длинный путь аварийного сокета');
   const server = createServer((req, res) => {
+    if (
+      req.method === 'POST' &&
+      req.headers.origin === undefined &&
+      ['/update/acquire', '/update/restore'].includes(req.url)
+    ) {
+      try {
+        const outcome = control.updatePause(req.url.slice('/update/'.length), req.headers['x-ocw-pause-id']);
+        return res
+          .writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          .end(JSON.stringify({ outcome, epoch: control.workerEpoch }));
+      } catch {
+        return res.writeHead(409).end();
+      }
+    }
     const action = /^\/(?:executors\/(main|freellmapi)\/)?(pause|resume)$/.exec(req.url);
     if (req.method !== 'POST' || !action || req.headers.origin !== undefined) return res.writeHead(403).end();
     const now = Date.now();

@@ -2,8 +2,8 @@
 # Безопасное обновление службы OpenCode Worker с резервной копией и ожиданием API.
 #
 # Выполняет повторяемую операцию установки общего выпуска:
-#   1. бэкап кода (/opt/opencode-worker) и SQLite (/var/lib/ocworker/control);
-#   2. паузу новых задач с запоминанием исходного состояния;
+#   1. паузу новых задач с запоминанием исходного состояния;
+#   2. бэкап кода (/opt/opencode-worker) и SQLite (/var/lib/ocworker/control);
 #   3. атомарную замену каталога кода (immutable release dir);
 #   4. перезапуск только API (user service ocw пользователя ocworker — выполнение
 #      агента в отдельном unit не прерывается);
@@ -16,7 +16,7 @@
 # Требует root (запись в /opt/opencode-worker). Запускается владельцем установки (sudo)
 # или привилегированной службой ocw-updater (задание через сокет — от воркера или владельца,
 # без sudo; агент root не получает). Части, доступные без root (пауза,
-# ожидание готовности, проверка версии), делаются через HTTP API.
+# ожидание готовности, проверка версии) используют HTTP API, строгая пауза — локальный сокет.
 #
 #   sudo bash update.sh --revision <полный SHA коммита в main> [--dry-run] [--timeout 60]
 #
@@ -142,12 +142,12 @@ api_paused() {
 }
 
 api_pause() {
-  api_call POST /pause >/dev/null
+  api_call POST /pause >/dev/null || return 1
   log "пауза новых задач установлена"
 }
 
 api_resume() {
-  api_call POST /resume >/dev/null
+  api_call POST /resume >/dev/null || return 1
   log "пауза новых задач снята"
 }
 
@@ -167,6 +167,44 @@ run_as_worker() {
     su -s /bin/sh "$WORKER_USER" -c \
       "HOME='$WORKER_HOME' XDG_RUNTIME_DIR='/run/user/$WORKER_UID' DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/$WORKER_UID/bus' PATH='/opt/ocw-tools/bin:/usr/local/bin:/usr/bin:/bin' $(printf ' %q' "${cmd[@]}")"
   fi
+}
+
+# IPC выполняется от worker. Из ответа не строятся пути, команды или аргументы shell.
+acquire_update_pause() {
+  local result
+  result="$(printf '%s' "$1" | run_as_worker node "$SCRIPT_DIR/update-pause.mjs" "$WORKER_HOME" "$CONTROL_DIR" acquire)" || return 1
+  case "$result" in
+    legacy)
+      if [[ "$PAUSED_BEFORE" == 0 ]]; then
+        api_pause || return 1
+        PAUSED_SET=1
+      fi
+      ;;
+    preserved) STRICT_PAUSE=1; log "сохранена исходная ручная пауза" ;;
+    *)
+      [[ "$result" =~ ^[0-9a-f]{32}$ ]] || return 1
+      STRICT_PAUSE=1
+      PAUSE_OWNER="$result"
+      PAUSED_SET=1
+      log "локальная пауза обновления подтверждена"
+      ;;
+  esac
+}
+
+restore_update_pause() {
+  [[ "$PAUSED_SET" == 1 ]] || return 0
+  # При потере ответа не повторяем снятие при откате.
+  PAUSED_SET=0
+  if [[ "$STRICT_PAUSE" == 0 ]]; then
+    api_resume
+    return
+  fi
+  local status_body result
+  status_body="$(api_status_safe)" || return 1
+  [[ -n "$status_body" ]] || return 1
+  result="$(printf '%s\n%s' "$PAUSE_OWNER" "$status_body" | run_as_worker node "$SCRIPT_DIR/update-pause.mjs" "$WORKER_HOME" "$CONTROL_DIR" restore)" || return 1
+  [[ "$result" == restored ]] || return 1
+  log "снята только собственная пауза обновления"
 }
 
 restart_api() {
@@ -254,9 +292,7 @@ rollback() {
     restart_api || return 1
     wait_ready || return 1
   fi
-  if [[ "${PAUSED_SET:-0}" == 1 ]]; then
-    api_resume || return 1
-  fi
+  restore_update_pause || return 1
   log "откат завершён, живая база очереди сохранена"
 }
 
@@ -266,7 +302,7 @@ finish_update() {
   if [[ "$status" != 0 && "${COMMITTED:-0}" != 1 ]]; then
     set +e
     rollback
-    if [[ $? != 0 ]]; then log "ОШИБКА ОТКАТА: требуется проверка владельцем; очередь оставлена в паузе"; fi
+    if [[ $? != 0 ]]; then log "ОШИБКА ОТКАТА: требуется проверка владельцем; состояние паузы не подтверждено"; fi
   fi
   if [[ -n "${WORK_DIR:-}" ]]; then rm -rf "$WORK_DIR"; fi
   if [[ -n "${UPDATER_STAGING_DIR:-}" && -d "$UPDATER_STAGING_DIR" ]]; then rm -rf "$UPDATER_STAGING_DIR"; fi
@@ -393,6 +429,8 @@ EOF
   fi
   PAUSED_BEFORE="$(api_paused "$status_body")" || fail "не удалось определить исходную паузу"
   PAUSED_SET=0
+  STRICT_PAUSE=0
+  PAUSE_OWNER=""
   CODE_MOVED=0
   UPDATER_MOVED=0
   COMMITTED=0
@@ -400,15 +438,15 @@ EOF
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  if [[ "$PAUSED_BEFORE" == 0 ]]; then
-    PAUSED_SET=1
-    api_pause
-  fi
+  acquire_update_pause "$status_body" || fail "пауза не подтверждена; снятие запрещено, проверьте состояние вручную"
   backup_state
   WORK_DIR="$(mktemp -d /tmp/ocw-update-code.XXXXXX)"
   # Staging рядом с кодом: перенос остаётся на одной файловой системе.
   STAGING_DIR="$(mktemp -d "$(dirname "$CODE_DIR")/.ocw-update.XXXXXX")"
   local new_dir; new_dir="$(prepare_code)"
+  if [[ "$STRICT_PAUSE" == 1 && ! -f "$new_dir/update-pause.mjs" ]]; then
+    fail "выпуск не поддерживает локальную паузу обновления; смена кода запрещена"
+  fi
   # Статическая проверка дистрибутива (обязательные файлы, синтаксис, защищённые пути) до замены кода.
   node "$new_dir/check-distribution.mjs" "$new_dir" --install-prefix "$CODE_DIR" || fail "дистрибутив $REVISION не прошёл статическую проверку; код не изменён"
   bash "$new_dir/setup-tools.sh" --install
@@ -433,13 +471,6 @@ EOF
   fi
   log "версия подтверждена: $installed"
 
-  # Возвращаем паузу в исходное состояние
-  if [[ "$PAUSED_SET" == 1 && "$PAUSED_BEFORE" == 0 ]]; then
-    api_resume
-    PAUSED_SET=0
-    log "пауза снята (до обновления не была в паузе)"
-  fi
-
   # Новый updater готовится из того же проверенного root-выпуска. Текущий процесс
   # не перезапускаем: он сначала должен сохранить terminal job, потом загрузит новый код.
   if [[ -d "$UPDATER_CODE_DIR" ]]; then
@@ -451,6 +482,7 @@ EOF
     mv "$UPDATER_STAGING_DIR" "$UPDATER_CODE_DIR"
   fi
 
+  restore_update_pause || fail "не удалось подтвердить восстановление паузы; автоматическое снятие запрещено, нужна проверка владельцем"
   write_manifest "успешно"
   COMMITTED=1
   rm -rf "$OLD_DIR"

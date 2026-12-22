@@ -155,7 +155,8 @@ export function createApi(worker, scheduler = null) {
         // от UID службы также могла бы обратиться к аварийному сокету.
         if (
           config.strictDirectPanel &&
-          (scopedControl || ['/pause', '/resume', '/run', '/schedule'].includes(url.pathname))
+          (scopedControl ||
+            ['/pause', '/resume', '/run', '/schedule', '/admin/update', '/admin/self-update'].includes(url.pathname))
         )
           return reply(403, { error: 'Команда недоступна в строгом режиме прямой панели' });
         if (url.pathname === '/run') {
