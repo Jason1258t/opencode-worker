@@ -14,7 +14,14 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { checkWriteAccess, prepareMain, prepareTools, prepareWorkspaces, withMainCloneLock } from './workspaces.mjs';
+import {
+  checkWriteAccess,
+  installedScriptsReadEngine,
+  prepareMain,
+  prepareTools,
+  prepareWorkspaces,
+  withMainCloneLock,
+} from './workspaces.mjs';
 import { planMainCloneCleanup, applyMainCloneCleanup } from './main-clone-cleanup.mjs';
 import { git, run } from './process.mjs';
 import { isolateProviderEnvironment, PILOT_MODEL, readOptionalEnvironment } from './config.mjs';
@@ -786,7 +793,7 @@ async function main() {
     appendJournal(attempt.dir, { stage: 'git', event: 'submodule', status: 'ok', detail: 'подмодули worktree' });
   }
 
-  const links = attempt.pilot ? null : await prepareWorkspaces(project.repo, attempt.worktree);
+  const links = attempt.pilot ? null : await prepareWorkspaces(project.repo, attempt.worktree, { env });
   if (links) appendJournal(attempt.dir, { stage: 'git', event: 'workspaces', status: 'ok', detail: links });
   if (!attempt.pilot && executionProfile === 'npm-library') await prepareMain(attempt.worktree, env);
   const workflowRepo = config.workflowRepo ?? project.repo;
@@ -815,10 +822,13 @@ async function main() {
     try {
       const projectConfig = JSON.parse(fs.readFileSync(path.join(attempt.worktree, 'opencode.json'), 'utf8'));
       // Вложенный worktree получает внешние зависимости из основной копии.
-      const engine = path.join(attempt.worktree, 'scripts/mcp/code-engine.mjs');
+      const installedEngine = installedScriptsReadEngine(attempt.worktree);
+      const engine = installedEngine ?? path.join(attempt.worktree, 'scripts/mcp/code-engine.mjs');
       if (fs.existsSync(engine)) {
         createRequire(engine).resolve('quickjs-emscripten');
-        readConfig = readProfile(task.project, attempt, env, projectConfig.mcp?.servers?.['tfc-pack-read']);
+        readConfig = readProfile(task.project, attempt, env, projectConfig.mcp?.servers?.['tfc-pack-read'], {
+          installedScripts: Boolean(installedEngine),
+        });
       }
     } catch {
       log('Профиль чтения MCP проекта недоступен, использую штатную конфигурацию.\n');

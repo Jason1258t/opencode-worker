@@ -1,6 +1,7 @@
 import { hasUnknownBaseChanges } from './registered-worktrees.mjs';
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -295,15 +296,79 @@ export async function setAsideUntracked(repo, dir) {
   return { moved, failed };
 }
 
+/** The separated TFC checkout must install its exact release itself, never inherit a parent checkout. */
+export function installedScriptsPin(worktree) {
+  const manifestPath = path.join(worktree, 'package.json');
+  if (!fs.existsSync(manifestPath)) return null;
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const spec = manifest.dependencies?.['@tfc/scripts'] ?? manifest.devDependencies?.['@tfc/scripts'];
+  const match =
+    /^https:\/\/github\.com\/Jason1258t\/tfc-scripts\/releases\/download\/v([0-9]+\.[0-9]+\.[0-9]+)\/tfc-scripts-\1\.tgz$/.exec(
+      spec ?? '',
+    );
+  if (!match) {
+    if (typeof spec === 'string' && spec.startsWith('https://github.com/Jason1258t/tfc-scripts/'))
+      throw new Error('В текущем worktree нужен точный URL выпуска @tfc/scripts');
+    return null;
+  }
+  const lock = JSON.parse(fs.readFileSync(path.join(worktree, 'package-lock.json'), 'utf8'));
+  const pin = lock.packages?.['node_modules/@tfc/scripts'];
+  const rootSpec =
+    lock.packages?.['']?.dependencies?.['@tfc/scripts'] ?? lock.packages?.['']?.devDependencies?.['@tfc/scripts'];
+  if (
+    rootSpec !== spec ||
+    pin?.resolved !== spec ||
+    pin.version !== match[1] ||
+    pin.link ||
+    !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(pin.integrity ?? '')
+  )
+    throw new Error('В текущем worktree нужен точный lockfile выпуска @tfc/scripts');
+  return pin;
+}
+
+function localDirectory(dir) {
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || fs.realpathSync(dir) !== dir) throw new Error(`Внешняя ссылка запрещена: ${dir}`);
+}
+
+export function installedScriptsReadEngine(worktree) {
+  const root = fs.realpathSync(worktree);
+  const pin = installedScriptsPin(root);
+  if (!pin) return null;
+  const modules = path.join(root, 'node_modules');
+  const pkg = path.join(modules, '@tfc', 'scripts');
+  for (const dir of [modules, path.join(modules, '@tfc'), pkg]) localDirectory(dir);
+  const manifest = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8'));
+  if (manifest.name !== '@tfc/scripts' || manifest.version !== pin.version)
+    throw new Error('Установленная версия @tfc/scripts не совпадает с lockfile текущего worktree');
+  const engine = path.join(pkg, 'mcp/code-engine.mjs');
+  if (!fs.statSync(engine).isFile() || fs.realpathSync(engine) !== engine)
+    throw new Error('Нет локального MCP Code Mode engine');
+  const quickjs = fs.realpathSync(createRequire(engine).resolve('quickjs-emscripten'));
+  if (!quickjs.startsWith(modules + path.sep)) throw new Error('QuickJS разрешён вне текущего worktree');
+  return engine;
+}
+
 /** Общая с MCP подготовка TFC worktree, в том числе при продолжении старой попытки.
- * workspacesHelperPath — опциональный путь к вспомогательному скрипту из конфига.
- * Если файла нет — возвращает '' (как для чужих проектов). */
-export async function prepareWorkspaces(repo, worktree, { workspacesHelperPath } = {}) {
-  const helper = workspacesHelperPath ?? path.join(repo, 'scripts', 'worktree-workspaces.mjs');
+ * Из отдельного выпуска зависимости устанавливаются непосредственно в worktree; старые gitlink остаются совместимы. */
+export async function prepareWorkspaces(repo, worktree, { workspacesHelperPath, env = process.env } = {}) {
+  const root = fs.realpathSync(worktree);
+  const pin = installedScriptsPin(root);
+  if (pin) {
+    const modules = path.join(root, 'node_modules');
+    for (const dir of [modules, path.join(modules, '@tfc'), path.join(modules, '@tfc', 'scripts')])
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })) localDirectory(dir);
+    // Never invoke a legacy helper against the installed package, or npm against a shared directory.
+    await run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: root, env, timeout: 600000 });
+    installedScriptsReadEngine(root);
+    return `Закреплённый @tfc/scripts ${pin.version} установлен в worktree (npm ci)`;
+  }
+  const ownHelper = path.join(root, 'scripts', 'worktree-workspaces.mjs');
+  const helper =
+    workspacesHelperPath ??
+    (fs.existsSync(ownHelper) ? ownHelper : path.join(repo, 'scripts', 'worktree-workspaces.mjs'));
   if (!fs.existsSync(helper)) return ''; // Другие проекты используют собственные правила зависимостей.
   const { linkWorkspaces } = await import(pathToFileURL(helper).href);
-  // Ссылки @tfc/* создаются в своём node_modules worktree: у двух worktree одного клона они разные,
-  // поэтому слоты не подменяют друг другу пакеты своей ветки.
   return linkWorkspaces(worktree);
 }
 
