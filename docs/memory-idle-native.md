@@ -89,3 +89,9 @@ pre/post гигиена и сохранность обоих деревьев. �
 Приёмка требует непрерывной последовательности, точного aggregateID и завершающего `log.synced`
 с watermark, равным последнему полученному seq. Пустая история, чужая сессия, разрыв, повтор маркера
 и события после него отклоняются. Контракт — [EventLog.Synced](https://github.com/anomalyco/opencode/blob/68bc26b7da1990ce10ffecfbc1e09eb13aa5d824/packages/schema/src/event-log.ts).
+
+Совместимость durable replay закреплена по типам схемы OpenCode 2.1.4: `session.instructions.updated` и
+`session.tool.success` требуют version 2; остальные поддерживаемые события требуют version 1. Разрешён только явный durable-поднабор: создание, выбор агента/модели, доставка inbox, начало/прерывание выполнения, границы шага/текста/рассуждения и фазы безопасного чтения. Неизвестные типы, shell, revert, retry, compaction и ephemeral-фрагменты исключены. Неизвестная версия,
+`session.deleted`, `session.forked` и неуспешный инструмент исключают автоматическое продолжение. Прерванный
+шаг модели (`session.step.failed` version 1) сам по себе не означает внешнего действия: требуется полный
+непрерывный журнал с итоговым `session.execution.interrupted` и точным `log.synced`.
