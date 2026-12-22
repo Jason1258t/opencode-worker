@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { physicalCall } from '../physical-call.mjs';
+import { physicalCall, physicalFailure } from '../physical-call.mjs';
 import { quotaJournal } from '../quota-journal.mjs';
 import { monitorCall, observedText } from '../quota-monitor.mjs';
 
@@ -132,4 +132,12 @@ test('Наблюдение не меняет UTF8/BOM семантику Respons
   const row = db.prepare('select * from physical_call_observations').get();
   assert.equal(row.protocolCompletion, 'complete');
   assert.equal(row.usageState, 'reported');
+});
+
+test('Node abort с TimeoutError cause остаётся timeout, пользовательский abort — cancelled', () => {
+  assert.equal(
+    physicalFailure({ name: 'AbortError', code: 'ABORT_ERR', cause: new DOMException('deadline', 'TimeoutError') }),
+    'timeout',
+  );
+  assert.equal(physicalFailure({ name: 'AbortError', code: 'ABORT_ERR' }), 'cancelled');
 });

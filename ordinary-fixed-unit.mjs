@@ -8,6 +8,7 @@ import { join, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { BOUNDED_DOCS_PROFILE } from './ordinary-execution.mjs';
+import { boundedUnitExecutionConfig } from './bounded-model-profile.mjs';
 import { executeOrdinaryBrief } from './ordinary-execute.mjs';
 
 const rootPattern = /^\/var\/lib\/ocw-ordinary-ci-enrollment\/[0-9a-f]{16}$/;
@@ -286,13 +287,15 @@ async function run(root) {
   const bridge = await modelBridge(socketPath);
   try {
     await executeOrdinaryBrief({
-      config: {
-        opencode: binary,
-        model: 'freellmapi/' + a.route,
-        freellmapiUrl: bridge.url,
-        childIdleTimeoutMs: 20000,
-        passiveQuotaJournal: true,
-      },
+      config: boundedUnitExecutionConfig(
+        {
+          executorId: 'freellmapi',
+          profileId: BOUNDED_DOCS_PROFILE,
+          model: 'freellmapi/' + a.route,
+          transport: 'opencode',
+        },
+        bridge.url,
+      ),
       profile: { profile: BOUNDED_DOCS_PROFILE, requiredTools: ['read', 'edit'], expectedFile: a.expectedFile },
       snapshot: { workspace, commit: a.sourceCommit, inputs },
       attemptDir: work,

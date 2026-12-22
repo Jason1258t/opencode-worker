@@ -1,4 +1,4 @@
-import { createTaskServiceClient } from './task-service-client.mjs';
+import { createTaskServiceClient, isTaskServiceInvocationScope } from './task-service-client.mjs';
 import { createTerminalReconciliation } from './terminal-reconciliation.mjs';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -146,9 +146,32 @@ async function exchange(base, token, method, target, payload) {
   return { status: response.status, body: size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null };
 }
 
+function factoryScope(executorId, profileId, admissionNote) {
+  if (
+    !isTaskServiceInvocationScope(executorId, profileId) ||
+    (profileId === 'bounded-docs-review-v1' &&
+      (typeof admissionNote !== 'string' ||
+        !admissionNote.trim() ||
+        admissionNote.trim() !== admissionNote ||
+        admissionNote.includes('\0') ||
+        Buffer.byteLength(admissionNote) > 1024))
+  )
+    throw Error('Неверная фиксированная область запуска');
+}
+
 // Только изолированный профиль PR82. Авторизацию каждой операции проверяет сервер.
-export function createOrdinaryTaskServiceReconciliation({ url, token, launch, project, refPrefix }) {
-  const controller = createTaskServiceClient({ url, token, project, instanceId: 'freellmapi' });
+export function createOrdinaryTaskServiceReconciliation({
+  url,
+  token,
+  launch,
+  project,
+  refPrefix,
+  executorId = 'freellmapi',
+  profileId = 'ordinary-local-code-v1',
+  admissionNote,
+}) {
+  factoryScope(executorId, profileId, admissionNote);
+  const controller = createTaskServiceClient({ url, token, project, instanceId: executorId });
   if (typeof refPrefix !== 'string' || !/^tfc:[\w.-]+\/[\w.-]+:$/.test(refPrefix))
     throw Error('Неверная область TaskService');
   const base = new URL(url).origin;
@@ -200,8 +223,9 @@ export function createOrdinaryTaskServiceReconciliation({ url, token, launch, pr
       attempt: x.attempt,
       claimIdentity: x.claimIdentity,
       expectedRev: x.baseRev,
-      executorId: 'freellmapi',
-      profileId: 'ordinary-local-code-v1',
+      executorId,
+      profileId,
+      ...(admissionNote !== undefined && { note: admissionNote }),
       branch,
       invocation,
     };
@@ -221,11 +245,7 @@ export function createOrdinaryTaskServiceReconciliation({ url, token, launch, pr
     },
     async startExclusive(expected, branch, invocation, saveAdmission) {
       const x = structuredClone(expected);
-      if (
-        x.executorId !== 'freellmapi' ||
-        x.profileId !== 'ordinary-local-code-v1' ||
-        typeof saveAdmission !== 'function'
-      )
+      if (x.executorId !== executorId || x.profileId !== profileId || typeof saveAdmission !== 'function')
         return { state: 'rejected' };
       const request = params(x, branch, invocation);
       if ((await protocol.negotiate()) !== 'v3') return { state: 'disabled' };
@@ -241,14 +261,29 @@ export function createOrdinaryTaskServiceReconciliation({ url, token, launch, pr
 }
 
 // На стенде соединяется с контроллером в памяти. В рабочем процессе нужен отдельный канал.
-export function createTaskServiceLauncher({ url, token, project }) {
-  const launcher = createTaskServiceClient({ url, token, project, instanceId: 'freellmapi' });
+export function createTaskServiceLauncher({
+  url,
+  token,
+  project,
+  executorId = 'freellmapi',
+  profileId = 'ordinary-local-code-v1',
+  admissionNote,
+}) {
+  factoryScope(executorId, profileId, admissionNote);
+  const launcher = createTaskServiceClient({ url, token, project, instanceId: executorId });
   return async (ref, devId, params, saveAdmission) => {
     const request = structuredClone(params);
+    if (
+      request.executorId !== executorId ||
+      request.profileId !== profileId ||
+      (admissionNote !== undefined && request.note !== admissionNote) ||
+      typeof saveAdmission !== 'function'
+    )
+      return { state: 'rejected' };
     const current = await launcher.get(ref);
     if (current._externalDevId !== devId || !request.invocation) return { state: 'rejected' };
     const { startReceipt: receipt } = await launcher.start(current, request);
-    if (saveAdmission(Object.freeze(receipt)) !== true) return { state: 'held' };
+    if ((await saveAdmission(Object.freeze(receipt))) !== true) return { state: 'held' };
     const granted = await launcher.consumeLaunch(ref, devId, request);
     if (!isDeepStrictEqual(granted.startReceipt, receipt)) return { state: 'held' };
     return { state: 'started', receipt };

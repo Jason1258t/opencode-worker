@@ -200,7 +200,7 @@ export function physicalCall(db, id, lineage = {}, clock = () => performance.now
 }
 
 export function physicalFailure(error) {
-  const codes = [error?.name, error?.code, error?.cause?.code];
+  const codes = [error?.name, error?.code, error?.cause?.name, error?.cause?.code];
   if (
     codes.some((code) =>
       [

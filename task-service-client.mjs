@@ -1,3 +1,4 @@
+import { BOUNDED_DOCS_PROFILE, LOCAL_CODE_PROFILE } from './ordinary-execution.mjs';
 // Изолированный клиент контракта task-service/v1. Не заменяет допуск исполнителя.
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const version = 'task-service/v1';
@@ -31,6 +32,14 @@ async function readJson(response) {
   const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   valid(value?.apiVersion === version && !value.error && value.ok !== false);
   return value;
+}
+
+// Точные протокольные сочетания; это не runtime или разрешение исполнения.
+export function isTaskServiceInvocationScope(executorId, profileId) {
+  return (
+    (executorId === 'freellmapi' && profileId === LOCAL_CODE_PROFILE) ||
+    (['main', 'freellmapi'].includes(executorId) && profileId === BOUNDED_DOCS_PROFILE)
+  );
 }
 
 export function createTaskServiceClient({ url, token, project, instanceId, timeoutMs = 10000 }) {
@@ -101,10 +110,7 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
     valid([executorId, profileId].every((v) => typeof v === 'string' && v.trim()));
     if (invocation !== undefined)
       valid(
-        typeof invocation === 'string' &&
-          uuid.test(invocation) &&
-          executorId === 'freellmapi' &&
-          profileId === 'ordinary-local-code-v1',
+        typeof invocation === 'string' && uuid.test(invocation) && isTaskServiceInvocationScope(executorId, profileId),
       );
     const body = {
       invocation,

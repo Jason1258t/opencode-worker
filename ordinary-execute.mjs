@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createReviewedWorkspace, verifyPilotArtifact } from './pilot-workspace.mjs';
 import { ordinarySourcePath, isBoundedDocs } from './ordinary-execution.mjs';
 import { pilotOpenCodeEnvironment } from './freellmapi.mjs';
+import { boundedOpenCodeEnvironment } from './bounded-model-profile.mjs';
 import { startOpenCodeSession } from './opencode-session.mjs';
 import { run } from './process.mjs';
 
@@ -94,7 +95,10 @@ export async function executeOrdinaryBrief({
 }) {
   const docs = isBoundedDocs(profile);
   const home = await fs.mkdtemp(path.join(attemptDir, 'ordinary-home-'));
-  const env = pilotOpenCodeEnvironment({ home, config, key });
+  if (config.boundedExecutorProvider && !docs) throw Error('Ограниченный model bridge требует docs scope');
+  const env = config.boundedExecutorProvider
+    ? boundedOpenCodeEnvironment({ home, config, key })
+    : pilotOpenCodeEnvironment({ home, config, key });
   const opencode = JSON.parse(env.OPENCODE_CONFIG_CONTENT);
   opencode.permission = {
     '*': 'deny',
@@ -113,7 +117,10 @@ export async function executeOrdinaryBrief({
   let stopped = false;
   let session;
   session = await startOpenCodeSession({
-    quota: config.passiveQuotaJournal === true ? { config, provider: 'freellmapi', dir: attemptDir } : undefined,
+    quota:
+      config.passiveQuotaJournal === true
+        ? { config, provider: config.boundedExecutorProvider ?? 'freellmapi', dir: attemptDir }
+        : undefined,
     command: config.opencode,
     cwd: snapshot.workspace,
     env,
