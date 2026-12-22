@@ -117,3 +117,32 @@ test('Оба штатных клиента на loopback: JSON, SSE, без ут
   for (const row of rows) assert.equal(JSON.parse(row.metadata).counters.requests.remaining, 4);
   assert.ok(!JSON.stringify(rows).includes('SECRET'));
 });
+
+test('SSE: только однозначный итог с [DONE], без накопления частей и без записи содержимого', async (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const journal = quotaJournal(db, () => 123);
+  const part = 'data: {"choices":[{"delta":{"content":"SECRET"}}],"usage":null}\n\n';
+  const total = 'data: {"choices":[],"usage":{"total_tokens":32}}\n\n';
+  const done = 'data: [DONE]\n\n';
+  for (const [body, want] of [
+    [part + total + done, 32],
+    [(part + total + done).replaceAll('\n', '\r\n'), 32],
+    [part + total, null],
+    [part + done, null],
+    [part + total + total + done, null],
+    [part + total + done + part, null],
+    [part + total + part + done, null],
+    [part + total + done.trimEnd(), null],
+    [part + 'data: {"error":{}}\n\n' + total + done, null],
+  ]) {
+    const id = randomUUID();
+    const r = await observeExchange(journal, a, async () => ({ status: 200, body }), id);
+    assert.equal(r.body, body);
+    const { metadata } = db.prepare('SELECT metadata FROM quota_http_calls WHERE id=?').get(id);
+    assert.equal(JSON.parse(metadata).tokens, want);
+    assert.ok(!metadata.includes('SECRET'));
+  }
+  assert.equal(journal.report(a, 123, 124).reportedTokens, 64);
+  assert.equal(journal.report(a, 123, 124).missingUsage, 7);
+});

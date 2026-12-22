@@ -80,18 +80,54 @@ export function quotaJournal(db, now = Date.now) {
   };
 }
 
+// Учитываем только одну итоговую запись OpenAI SSE перед [DONE].
+// Незавершённый поток, неоднозначная сумма или чужой формат оставляют расход неизвестным.
+function finalUsage(body) {
+  if (typeof body !== 'string' || body.length > 1048576) return;
+  try {
+    if (body.trimStart().startsWith('{')) return JSON.parse(body)?.usage;
+    const text = body.replace(/\r\n?/g, '\n');
+    if (!text.endsWith('\n\n')) return;
+    let usage,
+      done = false;
+    for (const frame of text.split('\n\n')) {
+      const data = [];
+      for (const line of frame.split('\n')) {
+        if (!line || line.startsWith(':') || line.startsWith('id:') || line === 'event: message') continue;
+        if (!line.startsWith('data:')) return;
+        data.push(line.slice(5));
+      }
+      if (!data.length) continue;
+      if (done) return;
+      const payload = data.join('\n').trim();
+      if (payload === '[DONE]') {
+        done = true;
+        continue;
+      }
+      if (usage) return;
+      const chunk = JSON.parse(payload);
+      if (!Array.isArray(chunk?.choices) || chunk.error) return;
+      if (chunk.usage != null) {
+        if (
+          chunk.choices.length !== 0 ||
+          !Number.isSafeInteger(chunk.usage.total_tokens) ||
+          chunk.usage.total_tokens < 0
+        )
+          return;
+        usage = chunk.usage;
+      }
+    }
+    if (done) return usage;
+  } catch {
+    return undefined;
+  }
+}
+
 // Обёртка одного обмена без внутренних повторов. Ошибка транспорта оставляет запись открытой.
 export async function observeExchange(journal, binding, exchange, id) {
   const call = journal.begin(binding, id);
   const response = await exchange();
-  let usage;
-  if (typeof response.body === 'string' && response.body.length <= 1048576) {
-    try {
-      usage = JSON.parse(response.body)?.usage;
-    } catch {
-      /* Для SSE без доверенной последней порции расход неизвестен. */
-    }
-  }
+  const usage = finalUsage(response.body);
   journal.finish(call, { status: response.status, headers: response.headers, usage });
   return response;
 }
