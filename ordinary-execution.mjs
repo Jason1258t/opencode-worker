@@ -44,6 +44,18 @@ const reserved = new Set([
   'balanced',
 ]);
 
+export function validateBoundedFreellmapiRoutes(routes) {
+  if (routes === undefined) return [];
+  if (
+    !Array.isArray(routes) ||
+    routes.length > 16 ||
+    new Set(routes).size !== routes.length ||
+    routes.some((route) => typeof route !== 'string' || !routeName.test(route) || reserved.has(route.slice(5)))
+  )
+    throw new Error('boundedFreellmapiRoutes: нужны разные точные защищённые маршруты auto:<profile>');
+  return routes;
+}
+
 // Only normal tracked source/text files explicitly approved by the operator. Dotfiles,
 // deployment workflows, package lifecycle hooks and model config never enter the workspace.
 export function ordinarySourcePath(value) {
@@ -70,7 +82,8 @@ export function validatedOrdinaryProfile(name, project, config) {
         : 'dataPolicy,files,profile,requiredTools,route,sourceCommit') ||
     (!docs && p.profile !== LOCAL_CODE_PROFILE) ||
     (docs &&
-      (!config.freellmapiModelAllowlist?.includes(p.route) ||
+      ((!config.freellmapiModelAllowlist?.includes(p.route) &&
+        !validateBoundedFreellmapiRoutes(config.boundedFreellmapiRoutes).includes(p.route)) ||
         !pilotArtifactName(p.expectedFile) ||
         p.requiredTools?.length !== 2 ||
         !p.files?.every?.(

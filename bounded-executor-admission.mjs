@@ -42,6 +42,19 @@ const quotaKeys = [
 ];
 const reject = (reason) => ({ ok: false, reason });
 
+/** Явное решение владельца, не наблюдение остатка провайдера и не разрешение запуска. */
+export function validateNvidiaUnlimitedAdmission(policy) {
+  if (policy === undefined || policy === null) return null;
+  if (
+    !exact(policy, ['model', 'transport']) ||
+    !modelId(policy.model) ||
+    !/^nvidia\/[a-zA-Z0-9][a-zA-Z0-9_:./-]*$/.test(policy.model) ||
+    !identifier(policy.transport)
+  )
+    throw new Error('nvidiaUnlimitedAdmission: нужны точные NVIDIA model и transport');
+  return policy;
+}
+
 /**
  * Чистая проверка согласованности доверенных входов, без подключения к запуску.
  * Не подтверждает происхождение grant/quota, не резервирует бюджет и не выполняет CAS.
@@ -112,20 +125,28 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
   )
     return reject('grant');
   const reserveTokens = ordinaryProfileAssessment(profile, {}).budget.tokens[0] * FREE_LLM_QUOTA_RESERVE;
+  let unlimited = false;
+  try {
+    const policy = validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
+    unlimited = executor.id === 'main' && policy?.model === executor.model && policy?.transport === executor.transport;
+  } catch {
+    return reject('quota');
+  }
   if (
-    !exact(quota, quotaKeys) ||
-    quota.executorId !== executor.id ||
-    quota.model !== executor.model ||
-    quota.transport !== executor.transport ||
-    quota.trust !== 'known' ||
-    quota.unknown !== false ||
-    !Number.isSafeInteger(quota.remainingTokens) ||
-    quota.remainingTokens < reserveTokens ||
-    !positive(quota.observedAt) ||
-    quota.observedAt > now ||
-    !positive(quota.expiresAt) ||
-    quota.expiresAt <= now ||
-    quota.expiresAt - quota.observedAt > 30000
+    !unlimited &&
+    (!exact(quota, quotaKeys) ||
+      quota.executorId !== executor.id ||
+      quota.model !== executor.model ||
+      quota.transport !== executor.transport ||
+      quota.trust !== 'known' ||
+      quota.unknown !== false ||
+      !Number.isSafeInteger(quota.remainingTokens) ||
+      quota.remainingTokens < reserveTokens ||
+      !positive(quota.observedAt) ||
+      quota.observedAt > now ||
+      !positive(quota.expiresAt) ||
+      quota.expiresAt <= now ||
+      quota.expiresAt - quota.observedAt > 30000)
   )
     return reject('quota');
   return {
@@ -135,6 +156,7 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     transport: executor.transport,
     scopeDigest,
     reserveTokens,
-    expiresAt: Math.min(grant.expiresAt, quota.expiresAt),
+    ...(unlimited && { budgetBasis: 'owner-unlimited' }),
+    expiresAt: unlimited ? grant.expiresAt : Math.min(grant.expiresAt, quota.expiresAt),
   };
 }
