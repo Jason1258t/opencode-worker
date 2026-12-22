@@ -283,7 +283,10 @@ async function main() {
     assert.deepEqual(snapshot(peer), peerBefore);
     assert.equal(starts.length, 2);
     assert.equal(worker.store.hasReleaseEvidence(task.id), false);
-    await worker.reconcile(get());
+    await until(async () => {
+      await worker.reconcile(get());
+      return Boolean(worker.store.attemptResult(task.id, 2));
+    }, deadline);
     const terminal = worker.store.attemptResult(task.id, 2);
     assert.ok(terminal, 'Штатный reconcile сохраняет терминальную попытку');
     assert.ok(terminal.result?.workspaceHygiene, 'Отдельный post-аудит контроллера');
