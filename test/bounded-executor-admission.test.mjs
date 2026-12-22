@@ -1,10 +1,16 @@
 import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { loadConfig } from '../config.mjs';
+import { Worker } from '../worker.mjs';
 import assert from 'node:assert/strict';
-import { checkBoundedExecutorAdmission } from '../bounded-executor-admission.mjs';
+import { checkBoundedExecutorAdmission, validateNvidiaUnlimitedAdmission } from '../bounded-executor-admission.mjs';
 import { planReadyDispatch } from '../assessment.mjs';
 import {
   BOUNDED_DOCS_PROFILE,
   PUBLIC_DOCS_AREA,
+  validateBoundedFreellmapiRoutes,
   ordinaryContract,
   ordinaryScopeDigest,
 } from '../ordinary-execution.mjs';
@@ -250,4 +256,132 @@ test('входы не меняются, результат не заменяет
   assert.deepEqual(check(), { ok: false, reason: 'scope' });
   input.now = NaN;
   assert.deepEqual(check(input), { ok: false, reason: 'task' });
+});
+
+test('решение владельца NVIDIA не выдумывает остаток и сохраняет scope, grant и точный transport', () => {
+  const input = fixture('main');
+  input.executor.model = input.grant.model = 'nvidia/approved-model';
+  input.config.nvidiaUnlimitedAdmission = { model: input.executor.model, transport: input.executor.transport };
+  input.quota = null;
+  const before = structuredClone(input);
+  assert.deepEqual(check(input), {
+    ok: true,
+    executorId: 'main',
+    model: input.executor.model,
+    transport: input.executor.transport,
+    scopeDigest: input.grant.scopeDigest,
+    reserveTokens: 3000,
+    budgetBasis: 'owner-unlimited',
+    expiresAt: input.grant.expiresAt,
+  });
+  assert.deepEqual(input, before);
+  for (const [object, field, value] of [
+    ['grant', 'expiresAt', now],
+    ['grant', 'scopeDigest', '0'.repeat(64)],
+    ['grant', 'trackerRev', 10],
+    ['executor', 'busy', true],
+    ['task', 'cancelRequested', true],
+  ]) {
+    const changed = structuredClone(input);
+    changed[object][field] = value;
+    assert.equal(check(changed).ok, false, `${object}.${field}`);
+  }
+  for (const policy of [
+    null,
+    { model: 'nvidia/other', transport: input.executor.transport },
+    { model: input.executor.model, transport: 'other' },
+  ]) {
+    input.config.nvidiaUnlimitedAdmission = policy;
+    assert.deepEqual(check(input), { ok: false, reason: 'quota' });
+  }
+  const free = fixture('freellmapi');
+  free.config.nvidiaUnlimitedAdmission = before.config.nvidiaUnlimitedAdmission;
+  free.quota = null;
+  assert.deepEqual(check(free), { ok: false, reason: 'quota' });
+  for (const policy of [
+    true,
+    {},
+    [],
+    { model: 'synthetic/main', transport: 'main' },
+    { model: 'nvidia/model', transport: 'https://other' },
+    { model: 'nvidia/model', transport: 'main', remainingTokens: 1 },
+  ])
+    assert.throws(() => validateNvidiaUnlimitedAdmission(policy));
+  assert.equal(validateNvidiaUnlimitedAdmission(undefined), null);
+});
+
+test('bounded Free допускает отдельные exact profile routes, не расширяя legacy pilot', () => {
+  const routes = ['auto:ocw-groq', 'auto:ocw-cloudflare', 'auto:ocw-ovh'];
+  for (const route of routes) {
+    const input = fixture('freellmapi');
+    input.config.freellmapiModelAllowlist = [];
+    input.config.boundedFreellmapiRoutes = routes;
+    input.project.ordinaryFree.route = route;
+    input.grant.scopeDigest = ordinaryScopeDigest(input.task.project, input.project.ordinaryFree);
+    assert.equal(check(input).ok, true, route);
+    input.project.ordinaryFree.route = 'auto:unapproved';
+    assert.deepEqual(check(input), { ok: false, reason: 'scope' });
+  }
+  for (const routes of [
+    true,
+    ['auto:default'],
+    ['auto:smart'],
+    ['auto:ocw-groq', 'auto:ocw-groq'],
+    ['groq/openai/gpt-oss-20b'],
+    ['https://other'],
+    ['auto:*'],
+    Array.from({ length: 17 }, (_, i) => `auto:route-${i}`),
+  ])
+    assert.throws(() => validateBoundedFreellmapiRoutes(routes));
+  assert.deepEqual(validateBoundedFreellmapiRoutes(undefined), []);
+});
+
+test('loadConfig принимает точные подготовленные политики, отвергает некорректные и не расширяет pilot', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-bounded-policy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const base = {
+    token: 'fixture-only-1234567890123456789012345',
+    stateDir: dir,
+    agentHome: dir,
+    environmentFile: path.join(dir, 'fixture.env'),
+    projects: { demo: { repo: dir } },
+  };
+  const load = (fields = {}) => {
+    fs.writeFileSync(file, JSON.stringify({ ...base, ...fields }));
+    return loadConfig(file);
+  };
+  assert.equal(load().nvidiaUnlimitedAdmission, undefined);
+  assert.equal(load().boundedFreellmapiRoutes, undefined);
+  const fields = {
+    nvidiaUnlimitedAdmission: { model: 'nvidia/approved-model', transport: 'approved-main' },
+    boundedFreellmapiRoutes: ['auto:ocw-groq', 'auto:ocw-ovh'],
+  };
+  const config = load(fields);
+  assert.deepEqual(config.nvidiaUnlimitedAdmission, fields.nvidiaUnlimitedAdmission);
+  assert.deepEqual(config.boundedFreellmapiRoutes, fields.boundedFreellmapiRoutes);
+  assert.deepEqual(config.freellmapiModelAllowlist, []);
+  assert.throws(() => load({ freellmapiModelAllowlist: ['auto:ocw-ovh'] }), /freellmapiModelAllowlist/);
+  assert.throws(() => load({ boundedFreellmapiRoutes: ['auto:default'] }), /boundedFreellmapiRoutes/);
+  assert.throws(
+    () => load({ nvidiaUnlimitedAdmission: { model: 'nvidia/', transport: 'approved-main' } }),
+    /nvidiaUnlimitedAdmission/,
+  );
+  assert.throws(() => load({ nvidiaUnlimitedAdmission: true }), /nvidiaUnlimitedAdmission/);
+});
+
+test('подготовленный bounded route не получает readiness из старого cache и не требует генерацию', () => {
+  const profile = fixture('freellmapi').project.ordinaryFree;
+  profile.route = 'auto:ocw-ovh';
+  const worker = Object.assign(Object.create(Worker.prototype), {
+    config: { boundedFreellmapiRoutes: [profile.route] },
+    ordinaryRouteState: () => {
+      throw new Error('Подготовка не читает secret и не проверяет модель');
+    },
+    dispatchProbes: new Map([['ordinary-free:auto:ocw-ovh:old-proof', { value: true, at: Date.now() }]]),
+  });
+  assert.equal(worker.ordinaryRouteAutoProbeAllowed(profile), false);
+  assert.equal(worker.ordinaryRouteReady(profile), false);
+  assert.equal(worker.ordinaryRouteAutoProbeAllowed({ ...profile, route: 'auto:ocworker-free' }), true);
+  assert.equal(worker.ordinaryRouteAutoProbeAllowed({ ...profile, profile: 'ordinary-local-code-v1' }), true);
 });

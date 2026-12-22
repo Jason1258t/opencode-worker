@@ -466,6 +466,8 @@ export class Worker {
       // читает тот же снимок и подаёт его в существующий taskPairs → eligiblePairs.
       quotaSnapshot: this.quotaSnapshot(),
       trustedQuota: this.trustedQuota?.snapshot() ?? { routingEnabled: false, slots: {} },
+      // Решение владельца отделено от наблюдений провайдера; само не включает bounded runtime.
+      nvidiaUnlimitedAdmission: this.config.nvidiaUnlimitedAdmission ?? null,
       opencode: this.opencodeUpdateState(),
       speedProbe: this.speedProbeStatus(),
     };
@@ -2053,7 +2055,12 @@ export class Worker {
     const cacheKey = `ordinary-free:${profile.route}:${fingerprint}`;
     return { key, cacheKey, fingerprint };
   }
+  ordinaryRouteAutoProbeAllowed(profile) {
+    // Новые bounded-маршруты ждут отдельного допуска, а не фоновых генераций readiness.
+    return !(isBoundedDocs(profile) && this.config.boundedFreellmapiRoutes?.includes(profile.route));
+  }
   ordinaryRouteReady(profile) {
+    if (!this.ordinaryRouteAutoProbeAllowed(profile)) return false;
     const state = this.ordinaryRouteState(profile);
     const cached = state && this.dispatchProbes?.get(state.cacheKey);
     return Boolean(cached?.value === true && Date.now() - cached.at < 30000);
@@ -5623,7 +5630,7 @@ export class Worker {
       const ordinaryPending = this.store.list().filter((task) => {
         if (!['pending', 'blocked'].includes(task.status)) return false;
         const profile = this.ordinaryFreeCandidate(task);
-        return Boolean(profile && knownOrdinaryQuota);
+        return Boolean(profile && knownOrdinaryQuota && this.ordinaryRouteAutoProbeAllowed(profile));
       });
       const ordinaryProfiles = new Map(
         ordinaryPending.map((task) => {

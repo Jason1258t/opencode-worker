@@ -11,6 +11,40 @@ GET `/quota` и `trustedQuota` в `/status` показывают состоян�
 не меняются. `remainingTokens` — остаток **на момент наблюдения**, не свободный
 бюджет для reserve/CAS. Интеграция точного расхода/резервов остаётся в #1069.
 
+## NVIDIA: решение владельца без ограничения бюджета
+
+Для bounded admission защищённый конфиг может содержать
+`"nvidiaUnlimitedAdmission":{"model":"nvidia/approved-model","transport":"approved-main"}`.
+Это явное решение владельца для точной модели и транспорта main; по умолчанию отсутствует.
+Оно снимает только проверку остатка NVIDIA в `checkBoundedExecutorAdmission`,
+не выдаёт provider observation, remainingTokens или TTL. `/status` показывает решение
+отдельно от `trustedQuota`: unknown провайдера остаётся unknown.
+
+Scope, готовность исполнителя, назначение очереди, одноразовый grant и его срок сохраняются.
+Для FreeLLMAPI исключения нет. Решение не включает runtime, не расширяет инструменты,
+не заменяет durable reserve/intent/CAS и не разрешает модельные пробы или канарейку.
+Подключение одинакового bounded runtime и общая очередь принимаются отдельно по #1069.
+
+## Подготовка bounded-маршрутов FreeLLMAPI
+
+`boundedFreellmapiRoutes` — отдельный список до16 точных защищённых `auto:<profile>`
+маршрутов для bounded Markdown scope. Пустой по умолчанию. Например:
+`["auto:ocw-groq","auto:ocw-cloudflare","auto:ocw-ovh"]`.
+Это пример имён, не существующие автоматически созданные профили или принятые модели.
+Reserved aliases (`default`, `smart`, `fast` и другие общие стратегии), URL,
+wildcard и дубликаты запрещены. Старый `freellmapiModelAllowlist` и пилотный маршрут
+`auto:ocworker-free` сохраняют свой отдельный контракт.
+
+Владелец отдельно утверждает upstream/model/key-record/pool каждого gateway profile,
+выключенные auto-include и непредусмотренный fallback, модельные возможности и бюджет.
+Каталог и `supports_tools` дают кандидатов для подготовки; они не доказывают живые
+инструменты, free eligibility или оставшийся бюджет. Не расширяйте общий профиль ради
+проверки. Google остаётся исключённым до отдельного допуска #1130.
+Добавление имени в конфиг само не создаёт профиль, readiness, quota или запуск.
+Новые bounded-маршруты не участвуют в автоматических tool readiness probes:
+существующий cache их не активирует. До отдельно принятого bounded runtime #1069
+они удерживаются как not-ready без генераций. Остальные legacy маршруты этим не меняются.
+
 ## Источник и установка
 
 По умолчанию `trustedQuotaSources` отсутствует: оба слота `unknown`.
