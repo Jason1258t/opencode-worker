@@ -152,7 +152,8 @@ async function main() {
   };
   fs.mkdirSync(path.join(home, '.config/opencode'), { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(home, '.config/opencode/opencode.json'), JSON.stringify(openCodeConfig), { mode: 0o600 });
-  const envFile = path.join(credentials, 'environment');
+  // Runner читает только временные токены. Настоящий ключ и config остаются InaccessiblePaths.
+  const envFile = path.join(root, 'environment');
   fs.writeFileSync(
     envFile,
     `TFC_PACK_URL=http://127.0.0.1:${tracker.address().port}\nTFC_PACK_TOKEN=${token}\nNVIDIA_API_KEY=${relay.token}\nOPENCODE_CONFIG_CONTENT=${JSON.stringify(openCodeConfig)}\n`,

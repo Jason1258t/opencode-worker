@@ -9,9 +9,9 @@ RUN useradd --uid 10421 --create-home --shell /bin/bash native \
     && mkdir -p /var/lib/systemd/linger \
     && touch /var/lib/systemd/linger/native
 COPY opencode.tar.gz /tmp/opencode.tar.gz
-# ARM64 — тот же закреплённый выпуск, который используют native fixtures проекта.
-RUN echo '503b9673ef2d38ff0ac9253388b9eb51a239d7d11af2fc8388d9872e0a67bba2  /tmp/opencode.tar.gz' | sha256sum -c - \
-    && tar -xzf /tmp/opencode.tar.gz -C /usr/local/bin \
+# ARM64 @opencode/cli-linux-arm64@2.1.4 — та же версия, что у установленного Worker.
+RUN echo 'e9acb4e23a9ac432139693aa166455a6add8946533394cbe083459a48e788861  /tmp/opencode.tar.gz' | sha256sum -c - \
+    && tar -xzf /tmp/opencode.tar.gz --strip-components=2 -C /usr/local/bin package/bin/opencode \
     && rm /tmp/opencode.tar.gz
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]

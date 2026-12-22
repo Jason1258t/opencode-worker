@@ -11,7 +11,8 @@
 ## Среда и допуск
 
 Одноразовый образ `test/Dockerfile.memory-idle-native` содержит user systemd, Node 24, bwrap и
-закреплённый ARM64 OpenCode 2.6.6 с SHA-256 из native fixtures. Контейнер запускается в отдельной
+закреплённый ARM64 OpenCode 2.1.4 (`@opencode/cli-linux-arm64@2.1.4`), совпадающий по версии
+с установленным Worker. Архив npm проверяется по SRI и закреплённому SHA-256. Контейнер запускается в отдельной
 Docker Desktop VM с приватной cgroup namespace, без bind mount каталогов и сокетов рабочего хоста.
 Для systemd нужен privileged контейнер; модель запускается штатным непривилегированным Executor
 с PrivateUsers, NoNewPrivileges и закрытым доступом к контроллеру. Этот образ не устанавливается на home-server.
@@ -37,7 +38,7 @@ OpenCode получает только временный ключ relay, deny-a
   "model": "nvidia/точный-id-из-каталога",
   "opencode": "/usr/local/bin/opencode",
   "opencodeSha256": "sha256 бинарника",
-  "opencodeVersion": "opencode v2.6.6",
+  "opencodeVersion": "opencode v2.1.4",
   "timeoutMs": 180000,
   "memoryIdleTimeoutMs": 250,
   "root": "/home/native/proof",
