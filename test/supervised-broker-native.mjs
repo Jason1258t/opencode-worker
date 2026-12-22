@@ -20,7 +20,7 @@ if (fs.existsSync(base)) throw Error('Чужой supervisor namespace');
 const tag = 'ocb' + randomBytes(4).toString('hex');
 const users = ['c', 'r', 'w', 'x'].map((s) => tag + s);
 const group = tag + 'g';
-const witnessGroup = tag + 'w';
+const witnessGroup = tag + 'wg';
 const createdUsers = [],
   createdGroups = [];
 let namespaceCreated = false,
