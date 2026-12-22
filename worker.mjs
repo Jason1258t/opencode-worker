@@ -197,6 +197,7 @@ export class Worker {
     if (directChannel && tracker?.requiresAdmissionSnapshot?.(config))
       throw Error('Прямой канал OCW несовместим с запуском по снимку трекера');
     if (isolatedCanary) isolatedCanaries.set(this, isolatedCanary);
+    this.shutdownController = new AbortController();
     this.config = config;
     this.executor = executor;
     this.sensor = sensor;
@@ -545,6 +546,7 @@ export class Worker {
    * в снимке отдельно от подбора.
    */
   async ensureAvailability({ force = false, now = Date.now() } = {}) {
+    if (this.stopping) return this.availability;
     // Ручной запрос ждёт уже идущий проход, а не возвращает промежуточное состояние и не запускает дубль.
     if (this._availabilityCheckPromise) return this._availabilityCheckPromise;
     if (!force && this.availability.checkedAt && now - this.availability.checkedAt < this.config.modelAvailabilityTtlMs)
@@ -600,11 +602,13 @@ export class Worker {
             prov.catalog =
               prov.name === PROVIDER_FREELLM
                 ? await freellmFetchCatalog({
+                    signal: this.shutdownController?.signal,
                     url: this.config.freellmapiUrl,
                     key: freellmKey,
                     timeoutMs: this.config.freellmapiCatalogTimeoutMs,
                   })
                 : await fetchCatalog({
+                    signal: this.shutdownController?.signal,
                     url: this.config.modelCatalogUrl,
                     key: nvidiaKey,
                     timeoutMs: this.config.modelCatalogTimeoutMs,
@@ -619,6 +623,7 @@ export class Worker {
       if (freellmKey) {
         try {
           this.freellm.gateways = await fetchGateways({
+            signal: this.shutdownController?.signal,
             url: this.config.freellmapiUrl,
             key: freellmKey,
             timeoutMs: this.config.freellmapiCatalogTimeoutMs,
@@ -647,8 +652,20 @@ export class Worker {
           if (!prov) return { ok: false, detail: 'провайдер пробы не найден' };
           const key = prov.name === PROVIDER_FREELLM ? freellmKey : nvidiaKey;
           return prov.name === PROVIDER_FREELLM
-            ? freellmControlRequest({ url: prov.url, key, model: record.id, timeoutMs: prov.controlTimeoutMs })
-            : controlRequest({ url: prov.url, key, model: record.id, timeoutMs: prov.controlTimeoutMs });
+            ? freellmControlRequest({
+                signal: this.shutdownController?.signal,
+                url: prov.url,
+                key,
+                model: record.id,
+                timeoutMs: prov.controlTimeoutMs,
+              })
+            : controlRequest({
+                signal: this.shutdownController?.signal,
+                url: prov.url,
+                key,
+                model: record.id,
+                timeoutMs: prov.controlTimeoutMs,
+              });
         },
       });
       const probed = new Map(done.map((r) => [r.id, r]));
@@ -715,6 +732,7 @@ export class Worker {
   }
   /** Начать или присоединиться к ручной проверке; HTTP transport в жизненный цикл job не входит. */
   startModelCheck() {
+    if (this.stopping) throw Object.assign(new Error('Контроллер останавливается'), { statusCode: 503 });
     if (this._modelCheckJob?.status === 'running') return this.modelCheckState();
     const startedAt = Date.now();
     const deadlineMs = this.config.modelCheckDeadlineMs + this.config.modelAvailabilityDeadlineMs;
@@ -734,7 +752,7 @@ export class Worker {
     this._modelCheckJobs.set(job.jobId, job);
     while (this._modelCheckJobs.size > 20) this._modelCheckJobs.delete(this._modelCheckJobs.keys().next().value);
     // Работа начинается после ответа маршрута и не привязана к req/res: обрыв клиента её не отменяет.
-    void Promise.resolve().then(async () => {
+    this._modelCheckJobPromise = Promise.resolve().then(async () => {
       try {
         const model = await this.ensureModel({ force: true });
         job.progress = { phase: 'availability', percent: 50 };
@@ -2376,6 +2394,7 @@ export class Worker {
         return false;
       }
       const catalog = await freellmFetchCatalog({
+        signal: this.shutdownController?.signal,
         url: this.config.freellmapiUrl,
         key,
         timeoutMs: this.config.freellmapiCatalogTimeoutMs,
@@ -2395,6 +2414,7 @@ export class Worker {
       }
       const model = freellmProviderModel(ordered[0]);
       const control = await freellmControlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.freellmapiUrl,
         key,
         model,
@@ -2451,6 +2471,7 @@ export class Worker {
       const env = this.environment();
       const key = resolveOllamaKey(this.config, env);
       const catalog = await ollamaFetchCatalog({
+        signal: this.shutdownController?.signal,
         url: this.config.ollamaUrl,
         key,
         timeoutMs: this.config.modelCatalogTimeoutMs,
@@ -2468,6 +2489,7 @@ export class Worker {
       }
       const model = ollamaProviderModel(ordered[0]);
       const control = await ollamaControlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.ollamaUrl,
         key,
         model,
@@ -2540,6 +2562,7 @@ export class Worker {
         };
   }
   async ensureModel({ force = false, background = false } = {}) {
+    if (this.stopping) return this.modelReadiness();
     if (this._modelCheckPromise) return background ? this.modelReadiness() : this._modelCheckPromise;
     const now = Date.now();
     const wait = this.model.failed ? 60000 : this.config.modelCheckMs;
@@ -2593,6 +2616,7 @@ export class Worker {
     let freellmCatalog;
     try {
       nvidiaCatalog = await fetchCatalog({
+        signal: this.shutdownController?.signal,
         url: this.config.modelCatalogUrl,
         key: nvidiaKey,
         timeoutMs: budget(this.config.modelCatalogTimeoutMs),
@@ -2630,6 +2654,7 @@ export class Worker {
       if (this.config.freellmapiEnabled && freellmKey) {
         try {
           freellmCatalog = await freellmFetchCatalog({
+            signal: this.shutdownController?.signal,
             url: this.config.freellmapiUrl,
             key: freellmKey,
             timeoutMs: budget(this.config.freellmapiCatalogTimeoutMs),
@@ -2655,6 +2680,7 @@ export class Worker {
     if (this.config.freellmapiEnabled && freellmKey) {
       try {
         freellmCatalog = await freellmFetchCatalog({
+          signal: this.shutdownController?.signal,
           url: this.config.freellmapiUrl,
           key: freellmKey,
           timeoutMs: budget(this.config.freellmapiCatalogTimeoutMs),
@@ -2681,8 +2707,20 @@ export class Worker {
             ck,
             (async () => {
               const result = await (providerName === PROVIDER_FREELLM
-                ? freellmControlRequest({ url: chatUrl, key, model, timeoutMs: budget(controlTimeoutMs) })
-                : controlRequest({ url: chatUrl, key, model, timeoutMs: budget(controlTimeoutMs) }));
+                ? freellmControlRequest({
+                    signal: this.shutdownController?.signal,
+                    url: chatUrl,
+                    key,
+                    model,
+                    timeoutMs: budget(controlTimeoutMs),
+                  })
+                : controlRequest({
+                    signal: this.shutdownController?.signal,
+                    url: chatUrl,
+                    key,
+                    model,
+                    timeoutMs: budget(controlTimeoutMs),
+                  }));
               return { ...result, durationMs: result.durationMs ?? Date.now() - started };
             })(),
           );
@@ -2882,6 +2920,7 @@ export class Worker {
     let chosen = '';
     for (const id of decision.candidates.slice(0, 3)) {
       const control = await controlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.modelChatUrl,
         key: nvidiaKey,
         model: id,
@@ -3010,6 +3049,7 @@ export class Worker {
       const cand = flCandidates[0];
       const model = cand.fullModel;
       const control = await freellmControlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.freellmapiUrl,
         key: freellmKey,
         model,
@@ -3027,6 +3067,7 @@ export class Worker {
     let chosen = '';
     for (const id of decision.candidates.slice(0, 3)) {
       const control = await controlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.modelChatUrl,
         key: nvidiaKey,
         model: id,
@@ -3105,6 +3146,7 @@ export class Worker {
    */
   async checkWorkerUpdate() {
     const state = this.workerUpdate;
+    if (this.stopping) return { skipped: 'stopping' };
     if (!state.enabled) return { skipped: 'disabled' };
     if (state.checking) return { skipped: 'checking' };
     const now = Date.now();
@@ -3152,7 +3194,8 @@ export class Worker {
         message,
         error: lsRemoteError,
       };
-      if (available && state.autoApply && latestRevision) await this.submitWorkerUpdate(latestRevision);
+      if (!this.stopping && available && state.autoApply && latestRevision)
+        await this.submitWorkerUpdate(latestRevision);
       return { ok: true, available, current, currentRevision, latestRevision };
     } catch (e) {
       this.workerUpdate = {
@@ -3174,9 +3217,14 @@ export class Worker {
    * перезапускается этот же API, статус задания остаётся доступным через updater.
    */
   async submitWorkerUpdate(revision) {
+    if (this.stopping) return { skipped: 'stopping' };
     const state = this.workerUpdate;
     try {
-      const job = await updaterRequest('/jobs', { method: 'POST', body: { revision, timeout: 120 } });
+      const job = await updaterRequest('/jobs', {
+        signal: this.shutdownController?.signal,
+        method: 'POST',
+        body: { revision, timeout: 120 },
+      });
       this.workerUpdate = {
         ...state,
         lastJobId: job.jobId ?? null,
@@ -3328,6 +3376,7 @@ export class Worker {
    * targetVersion null — «latest»: установленная версия считается актуальной.
    */
   async checkOpencodeVersion({ force = false } = {}) {
+    if (this.stopping) return { skipped: 'stopping' };
     const auto = this.config.openCodeAutoUpdate ?? {};
     if (!auto.enabled && !force) return { skipped: 'disabled' };
     const interval = Math.max(60000, Number(auto.intervalMs) || 86400000);
@@ -3345,6 +3394,7 @@ export class Worker {
     };
     try {
       const installed = await this.installedOpencodeVersion();
+      if (this.stopping) return { skipped: 'stopping' };
       const target = String(auto.targetVersion ?? '').trim();
       const goal = target || LATEST_VERSION;
       if (!installed.version) {
@@ -5450,7 +5500,11 @@ export class Worker {
     if (isolatedCanary) return this.serial(() => (this.stopping ? undefined : isolatedCanary.tick()));
     this.pollApprovedAnalytics(); // Independent of queue pause/dispatch; never waits on the receiver.
     // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
-    this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
+    this._opencodeVersionCheck ??= this.checkOpencodeVersion()
+      .catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`))
+      .finally(() => {
+        this._opencodeVersionCheck = null;
+      });
     return this.serial(async () => {
       if (this.stopping) return;
       for (const row of this.store.list()) {
@@ -5783,15 +5837,32 @@ export class Worker {
       }
     });
   }
-  async shutdown() {
+  async shutdown({ background = [], beforeStoreClose } = {}) {
+    if (this.shutdownPromise) return this.shutdownPromise;
     this.stopping = true;
+    this.shutdownController?.abort();
+    this.tracker?.stop?.();
     this.cancelSpeedProbe();
     this.analytics.stop();
-    this.sessions?.stop();
-    await this._analyticsPulse;
-    await this.mutating;
-    await this.releaseChain;
-    // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.
-    this.store.close();
+    const sessionDrain = this.sessions?.stop();
+    this.shutdownPromise = (async () => {
+      // Callbacks ещё могут сохранять unknown/квитанции: SQLite закрывается только после drain.
+      await Promise.allSettled([...background, sessionDrain]);
+      await this._analyticsPulse;
+      await this._modelCheckJobPromise;
+      await this._modelCheckPromise;
+      await this._availabilityCheckPromise;
+      await this._opencodeVersionCheck;
+      await this.mutating;
+      await this.releaseChain;
+      await this.snapshotPublication;
+      await beforeStoreClose?.();
+      await this.mutating;
+      await this.releaseChain;
+      await this.snapshotPublication;
+      // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.
+      this.store.close();
+    })();
+    return this.shutdownPromise;
   }
 }

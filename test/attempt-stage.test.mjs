@@ -561,7 +561,10 @@ test('ручной retry после memory-idle отклоняется до тр
         const { worker, read, id, worktree } = await interrupted(t, { memory: true });
         worker.store.update(id, { status: 'failed' });
         const before = read();
-        worker.tracker = new Proxy({}, { get: () => assert.fail('трекер не должен вызываться') });
+        worker.tracker = new Proxy(
+          {},
+          { get: (_, property) => (property === 'stop' ? undefined : assert.fail('трекер не должен вызываться')) },
+        );
         await assert.rejects(worker.retry(id, { resume, force }), /Ручной повтор после memory-idle/);
         assert.deepEqual(read(), before);
         assert.equal(fs.readFileSync(path.join(worktree, 'draft'), 'utf8'), 'unstaged');

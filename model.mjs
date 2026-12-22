@@ -201,13 +201,13 @@ export function resolveModel({ catalog, model, source = 'auto', preferred = pref
 }
 
 /** Каталог провайдера: список идентификаторов. Ошибка с кодом — отдельно от пустого каталога. */
-export async function fetchCatalog({ url = catalogUrl, key, timeoutMs = 20000 } = {}) {
+export async function fetchCatalog({ url = catalogUrl, key, timeoutMs = 20000, signal } = {}) {
   const headers = {};
   if (key) headers.Authorization = `Bearer ${key}`;
   const started = Date.now();
   let response;
   try {
-    response = await providerFetch(url, { headers, timeoutMs });
+    response = await providerFetch(url, { headers, timeoutMs, signal });
   } catch (e) {
     const failure = networkFailure({ operation: 'catalog', url, error: e, durationMs: Date.now() - started });
     throw Object.assign(new Error(`Каталог NVIDIA недоступен: ${failureText(failure)}`), {
@@ -236,7 +236,7 @@ export async function fetchCatalog({ url = catalogUrl, key, timeoutMs = 20000 } 
 }
 
 /** Контрольный запрос: модель должна ответить. Молчаливая замена модели без проверки не нужна. */
-export async function controlRequest({ url = chatUrl, key, model, timeoutMs = 120000 } = {}) {
+export async function controlRequest({ url = chatUrl, key, model, timeoutMs = 120000, signal } = {}) {
   if (!key) return { ok: false, detail: 'нет ключа провайдера' };
   const started = Date.now();
   let response;
@@ -252,6 +252,7 @@ export async function controlRequest({ url = chatUrl, key, model, timeoutMs = 12
         temperature: 0,
       }),
       timeoutMs,
+      signal,
     });
   } catch (e) {
     const failure = networkFailure({ operation: 'control', url, error: e, durationMs: Date.now() - started });
@@ -359,7 +360,7 @@ function transportError(error, stage) {
   );
 }
 
-function providerDeadline(timeoutMs) {
+function providerDeadline(timeoutMs, signal) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647)
     throw new TypeError('Недопустимый срок запроса провайдера');
   const end = performance.now() + timeoutMs;
@@ -367,7 +368,7 @@ function providerDeadline(timeoutMs) {
   const context = {
     stage: 'agent-queue',
     sawResponse: false,
-    signal: controller.signal,
+    signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
     remaining: () => end - performance.now(),
     mark(stage = context.stage) {
       if (!controller.signal.aborted) {
@@ -561,10 +562,10 @@ function waitBeforeRetry(context, delayMs) {
 }
 
 /** Последовательный повтор только для безопасного чтения без полученного ответа. */
-export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000 } = {}) {
+export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000, signal } = {}) {
   const target = new URL(url);
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
-  const context = providerDeadline(timeoutMs);
+  const context = providerDeadline(timeoutMs, signal);
   try {
     if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
       context.mark('response-headers');

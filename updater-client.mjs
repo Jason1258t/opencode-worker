@@ -22,10 +22,17 @@ export function validateUpdateRequest(data) {
   return { kind, revision: data.revision.toLowerCase(), timeout };
 }
 
-export function updaterRequest(pathname, { socketPath = updaterSocket, method = 'GET', body } = {}) {
+export function updaterRequest(pathname, { socketPath = updaterSocket, method = 'GET', body, signal } = {}) {
   return new Promise((resolve, reject) => {
     const request = http.request(
-      { socketPath, path: pathname, method, agent: false, headers: { 'Content-Type': 'application/json' } },
+      {
+        socketPath,
+        path: pathname,
+        method,
+        agent: false,
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
+        headers: { 'Content-Type': 'application/json' },
+      },
       (response) => {
         let text = '';
         response.setEncoding('utf8');
@@ -50,6 +57,7 @@ export function updaterRequest(pathname, { socketPath = updaterSocket, method = 
     );
     request.setTimeout(10000, () => request.destroy(new Error('Обновляющий сервис не ответил за 10 секунд')));
     request.on('error', (error) => {
+      if (!['GET', 'HEAD'].includes(method.toUpperCase())) error.delivery = 'unknown';
       if (['ENOENT', 'EACCES', 'ECONNREFUSED'].includes(error.code)) {
         error.statusCode = 503;
         error.message =

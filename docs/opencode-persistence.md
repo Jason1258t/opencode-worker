@@ -86,3 +86,9 @@ artifact этого run, а не последний artifact по имени. П
 и внутренний checker. Срок хранения требует заранее сохранить принятый artifact в защищённом
 хранилище владельца либо получить новый успешный push-run того же принятого источника. Никакая
 часть этого шага не меняет production и не запускает npm на production.
+
+## Маршрутизация через proxy из окружения
+
+Точный приватный stdio-entrypoint настраивает встроенный Node `setGlobalProxyFromEnv()` до импорта SDK при наличии существующих HTTP(S) proxy-переменных. Поддерживаются имена в верхнем и нижнем регистре; действует `NO_PROXY`. Адреса и credentials proxy не выводятся. Некорректная конфигурация останавливает запуск с фиксированной ошибкой без исходного URL, cause или прямого fallback. Native CLI passthrough не импортирует SDK и сохраняет свой транспорт.
+
+Проверка без токенов использует настоящий SDK RequestExecutor/FetchHttpClient, локальный HTTPS endpoint и CONNECT proxy с доверенным тестовым сертификатом. Проверяются SDK POST, global fetch запросов формы catalog/auth, обход loopback по NO_PROXY, отказ proxy и недоверенный TLS без прямого fallback или повторного POST. Отдельная проверка некорректного proxy URL с контрольным credential-маркером подтверждает отсутствие утечки в stdout/stderr и сетевых обращений. Это фиксированные тестовые запросы, а не inference, приёмка OAuth или полного provider/model protocol. CI выполняет proof на Linux x64 Node24.22.3 с чистой закреплённой dependency closure до публикации component artifact. Проверка TLS остаётся включённой.

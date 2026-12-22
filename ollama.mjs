@@ -210,7 +210,7 @@ export function resolveModel({ catalog, model, source = 'auto', preferred = pref
 }
 
 /** Каталог Ollama: список имён моделей из GET /api_tags. Ошибка с кодом — отдельно от пустого каталога. */
-export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
+export async function fetchCatalog({ url, key, timeoutMs = 20000, signal } = {}) {
   if (!url) {
     const failure = networkFailure({ operation: 'catalog', url: '', endpoint: '' });
     throw Object.assign(new Error('Ollama: не задан URL каталога'), { code: 'unavailable', network: failure });
@@ -221,7 +221,7 @@ export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
   const started = Date.now();
   let response;
   try {
-    response = await providerFetch(targetUrl, { headers, timeoutMs });
+    response = await providerFetch(targetUrl, { headers, timeoutMs, signal });
   } catch (e) {
     const failure = networkFailure({
       operation: 'catalog',
@@ -256,7 +256,7 @@ export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
 }
 
 /** Контрольный запрос: модель должна ответить. */
-export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {}) {
+export async function controlRequest({ url, key, model, timeoutMs = 120000, signal } = {}) {
   const targetUrl = chatUrl(url);
   const started = Date.now();
   let response;
@@ -274,6 +274,7 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
         temperature: 0,
       }),
       timeoutMs,
+      signal,
     });
   } catch (e) {
     const failure = networkFailure({
@@ -376,49 +377,60 @@ async function readHead(socket, timeoutMs = 20000) {
 }
 
 /** Туннель до провайдера через HTTP CONNECT proxy: тот же путь, что и у дочерних процессов OpenCode. */
-async function connectThroughProxy(proxyUrl, host, port, timeoutMs = tunnelTimeoutMs) {
+async function connectThroughProxy(proxyUrl, host, port, timeoutMs = tunnelTimeoutMs, signal) {
   const proxy = new URL(proxyUrl);
+  signal?.throwIfAborted();
   const socket = net.connect({ host: proxy.hostname, port: Number(proxy.port || 80) });
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+  let secure;
+  const abort = () => {
+    socket.destroy(signal.reason);
+    secure?.destroy(signal.reason);
+  };
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('таймаут подключения к прокси'));
+      }, timeoutMs);
+      const done = (error) => {
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      socket.once('connect', () => done());
+      socket.once('error', done);
+    });
+    const lines = [`CONNECT ${host}:${port} HTTP/1.1`, `Host: ${host}:${port}`];
+    if (proxy.username) {
+      const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+      lines.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
+    }
+    socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+    const head = await readHead(socket, timeoutMs);
+    const status = /^HTTP\/1\.[01] (\d+)/.exec(head);
+    if (!status || status[1] !== '200') {
       socket.destroy();
-      reject(new Error('таймаут подключения к прокси'));
-    }, timeoutMs);
-    const done = (error) => {
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    socket.once('connect', () => done());
-    socket.once('error', done);
-  });
-  const lines = [`CONNECT ${host}:${port} HTTP/1.1`, `Host: ${host}:${port}`];
-  if (proxy.username) {
-    const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
-    lines.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
+      throw new Error(`прокси ${proxy.hostname}:${proxy.port || 80} ответил «${head.split('\r\n')[0] || 'пусто'}»`);
+    }
+    secure = tls.connect({ socket, servername: host });
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        secure.destroy();
+        reject(new Error('таймаут TLS-рукопожатия'));
+      }, timeoutMs);
+      const done = (error) => {
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      secure.once('secureConnect', () => done());
+      secure.once('error', done);
+    });
+    return secure;
+  } finally {
+    signal?.removeEventListener('abort', abort);
   }
-  socket.write(`${lines.join('\r\n')}\r\n\r\n`);
-  const head = await readHead(socket, timeoutMs);
-  const status = /^HTTP\/1\.[01] (\d+)/.exec(head);
-  if (!status || status[1] !== '200') {
-    socket.destroy();
-    throw new Error(`прокси ${proxy.hostname}:${proxy.port || 80} ответил «${head.split('\r\n')[0] || 'пусто'}»`);
-  }
-  const secure = tls.connect({ socket, servername: host });
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      secure.destroy();
-      reject(new Error('таймаут TLS-рукопожатия'));
-    }, timeoutMs);
-    const done = (error) => {
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    secure.once('secureConnect', () => done());
-    secure.once('error', done);
-  });
-  return secure;
 }
 
 /** Агент https, который открывает соединение через CONNECT proxy. Соединение переиспользуется. */
@@ -430,7 +442,7 @@ function proxyAgent(proxyUrl) {
   agent.createConnection = (options, callback) => {
     const host = options.host ?? options.hostname;
     const port = Number(options.port ?? 443);
-    connectThroughProxy(proxyUrl, host, port).then(
+    connectThroughProxy(proxyUrl, host, port, tunnelTimeoutMs, options.ocwShutdownSignal).then(
       (socket) => callback(null, socket),
       (error) => callback(error),
     );
@@ -440,7 +452,7 @@ function proxyAgent(proxyUrl) {
 }
 
 /** Запрос к Ollama: напрямую или через CONNECT proxy из worker.env. Поддерживает loopback (http://localhost:11434). */
-export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000 } = {}) {
+export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000, signal } = {}) {
   const target = new URL(url);
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
   if (!proxyUrl || bypassProxy(target.hostname, process.env.NO_PROXY)) {
@@ -450,7 +462,7 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
         headers,
         body,
         ...(observation && { redirect: 'manual' }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
       });
       observation?.headers(response);
       return { status: response.status, body: await response.text(), headers: response.headers };
@@ -460,11 +472,13 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
   // Прокси изредка не поднимает туннель с первого раза: одна попытка повтора без ответа провайдера.
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
+    signal?.throwIfAborted();
     try {
       return await meterExchange('ollama', method, body, 'proxy', (observation) =>
-        proxyRequest({ observation, target, port, method, headers, body, timeoutMs }),
+        proxyRequest({ observation, target, port, method, headers, body, timeoutMs, signal }),
       );
     } catch (e) {
+      if (signal?.aborted) throw e;
       lastError = e;
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
@@ -473,7 +487,7 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
 }
 
 /** Один запрос через туннель прокси. */
-function proxyRequest({ observation, target, port, method, headers, body, timeoutMs }) {
+function proxyRequest({ observation, target, port, method, headers, body, timeoutMs, signal }) {
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
   return new Promise((resolve, reject) => {
     const request = https.request({
@@ -483,6 +497,8 @@ function proxyRequest({ observation, target, port, method, headers, body, timeou
       method,
       headers,
       agent: proxyAgent(proxyUrl),
+      ocwShutdownSignal: signal,
+      signal,
     });
     request.setTimeout(timeoutMs, () => request.destroy(new Error('таймаут запроса провайдера')));
     request.on('response', (res) => {
@@ -510,13 +526,13 @@ export async function readOllamaKey({ env = {} } = {}) {
 }
 
 /** Готовность провайдера Ollama: каталог читается и хотя бы одна диалоговая модель отвечает. */
-export async function providerReadiness({ url, key, timeoutMs = 20000 } = {}) {
+export async function providerReadiness({ url, key, timeoutMs = 20000, signal } = {}) {
   const remaining = anyCooldown();
   if (remaining !== null) {
     return { ready: false, reason: `cooldown until ${new Date(Date.now() + remaining).toISOString()}` };
   }
   try {
-    const ids = await fetchCatalog({ url, key, timeoutMs });
+    const ids = await fetchCatalog({ url, key, timeoutMs, signal });
     if (ids.filter(isChatModel).length)
       return { ready: true, reason: `каталог Ollama доступен, ${ids.length} моделей` };
     return { ready: false, reason: 'в каталоге Ollama нет диалоговых моделей' };
