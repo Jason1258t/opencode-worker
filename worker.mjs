@@ -1159,6 +1159,36 @@ export class Worker {
       ].sort(),
     };
   }
+  // В каждом представлении один слот может обозначать только одну выполняемую задачу.
+  conflictingSlots(tasks) {
+    const slots = new Set();
+    for (const task of tasks) {
+      if (task.status !== 'running') continue;
+      const attempt = task.attempts.at(-1);
+      const identities = new Set([
+        this.attemptExecutorId(attempt),
+        this.executorId(this.taskProvider(task)),
+        this.executorId(attempt?.provider),
+        this.executorId(task.slot),
+        attempt?.ordinaryAdmission?.executorId,
+      ]);
+      for (const id of identities) {
+        if (!id) continue;
+        if (slots.has(id)) return true;
+        slots.add(id);
+      }
+    }
+    return false;
+  }
+  invalidateAdmission(snapshot) {
+    snapshot.admissionConflict = 'ambiguous_running';
+    snapshot.current = null;
+    for (const group of [snapshot.currentByExecutor, snapshot.activeByProvider]) {
+      for (const id of Object.keys(group)) group[id] = null;
+    }
+    for (const instance of snapshot.instances) instance.current = null;
+    return snapshot;
+  }
   /** Активные задачи по провайдерам: у каждого провайдера свой слот, у задачи — попытка и модель. */
   activeByProvider(tasks = this.store.list()) {
     const byProvider = { [SLOT_NVIDIA]: null, [SLOT_FREELLM]: null };
@@ -1388,7 +1418,7 @@ export class Worker {
     if (evaluated) this.rememberEvaluation(evaluated);
     const activeByProvider = this.activeByProvider(tasks);
     const activity = await this.backgroundActivity();
-    return {
+    const snapshot = {
       host: os.hostname(),
       version: workerVersion(),
       update: this.workerUpdateState(),
@@ -1428,6 +1458,7 @@ export class Worker {
       history,
       updatedAt: Date.now(),
     };
+    return this.conflictingSlots(tasks) ? this.invalidateAdmission(snapshot) : snapshot;
   }
   /**
    * Публикация снимка: цикл serve.mjs зовёт раз в snapshotPollMs; при смене состояния уходит сразу,
@@ -1449,16 +1480,24 @@ export class Worker {
     const stateVersion = this.directChannel?.control.version();
     const snapshot = await this.snapshot();
     if (this.directChannel) Object.assign(snapshot, { stateVersion, manualPaused: this.store.paused() });
+    // Проверяем заново после асинхронного сбора и после подтверждения публикации.
+    const conflict = () => this.conflictingSlots(this.store.runningTasks());
+    if (conflict()) this.invalidateAdmission(snapshot);
     // Отпечаток без updatedAt: меняется только состояние, а не момент публикации
     const fingerprint = JSON.stringify(snapshot, (key, value) => (key === 'updatedAt' ? undefined : value));
     const heartbeat = Date.now() - this.snapshotPublishedAt > this.config.snapshotHeartbeatMs;
-    if (!heartbeat && fingerprint === this.snapshotFingerprint) return true;
+    if (!heartbeat && fingerprint === this.snapshotFingerprint) return !snapshot.admissionConflict;
     try {
       await publisher.publish(snapshot);
+      if (!snapshot.admissionConflict && conflict()) {
+        this.snapshotFingerprint = null;
+        await publisher.publish(this.invalidateAdmission(structuredClone(snapshot)));
+        return false;
+      }
       this.syncError = null;
       this.snapshotFingerprint = fingerprint;
       this.snapshotPublishedAt = Date.now();
-      return true;
+      return !snapshot.admissionConflict;
     } catch (e) {
       // Ошибка сети видна по адресу, статусу и коду причины — иначе «fetch failed» ничего не говорит
       const failure = e.network ?? {

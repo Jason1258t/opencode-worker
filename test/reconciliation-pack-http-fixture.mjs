@@ -36,12 +36,28 @@ export async function fixture(
   const authority = new Map();
   const taskV3 = process.env.OCW_TEST_TASK_V3 === '1' && evidence?.keys && exclusiveLaunch;
   const admissions = new Map();
+  const phases = [];
+  let startingRequest;
   const options = enabled
     ? {
         ...(taskV3 && {
           admissionPrincipal: identities.controller.id,
-          verifyAdmissionExclusion: ({ start, stateVersion }) =>
-            stateVersion === 1 && admissions.get(start.claimIdentity)?.queueId === start.queueId,
+          verifyAdmissionExclusion: (binding) => {
+            const { start, stateVersion, phase, invocation } = binding;
+            const source = phase === 'start' ? startingRequest : admissions.get(start.claimIdentity);
+            if (
+              stateVersion !== 1 ||
+              source?.queueId !== start.queueId ||
+              source.claimIdentity !== start.claimIdentity ||
+              source.generation !== start.generation ||
+              source.attempt !== start.attempt
+            )
+              return false;
+            if (!phase) return true;
+            if (!['start', 'consume'].includes(phase) || source.invocation !== invocation) return false;
+            phases.push(phase);
+            return { binding, exclusive: true, validUntil: Date.now() + 5000 };
+          },
         }),
         ordinaryLaunchControl: exclusiveLaunch,
         authorizeReconciliationController: (who) => who.id === identities.controller.id,
@@ -162,6 +178,7 @@ export async function fixture(
           assert.ok(invocation);
           const starting = op === 'start';
           if (!starting) assert.deepEqual(admissions.get(claimIdentity), body);
+          else startingRequest = body;
           const [code, data] = await pack.route(
             'POST',
             ['tasks', parts[1], starting ? 'start-admitted' : 'admitted-receipt'],
@@ -169,6 +186,7 @@ export async function fixture(
             starting ? { ...body, stateVersion: 1, expiresAt: Date.now() + 14000 } : body,
             identities.controller,
           );
+          if (starting) startingRequest = undefined;
           if (code !== 200) return finish(code, data);
           if (starting) {
             admissions.set(claimIdentity, body);
@@ -183,7 +201,7 @@ export async function fixture(
               'POST',
               parts,
               url.searchParams,
-              { claimIdentity, invocation },
+              { claimIdentity, invocation, stateVersion: 1, expiresAt: Date.now() + 14000 },
               identities.controller,
             );
             if (status === 200 && faults.launchReply) {
@@ -360,6 +378,7 @@ export async function fixture(
   }
   return {
     send,
+    phases,
     tracker: () =>
       new TfcPlansTracker({
         enabled: true,

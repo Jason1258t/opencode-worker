@@ -561,6 +561,12 @@ export class Store {
       .all()
       .map((r) => JSON.parse(r.data));
   }
+  runningTasks() {
+    return this.db
+      .prepare("select data from tasks where status='running'")
+      .all()
+      .map((row) => JSON.parse(row.data));
+  }
   add(project, text, queueAt = null, queueGeneration = null) {
     const devId = parseTaskText(text);
     const task = {

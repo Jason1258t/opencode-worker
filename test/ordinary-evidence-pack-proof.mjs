@@ -13,8 +13,11 @@ import { prepareDisposableRole, dropFixtureRole } from './ordinary-linux-role.mj
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash, generateKeyPairSync, createPublicKey, sign } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
-import { fork } from 'node:child_process';
+import { diagnoseLaunch } from '../ordinary-launch-diagnostics.mjs';
+
+import { fileURLToPath } from 'node:url';
+import { backup, DatabaseSync } from 'node:sqlite';
+import { execFileSync, fork } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chmod, mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
@@ -529,6 +532,44 @@ for (const scenario of selected)
       if (scenario === 'lost-launch') {
         assert.match(launchError?.message, /Нет точной квитанции запуска/);
         assert.equal(f.faults.launchReply, false);
+        if (process.env.OCW_TEST_TASK_V3 === '1') assert.deepEqual(f.phases, ['start', 'consume']);
+        const queueCopy = join(root, 'queue-copy.db'),
+          packCopy = join(root, 'pack-copy.db');
+        await backup(store.db, queueCopy);
+        await backup(db, packCopy);
+        store.close();
+        f.restart();
+        store = new Store(join(root, 'queue.db'));
+        const before = await Promise.all([readFile(queueCopy), readFile(packCopy)]);
+        const report = JSON.parse(
+          execFileSync(
+            process.execPath,
+            [
+              fileURLToPath(new URL('../ordinary-launch-diagnostics.mjs', import.meta.url)),
+              queueCopy,
+              a.queueId,
+              '1',
+              packCopy,
+            ],
+            { encoding: 'utf8', env: {} },
+          ),
+        );
+        assert.deepEqual(report, { local: 'receipt-only', remote: 'consumed', execution: 'unknown' });
+        assert.deepEqual(await Promise.all([readFile(queueCopy), readFile(packCopy)]), before);
+        assert.equal(diagnoseLaunch(queueCopy, a.queueId, 1).remote, 'unknown');
+        assert.equal(diagnoseLaunch(queueCopy, a.queueId, 2, packCopy).local, 'unknown');
+        assert.equal(openOrdinaryReservations(store, f.client, scopeOptions).candidates().length, 0);
+        assert.equal((await f.send('GET', 'tasks/' + a.devId)).body.task.status, 'doing');
+        const other = new DatabaseSync(packCopy);
+        other.exec('update ordinary_launch set consumed=0');
+        assert.deepEqual(diagnoseLaunch(queueCopy, a.queueId, 1, packCopy), {
+          local: 'receipt-only',
+          remote: 'unused-at-copy',
+          execution: 'unknown',
+        });
+        other.prepare('update ordinary_launch set invocation=?').run(randomUUID());
+        other.close();
+        assert.equal(diagnoseLaunch(queueCopy, a.queueId, 1, packCopy).remote, 'mismatch');
         assert.equal(f.counters.starts, 1);
         assert.equal(f.counters.terminalWrites, 0);
         assert.equal(
@@ -541,6 +582,12 @@ for (const scenario of selected)
       const task = store.get(a.queueId);
       const attempt = task.attempts.at(-1);
       const { receipt, brief, input, digest, unit } = launched;
+      if (scenario === 'success')
+        assert.deepEqual(diagnoseLaunch(store.file, a.queueId, 1, packFile), {
+          local: 'grant-recorded',
+          remote: 'consumed',
+          execution: 'unknown',
+        });
       assert.equal(attempt.quotaReservationId, quotaRow().id);
       assert.deepEqual(attempt.startReceipt, receipt);
       await publisher.launch(selectedTask, provider);
