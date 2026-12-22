@@ -231,3 +231,13 @@ even after a startup failure, close or process crash; it is never removed by ses
 The parent root grant and single-use runner enrollment also prohibit a replacement attempt
 from resetting an uncertain attempt's budget. A model factory or writable runner ledger cannot
 attest independent root custody, effect, a canonical consume or terminal permission.
+
+The12-call cap measures the Worker's physical exchanges with its existing model bridge. For
+FreeLLMAPI this is the worker→gateway boundary: the gateway can make internal upstream attempts.
+It is not proof of at most12 gateway→provider sends or15000 aggregate upstream output tokens.
+The gateway's existing attempt trace must be assessed separately by request identity and ordinal;
+a trace iteration alone does not prove dispatch, and its final request row must not be added as
+another upstream call. A named profile holds its model chain without default fallback, but its
+name alone proves neither paid-route exclusion nor a single provider key or attempt. Free-only
+eligibility and the exact installed profile/key/model binding remain operator inputs. Do not send
+invented no_fallback/max_retries options or generate a probe to fill these observations.

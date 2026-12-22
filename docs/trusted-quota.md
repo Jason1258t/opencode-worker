@@ -261,3 +261,9 @@ flag into its reduced execution config. The separately enrolled fixed bounded-do
 unit always records its own inference calls in its private runner directory. These
 runner-side databases remain untrusted input for privileged operators; accounting
 does not change admission, credentials, scope or publication permissions.
+
+For the owner task-budget path, `taskBudget.tokens` is the protected admission/planning allocation;
+it is not a measured input+output total or a provider remaining observation. The bounded transport
+separately enforces request/output/time caps. In particular, FreeLLMAPI worker→gateway exchanges
+and gateway→upstream attempts are different boundaries; internal gateway retries require separate
+existing attempt evidence. Unknown usage stays unknown and no second attempt is authorized by it.
