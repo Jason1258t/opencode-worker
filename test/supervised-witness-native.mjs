@@ -99,6 +99,7 @@ try {
     'supervised-witness-cli.mjs',
     'supervised-evidence.mjs',
     'supervised-live-witness.mjs',
+    'protected-socket-publication.mjs',
     'task-service-reconciliation.mjs',
     'task-service-client.mjs',
     'terminal-reconciliation.mjs',

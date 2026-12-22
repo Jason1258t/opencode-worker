@@ -1,8 +1,9 @@
 #!/usr/bin/env node
+import { publishProtectedSocket } from './protected-socket-publication.mjs';
 import * as fs from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
-import { randomUUID, randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { SupervisedProcessWitness, loadSupervisedEnrollment } from './supervised-process-witness.mjs';
@@ -154,45 +155,11 @@ export async function serveSupervisedLiveWitness(id) {
     });
   });
   server.maxConnections = 4;
-  // libuv знает только временное имя: закрытие сервера не удаляет опубликованный путь.
-  const stage = join(initial.root, 'witness/.l-' + randomBytes(8).toString('hex') + '.sock');
-  if (Buffer.byteLength(stage) >= 108) fail();
-  let own;
-  try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen({ path: stage, backlog: 4 }, resolve);
-    });
-    fs.chownSync(stage, initial.enrollment.witnessUid, initial.enrollment.witnessReadGid);
-    fs.chmodSync(stage, 0o660);
-    custody(initial, 'witness', false);
-    const staged = fs.lstatSync(stage);
-    if (
-      !staged.isSocket() ||
-      staged.nlink !== 1 ||
-      staged.uid !== initial.enrollment.witnessUid ||
-      staged.gid !== initial.enrollment.witnessReadGid ||
-      (staged.mode & 0o7777) !== 0o660
-    )
-      fail();
-    // link публикует без замены занятого имени; rename поверх существующего пути запрещён.
-    fs.linkSync(stage, path);
-    fs.unlinkSync(stage);
-    own = custody(initial, 'witness');
-    if (own.dev !== staged.dev || own.ino !== staged.ino) fail();
-  } catch (error) {
-    server.close();
-    if (own) {
-      const current = fs.lstatSync(path, { throwIfNoEntry: false });
-      if (current?.dev === own.dev && current?.ino === own.ino) fs.unlinkSync(path);
-    }
-    throw error;
-  }
-  const cleanup = () => {
-    const current = fs.lstatSync(path, { throwIfNoEntry: false });
-    if (current?.dev === own.dev && current?.ino === own.ino) fs.unlinkSync(path);
-  };
-  server.on('close', cleanup);
+  await publishProtectedSocket(server, path, {
+    uid: initial.enrollment.witnessUid,
+    gid: initial.enrollment.witnessReadGid,
+    validateDirectory: () => custody(initial, 'witness', false),
+  });
   return {
     close() {
       for (const client of connections) client.destroy();
