@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${OCW_RUNNER_KIND:-}" = github-hosted
 test "$(uname -m)" = x86_64
 test "$(ps -p 1 -o comm=)" = systemd
-test "$(git -C "$1" rev-parse HEAD)" = c203a46e4bb4c1f8cbcddf2d95806a6f0d2b2138
+test "$(git -C "$1" rev-parse HEAD)" = 0749db883b83f09ba85c3acb82d1e412670f4b9b
 for id in 10481 10482 10483 10484; do
   if getent passwd "$id" || getent group "$id" || pgrep -u "$id"; then exit 1; fi
 done
