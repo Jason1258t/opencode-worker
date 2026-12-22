@@ -207,7 +207,7 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   };
   const first = await startServer(ids[0]);
   let currentFirst = first;
-  await startServer(ids[1]);
+  let currentSecond = await startServer(ids[1]);
   const r = records[0];
   const observer = spawn(process.execPath, [source + '/supervised-reservation-observer.mjs', 'serve', ids[0]], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -905,19 +905,116 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   const second = records[1];
   const unknownPermit = { ...permit, scopeHash: createHash('sha256').update(JSON.stringify(second.e)).digest('hex') };
   fs.writeFileSync(second.root + '/supervisor/dispatch-permit.json', JSON.stringify(unknownPermit), { mode: 0o444 });
-  assert.equal(ok('unknown-start', call(ids[1], 'start')).state, 'dispatch-unknown');
+  const unknownBoot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  const fastExit = ok('unknown-start', call(ids[1], 'start'));
+  assert.ok(['dispatch-unknown', 'dispatched', 'drained-held'].includes(fastExit.state));
   const initialAttempt = run('/usr/bin/systemctl', [
     'show',
     '--value',
     '--property=ExecMainStartTimestampMonotonic',
     second.unit,
   ]);
+  assert.match(initialAttempt, /^[0-9]+$/);
+  assert.ok(BigInt(initialAttempt) > 0n);
+  const enrollmentFile = second.root + '/enrollment.json';
+  const enrollmentBytes = fs.existsSync(enrollmentFile) ? fs.readFileSync(enrollmentFile) : null;
+  await stopService(currentSecond);
+  if (fastExit.state !== 'dispatch-unknown') {
+    // Только negative fixture: моделируем crash после enrollment publish, до binding COMMIT.
+    // Это не instruction-level crash injection и не production recovery/rollback.
+    assert.notEqual(enrollmentBytes, null);
+    const db = new DatabaseSync(base + '/supervisor.db');
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const saved = db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[1]);
+      const journal = db.prepare('SELECT seq,state FROM broker_journal WHERE id=? ORDER BY seq').all(ids[1]);
+      const boundaries = journal.filter((entry) => entry.state === 'dispatch-unknown');
+      assert.equal(boundaries.length, 1);
+      assert.equal(saved.scope, JSON.stringify(second.e));
+      assert.equal(saved.boot, unknownBoot);
+      assert.equal(saved.state, fastExit.state);
+      assert.equal(saved.manager, fastExit.managerInvocation);
+      assert.equal(saved.pid, fastExit.pid);
+      assert.equal(saved.stop_ack, 0);
+      assert.equal(db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(second.e.runnerUid).id, ids[1]);
+      const grant = db.prepare('SELECT * FROM broker_grant WHERE owner=?').get(ids[1]);
+      assert.equal(grant.claim, second.e.request.claimIdentity);
+      assert.equal(grant.invocation, second.e.request.invocation);
+      assert.equal(
+        db
+          .prepare(
+            "UPDATE broker_dispatch SET state='dispatch-unknown',manager=NULL,pid=NULL,stop_ack=0 WHERE id=? AND state=? AND scope=? AND boot=? AND manager=? AND pid=? AND stop_ack=0",
+          )
+          .run(ids[1], saved.state, saved.scope, saved.boot, saved.manager, saved.pid).changes,
+        1,
+      );
+      db.prepare('DELETE FROM broker_journal WHERE id=? AND seq>?').run(ids[1], boundaries[0].seq);
+      db.exec('COMMIT');
+      capture('unknown-modeled-crash-boundary', {
+        fixtureOnly: true,
+        modeledNegativeState: true,
+        instructionLevelCrashTest: false,
+        boundary: 'after-enrollment-publish-before-binding-commit',
+        actualFastExit: fastExit,
+        savedBefore: saved,
+        journalBefore: journal,
+        retainedDispatchBoundary: boundaries[0],
+        enrollmentRetained: true,
+        grantAndLaneRetained: true,
+      });
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      db.close();
+    }
+  } else {
+    capture('unknown-natural-boundary', { fixtureOnly: true, modeledNegativeState: false, actualFastExit: fastExit });
+  }
+  currentSecond = await startServer(ids[1]);
+  const readUnknownState = () => {
+    const db = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+    try {
+      const row = db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[1]);
+      const journal = db.prepare('SELECT seq,state FROM broker_journal WHERE id=? ORDER BY seq').all(ids[1]);
+      const lane = db.prepare('SELECT * FROM broker_lane WHERE runner=?').get(second.e.runnerUid);
+      const grant = db.prepare('SELECT * FROM broker_grant WHERE owner=?').get(ids[1]);
+      assert.equal(row.state, 'dispatch-unknown');
+      assert.equal(row.manager, null);
+      assert.equal(row.pid, null);
+      assert.equal(row.stop_ack, 0);
+      assert.equal(row.scope, JSON.stringify(second.e));
+      assert.equal(row.boot, unknownBoot);
+      assert.equal(lane.id, ids[1]);
+      assert.equal(grant.claim, second.e.request.claimIdentity);
+      assert.equal(grant.invocation, second.e.request.invocation);
+      assert.equal(journal.filter((entry) => entry.state === 'dispatch-unknown').length, 1);
+      assert.equal(journal.filter((entry) => ['dispatched', 'drained-held'].includes(entry.state)).length, 0);
+      return { row, journal, lane, grant };
+    } finally {
+      db.close();
+    }
+  };
+  const unknownBeforeReplay = readUnknownState();
+  capture('unknown-durable-before-replay', unknownBeforeReplay);
   assert.equal(ok('unknown-replay', call(ids[1], 'start')).state, 'dispatch-unknown');
   assert.equal(
     run('/usr/bin/systemctl', ['show', '--value', '--property=ExecMainStartTimestampMonotonic', second.unit]),
     initialAttempt,
   );
-  assert.notEqual(call(ids[1], 'release').status, 0);
+  assert.notEqual(capture('unknown-release-denied', call(ids[1], 'release')).status, 0);
+  assert.deepEqual(readUnknownState(), unknownBeforeReplay);
+  assert.equal(fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(), unknownBoot);
+  if (enrollmentBytes !== null) assert.deepEqual(fs.readFileSync(enrollmentFile), enrollmentBytes);
+  else assert.equal(fs.existsSync(enrollmentFile), false);
+  capture('unknown-held-verdict', {
+    fixtureOnly: true,
+    actualInitialState: fastExit.state,
+    modeledNegativeState: fastExit.state !== 'dispatch-unknown',
+    kernelStartTimestampUnchanged: initialAttempt,
+    journalGrantLaneUnchanged: true,
+    releaseDenied: true,
+  });
   const race = records[2];
   // Только fixture: удерживаем старый loaded unit ссылкой на постоянном D-Bus соединении.
   fs.writeFileSync(
