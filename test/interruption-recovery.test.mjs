@@ -37,8 +37,13 @@ test('memory-idle требует непрерывного журнала исх�
   const replay = (events) => {
     const proof = memoryReplay('ses_root');
     events.forEach(([type, fields = {}, seq], index) =>
-      proof.accept({ type, durable: { seq: seq ?? index + 1 }, data: { sessionID: 'ses_root', ...fields } }),
+      proof.accept({
+        type,
+        durable: { aggregateID: 'ses_root', version: 1, seq: seq ?? index },
+        data: { sessionID: 'ses_root', ...fields },
+      }),
     );
+    proof.accept({ type: 'log.synced', aggregateID: 'ses_root', version: 1, seq: events.length - 1 });
     return proof.complete();
   };
   const start = ['session.execution.started'],
@@ -100,7 +105,8 @@ const server=http.createServer((req,res)=>{
  if(url.pathname==='/api/experimental/session/ses_root/log'){
    const events=['session.execution.started'];
    if(interrupted) events.push('session.execution.interrupted');
-   events.forEach((type,i)=>{if(i+1>Number(url.searchParams.get('after'))) res.write('data: '+JSON.stringify({type,created:Date.now(),durable:{seq:i+1},data:{sessionID:'ses_root'}})+'\\n\\n');});
+   events.forEach((type,i)=>{if(i>Number(url.searchParams.get('after')??-1)) res.write('data: '+JSON.stringify({type,created:Date.now(),durable:{aggregateID:'ses_root',version:1,seq:i},data:{sessionID:'ses_root'}})+'\\n\\n');});
+   res.write('data: '+JSON.stringify({type:'log.synced',aggregateID:'ses_root',seq:events.length-1})+'\\n\\n');
    return res.end();
  }
  res.writeHead(404);res.end();
@@ -141,5 +147,67 @@ process.stdin.resume();process.stdin.on('end',()=>process.exit(0));
   } finally {
     watcher.close();
     await session.stop();
+  }
+});
+
+test('native watermark: пустой, чужой, повторный и усечённый журнал отвергаются', () => {
+  const start = {
+    type: 'session.execution.started',
+    durable: { aggregateID: 'ses_root', version: 1, seq: 0 },
+    data: { sessionID: 'ses_root' },
+  };
+  const stop = {
+    type: 'session.execution.interrupted',
+    durable: { aggregateID: 'ses_root', version: 1, seq: 1 },
+    data: { sessionID: 'ses_root' },
+  };
+  const marker = { type: 'log.synced', aggregateID: 'ses_root', version: 1, seq: 1 };
+  for (const events of [
+    [marker],
+    [{ type: 'log.synced', aggregateID: 'ses_root' }],
+    [start, stop],
+    [start, stop, { ...marker, seq: 2 }],
+    [start, stop, { ...marker, aggregateID: 'ses_other' }],
+    [start, stop, marker, marker],
+    [start, stop, marker, start],
+    [start, { ...stop, durable: { aggregateID: 'ses_other', seq: 1 } }, marker],
+  ]) {
+    const proof = memoryReplay('ses_root');
+    events.forEach(proof.accept);
+    assert.equal(proof.complete(), false);
+  }
+  const proof = memoryReplay('ses_root');
+  [start, stop, marker].forEach(proof.accept);
+  assert.equal(proof.complete(), true);
+});
+
+test('официальная форма session.created seq0 сохраняет scope и известную версию', () => {
+  // anomalyco/opencode v2.1.4 68bc26b7: packages/schema/src/session-event.ts Created/Base/options.
+  const created = {
+    type: 'session.created',
+    durable: { aggregateID: 'ses_root', seq: 0, version: 1 },
+    data: {
+      sessionID: 'ses_root',
+      projectID: 'prj_fixture',
+      location: { directory: '/fixture' },
+      slug: 'fixture',
+      version: '2.1.4',
+    },
+  };
+  const start = {
+    type: 'session.execution.started',
+    durable: { aggregateID: 'ses_root', seq: 1, version: 1 },
+    data: { sessionID: 'ses_root' },
+  };
+  const stop = {
+    type: 'session.execution.interrupted',
+    durable: { aggregateID: 'ses_root', seq: 2, version: 1 },
+    data: { sessionID: 'ses_root' },
+  };
+  const marker = { type: 'log.synced', aggregateID: 'ses_root', seq: 2 };
+  for (const version of [1, 2, undefined]) {
+    const proof = memoryReplay('ses_root');
+    [{ ...created, durable: { ...created.durable, version } }, start, stop, marker].forEach(proof.accept);
+    assert.equal(proof.complete(), version === 1);
   }
 });

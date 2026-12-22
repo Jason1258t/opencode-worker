@@ -59,7 +59,8 @@ export function safeStreamRecovery(task, attempt, result) {
 // До первого внешнего действия разрешаем только одно подтверждённое прерывание.
 // Пропуск в журнале или неизвестная фаза инструмента снимают разрешение.
 export function memoryReplay(sessionId) {
-  let seq = 0,
+  let seq = -1,
+    synced = false,
     started = false,
     interrupted = false,
     valid = true;
@@ -67,9 +68,25 @@ export function memoryReplay(sessionId) {
   return {
     accept(event) {
       const { type: raw, data, durable } = event ?? {};
+      if (raw === 'log.synced') {
+        if (
+          !valid ||
+          synced ||
+          seq < 0 ||
+          event.aggregateID !== sessionId ||
+          !Number.isSafeInteger(event.seq) ||
+          event.seq !== seq
+        )
+          valid = false;
+        synced = true;
+        return;
+      }
       const type = typeof raw === 'string' ? raw.replace(/^session\./, '') : null;
       if (
         !valid ||
+        synced ||
+        durable?.aggregateID !== sessionId ||
+        durable.version !== 1 ||
         data?.sessionID !== sessionId ||
         typeof type !== 'string' ||
         durable?.seq !== ++seq ||
@@ -98,7 +115,7 @@ export function memoryReplay(sessionId) {
       else if (phase === 'running' && type === 'tool.success') calls.get(id).phase = 'done';
       else valid = false;
     },
-    complete: () => valid && interrupted && [...calls.values()].every((value) => value.phase === 'done'),
+    complete: () => valid && synced && interrupted && [...calls.values()].every((value) => value.phase === 'done'),
   };
 }
 
