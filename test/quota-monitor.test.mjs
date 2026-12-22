@@ -119,3 +119,42 @@ test('Сеанс не перенаправляет ключ, не следует
   assert.equal(rows[0].status, 307);
   assert.ok(!JSON.stringify(rows).includes('SECRET'));
 });
+
+test('Сводка не удваивает снимки и сохраняет старые неопределённые исходы', async (t) => {
+  const { summarizeCalls } = await import('../quota-report.mjs');
+  const { quotaJournal } = await import('../quota-journal.mjs');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  let now = 1;
+  const journal = quotaJournal(db, () => now);
+  const a = {
+    provider: 'nvidia',
+    account: 'unbound',
+    pool: 'unbound',
+    model: 'test',
+    transport: 'opencode',
+    origin: 'live',
+  };
+  journal.begin(a);
+  now = 2;
+  journal.finish(journal.begin(a), { status: 200, usage: { total_tokens: 0 } });
+  journal.headers(journal.begin(a), { status: 429 });
+  now = 3;
+  journal.begin(a);
+  const report = summarizeCalls([db, db], 2, 3);
+  assert.equal(report.remainingTokens, null);
+  assert.deepEqual(report.groups, [
+    {
+      provider: 'nvidia',
+      origin: 'live',
+      transport: 'opencode',
+      attempts: 2,
+      complete: 1,
+      unresolved: 1,
+      priorUnresolved: 1,
+      throttled: 1,
+      missingUsage: 1,
+      reportedTokens: 0,
+    },
+  ]);
+});
