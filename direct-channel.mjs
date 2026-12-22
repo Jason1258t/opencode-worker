@@ -174,7 +174,7 @@ export class DirectChannel {
   async publish(snapshot) {
     if (!this.send || snapshot.stateVersion !== this.control.version())
       throw Error('Канал OCW недоступен или снимок устарел');
-    await this.send('snapshot', snapshot);
+    await this.send('snapshot', { ...snapshot, workerEpoch: this.control.workerEpoch });
   }
   async request(method, path, body) {
     if (!this.send || method !== 'POST' || path !== 'worker/session') throw Error('Канал сессий OCW недоступен');

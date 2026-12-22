@@ -78,12 +78,13 @@ export function createControl(worker, workerId) {
   const workerEpoch = db
     .prepare('UPDATE control_state SET epoch=max(epoch+1,?) WHERE id=1 RETURNING epoch')
     .get(Date.now()).epoch;
+  if (!Number.isSafeInteger(workerEpoch) || workerEpoch < 1) throw Error('Неверная эпоха воркера');
   const version = () => db.prepare('SELECT version FROM control_state WHERE id=1').get().version;
   function invoke(method, fields) {
     const [, id, target, executor = '', task, attempt, expected, issued, expires, actor, , payload] = fields;
     const now = Date.now();
     if (method === 'GetState') return [version(), workerEpoch, '', now];
-    if (method === 'GetCapabilities') return ['1', methods, limit];
+    if (method === 'GetCapabilities') return ['1', [...methods, 'WorkerEpochV1'], limit];
     if (!id || id.length > 256 || target !== workerId) throw Error('Неверный адрес');
     const saved = db.prepare('SELECT digest,result FROM control_receipts WHERE id=?').get(id);
     if (method === 'GetCommandResult') {
@@ -105,6 +106,17 @@ export function createControl(worker, workerId) {
       )
       .digest('hex');
     const reject = (error) => [id, 1, id, null, version(), error];
+    // Старый клиент передаёт пустое тело или объект без эпохи. Повреждённое тело не даёт такого права.
+    if (payload?.length) {
+      try {
+        const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload));
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return reject('invalid_payload');
+        if (Object.hasOwn(body, 'expectedWorkerEpoch') && body.expectedWorkerEpoch !== workerEpoch)
+          return reject('stale_epoch');
+      } catch {
+        return reject('invalid_payload');
+      }
+    }
     if (saved)
       return saved.digest === digest
         ? [id, 3, id, saved.result, JSON.parse(saved.result).stateVersion]
@@ -120,16 +132,20 @@ export function createControl(worker, workerId) {
       return reject('invalid_target');
     if (!issued || !expires || issued > now + 5000 || issued >= expires || expires <= now || expires - issued > 60000)
       return reject('expired');
-    if (expected !== version()) return reject('stale_version');
     db.exec('BEGIN IMMEDIATE');
     let result;
     try {
+      const current = db.prepare('SELECT epoch,version FROM control_state WHERE id=1').get();
+      if (current.epoch !== workerEpoch || expected !== current.version) {
+        db.exec('ROLLBACK');
+        return reject(current.epoch !== workerEpoch ? 'stale_epoch' : 'stale_version');
+      }
       const desired = method === 'PauseExecutor';
       if (executor) worker.setExecutorPaused(executor, desired);
       else store.pause(desired);
       const manualPaused = store.paused();
       const paused = executor ? worker.executorPaused(executor) : manualPaused || Boolean(worker.model.waiting);
-      result = JSON.stringify({ paused, manualPaused, stateVersion: version(), executorId: executor });
+      result = JSON.stringify({ paused, manualPaused, workerEpoch, stateVersion: version(), executorId: executor });
       db.prepare('DELETE FROM control_receipts WHERE created<?').run(now - 86400000);
       db.prepare('INSERT INTO control_receipts VALUES(?,?,?,?)').run(id, digest, result, now);
       db.exec('COMMIT');

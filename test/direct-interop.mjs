@@ -24,14 +24,23 @@ test('OCW API — mTLS, командная квитанция и WSS с подт
   const client = createGrpcClient({ ...endpoint, clientCert: cert, clientKey: key });
   const state = await client.getState();
   assert.equal(state.workerEpoch, control.workerEpoch);
+  assert.ok((await client.getCapabilities()).methods.includes('WorkerEpochV1'));
   const request = {
+    payload: JSON.stringify({ expectedWorkerEpoch: state.workerEpoch }),
     commandId: 'a',
     workerId: 'main',
     expectedStateVersion: 1,
     actor: 'admin',
     expiresAt: Date.now() + 10000,
   };
+  const stale = await client.pauseExecutor({
+    ...request,
+    payload: JSON.stringify({ expectedWorkerEpoch: state.workerEpoch - 1 }),
+  });
+  assert.equal(stale.error, 'stale_epoch');
+  assert.equal(control.version(), 1);
   const response = await client.pauseExecutor(request);
+  assert.equal(JSON.parse(response.result).workerEpoch, state.workerEpoch);
   assert.equal(response.state, 'APPLIED');
   assert.equal(JSON.parse(response.result).manualPaused, true);
   assert.equal((await client.getCommandResult(request)).stateVersion, 2);
