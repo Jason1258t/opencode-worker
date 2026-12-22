@@ -1,5 +1,6 @@
 // Run only against a paired isolated checkout, never a deployment:
 // OCW_PACK_DEV_MODULE=/absolute/server/pack-server/lib/dev.mjs node --test this-file
+import { TfcPlansTracker } from '../tracker-tfc-plans.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -23,34 +24,42 @@ const identities = {
   operator: { via: 'key', role: 'admin', name: 'operator', id: 'operator-fixture' },
 };
 
-export async function fixture(t, { enabled = true, orderedControl = false, native = false } = {}) {
+export async function fixture(
+  t,
+  { enabled = true, orderedControl = false, native = false, evidence, admission, exclusiveLaunch = false } = {},
+) {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'tfc-1048-paired-'));
-  const packPath = path.join(temp, 'pack');
+  const packPath = path.join(evidence?.shared ?? temp, 'pack');
   const dbPath = path.join(temp, 'completion.db');
   const authority = new Map();
   const options = enabled
     ? {
+        ordinaryLaunchControl: exclusiveLaunch,
         authorizeReconciliationController: (who) => who.id === identities.controller.id,
         ...(orderedControl && { authorizeReconciliationControl: (who) => who.id === identities.controller.id }),
-        verifyReconciliationAuthority: ({ principal, start, completionId, fence, reportId }) => {
-          const expected = authority.get(completionId);
-          if (
-            principal !== identities.controller.id ||
-            expected?.devId !== start.devId ||
-            expected?.claimIdentity !== start.claimIdentity ||
-            expected?.queueId !== start.queueId ||
-            expected?.generation !== start.generation ||
-            expected?.attempt !== start.attempt ||
-            expected?.baseRev !== start.committedRev ||
-            expected?.fence !== fence ||
-            expected?.reportId !== reportId
-          )
-            return null;
-          return expected.proof;
-        },
+        ordinaryEvidenceKeys: evidence?.keys,
+        verifyReconciliationAuthority: evidence?.keys
+          ? undefined
+          : ({ principal, start, completionId, fence, reportId }) => {
+              const expected = authority.get(completionId);
+              if (
+                principal !== identities.controller.id ||
+                expected?.devId !== start.devId ||
+                expected?.claimIdentity !== start.claimIdentity ||
+                expected?.queueId !== start.queueId ||
+                expected?.generation !== start.generation ||
+                expected?.attempt !== start.attempt ||
+                expected?.baseRev !== start.committedRev ||
+                expected?.fence !== fence ||
+                expected?.reportId !== reportId
+              )
+                return null;
+              return expected.proof;
+            },
       }
     : {};
   let pack = openDev(packPath, options);
+  evidence?.open(packPath);
   if (native) {
     // Match the existing fixed native runner admission. This is a new disposable database.
     const seed = new DatabaseSync(path.join(packPath, 'dev.db'));
@@ -61,7 +70,7 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     }
   }
   let outbox = openTerminalReconciliationOutbox(dbPath);
-  const counters = { starts: 0, terminalWrites: 0 };
+  const counters = { starts: 0, terminalWrites: 0, snapshots: 0 };
   const faults = {
     startReply: false,
     terminalReply: false,
@@ -81,9 +90,11 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     faults.terminalBarrier = { entered, pause };
     return { arrived, release };
   }
+  const credentials = Object.fromEntries(Object.keys(identities).map((role) => [role, randomUUID()]));
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
-    const role = req.headers.authorization?.replace(/^Bearer /, '');
+    const token = req.headers.authorization?.replace(/^Bearer /, '');
+    const role = Object.keys(credentials).find((name) => credentials[name] === token);
     const who = Object.hasOwn(identities, role) ? identities[role] : null;
     const parts = url.pathname.split('/').slice(2);
     function finish(status, data) {
@@ -92,9 +103,13 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     }
     try {
       if (!who) return finish(401, {});
+      if (req.method === 'PUT' && parts[0] === 'worker') counters.snapshots++;
       let content = '';
       for await (const chunk of req) content += chunk;
-      if (req.method === 'POST' && ['reconcile-start-ordered', 'reconcile-start', 'start'].includes(parts[2]))
+      if (
+        req.method === 'POST' &&
+        ['reconcile-start-exclusive', 'reconcile-start-ordered', 'reconcile-start', 'start'].includes(parts[2])
+      )
         counters.starts++;
       if (faults.versionedStartGone && parts[2]?.startsWith('reconcile-start')) return finish(404, {});
       if (req.method === 'POST' && parts[2]?.startsWith('reconcile-attempt')) {
@@ -107,13 +122,23 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
         }
       }
       if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
-      const [status, payload] = await pack.route(
-        req.method,
-        parts,
-        url.searchParams,
-        content && JSON.parse(content),
-        who,
-      );
+      const body = content && JSON.parse(content);
+      const [status, payload] = await pack.route(req.method, parts, url.searchParams, body, who);
+      if (status === 200 && parts[2] === 'reconciliation-check' && faults.checkReply) {
+        faults.checkReply = false;
+        res.destroy();
+        return;
+      }
+      if (status === 200 && parts[2] === 'reconciliation-evidence' && faults.statementReply) {
+        faults.statementReply = false;
+        res.destroy();
+        return;
+      }
+      if (status === 200 && parts[2] === 'reconcile-launch' && faults.launchReply) {
+        faults.launchReply = false;
+        res.destroy();
+        return;
+      }
       if (status === 200 && parts[2]?.startsWith('reconcile-start') && faults.startReply) {
         faults.startReply = false;
         res.destroy();
@@ -139,6 +164,7 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     outbox.close();
+    evidence?.close();
     pack.close();
     await rm(temp, { recursive: true, force: true });
   });
@@ -149,7 +175,7 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
       redirect: 'error',
       signal: AbortSignal.timeout(native ? 8_000 : 2500),
       headers: {
-        Authorization: `Bearer ${who}`,
+        Authorization: `Bearer ${credentials[who]}`,
         'Content-Type': 'application/json',
         ...(native && { Connection: 'close' }),
       },
@@ -161,9 +187,15 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     });
     return { status: r.status, body: await r.json() };
   };
-  const client = createTerminalReconciliation({ enabled: true, orderedControl, send });
+  const client = createTerminalReconciliation({
+    enabled: true,
+    orderedControl,
+    exclusiveLaunch,
+    signedEvidence: Boolean(evidence?.keys),
+    send,
+  });
   const idle = () => send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
-  async function queue(previous = null) {
+  async function queue(previous = null, { deferSnapshot = false } = {}) {
     const t = previous
       ? await send('POST', `tasks/${previous.devId}/requeue`, {}, 'operator')
       : await send(
@@ -173,7 +205,7 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
             title: 'fixture only',
             project: native ? 'fixture-site' : 'isolated-testing',
             status: 'queued',
-            checklist: ['Verify checkout evidence'],
+            checklist: [evidence?.criterion ?? 'Verify checkout evidence'],
           },
           'operator',
         );
@@ -198,9 +230,16 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
       executorId: 'main',
       profileId: 'ordinary-fixture',
     };
+    if (admission) {
+      const taskRow = admission(task);
+      start.queueId = taskRow.id;
+      start.executorId = 'freellmapi';
+      start.profileId = taskRow.profileId;
+    }
+    if (deferSnapshot) return start;
     const published = await send('PUT', 'worker', {
       currentByExecutor: {
-        main: {
+        [start.executorId]: {
           devId: task.id,
           queueId: start.queueId,
           queueGeneration: start.generation,
@@ -208,8 +247,9 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
           trackerRev: start.baseRev,
           executorId: start.executorId,
           executionProfileId: start.profileId,
+          ...(exclusiveLaunch ? { attempt: { number: start.attempt } } : {}),
         },
-        freellmapi: null,
+        [start.executorId === 'main' ? 'freellmapi' : 'main']: null,
       },
       waiting: [],
     });
@@ -235,6 +275,13 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
   }
   return {
     send,
+    tracker: () =>
+      new TfcPlansTracker({
+        enabled: true,
+        url: new URL(base).origin,
+        token: credentials.controller,
+        agentName: 'OCWorker',
+      }),
     client,
     queue,
     complete: async (...args) => (await complete(...args)).intent,
@@ -267,7 +314,9 @@ export async function fixture(t, { enabled = true, orderedControl = false, nativ
     restart() {
       pack.close();
       outbox.close();
-      pack = openDev(packPath, options);
+      evidence?.close();
+      pack = openDev(packPath, { ...options, ordinaryCheckPolicy: evidence?.policy });
+      evidence?.open(packPath);
       outbox = openTerminalReconciliationOutbox(dbPath);
     },
   };

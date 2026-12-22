@@ -1,0 +1,48 @@
+name: Ordinary evidence
+on:
+  pull_request:
+    paths:
+      - reconciliation-ordinary.mjs
+      - ordinary-recovery-worker.mjs
+      - ordinary-tracker-admission.mjs
+      - test/local-edit-observer.mjs
+      - test/ordinary-acceptance.mjs
+      - test/ordinary-operator.mjs
+      - test/ordinary-linux-*
+      - test/ordinary-hosted*
+      - test/ordinary-evidence-pack-proof.mjs
+      - test/ordinary-crash-before-send.mjs
+      - test/reconciliation-pack-http-fixture.mjs
+      - .github/workflows/ordinary-evidence.yml
+permissions:
+  contents: read
+jobs:
+  signed-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: worker
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-server
+          ref: c203a46e4bb4c1f8cbcddf2d95806a6f0d2b2138
+          path: pack
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: |
+          test "$(git -C pack rev-parse HEAD)" = c203a46e4bb4c1f8cbcddf2d95806a6f0d2b2138
+          OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/ordinary-evidence-pack-proof.mjs worker/test/ordinary-tracker-admission.test.mjs
+      - name: Проверка разделения процессов в Linux
+        run: cd worker && bash test/ordinary-linux-pair.sh ../pack
+      - name: Штатный OpenCode с локальной моделью в одноразовом контейнере
+        run: cd worker && bash test/ordinary-linux-native.sh ../pack
+
+      - name: Одна попытка под systemd с четырьмя UID и нативным OpenCode
+        env:
+          OCW_RUNNER_KIND: ${{ runner.environment }}
+        run: cd worker && bash test/ordinary-hosted.sh ../pack
