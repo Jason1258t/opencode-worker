@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Jason1258t/tfc-server
-          ref: 801829eecbe0d7b632232c05fa2191e0b5c88219
+          ref: ad53cc5d494b75d26ee1160d1e7f29cca05343e5
           path: pack
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -27,5 +27,5 @@ jobs:
           OCW_TEST_TASK_V3: '1'
           OCW_EXPECT_REVOKE_OUTCOME: '1'
         run: |
-          test "$(git -C pack rev-parse HEAD)" = 801829eecbe0d7b632232c05fa2191e0b5c88219
+          test "$(git -C pack rev-parse HEAD)" = ad53cc5d494b75d26ee1160d1e7f29cca05343e5
           OCW_PACK_DEV_MODULE="$PWD/pack/pack-server/lib/dev.mjs" node --test worker/test/ordinary-evidence-pack-proof.mjs worker/test/ordinary-stop.test.mjs worker/test/ordinary-launch-diagnostics.test.mjs worker/test/ordinary-tracker-admission.test.mjs
