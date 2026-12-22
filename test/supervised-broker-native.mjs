@@ -394,6 +394,53 @@ try {
   assert.equal(ok('rogue-start-lane-held', call(ids[0], 'inspect')).state, 'reserved');
   await stopService(beforeStartRogue);
   const started = ok('one-start', call(ids[0], 'start'));
+  const readDiagnostic = (path) => {
+    try {
+      return { value: fs.readFileSync(path, 'utf8') };
+    } catch (error) {
+      return { error: error.code ?? 'unknown' };
+    }
+  };
+  const startDb = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  let dbState;
+  try {
+    dbState = {
+      dispatch: startDb.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[0]),
+      lane: startDb.prepare('SELECT * FROM broker_lane WHERE runner=?').get(r.e.runnerUid),
+      journal: startDb.prepare('SELECT seq,state FROM broker_journal WHERE id=? ORDER BY seq').all(ids[0]),
+    };
+  } finally {
+    startDb.close();
+  }
+  capture('one-start-kernel-diagnostics', {
+    show: spawnSync(
+      '/usr/bin/systemctl',
+      ['show', '--all', '--no-pager', '--property=' + supervisedBrokerProperties.join(','), r.unit],
+      { encoding: 'utf8', timeout: 5000 },
+    ),
+    typedHooks: spawnSync(
+      '/usr/bin/busctl',
+      [
+        '--system',
+        '--no-pager',
+        '--timeout=5s',
+        'get-property',
+        'org.freedesktop.systemd1',
+        supervisedUnitBusPath(r.unit),
+        'org.freedesktop.systemd1.Service',
+        ...supervisedServiceHooks,
+      ],
+      { encoding: 'utf8', timeout: 5000 },
+    ),
+    events: readDiagnostic('/sys/fs/cgroup/system.slice/' + r.unit + '/cgroup.events'),
+    pids: readDiagnostic('/sys/fs/cgroup/system.slice/' + r.unit + '/cgroup.procs'),
+    enrollment: readDiagnostic(r.root + '/enrollment.json'),
+    dbState,
+    unitJournal: spawnSync('/usr/bin/journalctl', ['--no-pager', '-n', '40', '-u', r.unit], {
+      encoding: 'utf8',
+      timeout: 5000,
+    }),
+  });
   assert.equal(started.state, 'dispatched');
   const enrolled = fs.readFileSync(r.root + '/enrollment.json');
   const witnessLaunch = ok(
@@ -558,6 +605,67 @@ try {
       'root broker synthetic process; fixture-not-PackHTTP permits; no actual Pack consume/terminal HTTP or task/model effects',
   });
 } finally {
+  // Только собственные disposable unit: сохраняем состояние до удаления любых доказательств.
+  for (const record of records) {
+    try {
+      const safeRead = (path) => {
+        try {
+          return { value: fs.readFileSync(path, 'utf8') };
+        } catch (error) {
+          return { error: error.code ?? 'unknown' };
+        }
+      };
+      let database;
+      try {
+        const db = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+        try {
+          database = {
+            dispatch: db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(record.e.admission.id),
+            lane: db.prepare('SELECT * FROM broker_lane WHERE runner=?').get(record.e.runnerUid),
+            journal: db
+              .prepare('SELECT seq,state FROM broker_journal WHERE id=? ORDER BY seq DESC LIMIT 100')
+              .all(record.e.admission.id),
+          };
+        } finally {
+          db.close();
+        }
+      } catch (error) {
+        database = { error: error.code ?? 'unknown' };
+      }
+      capture('finally-' + record.e.admission.id, {
+        fixtureOnly: true,
+        show: spawnSync(
+          '/usr/bin/systemctl',
+          ['show', '--all', '--no-pager', '--property=' + supervisedBrokerProperties.join(','), record.unit],
+          { encoding: 'utf8', timeout: 2000, maxBuffer: 65536 },
+        ),
+        typedHooks: spawnSync(
+          '/usr/bin/busctl',
+          [
+            '--system',
+            '--no-pager',
+            '--timeout=2s',
+            'get-property',
+            'org.freedesktop.systemd1',
+            supervisedUnitBusPath(record.unit),
+            'org.freedesktop.systemd1.Service',
+            ...supervisedServiceHooks,
+          ],
+          { encoding: 'utf8', timeout: 2000, maxBuffer: 8192 },
+        ),
+        events: safeRead('/sys/fs/cgroup/system.slice/' + record.unit + '/cgroup.events'),
+        pids: safeRead('/sys/fs/cgroup/system.slice/' + record.unit + '/cgroup.procs'),
+        database,
+        unitJournal: spawnSync('/usr/bin/journalctl', ['--no-pager', '-n', '40', '-u', record.unit], {
+          encoding: 'utf8',
+          timeout: 2000,
+          maxBuffer: 65536,
+        }),
+      });
+    } catch (error) {
+      capture('finally-' + record.e.admission.id, { fixtureOnly: true, error: error.code ?? 'unknown' });
+    }
+  }
   for (const service of services) await stopService(service).catch(() => {});
   for (const record of records) {
     spawnSync('/usr/bin/systemctl', ['stop', record.unit], { timeout: 10000 });

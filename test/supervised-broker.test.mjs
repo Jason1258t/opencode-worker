@@ -8,6 +8,7 @@ import {
   brokerSigningBytes,
   dispatchScopeHash,
   parseEmptyServiceHooks,
+  stableBrokerLaunch,
   supervisedUnitBusPath,
   supervisedServiceHooks,
   assertFencedDispatches,
@@ -145,4 +146,27 @@ test('empty hooks require exact positive typed D-Bus arrays', () => {
     '/org/freedesktop/systemd1/unit/ocw_2dsupervised_2d' + id + '_2eservice',
   );
   assert.throws(() => supervisedUnitBusPath('../arbitrary.service'));
+});
+
+test('original start must observe a stable complete positive pair', () => {
+  const group = '/system.slice/ocw-supervised-' + id + '.service';
+  const state = {
+    InvocationID: 'a'.repeat(32),
+    ActiveState: 'active',
+    MainPID: '42',
+    ExecMainPID: '42',
+    ControlGroup: group,
+    ExecStart: 'stable',
+  };
+  assert.equal(stableBrokerLaunch(state, { ...state }, group), true);
+  for (const change of [
+    { ActiveState: 'activating' },
+    { MainPID: '0' },
+    { ExecMainPID: '43' },
+    { InvocationID: 'b'.repeat(32) },
+    { ControlGroup: '/other' },
+    { ExecStart: 'transition' },
+  ])
+    assert.equal(stableBrokerLaunch(state, { ...state, ...change }, group), false);
+  assert.equal(stableBrokerLaunch({ ...state, MainPID: '0' }, { ...state, MainPID: '0' }, group), false);
 });

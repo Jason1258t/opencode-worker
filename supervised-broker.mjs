@@ -249,7 +249,9 @@ export function parseEmptyServiceHooks(text) {
   if (lines.length !== supervisedServiceHooks.length || lines.some((line) => line !== 'a(sasbttttuii) 0')) fail();
   return Object.fromEntries(supervisedServiceHooks.map((name) => [name, '']));
 }
-function readEmptyServiceHooks(unit) {
+function readEmptyServiceHooks(unit, deadline = Infinity) {
+  const budget = Math.min(5000, deadline - Date.now());
+  if (budget <= 0) fail();
   const text = execFileSync(
     '/usr/bin/busctl',
     [
@@ -262,18 +264,20 @@ function readEmptyServiceHooks(unit) {
       'org.freedesktop.systemd1.Service',
       ...supervisedServiceHooks,
     ],
-    { encoding: 'utf8', timeout: 5000, maxBuffer: 4096, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } },
+    { encoding: 'utf8', timeout: budget, maxBuffer: 4096, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } },
   );
   return parseEmptyServiceHooks(text);
 }
 const properties = supervisedBrokerProperties;
-function manager(unit) {
+function manager(unit, deadline = Infinity) {
+  const budget = Math.min(5000, deadline - Date.now());
+  if (budget <= 0) fail();
   const text = execFileSync(
     '/usr/bin/systemctl',
     ['show', '--all', '--no-pager', '--property=' + properties.join(','), unit],
     {
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: budget,
       maxBuffer: 16384,
       env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
     },
@@ -301,7 +305,7 @@ function manager(unit) {
     state.LoadState !== 'loaded'
   )
     fail();
-  return { ...state, ...readEmptyServiceHooks(unit) };
+  return { ...state, ...readEmptyServiceHooks(unit, deadline) };
 }
 function pinned(state, e, unit) {
   if (
@@ -411,6 +415,16 @@ export function assertFencedDispatches(db) {
   }
 }
 
+export function stableBrokerLaunch(first, second, cgroup) {
+  return (
+    isDeepStrictEqual(first, second) &&
+    hex.test(first.InvocationID) &&
+    ['active', 'activating'].includes(first.ActiveState) &&
+    /^[1-9][0-9]*$/.test(first.MainPID) &&
+    first.ExecMainPID === first.MainPID &&
+    first.ControlGroup === cgroup
+  );
+}
 export function openSupervisedBroker(id) {
   if (process.platform !== 'linux' || process.getuid() !== 0) fail();
   const initial = loadDispatchEnrollment(id);
@@ -769,28 +783,45 @@ export function openSupervisedBroker(id) {
         maxBuffer: 1024,
         env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
       });
-      let live;
-      for (let index = 0; index < 5; index++) {
-        live = manager(unit);
-        pinned(live, e, unit);
-        if (live.MainPID !== '0') break;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-      }
-      pinned(live, e, unit);
       const cgroup = '/system.slice/' + unit;
-      if (
-        !hex.test(live.InvocationID) ||
-        !['active', 'activating'].includes(live.ActiveState) ||
-        live.MainPID === '0' ||
-        live.ExecMainPID !== live.MainPID ||
-        live.ControlGroup !== cgroup ||
-        !populated(cgroup)
-      )
-        return { state: 'dispatch-unknown' };
-      const again = manager(unit);
-      pinned(again, e, unit);
-      revalidate();
-      if (!isDeepStrictEqual(live, again) || row().boot !== boot()) return { state: 'dispatch-unknown' };
+      const deadline = Date.now() + 5000;
+      let live = null,
+        observedInvocation = null,
+        observedPid = null;
+      // Повторяются только чтения в исходном стеке единственного start; после unknown усвоения нет.
+      for (let index = 0; index < 12 && Date.now() < deadline; index++) {
+        revalidate();
+        if (row().boot !== boot() || fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }))
+          return { state: 'dispatch-unknown' };
+        const first = manager(unit, deadline);
+        pinned(first, e, unit);
+        if (hex.test(first.InvocationID)) {
+          if (observedInvocation && observedInvocation !== first.InvocationID) return { state: 'dispatch-unknown' };
+          observedInvocation = first.InvocationID;
+        }
+        if (/^[1-9][0-9]*$/.test(first.MainPID) && first.ExecMainPID === first.MainPID) {
+          if (observedPid && observedPid !== first.MainPID) return { state: 'dispatch-unknown' };
+          observedPid = first.MainPID;
+        }
+        if (stableBrokerLaunch(first, first, cgroup) && populated(cgroup)) {
+          const second = manager(unit, deadline);
+          pinned(second, e, unit);
+          if (
+            second.InvocationID !== observedInvocation ||
+            (observedPid && second.MainPID !== '0' && second.MainPID !== observedPid)
+          )
+            return { state: 'dispatch-unknown' };
+          revalidate();
+          if (stableBrokerLaunch(first, second, cgroup) && populated(cgroup) && row().boot === boot()) {
+            live = second;
+            break;
+          }
+        }
+        if (['inactive', 'failed'].includes(first.ActiveState) && first.MainPID === '0' && hex.test(first.InvocationID))
+          return { state: 'dispatch-unknown' };
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, Math.min(50, deadline - Date.now())));
+      }
+      if (!live) return { state: 'dispatch-unknown' };
       const {
         supervisorControlGid: _group,
         unitSha256: _hash,
