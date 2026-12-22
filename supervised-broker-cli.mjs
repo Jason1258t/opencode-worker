@@ -1,8 +1,9 @@
 #!/usr/bin/env node
+import { publishProtectedSocket } from './protected-socket-publication.mjs';
 import * as fs from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
-import { randomUUID, randomBytes, sign, createPrivateKey } from 'node:crypto';
+import { randomUUID, sign, createPrivateKey } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import {
@@ -173,33 +174,17 @@ export async function serveBroker(id) {
     });
   });
   server.maxConnections = 4;
-  const stage = join(initial.root, 'supervisor/.b-' + randomBytes(8).toString('hex') + '.sock');
-  if (Buffer.byteLength(stage) >= 108) fail();
-  let own;
   try {
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen({ path: stage, backlog: 4 }, resolve);
+    await publishProtectedSocket(server, path, {
+      uid: 0,
+      gid: e.supervisorControlGid,
+      validateDirectory: () => endpoint(initial, false),
     });
-    fs.chownSync(stage, 0, e.supervisorControlGid);
-    fs.chmodSync(stage, 0o660);
-    endpoint(initial, false);
-    const staged = fs.lstatSync(stage);
-    if (!staged.isSocket() || staged.nlink !== 1) fail();
-    fs.linkSync(stage, path);
-    fs.unlinkSync(stage);
-    own = endpoint(initial);
-    if (own.ino !== staged.ino || own.dev !== staged.dev) fail();
   } catch (error) {
-    server.close();
     broker.close();
     throw error;
   }
-  server.once('close', () => {
-    const current = fs.lstatSync(path, { throwIfNoEntry: false });
-    if (current?.dev === own.dev && current?.ino === own.ino) fs.unlinkSync(path);
-    broker.close();
-  });
+  server.once('close', () => broker.close());
   return {
     close() {
       for (const client of clients) client.destroy();
