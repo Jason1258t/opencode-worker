@@ -906,6 +906,7 @@ ${JSON.stringify(detail, null, 2)}
   let pilotBudgetExceeded = false;
   failureStage = 'model';
   nativeSession = await startOpenCodeSession({
+    quota: config.passiveQuotaJournal === true ? { config, provider: slot, dir: attempt.dir } : undefined,
     onNativeEvent: (event) => nvidiaNativeObservation?.accept(event),
     onGeneration: (rows) => {
       try {

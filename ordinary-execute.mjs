@@ -113,6 +113,7 @@ export async function executeOrdinaryBrief({
   let stopped = false;
   let session;
   session = await startOpenCodeSession({
+    quota: config.passiveQuotaJournal === true ? { config, provider: 'freellmapi', dir: attemptDir } : undefined,
     command: config.opencode,
     cwd: snapshot.workspace,
     env,

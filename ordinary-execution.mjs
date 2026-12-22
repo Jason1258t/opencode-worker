@@ -1,3 +1,4 @@
+import { monitorCall } from './quota-monitor.mjs';
 import { createHash } from 'node:crypto';
 import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
@@ -175,6 +176,7 @@ export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetc
   try {
     const target = new URL(url);
     if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) return false;
+    const observation = monitorCall('freellmapi', route, 'tool-check');
     const r = await fetchImpl(`${url.replace(/\/+$/, '')}/v1/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -197,8 +199,13 @@ export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetc
         tool_choice: { type: 'function', function: { name: 'local_probe' } },
       }),
     });
-    if (!r.ok) return false;
+    observation?.headers(r);
+    if (!r.ok) {
+      observation?.finish(r, null);
+      return false;
+    }
     const body = await r.json();
+    observation?.finish(r, body?.usage);
     const tools = body.choices?.[0]?.message?.tool_calls;
     return (
       Array.isArray(tools) &&

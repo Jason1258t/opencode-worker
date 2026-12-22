@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -183,11 +184,34 @@ try {
   for (const name of ['opencode.json', '.git', 'external-link.md'])
     await assert.rejects(fs.stat(path.join(work, name)), { code: 'ENOENT' });
   const env = pilotOpenCodeEnvironment({ home, config, key: 'synthetic-only-1234567' });
+  if (process.env.OCW_GLOBAL_FIXTURE === '1') {
+    const inline = JSON.parse(env.OPENCODE_CONFIG_CONTENT);
+    const { name, models, env: keys, options } = inline.provider.freellmapi;
+    delete inline.provider;
+    const directory = path.join(home, '.config', 'opencode');
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(
+      path.join(directory, 'opencode.json'),
+      JSON.stringify({
+        providers: {
+          freellmapi: {
+            name,
+            models,
+            env: keys,
+            settings: options,
+            package: '@opencode/ai/providers/openai-compatible',
+          },
+        },
+      }),
+    );
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(inline);
+  }
   for (const name of Object.keys(badMarkers)) assert.equal(env[name], undefined, name);
   session = await startOpenCodeSession({
     command: commandPath,
     cwd: work,
     env,
+    quota: { config, provider: 'freellmapi', dir: scratch },
     title: 'Synthetic pilot acceptance',
     emit: (e) => projected.push(e),
     onUsage: () => {},
@@ -235,6 +259,13 @@ try {
   await assert.rejects(fs.stat(path.join(repo, 'review.md')), { code: 'ENOENT' });
   assert.ok(seen.every((e) => e.path === '/v1/chat/completions' && e.model === selected && e.stream && e.authentic));
   await session.finish();
+  const ledger = (await fs.readdir(scratch)).find((name) => name.startsWith('quota-'));
+  const db = new DatabaseSync(path.join(scratch, ledger, 'calls.db'), { readOnly: true });
+  const calls = db.prepare('select status,model from quota_http_calls').all();
+  db.close();
+  assert.ok(
+    calls.length > 0 && calls.length === seen.length && calls.every((c) => c.status === 200 && c.model === selected),
+  );
   assert.equal(session.terminalEvidence.root.outcome, 'succeeded');
   console.log(
     'PASS actual OpenCode: exact model stream + allowed read + denied Bash/MCP/outside read + no publish credentials',
