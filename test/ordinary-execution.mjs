@@ -175,6 +175,19 @@ try {
     dispatchProbes: new Map(),
     ordinaryRouteState: () => ({ key, cacheKey: `ordinary-free:${route}:${fp}` }),
   });
+  const uncertain = store.add('fixture', 'Dev-задача #305: uncertain', Date.now() - 4000, 2);
+  store.update(uncertain.id, {
+    status: 'failed',
+    attempts: [{ number: 1, ordinaryAdmission: { claimIdentity: 'previous' } }],
+  });
+  store.finalizeAttempt(uncertain.id, 1, {
+    outcome: 'failed',
+    result: { agentStarted: false, pre: true, stageEvidence: { claimOutcomeUncertain: true } },
+  });
+  assert.ok(worker.ordinaryFreeCandidate({ ...ordinary, devId: 305 }));
+  config.ordinaryTaskService = { project: 'fixture' };
+  assert.equal(worker.ordinaryFreeCandidate({ ...ordinary, devId: 305 }), null);
+  delete config.ordinaryTaskService;
   const primary = {
     name: SLOT_NVIDIA,
     enabled: true,

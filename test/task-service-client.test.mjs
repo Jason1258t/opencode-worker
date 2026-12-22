@@ -1,3 +1,6 @@
+import { createTaskServiceReconciliation } from '../task-service-reconciliation.mjs';
+import { terminalIntent } from '../terminal-reconciliation.mjs';
+import { createHash } from 'node:crypto';
 import { ordinaryTaskService, fenceOrdinarySource } from '../ordinary-task-service.mjs';
 import { Store } from '../store.mjs';
 import { claimOrdinaryBrief } from '../ordinary-tracker-admission.mjs';
@@ -32,13 +35,9 @@ async function fixture(t, respond) {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
-  const client = createTaskServiceClient({
-    url: 'http://127.0.0.1:' + server.address().port,
-    token: 'secret',
-    project,
-    instanceId: 'main',
-  });
-  return { client, calls };
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const client = createTaskServiceClient({ url, token: 'secret', project, instanceId: 'main' });
+  return { client, calls, url };
 }
 test('Запуск требует точной квитанции, незнакомое поколение не отправляется', async (t) => {
   const params = {
@@ -50,7 +49,7 @@ test('Запуск требует точной квитанции, незнак�
     profileId: 'docs',
     expectedRev: 7,
   };
-  const holder = 'OCWorker';
+  const holder = 'ocworker';
   const startReceipt = {
     schema: 1,
     state: 'current',
@@ -92,7 +91,7 @@ test('Обрыв после записи не вызывает повтора, �
 test('Выдача только публичного текста после точной квитанции v1', async (t) => {
   const queueId = randomUUID(),
     claimIdentity = randomUUID();
-  const holder = 'OCWorker';
+  const holder = 'ocworker';
   const { client, calls } = await fixture(t, (res, { body }) =>
     res.end(
       JSON.stringify(
@@ -141,4 +140,133 @@ test('Демон отвергает второй источник в том же
     ordinaryTaskService({ ordinaryTaskService: source }, { OCW_TASK_TOKEN: 'test', TFC_PACK_TOKEN: 'test' }),
   );
   store.db.close();
+});
+
+test('Потерянный ответ — один start, один адресный запрос квитанции, инспекция не разрешает запуск', async (t) => {
+  const params = {
+    attempt: 1,
+    queueId: randomUUID(),
+    claimIdentity: randomUUID(),
+    generation: 3,
+    executorId: 'freellmapi',
+    profileId: 'docs',
+    expectedRev: 7,
+    note: 'Текст',
+  };
+  const holder = 'ocworker';
+  const startReceipt = {
+    schema: 1,
+    state: 'current',
+    devId: 1055,
+    project,
+    queueId: params.queueId,
+    generation: 3,
+    attempt: 1,
+    claimIdentity: params.claimIdentity,
+    committedRev: 8,
+    holder,
+  };
+  const task = { id: 1055, status: 'doing', assignee: holder, project, rev: 8, queueGeneration: 3 };
+  let mode = 'lost';
+  const { client, calls } = await fixture(t, (res, { url }) => {
+    if (mode === 'denied') return res.writeHead(409).end();
+    if (url.endsWith('/start')) return res.destroy();
+    res.end(JSON.stringify({ apiVersion, task, startReceipt, ...(mode === 'recovery' ? { recoveryOnly: true } : {}) }));
+  });
+  assert.deepEqual((await client.start(current, params)).startReceipt, startReceipt);
+  assert.deepEqual(
+    calls.map((x) => x.url.split('/').at(-1)),
+    ['start', 'start-receipt'],
+  );
+  assert.deepEqual(calls[0].body, calls[1].body);
+  assert.equal(calls[0].headers.authorization, calls[1].headers.authorization);
+  await assert.rejects(client.inspectStart(current.id, 1055, params));
+  mode = 'recovery';
+  const inspection = await client.inspectStart(current.id, 1055, params);
+  assert.deepEqual(inspection, { recoveryOnly: true, startReceipt });
+  assert.equal(calls.at(-1).url.split('/').at(-1), 'inspect-start');
+  await assert.rejects(client.start(current, params), { delivery: 'unknown' });
+  mode = 'denied';
+  const count = calls.length;
+  await assert.rejects(client.start(current, params), { statusCode: 409 });
+  assert.equal(calls.length, count + 1);
+});
+
+test('Контроллер использует только отдельный ключ и сверяет потерянный ответ без новой записи', async (t) => {
+  const claimIdentity = randomUUID(),
+    queueId = randomUUID(),
+    devId = 1055,
+    ref = current.id;
+  const request = {
+    queueId,
+    generation: 3,
+    attempt: 1,
+    project,
+    claimIdentity,
+    expectedRev: 7,
+    executorId: 'freellmapi',
+    profileId: 'docs',
+  };
+  const startReceipt = {
+    queueId,
+    generation: 3,
+    attempt: 1,
+    project,
+    claimIdentity,
+    holder: 'ocworker',
+    devId,
+    schema: 1,
+    state: 'current',
+    committedRev: 8,
+  };
+  const task = { id: devId, rev: 8, assignee: 'ocworker', status: 'doing', project, queueGeneration: 3 };
+  const fence = 'a'.repeat(64);
+  const intent = terminalIntent(startReceipt, fence);
+  const intentDigest = createHash('sha256')
+    .update(JSON.stringify([devId, 1, 8, claimIdentity, intent.completionId, fence, 3, queueId]))
+    .digest('hex');
+  let receipt;
+  const { url, calls } = await fixture(t, (res, { url }) => {
+    const op = url.split('/').at(-1).split('?')[0];
+    if (op === 'reconcile-attempt-ordered') {
+      receipt = {
+        schema: 1,
+        devId,
+        completionId: intent.completionId,
+        intentDigest,
+        committedRev: 9,
+        status: 'review',
+        recordedAt: Date.now(),
+      };
+      return res.destroy();
+    }
+    const data = {
+      'inspect-start': { apiVersion, task, startReceipt, recoveryOnly: true },
+      'reconciliation-capability': {
+        reconciliation: { version: 2, exactStartReceipt: true, terminalReceipt: true, controlFence: 'server-cas-v1' },
+      },
+      'reconciliation-arm': {
+        control: { state: 'armed', completionId: intent.completionId, expiresAt: Date.now() + 10000 },
+      },
+      'reconciliation-fence': { fence },
+      'reconcile-receipt': { receipt },
+    }[op];
+    res.end(JSON.stringify(data));
+  });
+  const client = createTaskServiceReconciliation({ url, token: 'controller', devId, ref, request });
+  assert.equal(client.startExact, undefined);
+  await assert.rejects(client.inspectStart(ref, devId, { ...request, attempt: 2 }));
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await client.inspectStart(ref, devId, request), { startReceipt, recoveryOnly: true });
+  assert.equal(await client.readFence(startReceipt), fence);
+  assert.equal((await client.deliver(intent)).state, 'committed');
+  assert.equal((await client.deliver(intent)).state, 'committed');
+  assert.equal(calls.filter((x) => x.url.endsWith('/reconcile-attempt-ordered')).length, 1);
+  assert.ok(
+    calls.every(
+      (x) =>
+        x.headers.authorization === 'Bearer controller' &&
+        (x.url === '/tasks/reconciliation-capability' || x.url.startsWith('/tasks/' + encodeURIComponent(ref) + '/')),
+    ),
+  );
 });

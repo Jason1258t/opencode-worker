@@ -1972,6 +1972,7 @@ export class Worker {
           !Number.isSafeInteger(row.queueGeneration) ||
           !(task.queueGeneration > row.queueGeneration && row.queueGeneration > 0) ||
           saved?.outcome !== 'failed' ||
+          saved.result?.stageEvidence?.claimOutcomeUncertain ||
           saved.result?.agentStarted !== false ||
           !preRecorded ||
           this.agentStarted(attempt)
@@ -1993,7 +1994,9 @@ export class Worker {
   ordinaryFreeCandidate(task, assignment = queueAssignmentState(task)) {
     const profile = validatedOrdinaryProfile(task.project, this.config.projects?.[task.project], this.config);
     if (!ordinaryCandidate(profile, task, assignment, this.queueAssignmentNeedsPilot(task))) return null;
-    return !isBoundedDocs(profile) || this.boundedReviewHistoryClear(task) ? profile : null;
+    return (!this.config.ordinaryTaskService && !isBoundedDocs(profile)) || this.boundedReviewHistoryClear(task)
+      ? profile
+      : null;
   }
   ordinaryRouteState(profile) {
     const key = readOptionalEnvironment(this.config.environmentFile).FREELLMAPI_API_KEY;

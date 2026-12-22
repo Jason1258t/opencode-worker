@@ -15,3 +15,20 @@ Source acceptance: targeted fixtures model exact independent witnesses/effects, 
 An explicitly ordered canary composes the v2 Pack protocol only. The controller durably enters stopping before revoke I/O, blocks further sends/resealing, and reports an unconfirmed stop until Pack acknowledges the exact irrevocable revoke (or returns the already committed exact terminal receipt). Do not wire a real stop action to local-only queue flags for an ordered pilot. Guard time is Pack-owned and the v2 URLs are distinct; a stale armed request cannot fall back to v1 in any supported adapter. Receipt readback and retries always use the original exact intent.
 
 Enabling this remains out of scope. The controller deployment must use a separate Pack-route-scoped identity and wire routine stop/hold/reassign paths to the same Pack control transaction. If a rollback predates v2, disable the pilot scoped routes before replacing Pack, retain enrolled rows/outbox and resolve any in-flight reconciliation. A stop that never reached Pack cannot be promised to win against a prior commit.
+
+## TaskService transport
+
+`task-service-reconciliation.mjs` exposes an isolated adapter for a controller with its own OCW site-role
+credential identified by `OCW_RECONCILIATION_KEY_ID`. Never supply this credential to the daemon or use the
+daemon token for reconciliation. The adapter takes the OCW origin, one TaskRef, numeric task ID and the
+original start request including project, note and optional branch. It exposes only the ordered v2 protocol
+and recovery inspection. It cannot issue a launch. The transport timeout is three seconds per HTTP request.
+Keep the controller lease longer than the entire multi-request delivery.
+
+`registerTaskServiceAdmission` requires an independent protected live launch reader returning
+`{ref,devId,launch,request}`. The two reads bracketing the remote inspection must match exactly.
+The controller validates the launch and the lower-case holder `ocworker` against its fixed scope before
+recording. Recovery inspection cannot reconstruct an expired live launch or authorize execution.
+The controller still requires independent terminal and effect evidence. Production deployment of these
+readers and the transactional queue exclusion verifier is tracked under #1089. This adapter does not wire
+the runner's success, log or local state into the trusted evidence path.

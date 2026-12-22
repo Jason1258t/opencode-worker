@@ -87,6 +87,71 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
     );
     return current.claimId;
   }
+  async function admission(
+    ref,
+    devId,
+    recovery,
+    { queueId, generation, attempt, claimIdentity, expectedRev, executorId, profileId, branch, note },
+  ) {
+    const path = taskPath(ref);
+    valid(Number.isSafeInteger(devId) && devId > 0 && ref.endsWith(':' + devId));
+    valid(Number.isSafeInteger(expectedRev) && expectedRev > 0 && Number.isSafeInteger(expectedRev + 1));
+    valid(Number.isSafeInteger(generation) && generation > 0);
+    valid(Number.isSafeInteger(attempt) && attempt > 0 && uuid.test(queueId) && uuid.test(claimIdentity));
+    valid([executorId, profileId].every((v) => typeof v === 'string' && v.trim()));
+    const body = {
+      queueId,
+      generation,
+      attempt,
+      claimIdentity,
+      project,
+      expectedRev,
+      executorId,
+      profileId,
+      branch,
+      note,
+    };
+    let result;
+    if (recovery) result = await call(path + '/inspect-start', 'POST', body);
+    else {
+      try {
+        result = await call(path + '/start', 'POST', body);
+      } catch (error) {
+        // Не повторяем запись после потери ответа. Запрос квитанции заново проверяет паузу.
+        if (error.statusCode >= 300 && error.statusCode < 500 && error.statusCode !== 408) throw error;
+        result = await call(path + '/start-receipt', 'POST', body);
+      }
+    }
+    const { task: row, startReceipt: r } = result;
+    if (
+      (recovery ? result.recoveryOnly !== true : Object.hasOwn(result, 'recoveryOnly')) ||
+      (branch !== undefined && row?.branch !== branch) ||
+      !r ||
+      Object.keys(r).sort().join(',') !==
+        'attempt,claimIdentity,committedRev,devId,generation,holder,project,queueId,schema,state' ||
+      r.schema !== 1 ||
+      r.state !== 'current' ||
+      r.devId !== devId ||
+      r.project !== project ||
+      r.queueId !== queueId ||
+      r.generation !== generation ||
+      r.attempt !== attempt ||
+      r.claimIdentity !== claimIdentity ||
+      r.committedRev !== expectedRev + 1 ||
+      r.holder !== 'ocworker' ||
+      row?.id !== devId ||
+      row.rev !== r.committedRev ||
+      row.status !== 'doing' ||
+      row.assignee !== r.holder ||
+      row.project !== project ||
+      row.queueGeneration !== generation
+    )
+      throw Object.assign(Error('Не подтверждён точный запуск TaskService'), {
+        delivery: 'unknown',
+        code: 'ORDINARY_ADMISSION_INVALID_RECEIPT',
+      });
+    return recovery ? { recoveryOnly: true, startReceipt: r } : result;
+  }
   return {
     get,
     capabilities: () => call('/tasks/capabilities'),
@@ -130,62 +195,18 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
       valid(typeof text === 'string' && text.trim());
       return call(taskPath(current.id) + '/journal', 'POST', { kind: 'note', text });
     },
-    // Отдельная операция старта для профилей с подписанной привязкой к попытке.
-    async start(
-      current,
-      { queueId, generation, attempt, claimIdentity, expectedRev, executorId, profileId, branch, note },
-    ) {
+    async start(current, params) {
       task(current, null, project);
-      const devId = current._externalDevId;
-      valid(Number.isSafeInteger(devId) && devId > 0 && current.id.endsWith(':' + devId));
       valid(
         current.state === 'queued' &&
           current.workerMayTake === true &&
-          current.rev === expectedRev &&
-          Number.isSafeInteger(expectedRev + 1),
+          current.rev === params.expectedRev &&
+          current.queueGeneration === params.generation,
       );
-      valid(current.queueGeneration === generation && Number.isSafeInteger(generation) && generation > 0);
-      valid(Number.isSafeInteger(attempt) && attempt > 0 && uuid.test(queueId) && uuid.test(claimIdentity));
-      valid([executorId, profileId].every((v) => typeof v === 'string' && v.trim()));
-      const body = {
-        queueId,
-        generation,
-        attempt,
-        claimIdentity,
-        project,
-        expectedRev,
-        executorId,
-        profileId,
-        branch,
-        note,
-      };
-      const result = await call(taskPath(current.id) + '/start', 'POST', body);
-      const { task: row, startReceipt: r } = result;
-      if (
-        !r ||
-        r.schema !== 1 ||
-        r.state !== 'current' ||
-        r.devId !== devId ||
-        r.project !== project ||
-        r.queueId !== queueId ||
-        r.generation !== generation ||
-        r.attempt !== attempt ||
-        r.claimIdentity !== claimIdentity ||
-        r.committedRev !== expectedRev + 1 ||
-        typeof r.holder !== 'string' ||
-        r.holder.toLowerCase() !== 'ocworker' ||
-        row?.id !== devId ||
-        row.rev !== r.committedRev ||
-        row.status !== 'doing' ||
-        row.assignee !== r.holder ||
-        row.project !== project ||
-        row.queueGeneration !== generation
-      )
-        throw Object.assign(Error('Не подтверждён точный запуск TaskService'), {
-          delivery: 'unknown',
-          code: 'ORDINARY_ADMISSION_INVALID_RECEIPT',
-        });
-      return result;
+      return admission(current.id, current._externalDevId, false, params);
+    },
+    inspectStart(ref, devId, params) {
+      return admission(ref, devId, true, params);
     },
     // Аренда v1 не подтверждает право запуска кода.
     async claim(current, { claimId, claimTtl = 600000, idempotencyKey }) {

@@ -1,3 +1,4 @@
+import { registerTaskServiceAdmission } from '../task-service-reconciliation.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
@@ -463,4 +464,48 @@ test('independent Pack proof acknowledgement survives restart without spending t
   ready = true;
   assert.equal((await f.controller.tick()).state, 'committed');
   assert.deepEqual(f.calls, [offered[0]]);
+});
+
+test('Инспекция TaskService привязывает только точный живой запуск и не заменяет доказательство результата', async (t) => {
+  const f = await fixture(t);
+  const { controller } = f;
+  const ref = 'tfc:pack/pack:' + scope.devId;
+  const request = {
+    queueId: scope.queueId,
+    generation: scope.generation,
+    attempt: scope.attempt,
+    claimIdentity: start.claimIdentity,
+    project: scope.project,
+    expectedRev: f.spec.queuedRev,
+    executorId: scope.executorId,
+    profileId: scope.profileId,
+  };
+  const trusted = { ref, devId: scope.devId, launch: f.spec.launch, request };
+  const args = {
+    controller,
+    readTrustedLaunch: async () => trusted,
+    taskService: {
+      inspectStart: async (...params) => {
+        assert.deepEqual(params, [ref, scope.devId, request]);
+        return { recoveryOnly: true, startReceipt: start };
+      },
+    },
+  };
+  for (const field of Object.keys(start)) {
+    await assert.rejects(
+      registerTaskServiceAdmission({
+        ...args,
+        taskService: { inspectStart: async () => ({ recoveryOnly: true, startReceipt: { ...start, [field]: null } }) },
+      }),
+    );
+  }
+  let reads = 0;
+  await assert.rejects(
+    registerTaskServiceAdmission({ ...args, readTrustedLaunch: async () => (++reads === 1 ? trusted : null) }),
+  );
+  assert.equal(controller.status().state, 'unbound');
+  assert.equal((await registerTaskServiceAdmission(args)).state, 'admitted');
+  f.restart();
+  assert.equal((await f.controller.tick()).state, 'admitted');
+  assert.equal(f.calls.length, 0);
 });
