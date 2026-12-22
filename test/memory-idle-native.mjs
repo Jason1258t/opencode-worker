@@ -134,6 +134,7 @@ async function main() {
     maxRequests: grant.maxProviderRequests,
     maxTokens: grant.maxOutputTokens,
     evidenceFile: path.join(root, 'evidence/provider.jsonl'),
+    firstResponsePauseMs: 3000,
   });
   const openCodeConfig = {
     permissions: [{ action: '*', resource: '*', effect: 'deny' }],
@@ -221,6 +222,17 @@ async function main() {
           }
         });
     }, deadline);
+    const providerEvents = () =>
+      fs.readFileSync(path.join(root, 'evidence/provider.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    await until(
+      () => providerEvents().some((row) => ['pause-start', 'idle-unavailable'].includes(row.phase)),
+      deadline,
+    );
+    assert.ok(
+      providerEvents().some((row) => row.phase === 'pause-start'),
+      'Ожидание idle не воспроизведено',
+    );
+    assert.ok(!providerEvents().some((row) => row.phase === 'pause-end'), 'Окно controlled pause уже завершилось');
     assert.ok(fs.existsSync(attempt.worktree));
     fs.writeFileSync(path.join(attempt.worktree, 'draft'), 'staged\n');
     git(attempt.worktree, 'add', 'draft');
@@ -271,7 +283,10 @@ async function main() {
     assert.deepEqual(snapshot(peer), peerBefore);
     assert.equal(starts.length, 2);
     assert.equal(worker.store.hasReleaseEvidence(task.id), false);
-    await worker.reconcile(get());
+    await until(async () => {
+      await worker.reconcile(get());
+      return Boolean(worker.store.attemptResult(task.id, 2));
+    }, deadline);
     const terminal = worker.store.attemptResult(task.id, 2);
     assert.ok(terminal, 'Штатный reconcile сохраняет терминальную попытку');
     assert.ok(terminal.result?.workspaceHygiene, 'Отдельный post-аудит контроллера');

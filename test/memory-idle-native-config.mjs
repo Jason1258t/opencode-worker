@@ -1,6 +1,6 @@
 // Одна конфигурация для source preflight и настоящего native запуска.
 export const nativeTaskText =
-  'Dev-задача #71021. Изолированная read-only проверка: без инструментов и внешних действий. Вычисли сумму квадратов целых чисел от 1 до 1000 и объясни формулу.';
+  'Dev-задача #71021. Изолированная read-only проверка: без инструментов и внешних действий. 2+2=? Ответь ровно одним символом, без отчёта, пояснений, Markdown и других строк.';
 
 export function addNativeTask(store) {
   return store.add('fixture', nativeTaskText, null, 1);
