@@ -1,0 +1,78 @@
+name: Приватный persistence entrypoint OpenCode
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - name: Проверить dispatcher без SDK и раннюю остановку
+        run: node --test test/opencode-persistence-dispatch.test.mjs test/opencode-persistence-check.test.mjs
+      - name: Собрать отдельный закреплённый компонент в новом каталоге
+        run: node tools/opencode-persistence/build.mjs "$RUNNER_TEMP/opencode-persistence"
+      - name: Проверить platform manifest
+        run: node tools/opencode-persistence/check.mjs "$RUNNER_TEMP/opencode-persistence"
+      - name: Проверить настоящие SDK и CLI без модели
+        run: node test/opencode-persistence-linux.mjs "$RUNNER_TEMP/opencode-persistence"
+        env:
+          OCW_PERSISTENCE_PROOF: ${{ runner.temp }}/opencode-persistence-proof.json
+      - name: Проверить неизменность компонента после proof
+        run: node tools/opencode-persistence/check.mjs "$RUNNER_TEMP/opencode-persistence"
+      - name: Подготовить отдельный детерминированный компонент для review
+        shell: bash
+        run: |
+          set -euo pipefail
+          component="$RUNNER_TEMP/opencode-persistence"
+          archive="$RUNNER_TEMP/opencode-persistence-component-linux-x64.tgz"
+          test -d "$component/original"
+          test -d "$component/node_modules"
+          test ! -e "$archive"
+          node tools/opencode-persistence/check.mjs "$component"
+          tar --sort=name --format=posix --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
+            --use-compress-program='gzip -n' -cf "$archive" -C "$component" .
+          test "$(stat -c %s "$archive")" -le 314572800
+          (cd "$RUNNER_TEMP" && sha256sum opencode-persistence-component-linux-x64.tgz > opencode-persistence-component-linux-x64.tgz.sha256)
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { createHash } from 'node:crypto';
+          const base = process.env.RUNNER_TEMP;
+          const name = 'opencode-persistence-component-linux-x64.tgz';
+          const hash = createHash('sha256');
+          for await (const chunk of fs.createReadStream(path.join(base, name))) hash.update(chunk);
+          const manifest = JSON.parse(fs.readFileSync(path.join(base, 'opencode-persistence/manifest.json')));
+          const proof = { sourceHead: process.env.GITHUB_SHA, repository: process.env.GITHUB_REPOSITORY,
+            runId: process.env.GITHUB_RUN_ID, event: process.env.GITHUB_EVENT_NAME,
+            platform: 'linux-x64', node: process.version, archive: name,
+            bytes: fs.statSync(path.join(base, name)).size, sha256: hash.digest('hex'),
+            component: manifest, productionInstalled: false, githubRelease: false };
+          fs.writeFileSync(path.join(base, 'opencode-persistence-component-proof.json'), JSON.stringify(proof, null, 2) + '\n');
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencode-persistence-component-linux-x64
+          retention-days: 1
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/opencode-persistence-component-linux-x64.tgz
+            ${{ runner.temp }}/opencode-persistence-component-linux-x64.tgz.sha256
+            ${{ runner.temp }}/opencode-persistence-component-proof.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencode-persistence-proof-linux-x64
+          path: |
+            ${{ runner.temp }}/opencode-persistence/manifest.json
+            ${{ runner.temp }}/opencode-persistence-proof.json
+          if-no-files-found: warn

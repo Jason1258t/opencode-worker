@@ -1,3 +1,4 @@
+import { captureWorkspacePre } from './workspace-telemetry.mjs';
 import { recordedProjectWorktrees } from './registered-worktrees.mjs';
 import { ordinaryContract } from './ordinary-execution.mjs';
 /**
@@ -332,7 +333,9 @@ export class Instance {
       if (this.workspaceHygiene) {
         try {
           const audit = await this.workspaceHygiene({ phase: 'pre', task, project, rows: this.store.list() });
-          if (audit)
+          const captured = captureWorkspacePre(this.store, task, attempt, audit);
+          if (captured) {
+            task = captured;
             appendJournal(dir, {
               stage: 'check',
               event: 'workspace-hygiene-preflight',
@@ -341,6 +344,7 @@ export class Instance {
               ...(audit.remediation && { remediation: audit.remediation }),
               attempt: n,
             });
+          }
         } catch {
           /* The runner still owns the locked mandatory base guard, recovery and release semantics. */
         }
