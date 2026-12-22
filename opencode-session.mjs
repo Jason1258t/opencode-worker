@@ -432,7 +432,7 @@ export async function startOpenCodeSession({
         )
           return false;
         const proof = memoryReplay(sessionId);
-        const endpoint = `/api/experimental/session/${encodeURIComponent(sessionId)}/log?after=0&follow=false`;
+        const endpoint = `/api/experimental/session/${encodeURIComponent(sessionId)}/log?follow=false`;
         const response = await fetch(new URL(endpoint, url), { headers, signal: AbortSignal.timeout(1500) });
         if (!response.ok) return false;
         await readSSE(
