@@ -1,0 +1,22 @@
+name: Supervised witness kernel acceptance
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  native-witness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Disposable process witness
+        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-witness-native.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supervised-witness-kernel-evidence
+          path: native-witness-evidence/
