@@ -209,6 +209,8 @@ export const supervisedBrokerProperties = Object.freeze([
   'User',
   'DynamicUser',
   'Restart',
+  'Type',
+  'RemainAfterExit',
   'DropInPaths',
   'FragmentPath',
   'NeedDaemonReload',
@@ -316,6 +318,8 @@ function pinned(state, e, unit) {
     state.User !== String(e.runnerUid) ||
     state.DynamicUser !== 'no' ||
     state.Restart !== 'no' ||
+    state.Type !== 'exec' ||
+    state.RemainAfterExit !== 'yes' ||
     state.NeedDaemonReload !== 'no' ||
     state.Transient !== 'no' ||
     state.NoNewPrivileges !== 'yes' ||

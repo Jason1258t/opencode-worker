@@ -25,14 +25,14 @@ if (
 const base = '/var/lib/ocw-supervised';
 if (fs.existsSync(base)) throw Error('Чужой supervisor namespace');
 const tag = 'ocb' + randomBytes(4).toString('hex');
-const users = ['c', 'r', 'w', 'x'].map((s) => tag + s);
+const users = ['c', 'r', 'w', 'x', 'n'].map((s) => tag + s);
 const group = tag + 'g';
 const witnessGroup = tag + 'wg';
 const createdUsers = [],
   createdGroups = [];
 let namespaceCreated = false,
   sourceCreated = false;
-const ids = Array.from({ length: 4 }, () => randomBytes(16).toString('hex'));
+const ids = Array.from({ length: 7 }, () => randomBytes(16).toString('hex'));
 const source = '/opt/ocw-broker-source-' + tag;
 const evidence = resolve('native-broker-evidence');
 fs.mkdirSync(evidence, { recursive: true });
@@ -116,6 +116,18 @@ try {
     'protected-socket-publication.mjs',
   ])
     fs.copyFileSync(resolve(file), join(source, file));
+  // Только disposable fixture: отдельные root-controlled barriers исключают гонку test timing.
+  fs.writeFileSync(
+    source + '/natural-main.mjs',
+    `import fs from 'node:fs';import {spawn} from 'node:child_process';
+const child=process.argv.includes('--child');
+if(!child)spawn(process.execPath,[process.argv[1],'--child'],{stdio:'ignore'});
+const release=${JSON.stringify(source)}+(child?'/natural-child-release':'/natural-main-release');
+const deadline=setTimeout(()=>process.exit(80),20000);
+const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);clearInterval(poll);process.exit(0);}},20);
+`,
+    { mode: 0o644, flag: 'wx' },
+  );
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   for (const id of ids) {
     const root = join(base, id);
@@ -132,10 +144,10 @@ try {
       mode: 0o600,
     });
     fs.chownSync(root + '/controller/supervisor-key.pem', uids[0], controllerGid);
-    const runnerUid = [ids[2], ids[3]].includes(id) ? uids[3] : uids[1];
+    const runnerUid = id === ids[6] ? uids[4] : [ids[2], ids[3]].includes(id) ? uids[3] : uids[1];
     const unit = 'ocw-supervised-' + id + '.service';
     const path = '/run/systemd/system/' + unit;
-    const text = `[Service]\nType=exec\nUser=${runnerUid}\nDynamicUser=no\nRestart=no\nExecStart=${id === ids[1] ? '/usr/bin/false' : '/usr/bin/sleep 30'}\nNoNewPrivileges=yes\nPrivateNetwork=yes\nKillMode=control-group\nRuntimeMaxSec=40\n`;
+    const text = `[Service]\nType=${id === ids[5] ? 'simple' : 'exec'}\nRemainAfterExit=${id === ids[4] ? 'no' : 'yes'}\nUser=${runnerUid}\nDynamicUser=no\nRestart=no\nExecStart=${id === ids[1] ? '/usr/bin/false' : id === ids[6] ? process.execPath + ' ' + source + '/natural-main.mjs' : '/usr/bin/sleep 30'}\nNoNewPrivileges=yes\nPrivateNetwork=yes\nKillMode=control-group\nRuntimeMaxSec=40\n`;
     fs.writeFileSync(path, text, { mode: 0o644 });
     run('/usr/bin/systemctl', ['daemon-reload']);
     const effective = run('/usr/bin/systemctl', ['show', '--value', '--property=ExecStart', unit]);
@@ -334,6 +346,25 @@ try {
   fs.appendFileSync(r.path, '\n# changed root pin\n');
   assert.notEqual(call(ids[0], 'reserve').status, 0);
   fs.writeFileSync(r.path, originalUnit);
+  // Свежие scope с согласованными disk/loaded pins: отказ именно несовместимого lifecycle profile.
+  for (const [index, label] of [
+    [4, 'no-remain-after-exit'],
+    [5, 'wrong-unit-type'],
+  ]) {
+    await startServer(ids[index]);
+    ok(label + '-mode-normal', call(ids[index], 'mode', 'normal'));
+    assert.notEqual(capture(label + '-denied', call(ids[index], 'reserve')).status, 0);
+    const db = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT * FROM broker_dispatch WHERE id=?').get(ids[index]), undefined);
+      assert.equal(
+        db.prepare('SELECT scopeHash FROM broker_profile WHERE id=?').get(ids[index]).scopeHash,
+        dispatchScopeHash(records[index].e),
+      );
+    } finally {
+      db.close();
+    }
+  }
   const changedText = originalUnit.toString().replace('/usr/bin/sleep 30', '/usr/bin/sleep 31');
   fs.writeFileSync(r.path, changedText);
   const changedProfile = {
@@ -441,6 +472,76 @@ try {
     purpose: 'consume',
   };
   fs.writeFileSync(r.root + '/supervisor/dispatch-permit.json', JSON.stringify(permit), { mode: 0o444 });
+  // Отдельный UID: естественный выход main не равен drain живого потомка или domain effect.
+  const natural = records[6];
+  await startServer(ids[6]);
+  ok('natural-mode', call(ids[6], 'mode', 'normal'));
+  assert.equal(ok('natural-reserve', call(ids[6], 'reserve')).state, 'reserved');
+  fs.writeFileSync(
+    natural.root + '/supervisor/dispatch-permit.json',
+    JSON.stringify({
+      ...permit,
+      scopeHash: dispatchScopeHash(natural.e),
+    }),
+    { mode: 0o444 },
+  );
+  const naturalStart = ok('natural-one-start', call(ids[6], 'start'));
+  assert.equal(naturalStart.state, 'dispatched');
+  const naturalLive = spawn(
+    '/usr/sbin/runuser',
+    ['-u', users[2], '--', process.execPath, source + '/supervised-live-witness.mjs', 'serve', ids[6]],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  services.push(naturalLive);
+  for (let n = 0; n < 40 && !fs.existsSync(natural.root + '/witness/live.sock'); n++)
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  const naturalFrame = ok(
+    'natural-live-launch',
+    as(users[0], [source + '/supervised-live-witness.mjs', 'read', ids[6]]),
+  );
+  assert.equal(naturalFrame.launch.invocation, naturalStart.managerInvocation);
+  await stopService(naturalLive);
+  fs.writeFileSync(source + '/natural-main-release', 'fixture', { mode: 0o644, flag: 'wx' });
+  let naturalState;
+  for (let n = 0; n < 60; n++) {
+    naturalState = run('/usr/bin/systemctl', ['show', '--value', '--property=SubState', natural.unit]);
+    if (naturalState === 'exited') break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(naturalState, 'exited');
+  const childHeld = ok(
+    'natural-live-descendant-held',
+    as(users[2], [source + '/supervised-witness-cli.mjs', 'terminal', ids[6]]),
+  );
+  assert.equal(childHeld.phase, 'held-not-empty');
+  fs.writeFileSync(source + '/natural-child-release', 'fixture', { mode: 0o644, flag: 'wx' });
+  let naturalTerminal;
+  for (let n = 0; n < 50; n++) {
+    naturalTerminal = ok(
+      'natural-terminal-observation-' + n,
+      as(users[2], [source + '/supervised-witness-cli.mjs', 'terminal', ids[6]]),
+    );
+    if (naturalTerminal.phase === 'process-exited-success') break;
+    assert.equal(naturalTerminal.phase, 'held-not-empty');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(naturalTerminal.phase, 'process-exited-success');
+  assert.equal(naturalTerminal.invocation, naturalStart.managerInvocation);
+  assert.deepEqual(
+    ok('natural-restarted-terminal-reader', as(users[2], [source + '/supervised-witness-cli.mjs', 'readback', ids[6]])),
+    naturalTerminal,
+  );
+  assert.notEqual(capture('natural-no-domain-release', call(ids[6], 'release')).status, 0);
+  const naturalDb = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  try {
+    assert.equal(naturalDb.prepare('SELECT id FROM broker_lane WHERE runner=?').get(natural.e.runnerUid).id, ids[6]);
+    assert.equal(
+      naturalDb.prepare("SELECT count(*) n FROM broker_journal WHERE id=? AND state='dispatch-unknown'").get(ids[6]).n,
+      1,
+    );
+  } finally {
+    naturalDb.close();
+  }
   const beforeStartRogue = await rogue();
   assert.notEqual(capture('rogue-start-denied', call(ids[0], 'start')).status, 0);
   assert.equal(ok('rogue-start-lane-held', call(ids[0], 'inspect')).state, 'reserved');

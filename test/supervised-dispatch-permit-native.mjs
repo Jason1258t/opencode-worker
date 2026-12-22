@@ -117,7 +117,7 @@ try {
   });
   const fixtureKey = generateKeyPairSync('ed25519');
   const pub = fixtureKey.publicKey;
-  const unitText = `[Service]\nType=exec\nUser=${uids[1]}\nDynamicUser=no\nRestart=no\nExecStart=/usr/bin/sleep 30\nNoNewPrivileges=yes\nPrivateNetwork=yes\nKillMode=control-group\nRuntimeMaxSec=40\n`;
+  const unitText = `[Service]\nType=exec\nRemainAfterExit=yes\nUser=${uids[1]}\nDynamicUser=no\nRestart=no\nExecStart=/usr/bin/sleep 30\nNoNewPrivileges=yes\nPrivateNetwork=yes\nKillMode=control-group\nRuntimeMaxSec=40\n`;
   fs.writeFileSync(unitPath, unitText, { mode: 0o644, flag: 'wx' });
   unitCreated = true;
   run('/usr/bin/systemctl', ['daemon-reload']);
