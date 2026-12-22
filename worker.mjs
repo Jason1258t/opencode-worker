@@ -182,15 +182,19 @@ export class Worker {
     executor = new Executor(config),
     sensor = () => readResources(config),
     tracker = null,
-    { isolatedCanary } = {},
+    { isolatedCanary, directChannel } = {},
   ) {
-    if (isolatedCanary !== undefined && (!(isolatedCanary instanceof IsolatedControllerCanary) || tracker))
+    if (
+      isolatedCanary !== undefined &&
+      (!(isolatedCanary instanceof IsolatedControllerCanary) || tracker || directChannel)
+    )
       throw new Error('The isolated canary requires the dedicated tracker-free fixture');
     if (isolatedCanary) isolatedCanaries.set(this, isolatedCanary);
     this.config = config;
     this.executor = executor;
     this.sensor = sensor;
     this.tracker = tracker;
+    this.directChannel = directChannel;
     this.store = new Store(path.join(config.stateDir, 'queue.db'));
     this.trustedQuota = new TrustedQuota(this.store.db, config.trustedQuotaSources);
     this.workspaceHygiene = createWorkspaceHygiene();
@@ -342,15 +346,16 @@ export class Worker {
     /** Кэш проверки сети (networkUp): связь после сбоя проверяется не чаще раза в 20 секунд */
     this.networkCheckedAt = 0;
     this.networkAvailable = true;
-    /** Канал сессий для сайта (session.mjs) — держит соединение с сервером сборки, если трекер настроен */
-    this.sessions = tracker
-      ? new SessionChannel({
-          tracker,
-          store: this.store,
-          unsubscribeMs: config.sessionUnsubscribeMs,
-          readLog: (id, number) => this.logs(id, number),
-        })
-      : null;
+    /** Канал сессий для сайта (session.mjs) — использует выбранный транспорт */
+    this.sessions =
+      (directChannel ?? tracker)
+        ? new SessionChannel({
+            tracker: directChannel ?? tracker,
+            store: this.store,
+            unsubscribeMs: config.sessionUnsubscribeMs,
+            readLog: (id, number) => this.logs(id, number),
+          })
+        : null;
     // Аналитика генерации (#672): клиент доставки в Supabase + коллектор событий.
     // service-role ключ только на сервере ворка; без credentials — работа не блокируется.
     const env = this.environment();
@@ -1204,7 +1209,7 @@ export class Worker {
   }
   /**
    * Живой снимок для сайта (dev #491): текущая задача с прогрессом попытки, ждущие записи, недавние попытки,
-   * ресурсы и пауза. Публикует publishSnapshot; сайт читает с сервера сборки, к воркеру напрямую не ходит.
+   * ресурсы и пауза. Публикует publishSnapshot; канал публикации выбирается при запуске.
    */
   async readWorkerUpdateJob(id) {
     return updaterRequest(`/jobs/${encodeURIComponent(id)}`);
@@ -1438,14 +1443,17 @@ export class Worker {
     return result;
   }
   async _publishSnapshot() {
-    if (!this.tracker || this.stopping) return false;
+    const publisher = this.directChannel ?? this.tracker;
+    if (!publisher || this.stopping) return false;
+    const stateVersion = this.directChannel?.control.version();
     const snapshot = await this.snapshot();
+    if (this.directChannel) Object.assign(snapshot, { stateVersion, manualPaused: this.store.paused() });
     // Отпечаток без updatedAt: меняется только состояние, а не момент публикации
     const fingerprint = JSON.stringify(snapshot, (key, value) => (key === 'updatedAt' ? undefined : value));
     const heartbeat = Date.now() - this.snapshotPublishedAt > this.config.snapshotHeartbeatMs;
     if (!heartbeat && fingerprint === this.snapshotFingerprint) return true;
     try {
-      await this.tracker.publish(snapshot);
+      await publisher.publish(snapshot);
       this.syncError = null;
       this.snapshotFingerprint = fingerprint;
       this.snapshotPublishedAt = Date.now();

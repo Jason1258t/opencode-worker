@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig, readEnvironment } from './config.mjs';
+import { configuredChannel } from './direct-channel.mjs';
 import { Worker } from './worker.mjs';
 import { createApi } from './api.mjs';
 import { createV1DiagnosticApi } from './v1-diagnostic.mjs';
@@ -38,8 +39,10 @@ try {
   if (config.trackerPrivateRoute !== undefined) throw error;
   console.error(`Не удалось подключить трекер: только локальная очередь`);
 }
-const worker = new Worker(config, undefined, undefined, tracker);
+const directChannel = configuredChannel(process.env);
+const worker = new Worker(config, undefined, undefined, tracker, { directChannel });
 worker.store.lock();
+await directChannel?.start(worker, process.env);
 const scheduler = new Scheduler(config, () => worker.store.list());
 const server = createApi(worker, scheduler);
 await new Promise((resolve, reject) => {
@@ -168,7 +171,7 @@ if (dailyExportTimeZone) {
   }
   dailyExportCycle();
 }
-// Канал сессий для сайта: соединение с сервером сборки и хвосты транскриптов смотрящих задач (session.mjs)
+// Канал сессий для сайта: соединение с выбранным сервером и хвосты транскриптов смотрящих задач (session.mjs)
 worker.sessions?.start();
 console.log(`OpenCode Worker: http://${config.host}:${config.port}${tracker ? ', трекер подключён' : ''}`);
 let closing = false;
@@ -176,6 +179,7 @@ async function shutdown() {
   if (closing) return;
   closing = true;
   worker.stopping = true;
+  directChannel?.server.stop();
   clearTimeout(timer);
   clearTimeout(trackerTimer);
   clearTimeout(snapshotTimer);
