@@ -1,3 +1,4 @@
+import { createOrdinaryTaskServiceReconciliation, createTaskServiceLauncher } from '../task-service-reconciliation.mjs';
 // Run only against a paired isolated checkout, never a deployment:
 // OCW_PACK_DEV_MODULE=/absolute/server/pack-server/lib/dev.mjs node --test this-file
 import { TfcPlansTracker } from '../tracker-tfc-plans.mjs';
@@ -20,6 +21,7 @@ if (!modulePath || !path.isAbsolute(modulePath)) throw new Error('Provide an abs
 const { openDev } = await import(pathToFileURL(modulePath));
 const identities = {
   controller: { via: 'key', role: 'worker', name: 'ocworker', id: 'controller-uid-fixture' },
+  launcher: { via: 'key', role: 'worker', name: 'ocworker', id: 'launcher-fixture' },
   runner: { via: 'key', role: 'worker', name: 'ocworker', id: 'runner-uid-fixture' },
   operator: { via: 'key', role: 'admin', name: 'operator', id: 'operator-fixture' },
 };
@@ -32,8 +34,15 @@ export async function fixture(
   const packPath = path.join(evidence?.shared ?? temp, 'pack');
   const dbPath = path.join(temp, 'completion.db');
   const authority = new Map();
+  const taskV3 = process.env.OCW_TEST_TASK_V3 === '1' && evidence?.keys && exclusiveLaunch;
+  const admissions = new Map();
   const options = enabled
     ? {
+        ...(taskV3 && {
+          admissionPrincipal: identities.controller.id,
+          verifyAdmissionExclusion: ({ start, stateVersion }) =>
+            stateVersion === 1 && admissions.get(start.claimIdentity)?.queueId === start.queueId,
+        }),
         ordinaryLaunchControl: exclusiveLaunch,
         authorizeReconciliationController: (who) => who.id === identities.controller.id,
         ...(orderedControl && { authorizeReconciliationControl: (who) => who.id === identities.controller.id }),
@@ -90,6 +99,7 @@ export async function fixture(
     faults.terminalBarrier = { entered, pause };
     return { arrived, release };
   }
+
   const credentials = Object.fromEntries(Object.keys(identities).map((role) => [role, randomUUID()]));
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -97,6 +107,16 @@ export async function fixture(
     const role = Object.keys(credentials).find((name) => credentials[name] === token);
     const who = Object.hasOwn(identities, role) ? identities[role] : null;
     const parts = url.pathname.split('/').slice(2);
+    // Изолированный адаптер маршрутов. Не заменяет проверку с настоящим сервером OCW.
+    if (url.pathname.startsWith('/tasks/')) {
+      assert.equal(req.headers['task-service-version'], 'v1');
+      if (parts[0] === 'reconciliation-capability') parts.unshift('worker');
+      else {
+        const ref = decodeURIComponent(parts[0]);
+        assert.match(ref, /^tfc:pack\/pack:[1-9]\d*$/);
+        parts.splice(0, 1, 'tasks', ref.split(':').at(-1));
+      }
+    }
     function finish(status, data) {
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(data));
@@ -123,6 +143,59 @@ export async function fixture(
       }
       if (faults.receiptOffline && parts[2] === 'reconcile-receipt') return finish(503, {});
       const body = content && JSON.parse(content);
+      if (url.pathname.startsWith('/tasks/') && parts[0] === 'tasks') {
+        const op = parts[2];
+        const apiVersion = 'task-service/v1';
+        if (!op) {
+          const [code, { task }] = await pack.route('GET', parts, url.searchParams, null, who);
+          return finish(code, {
+            ...task,
+            apiVersion,
+            id: 'tfc:pack/pack:' + parts[1],
+            _externalDevId: task.id,
+            state: task.status,
+          });
+        }
+        if (['start', 'start-receipt', 'inspect-start', 'reconcile-launch'].includes(op)) {
+          assert.equal(role, op === 'inspect-start' ? 'controller' : 'launcher');
+          const { claimIdentity, invocation } = body;
+          assert.ok(invocation);
+          const starting = op === 'start';
+          if (!starting) assert.deepEqual(admissions.get(claimIdentity), body);
+          const [code, data] = await pack.route(
+            'POST',
+            ['tasks', parts[1], starting ? 'start-admitted' : 'admitted-receipt'],
+            url.searchParams,
+            starting ? { ...body, stateVersion: 1, expiresAt: Date.now() + 14000 } : body,
+            identities.controller,
+          );
+          if (code !== 200) return finish(code, data);
+          if (starting) {
+            admissions.set(claimIdentity, body);
+            if (faults.startReply) {
+              faults.startReply = false;
+              res.destroy();
+              return;
+            }
+          }
+          if (op === 'reconcile-launch') {
+            const [status, grant] = await pack.route(
+              'POST',
+              parts,
+              url.searchParams,
+              { claimIdentity, invocation },
+              identities.controller,
+            );
+            if (status === 200 && faults.launchReply) {
+              faults.launchReply = false;
+              res.destroy();
+              return;
+            }
+            return finish(status, { ...data, ...grant, apiVersion });
+          }
+          return finish(code, { ...data, apiVersion, ...(op === 'inspect-start' && { recoveryOnly: true }) });
+        }
+      }
       const [status, payload] = await pack.route(req.method, parts, url.searchParams, body, who);
       if (status === 200 && parts[2] === 'reconciliation-check' && faults.checkReply) {
         faults.checkReply = false;
@@ -187,13 +260,25 @@ export async function fixture(
     });
     return { status: r.status, body: await r.json() };
   };
-  const client = createTerminalReconciliation({
-    enabled: true,
-    orderedControl,
-    exclusiveLaunch,
-    signedEvidence: Boolean(evidence?.keys),
-    send,
-  });
+  const client = taskV3
+    ? createOrdinaryTaskServiceReconciliation({
+        url: new URL(base).origin,
+        token: credentials.controller,
+        launch: createTaskServiceLauncher({
+          url: new URL(base).origin,
+          token: credentials.launcher,
+          project: 'isolated-testing',
+        }),
+        project: 'isolated-testing',
+        refPrefix: 'tfc:pack/pack:',
+      })
+    : createTerminalReconciliation({
+        enabled: true,
+        orderedControl,
+        exclusiveLaunch,
+        signedEvidence: Boolean(evidence?.keys),
+        send,
+      });
   const idle = () => send('PUT', 'worker', { waiting: [], currentByExecutor: { main: null, freellmapi: null } });
   async function queue(previous = null, { deferSnapshot = false } = {}) {
     const t = previous

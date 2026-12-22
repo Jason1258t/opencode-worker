@@ -94,21 +94,7 @@ export function createTaskServiceReconciliation({ url, token, ref, devId, reques
         invalid();
       target = path + resource;
     }
-    const response = await fetch(base + target, {
-      method,
-      signal: AbortSignal.timeout(3000),
-      redirect: 'error',
-      headers: { Authorization: 'Bearer ' + token, 'Task-Service-Version': 'v1', 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of response.body ?? []) {
-      size += chunk.length;
-      if (size > 16384) throw Error('Слишком большой ответ сверки');
-      chunks.push(chunk);
-    }
-    return { status: response.status, body: size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null };
+    return exchange(base, token, method, target, payload);
   }
   const { negotiate, readFence, readReceipt, deliver, revoke } = createTerminalReconciliation({
     enabled: true,
@@ -139,5 +125,132 @@ export function createTaskServiceReconciliation({ url, token, ref, devId, reques
       if (taskRef !== ref || id !== devId || !isDeepStrictEqual(binding, params)) invalid();
       return inspectStart(ref, devId, binding);
     },
+  };
+}
+
+async function exchange(base, token, method, target, payload) {
+  const response = await fetch(base + target, {
+    method,
+    signal: AbortSignal.timeout(3000),
+    redirect: 'error',
+    headers: { Authorization: 'Bearer ' + token, 'Task-Service-Version': 'v1', 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.length;
+    if (size > 16384) throw Error('Слишком большой ответ сверки');
+    chunks.push(chunk);
+  }
+  return { status: response.status, body: size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null };
+}
+
+// Только изолированный профиль PR82. Авторизацию каждой операции проверяет сервер.
+export function createOrdinaryTaskServiceReconciliation({ url, token, launch, project, refPrefix }) {
+  const controller = createTaskServiceClient({ url, token, project, instanceId: 'freellmapi' });
+  if (typeof refPrefix !== 'string' || !/^tfc:[\w.-]+\/[\w.-]+:$/.test(refPrefix))
+    throw Error('Неверная область TaskService');
+  const base = new URL(url).origin;
+  async function send(method, endpoint, payload) {
+    if (method === 'GET' && endpoint === 'worker/reconciliation-capability') {
+      const response = await exchange(base, token, method, '/tasks/reconciliation-capability');
+      return response.body?.reconciliation?.admittedLaunch === 'invocation-v1' ? response : { status: 404 };
+    }
+    const match = /^tasks\/([1-9]\d*)\/(.+)$/.exec(endpoint);
+    if (!match || !Number.isSafeInteger(Number(match[1]))) throw Error('Неверная задача');
+    const [, id, resource] = match;
+    const allowed =
+      method === 'POST'
+        ? [
+            'reconciliation-evidence',
+            'reconciliation-arm',
+            'reconciliation-revoke',
+            'reconcile-attempt-ordered',
+          ].includes(resource)
+        : method === 'GET' &&
+          /^(?:(?:reconciliation-fence|reconciliation-control)\?claimIdentity|reconcile-receipt\?completionId)=[a-f0-9-]{36}$/.test(
+            resource,
+          );
+    if (!allowed) throw Error('Запрос вне протокола v3');
+    return exchange(base, token, method, '/tasks/' + encodeURIComponent(refPrefix + id) + '/' + resource, payload);
+  }
+  const protocol = createTerminalReconciliation({
+    enabled: true,
+    orderedControl: true,
+    exclusiveLaunch: true,
+    signedEvidence: true,
+    send,
+  });
+  function params(x, branch, invocation) {
+    if (
+      x.project !== project ||
+      x.holder !== 'ocworker' ||
+      !Number.isSafeInteger(x.devId) ||
+      x.devId < 1 ||
+      typeof branch !== 'string' ||
+      !branch.trim() ||
+      branch.trim() !== branch ||
+      typeof invocation !== 'string'
+    )
+      invalid();
+    return {
+      queueId: x.queueId,
+      generation: x.generation,
+      attempt: x.attempt,
+      claimIdentity: x.claimIdentity,
+      expectedRev: x.baseRev,
+      executorId: 'freellmapi',
+      profileId: 'ordinary-local-code-v1',
+      branch,
+      invocation,
+    };
+  }
+  function invalid() {
+    throw Error('Неверная область запуска v3');
+  }
+  return {
+    ...protocol,
+    async readStart(x) {
+      try {
+        const result = await controller.inspectStart(refPrefix + x.devId, x.devId, params(x, x.branch, x.invocation));
+        return result.startReceipt;
+      } catch {
+        return null;
+      }
+    },
+    async startExclusive(expected, branch, invocation, saveAdmission) {
+      const x = structuredClone(expected);
+      if (
+        x.executorId !== 'freellmapi' ||
+        x.profileId !== 'ordinary-local-code-v1' ||
+        typeof saveAdmission !== 'function'
+      )
+        return { state: 'rejected' };
+      const request = params(x, branch, invocation);
+      if ((await protocol.negotiate()) !== 'v3') return { state: 'disabled' };
+      const ref = refPrefix + x.devId;
+      try {
+        return await launch(ref, x.devId, request, saveAdmission);
+      } catch {
+        /* Нет разрешения на исполнение после неопределённого ответа. */
+      }
+      return { state: 'unknown' };
+    },
+  };
+}
+
+// На стенде соединяется с контроллером в памяти. В рабочем процессе нужен отдельный канал.
+export function createTaskServiceLauncher({ url, token, project }) {
+  const launcher = createTaskServiceClient({ url, token, project, instanceId: 'freellmapi' });
+  return async (ref, devId, params, saveAdmission) => {
+    const request = structuredClone(params);
+    const current = await launcher.get(ref);
+    if (current._externalDevId !== devId || !request.invocation) return { state: 'rejected' };
+    const { startReceipt: receipt } = await launcher.start(current, request);
+    if (saveAdmission(Object.freeze(receipt)) !== true) return { state: 'held' };
+    const granted = await launcher.consumeLaunch(ref, devId, request);
+    if (!isDeepStrictEqual(granted.startReceipt, receipt)) return { state: 'held' };
+    return { state: 'started', receipt };
   };
 }

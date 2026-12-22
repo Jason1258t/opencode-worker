@@ -81,3 +81,21 @@ The paired test constructs a fresh Worker subclass with a separate SQLite connec
 For partial and failed local edits, the witness reads the actual report and unfinished checklist item from the disposable Pack database. It signs the remaining item, reason and artifact only after validating the exact outcome and checking that no approval was recorded. A new report with identical text or a checked item prevents a terminal statement. The controller retains its reservation while the outcome is unresolved.
 
 In the variable profile the operator verifies the witness request, the saved controller signature and outcome, the open criterion and the actual unsuccessful edit. It countersigns the complete ordinary-remainder-v1 scope. Pack rechecks that signature at terminal commit. The controller and witness cannot substitute a successful checklist approval for this decision. These bounded cases cover a local validation failure and an explicit handoff with no pending delivery.
+
+## Изолированная проверка TaskService v3 (#1089)
+
+В рабочем дереве сервера нужна реализация адресного допуска #1090. Проверка запускается из корня Worker.
+
+```sh
+OCW_TEST_TASK_V3=1 OCW_PACK_DEV_MODULE=/absolute/path/to/pack-server/lib/dev.mjs node --test test/ordinary-evidence-pack-proof.mjs
+```
+
+В сценариях с парой подписей планировщик проверяет провайдера до записи намерения.
+Контроллер требует admittedLaunch=invocation-v1 и signed-pair-v1. Запускающий передаёт одинаковые
+параметры в start, start-receipt при потере ответа и reconcile-launch после сохранения квитанции.
+Только совпавшее разрешение допускает выполнение. inspect-start служит для сверки после перезапуска.
+
+Стенд соединяет роли в памяти, использует временные ключи и SQLite, заменяет HTTP-обвязку OCW
+локальным адаптером и моделирует исключение конкурентов. Снимок и журнал читает прежний тестовый
+трекер. Проверки без пары ключей используют транспорт PR82. Отдельная приёмка #1082 и #1090
+требуется для границ процессов, WSS, блокировки до commit и доставки отчёта. Демон этот режим не включает.

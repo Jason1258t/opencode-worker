@@ -91,7 +91,7 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
     ref,
     devId,
     recovery,
-    { queueId, generation, attempt, claimIdentity, expectedRev, executorId, profileId, branch, note },
+    { queueId, generation, attempt, claimIdentity, expectedRev, executorId, profileId, branch, note, invocation },
   ) {
     const path = taskPath(ref);
     valid(Number.isSafeInteger(devId) && devId > 0 && ref.endsWith(':' + devId));
@@ -99,7 +99,15 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
     valid(Number.isSafeInteger(generation) && generation > 0);
     valid(Number.isSafeInteger(attempt) && attempt > 0 && uuid.test(queueId) && uuid.test(claimIdentity));
     valid([executorId, profileId].every((v) => typeof v === 'string' && v.trim()));
+    if (invocation !== undefined)
+      valid(
+        typeof invocation === 'string' &&
+          uuid.test(invocation) &&
+          executorId === 'freellmapi' &&
+          profileId === 'ordinary-local-code-v1',
+      );
     const body = {
+      invocation,
       queueId,
       generation,
       attempt,
@@ -112,7 +120,11 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
       note,
     };
     let result;
-    if (recovery) result = await call(path + '/inspect-start', 'POST', body);
+    if (recovery === 'consume') {
+      valid(invocation !== undefined);
+      result = await call(path + '/reconcile-launch', 'POST', body);
+      valid(result.launch?.invocation === invocation && result.launch.claimIdentity === claimIdentity);
+    } else if (recovery) result = await call(path + '/inspect-start', 'POST', body);
     else {
       try {
         result = await call(path + '/start', 'POST', body);
@@ -124,7 +136,7 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
     }
     const { task: row, startReceipt: r } = result;
     if (
-      (recovery ? result.recoveryOnly !== true : Object.hasOwn(result, 'recoveryOnly')) ||
+      (recovery === true ? result.recoveryOnly !== true : Object.hasOwn(result, 'recoveryOnly')) ||
       (branch !== undefined && row?.branch !== branch) ||
       !r ||
       Object.keys(r).sort().join(',') !==
@@ -150,7 +162,7 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
         delivery: 'unknown',
         code: 'ORDINARY_ADMISSION_INVALID_RECEIPT',
       });
-    return recovery ? { recoveryOnly: true, startReceipt: r } : result;
+    return recovery === true ? { recoveryOnly: true, startReceipt: r } : result;
   }
   return {
     get,
@@ -204,6 +216,9 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
           current.queueGeneration === params.generation,
       );
       return admission(current.id, current._externalDevId, false, params);
+    },
+    consumeLaunch(ref, devId, params) {
+      return admission(ref, devId, 'consume', params);
     },
     inspectStart(ref, devId, params) {
       return admission(ref, devId, true, params);

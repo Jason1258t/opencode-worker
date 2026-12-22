@@ -46,6 +46,8 @@ export async function startOrdinaryReconciliation({
     !isDeepStrictEqual(task.attempts.at(-1), attempt)
   )
     throw new Error('Нет текущей обычной попытки');
+  // Адресный допуск не заменяет проверку фактического провайдера планировщика.
+  if (attempt.provider !== admission.executorId) throw Error('Нет точной квитанции запуска: провайдер не совпадает');
   const { brief, rev } = await readOrdinaryBrief({ tracker, task, attempt, profile });
   const { db } = store;
   requireAutocommit(db);
@@ -376,7 +378,12 @@ export function openOrdinaryReservations(store, client, { tracker, principal, si
       if (!row || !tracker) return null;
       const start = JSON.parse(row.receipt);
       if (start.claimIdentity !== claim || !localControllerRecord(store, { start }, row.invocation)) return null;
-      const exact = await client.readStart({ ...start, branch: row.branch, baseRev: start.committedRev - 1 });
+      const exact = await client.readStart({
+        ...start,
+        invocation: row.invocation,
+        branch: row.branch,
+        baseRev: start.committedRev - 1,
+      });
       if (!isDeepStrictEqual(start, exact)) return null;
       const fence = await client.readFence(start);
       if (!fence) return null;

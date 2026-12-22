@@ -40,6 +40,7 @@ const scenarios = [
   'lost-quota-link',
   'crash-before-send',
   'provider-mismatch',
+  'lost-launch',
   'success',
   'variable',
   'variable-changed',
@@ -372,6 +373,7 @@ for (const scenario of selected)
         assert.equal(before.currentByExecutor.freellmapi.queueId, a.queueId);
         assert.equal(before.currentByExecutor.freellmapi.attempt.number, a.attempt);
         assert.equal(before.activeByProvider[attempt.provider].queueId, a.queueId);
+        f.faults.launchReply = scenario === 'lost-launch';
         f.faults.startReply = scenario !== 'provider-mismatch';
         const begin = () =>
           startOrdinaryReconciliation({
@@ -519,9 +521,20 @@ for (const scenario of selected)
         assert.match(launchError?.message, /Нет точной квитанции запуска/);
         assert.equal(quotaRow().status, 'released');
         assert.equal((await f.send('GET', 'tasks/' + a.devId)).body.task.status, 'queued');
-        assert.equal(f.counters.starts, 1);
+        assert.equal(f.counters.starts, 0);
         assert.equal(f.counters.terminalWrites, 0);
         assert.equal(db.prepare('select count(*) as n from ordinary_launch').get().n, 0);
+        return;
+      }
+      if (scenario === 'lost-launch') {
+        assert.match(launchError?.message, /Нет точной квитанции запуска/);
+        assert.equal(f.faults.launchReply, false);
+        assert.equal(f.counters.starts, 1);
+        assert.equal(f.counters.terminalWrites, 0);
+        assert.equal(
+          store.db.prepare('select granted from ordinary_start_intent where claim=?').get(a.claimIdentity).granted,
+          0,
+        );
         return;
       }
       if (launchError) throw launchError;

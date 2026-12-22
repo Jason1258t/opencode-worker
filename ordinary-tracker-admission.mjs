@@ -29,7 +29,7 @@ export async function readOrdinaryBrief({ tracker, task, attempt, profile, taskS
   const brief = [latest.title, latest.body].filter((x) => typeof x === 'string').join('\n\n');
   if (!brief.trim() || Buffer.byteLength(brief, 'utf8') > 8 * 1024)
     throw new Error('ordinaryFree: нужен краткий публичный текст задачи');
-  return { brief, rev:latest.rev, current };
+  return { brief, rev: latest.rev, current };
 }
 
 export async function claimOrdinaryBrief(args) {
