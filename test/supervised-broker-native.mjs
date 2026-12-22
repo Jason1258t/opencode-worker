@@ -6,7 +6,14 @@ import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { sign } from 'node:crypto';
-import { brokerSigningBytes, dispatchScopeHash, supervisedBrokerProperties } from '../supervised-broker.mjs';
+import {
+  brokerSigningBytes,
+  dispatchScopeHash,
+  supervisedBrokerProperties,
+  supervisedServiceHooks,
+  supervisedUnitBusPath,
+  parseEmptyServiceHooks,
+} from '../supervised-broker.mjs';
 if (
   process.platform !== 'linux' ||
   process.getuid() !== 0 ||
@@ -209,6 +216,26 @@ try {
   };
   rawEnvelope.signature = sign(null, brokerSigningBytes(ids[0], rawEnvelope), privateKey).toString('base64');
   const rawCall = (value) => as(users[0], [source + '/raw.mjs', JSON.stringify(value)]);
+  const busEvidence = spawnSync(
+    '/usr/bin/busctl',
+    [
+      '--system',
+      '--no-pager',
+      '--timeout=5s',
+      'get-property',
+      'org.freedesktop.systemd1',
+      supervisedUnitBusPath(r.unit),
+      'org.freedesktop.systemd1.Service',
+      ...supervisedServiceHooks,
+    ],
+    { encoding: 'utf8', timeout: 5000 },
+  );
+  capture('typed-empty-hooks', busEvidence);
+  assert.equal(busEvidence.status, 0, busEvidence.stderr);
+  assert.deepEqual(
+    parseEmptyServiceHooks(busEvidence.stdout),
+    Object.fromEntries(supervisedServiceHooks.map((name) => [name, ''])),
+  );
   const beforeRawNonce = nonceCount();
   const validRaw = ok('raw-valid', rawCall(rawEnvelope));
   const afterRawNonce = nonceCount();

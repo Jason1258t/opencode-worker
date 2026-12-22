@@ -223,6 +223,49 @@ export const supervisedBrokerProperties = Object.freeze([
   'MainPID',
   'ExecMainPID',
 ]);
+export const supervisedServiceHooks = Object.freeze([
+  'ExecStartPre',
+  'ExecStartPost',
+  'ExecCondition',
+  'ExecStop',
+  'ExecStopPost',
+]);
+export function supervisedUnitBusPath(unit) {
+  if (typeof unit !== 'string' || !/^ocw-supervised-[a-f0-9]{32}\.service$/.test(unit)) fail();
+  return (
+    '/org/freedesktop/systemd1/unit/' +
+    [...Buffer.from(unit)]
+      .map((byte) =>
+        /[A-Za-z0-9]/.test(String.fromCharCode(byte))
+          ? String.fromCharCode(byte)
+          : '_' + byte.toString(16).padStart(2, '0'),
+      )
+      .join('')
+  );
+}
+export function parseEmptyServiceHooks(text) {
+  if (typeof text !== 'string' || Buffer.byteLength(text) > 4096) fail();
+  const lines = text.trimEnd().split('\n');
+  if (lines.length !== supervisedServiceHooks.length || lines.some((line) => line !== 'a(sasbttttuii) 0')) fail();
+  return Object.fromEntries(supervisedServiceHooks.map((name) => [name, '']));
+}
+function readEmptyServiceHooks(unit) {
+  const text = execFileSync(
+    '/usr/bin/busctl',
+    [
+      '--system',
+      '--no-pager',
+      '--timeout=5s',
+      'get-property',
+      'org.freedesktop.systemd1',
+      supervisedUnitBusPath(unit),
+      'org.freedesktop.systemd1.Service',
+      ...supervisedServiceHooks,
+    ],
+    { encoding: 'utf8', timeout: 5000, maxBuffer: 4096, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } },
+  );
+  return parseEmptyServiceHooks(text);
+}
 const properties = supervisedBrokerProperties;
 function manager(unit) {
   const text = execFileSync(
@@ -244,8 +287,21 @@ function manager(unit) {
         return [l.slice(0, i), l.slice(i + 1)];
       }),
   );
-  if (!exact(state, properties) || state.Id !== unit || state.LoadState !== 'loaded') fail();
-  return state;
+  // Отсутствие печатного Exec* не доказывает пустой массив: требуем typed D-Bus свидетельство.
+  for (const name of supervisedServiceHooks) {
+    if (name in state && state[name] !== '') fail();
+    delete state[name];
+  }
+  if (
+    !exact(
+      state,
+      properties.filter((name) => !supervisedServiceHooks.includes(name)),
+    ) ||
+    state.Id !== unit ||
+    state.LoadState !== 'loaded'
+  )
+    fail();
+  return { ...state, ...readEmptyServiceHooks(unit) };
 }
 function pinned(state, e, unit) {
   if (
@@ -345,6 +401,16 @@ export function assertRunnerAbsent(uid) {
   if (!isDeepStrictEqual(before, pids())) fail();
 }
 
+export function assertFencedDispatches(db) {
+  for (const row of db
+    .prepare('SELECT d.id,d.scope,g.claim,g.invocation FROM broker_dispatch d LEFT JOIN broker_grant g ON g.owner=d.id')
+    .all()) {
+    const saved = JSON.parse(row.scope);
+    if (!row.claim || row.claim !== saved?.request?.claimIdentity || row.invocation !== saved?.request?.invocation)
+      fail();
+  }
+}
+
 export function openSupervisedBroker(id) {
   if (process.platform !== 'linux' || process.getuid() !== 0) fail();
   const initial = loadDispatchEnrollment(id);
@@ -377,6 +443,8 @@ export function openSupervisedBroker(id) {
     `);
   db.exec('BEGIN IMMEDIATE');
   try {
+    // Старые tombstone без постоянного ограничения допуска не мигрируются догадкой.
+    assertFencedDispatches(db);
     db.prepare('INSERT OR IGNORE INTO broker_profile VALUES (?,?)').run(id, dispatchScopeHash(e));
     if (db.prepare('SELECT scopeHash FROM broker_profile WHERE id=?').get(id).scopeHash !== dispatchScopeHash(e))
       fail();

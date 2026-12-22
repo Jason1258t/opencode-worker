@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import {
   validateDispatchEnrollment,
   verifyBrokerEnvelope,
   brokerSigningBytes,
   dispatchScopeHash,
+  parseEmptyServiceHooks,
+  supervisedUnitBusPath,
+  supervisedServiceHooks,
+  assertFencedDispatches,
 } from '../supervised-broker.mjs';
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const id = 'a'.repeat(32);
@@ -35,6 +40,23 @@ const enrollment = {
   unitCommandSha256: 'c'.repeat(64),
   supervisorControlPublicKey: publicKey.export({ format: 'pem', type: 'spki' }),
 };
+test('old or mismatched dispatch tombstones fail closed instead of reopening a grant', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(
+      'CREATE TABLE broker_dispatch(id TEXT PRIMARY KEY,scope TEXT); CREATE TABLE broker_grant(claim TEXT PRIMARY KEY,invocation TEXT UNIQUE,owner TEXT UNIQUE)',
+    );
+    assert.doesNotThrow(() => assertFencedDispatches(db));
+    db.prepare('INSERT INTO broker_dispatch VALUES (?,?)').run(id, JSON.stringify(enrollment));
+    assert.throws(() => assertFencedDispatches(db));
+    db.prepare('INSERT INTO broker_grant VALUES (?,?,?)').run(enrollment.request.claimIdentity, randomUUID(), id);
+    assert.throws(() => assertFencedDispatches(db));
+    db.prepare('UPDATE broker_grant SET invocation=?').run(enrollment.request.invocation);
+    assert.doesNotThrow(() => assertFencedDispatches(db));
+  } finally {
+    db.close();
+  }
+});
 test('dispatch profile pins roles, exact scope and separate public authority key', () => {
   assert.deepEqual(validateDispatchEnrollment(enrollment, id), enrollment);
   for (const change of [
@@ -101,4 +123,26 @@ test('same signing key cannot retarget profile scope or boot', () => {
     changed.signature = sign(null, brokerSigningBytes(id, changed), privateKey).toString('base64');
     assert.throws(() => verifyBrokerEnvelope(enrollment, id, changed, now, expectedBoot));
   }
+});
+
+test('empty hooks require exact positive typed D-Bus arrays', () => {
+  const evidence = Array(5).fill('a(sasbttttuii) 0').join('\n') + '\n';
+  assert.deepEqual(
+    parseEmptyServiceHooks(evidence),
+    Object.fromEntries(supervisedServiceHooks.map((name) => [name, ''])),
+  );
+  for (const value of [
+    '',
+    Array(4).fill('a(sasbttttuii) 0').join('\n'),
+    evidence + 'a(sasbttttuii) 0\n',
+    evidence.replace('a(sasbttttuii) 0', 'as 0'),
+    evidence.replace('a(sasbttttuii) 0', 'a(sasbttttuii) 1 "command"'),
+    evidence.replace(' 0', ' 00'),
+  ])
+    assert.throws(() => parseEmptyServiceHooks(value));
+  assert.equal(
+    supervisedUnitBusPath('ocw-supervised-' + id + '.service'),
+    '/org/freedesktop/systemd1/unit/ocw_2dsupervised_2d' + id + '_2eservice',
+  );
+  assert.throws(() => supervisedUnitBusPath('../arbitrary.service'));
 });
