@@ -1,4 +1,7 @@
-import { validateNvidiaUnlimitedAdmission } from './bounded-executor-admission.mjs';
+import {
+  validateNvidiaUnlimitedAdmission,
+  validateFreellmapiTaskBudgetAdmission,
+} from './bounded-executor-admission.mjs';
 import { validateTrackerPrivateRoute } from './tracker-private-route.mjs';
 import { validateQuotaSources } from './trusted-quota.mjs';
 import {
@@ -438,6 +441,7 @@ export function loadConfig(file = defaultConfigPath()) {
   if (config.trackerPrivateRoute !== undefined) validateTrackerPrivateRoute(config.trackerPrivateRoute);
   validateQuotaSources(config.trustedQuotaSources);
   validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
+  validateFreellmapiTaskBudgetAdmission(config.freellmapiTaskBudgetAdmission);
   validateBoundedFreellmapiRoutes(config.boundedFreellmapiRoutes);
   return config;
 }

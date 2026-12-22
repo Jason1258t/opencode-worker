@@ -270,8 +270,9 @@ test('решение владельца NVIDIA не выдумывает ост�
     model: input.executor.model,
     transport: input.executor.transport,
     scopeDigest: input.grant.scopeDigest,
-    reserveTokens: 3000,
+    reserveTokens: 15000,
     budgetBasis: 'owner-unlimited',
+    taskBudget: { tokens: 15000, timeMs: 300000 },
     expiresAt: input.grant.expiresAt,
   });
   assert.deepEqual(input, before);
@@ -368,6 +369,18 @@ test('loadConfig принимает точные подготовленные п
     /nvidiaUnlimitedAdmission/,
   );
   assert.throws(() => load({ nvidiaUnlimitedAdmission: true }), /nvidiaUnlimitedAdmission/);
+  assert.deepEqual(
+    load({ freellmapiTaskBudgetAdmission: { transport: 'approved-free', maxTaskTokens: 15000 } })
+      .freellmapiTaskBudgetAdmission,
+    { transport: 'approved-free', maxTaskTokens: 15000 },
+  );
+  for (const policy of [
+    true,
+    { transport: 'approved-free', maxTaskTokens: 15001 },
+    { transport: 'other/url', maxTaskTokens: 15000 },
+    { transport: 'approved-free', maxTaskTokens: 0 },
+  ])
+    assert.throws(() => load({ freellmapiTaskBudgetAdmission: policy }), /freellmapiTaskBudgetAdmission/);
 });
 
 test('подготовленный bounded route не получает readiness из старого cache и не требует генерацию', () => {
@@ -384,4 +397,55 @@ test('подготовленный bounded route не получает readiness
   assert.equal(worker.ordinaryRouteReady(profile), false);
   assert.equal(worker.ordinaryRouteAutoProbeAllowed({ ...profile, route: 'auto:ocworker-free' }), true);
   assert.equal(worker.ordinaryRouteAutoProbeAllowed({ ...profile, profile: 'ordinary-local-code-v1' }), true);
+});
+
+test('решение владельца Free допускает неизвестный upstream остаток по полному бюджету bounded задачи', () => {
+  const input = fixture('freellmapi');
+  input.project.ordinaryFree.route = 'auto:ocw-groq';
+  input.config.boundedFreellmapiRoutes = ['auto:ocw-groq'];
+  input.config.freellmapiModelAllowlist = [];
+  input.config.freellmapiTaskBudgetAdmission = { transport: input.executor.transport, maxTaskTokens: 15000 };
+  input.executor.model = input.grant.model = 'freellmapi/auto:ocw-groq';
+  input.grant.scopeDigest = ordinaryScopeDigest(input.task.project, input.project.ordinaryFree);
+  input.quota = null;
+  const before = structuredClone(input);
+  assert.deepEqual(check(input), {
+    ok: true,
+    executorId: 'freellmapi',
+    model: input.executor.model,
+    transport: input.executor.transport,
+    scopeDigest: input.grant.scopeDigest,
+    reserveTokens: 15000,
+    taskBudget: { tokens: 15000, timeMs: 300000 },
+    budgetBasis: 'owner-task-budget',
+    expiresAt: input.grant.expiresAt,
+  });
+  assert.deepEqual(input, before);
+  for (const [object, field, value] of [
+    ['grant', 'scopeDigest', '0'.repeat(64)],
+    ['grant', 'expiresAt', now],
+    ['executor', 'busy', true],
+    ['task', 'cancelRequested', true],
+  ]) {
+    const changed = structuredClone(input);
+    changed[object][field] = value;
+    assert.equal(check(changed).ok, false);
+  }
+  for (const change of [{ maxTaskTokens: 14999 }, { transport: 'other' }]) {
+    const changed = structuredClone(input);
+    Object.assign(changed.config.freellmapiTaskBudgetAdmission, change);
+    assert.deepEqual(check(changed), { ok: false, reason: 'quota' });
+    changed.quota = { ...fixture('freellmapi').quota, model: changed.executor.model };
+    assert.deepEqual(
+      check(changed),
+      { ok: false, reason: 'quota' },
+      'known quota does not bypass configured hard policy',
+    );
+  }
+  const wrong = structuredClone(input);
+  wrong.executor.model = wrong.grant.model = 'freellmapi/auto:other';
+  assert.deepEqual(check(wrong), { ok: false, reason: 'quota' });
+  const absent = structuredClone(input);
+  delete absent.config.freellmapiTaskBudgetAdmission;
+  assert.deepEqual(check(absent), { ok: false, reason: 'quota' });
 });
