@@ -733,7 +733,7 @@ finally:
   const results = await Promise.all([direct('start'), direct('release')]);
   capture('race-root-processes', results);
   const final = ok('race-final', call(ids[2], 'inspect'));
-  assert.ok(['released', 'dispatched', 'dispatch-unknown'].includes(final.state));
+  assert.ok(['reserved', 'released', 'dispatched', 'dispatch-unknown'].includes(final.state));
   const raceDb = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
   try {
     const starts = raceDb
@@ -741,7 +741,13 @@ finally:
       .get(ids[2]).n;
     assert.ok(starts <= 1);
     const lane = raceDb.prepare('SELECT id FROM broker_lane WHERE runner=?').get(race.e.runnerUid);
-    if (final.state === 'released') {
+    if (final.state === 'reserved') {
+      // Неопределённое наблюдение procfs вправе удержать обе конкурирующие операции.
+      assert.ok(results.every((result) => result.status !== 0));
+      assert.equal(starts, 0);
+      assert.equal(lane.id, ids[2]);
+      assert.equal(run('/usr/bin/systemctl', ['show', '--value', '--property=MainPID', race.unit]), '0');
+    } else if (final.state === 'released') {
       assert.equal(starts, 0);
       assert.equal(lane, undefined);
       assert.equal(run('/usr/bin/systemctl', ['show', '--value', '--property=MainPID', race.unit]), '0');
@@ -752,6 +758,7 @@ finally:
 
   capture('verdict', {
     passed: true,
+    raceObservedState: final.state,
     scope:
       'root broker synthetic process; fixture-not-PackHTTP permits; no actual Pack consume/terminal HTTP or task/model effects',
   });
