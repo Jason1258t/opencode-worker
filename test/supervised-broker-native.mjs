@@ -591,6 +591,64 @@ try {
   );
   assert.notEqual(call(ids[1], 'release').status, 0);
   const race = records[2];
+  // Только fixture: удерживаем старый loaded unit ссылкой на постоянном D-Bus соединении.
+  fs.writeFileSync(
+    source + '/hold-unit.py',
+    `import ctypes, sys
+lib=ctypes.CDLL('libsystemd.so.0')
+lib.sd_bus_open_system.argtypes=[ctypes.POINTER(ctypes.c_void_p)]
+lib.sd_bus_open_system.restype=ctypes.c_int
+lib.sd_bus_call_method.argtypes=[ctypes.c_void_p,ctypes.c_char_p,ctypes.c_char_p,ctypes.c_char_p,ctypes.c_char_p,ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p),ctypes.c_char_p]
+lib.sd_bus_call_method.restype=ctypes.c_int
+lib.sd_bus_message_unref.argtypes=[ctypes.c_void_p]
+lib.sd_bus_unref.argtypes=[ctypes.c_void_p]
+bus=ctypes.c_void_p()
+if lib.sd_bus_open_system(ctypes.byref(bus))<0: raise RuntimeError('system bus unavailable')
+unit=sys.argv[1].encode('ascii')
+def call(method):
+    reply=ctypes.c_void_p()
+    result=lib.sd_bus_call_method(bus,b'org.freedesktop.systemd1',b'/org/freedesktop/systemd1',b'org.freedesktop.systemd1.Manager',method,None,ctypes.byref(reply),b's',ctypes.c_char_p(unit))
+    if reply.value: lib.sd_bus_message_unref(reply)
+    if result<0: raise RuntimeError('unit reference rejected: '+str(result))
+try:
+    call(b'LoadUnit')
+    call(b'RefUnit')
+    print('READY',flush=True)
+    sys.stdin.buffer.read(1)
+    call(b'UnrefUnit')
+finally:
+    lib.sd_bus_unref(bus)
+`,
+    { mode: 0o644 },
+  );
+  const pin = spawn('/usr/bin/python3', [source + '/hold-unit.py', race.unit], { stdio: ['pipe', 'pipe', 'pipe'] });
+  services.push(pin);
+  let pinOut = '',
+    pinErr = '';
+  pin.stderr.on('data', (d) => (pinErr = (pinErr + d).slice(-4096)));
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('Fixture RefUnit readiness timeout: ' + pinErr)), 5000);
+    pin.stdout.on('data', (chunk) => {
+      pinOut += chunk;
+      if (pinOut.includes('READY\n')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    pin.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(Error('Fixture RefUnit exited before ready: ' + code + ' ' + pinErr));
+    });
+  });
+  const loadedBefore = run('/usr/bin/systemctl', [
+    'show',
+    '--all',
+    '--property=ExecStart,NeedDaemonReload,LoadState',
+    race.unit,
+  ]);
+  capture('pinned-loaded-before-edit', { fixtureOnly: true, stdout: loadedBefore, pinOut, pinErr });
+  assert.match(loadedBefore, /argv\[\]=\/usr\/bin\/sleep 30 ;/);
+  assert.match(loadedBefore, /^NeedDaemonReload=no$/m);
   // Новый ID ещё не имеет profile fence: отказ обязан происходить на реально устаревшем loaded unit.
   const staleRaceText = fs.readFileSync(race.path, 'utf8').replace('/usr/bin/sleep 30', '/usr/bin/sleep 31');
   fs.writeFileSync(race.path, staleRaceText);
@@ -599,6 +657,15 @@ try {
     .update('{ path=/usr/bin/sleep ; argv[]=/usr/bin/sleep 31 ; ignore_errors=no')
     .digest('hex');
   fs.writeFileSync(race.root + '/dispatch-enrollment.json', JSON.stringify(race.e));
+  const loadedStale = run('/usr/bin/systemctl', [
+    'show',
+    '--all',
+    '--property=ExecStart,NeedDaemonReload,LoadState',
+    race.unit,
+  ]);
+  capture('pinned-loaded-after-disk-edit', { fixtureOnly: true, stdout: loadedStale, pinOut, pinErr });
+  assert.match(loadedStale, /argv\[\]=\/usr\/bin\/sleep 30 ;/);
+  assert.match(loadedStale, /^NeedDaemonReload=yes$/m);
   await startServer(ids[2]);
   ok('race-mode', call(ids[2], 'mode', 'normal'));
   assert.notEqual(capture('fresh-profile-stale-loaded-denied', call(ids[2], 'reserve')).status, 0);
@@ -610,6 +677,25 @@ try {
   }
   run('/usr/bin/systemctl', ['daemon-reload']);
   assert.equal(ok('race-reserve', call(ids[2], 'reserve')).state, 'reserved');
+  const loadedFresh = run('/usr/bin/systemctl', [
+    'show',
+    '--all',
+    '--property=ExecStart,NeedDaemonReload,LoadState',
+    race.unit,
+  ]);
+  capture('pinned-loaded-after-reload', { fixtureOnly: true, stdout: loadedFresh });
+  assert.match(loadedFresh, /argv\[\]=\/usr\/bin\/sleep 31 ;/);
+  assert.match(loadedFresh, /^NeedDaemonReload=no$/m);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('Fixture UnrefUnit exit timeout')), 5000);
+    pin.once('exit', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(Error('Fixture UnrefUnit failed: ' + pinErr));
+    });
+    pin.stdin.end('release\n');
+  });
+
   const racePermit = { ...permit, scopeHash: createHash('sha256').update(JSON.stringify(race.e)).digest('hex') };
   fs.writeFileSync(race.root + '/supervisor/dispatch-permit.json', JSON.stringify(racePermit), { mode: 0o444 });
   fs.writeFileSync(
