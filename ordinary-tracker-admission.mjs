@@ -1,11 +1,11 @@
 import { isBoundedDocs, qualifiesBoundedDocs } from './ordinary-execution.mjs';
 
 /**
- * Claim the current tracker revision and return only the bounded public brief.
+ * Read the current tracker revision and return the bounded public brief.
  * The caller owns the tracker capability and must not serialize it into an
  * isolated runner's handoff.
  */
-export async function claimOrdinaryBrief({ tracker, task, attempt, profile, taskService, taskRef, claimIdentity }) {
+export async function readOrdinaryBrief({ tracker, task, attempt, profile, taskService, taskRef }) {
   if (taskService && tracker) throw new Error('ordinaryFree: нужно выбрать единственный источник допуска');
   if (!tracker && !taskService) throw new Error('ordinaryFree: трекер недоступен');
   const current = taskService ? await taskService.get(taskRef) : null;
@@ -29,6 +29,13 @@ export async function claimOrdinaryBrief({ tracker, task, attempt, profile, task
   const brief = [latest.title, latest.body].filter((x) => typeof x === 'string').join('\n\n');
   if (!brief.trim() || Buffer.byteLength(brief, 'utf8') > 8 * 1024)
     throw new Error('ordinaryFree: нужен краткий публичный текст задачи');
+  return { brief, rev:latest.rev, current };
+}
+
+export async function claimOrdinaryBrief(args) {
+  const { tracker, task, attempt, profile, taskService, claimIdentity } = args;
+  const { brief, rev, current } = await readOrdinaryBrief(args);
+  const proof = attempt.ordinaryAdmission;
   // CAS is an explicit, mandatory route version. Old tracker rejects the top-level discriminator.
   const started = taskService
     ? await taskService.start(current, {
@@ -64,7 +71,7 @@ export async function claimOrdinaryBrief({ tracker, task, attempt, profile, task
     receipt.project !== task.project ||
     receipt.queueGeneration !== task.queueGeneration ||
     receipt.status !== 'doing' ||
-    receipt.rev !== latest.rev + 1 ||
+    receipt.rev !== rev + 1 ||
     (isBoundedDocs(profile) && !qualifiesBoundedDocs(receipt))
   )
     throw Object.assign(new Error('ordinaryFree: не подтверждён точный результат захвата'), {
