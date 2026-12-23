@@ -8,6 +8,7 @@ import {
   validateReservationRequest,
   validateReservationResponse,
   validateReleaseResponse,
+  validateTerminalResponse,
 } from '../supervised-reservation-observer.mjs';
 const id = 'a'.repeat(32),
   boot = '00000000-0000-4000-8000-000000000001';
@@ -116,6 +117,12 @@ test('read-release protocol is additive; exact ten-field facts bind scope/boot/n
   const response = { protocol: request.protocol, id, nonce, frame };
   assert.deepEqual(validateReleaseResponse(response, e, id, nonce, boot), frame);
   assert.equal(Object.keys(frame).length, 10);
+  const extended = { ...response, frame: { ...frame, mode: 'hold', cancellation: 'marked' } };
+  assert.deepEqual(validateTerminalResponse(extended, e, id, nonce, boot), extended.frame);
+  for (const patch of [{ mode: 'unknown' }, { cancellation: 'none' }, { mode: undefined }])
+    assert.throws(() =>
+      validateTerminalResponse({ ...extended, frame: { ...extended.frame, ...patch } }, e, id, nonce, boot),
+    );
   for (const patch of [
     { scopeHash: 'f'.repeat(64) },
     { boot: randomUUID() },

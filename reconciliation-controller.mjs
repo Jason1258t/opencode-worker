@@ -321,7 +321,7 @@ export function openReconciliationController({
     } catch {
       /* Leave a durable unconfirmed stop. An explicit retry is the same exact revoke. */
     }
-    if (control?.state === 'revoked') {
+    if (control?.state === 'revoked' || control?.state === 'stopped') {
       settleStop.run('held', 'ordered-revoked', null);
     } else if (control?.state === 'committed' && row.intent) {
       const intent = intentFor(row);
@@ -389,6 +389,17 @@ export function openReconciliationController({
 
   return {
     recordAdmission,
+    matchesActivation(record, receipt) {
+      const row = get();
+      if (!row) return false;
+      const d = proof(row);
+      return (
+        d.pid === record.pid &&
+        d.invocation === record.invocation &&
+        d.boot === record.boot &&
+        exact(d.receipt, receipt)
+      );
+    },
     tick,
     ...(orderedControl && { stop: () => stop() }),
     status: () => summary(get()),

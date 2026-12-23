@@ -56,6 +56,7 @@ for (const executorId of ['main', 'freellmapi'])
             if (fault === 'reserve') throw Error('unknown');
             return { state: 'reserved' };
           },
+          publish: async () => () => true,
           launch: async (save) => {
             assert.equal(intent.read().phase, 'start-intent');
             seen.push('start');
@@ -153,4 +154,182 @@ test('Остановка требует отдельной возможност�
   stop.invocation = randomUUID();
   await assert.rejects(publish());
   assert.equal(posts, 2);
+});
+import { Store } from '../store.mjs';
+import { Worker } from '../worker.mjs';
+import { publishSupervisedSlot } from '../supervised-admission.mjs';
+
+test('Одна общая очередь — два слота, конкуренция, потеря ACK и восстановление без legacy', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'slots-'));
+  const store = new Store(join(dir, 'queue.db'));
+  t.after(() => {
+    store.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const worker = Object.assign(Object.create(Worker.prototype), {
+    store,
+    config: { freellmapiEnabled: true },
+    directChannel: { control: { version: () => 7 } },
+  });
+  let ack = true,
+    sends = 0;
+  worker.publishSnapshot = async () => {
+    sends++;
+    return ack;
+  };
+  const publish = (id, task) =>
+    publishSupervisedSlot(
+      worker,
+      task,
+      {
+        admission: { id: randomUUID().replaceAll('-', '') },
+        taskServiceStateVersion: 7,
+        devId: task.devId,
+        request: {
+          project: task.project,
+          executorId: id,
+          queueId: task.id,
+          generation: 1,
+          branch: 'review',
+          expectedRev: 3,
+          claimIdentity: randomUUID(),
+          profileId: 'bounded-docs-review-v1',
+        },
+      },
+      { executorId: id, model: 'nvidia/fixture', scopeDigest: 'e'.repeat(64) },
+      () => true,
+    );
+  const tasks = [17, 18, 19].map((id) => store.add('fixture', 'Dev-задача #' + id, 1, 1));
+  const current = await publish('main', tasks[0]);
+  assert.equal(current(), true);
+  await assert.rejects(publish('main', tasks[1]));
+  assert.deepEqual(store.get(tasks[1].id), tasks[1]);
+  ack = false;
+  await assert.rejects(publish('freellmapi', tasks[1]));
+  assert.equal(store.runningTasks().length, 2);
+  await assert.rejects(publish('freellmapi', tasks[2]));
+  assert.equal(sends, 2);
+  await assert.rejects(worker.reconcile(store.get(tasks[0].id)), /supervisor/);
+  await assert.rejects(worker.cancelTask(tasks[0].id), /supervisor/);
+  assert.equal(current(), false);
+});
+import { createConnection, createServer } from 'node:net';
+import { once } from 'node:events';
+import { exchangeLaunch, requestLaunch, checkLaunchRoles } from '../supervised-launcher.mjs';
+
+test('Раздельные ключи — launcher ждёт сохранения квитанции до consume', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'launch-'));
+  const path = join(dir, 'l');
+  const context = {
+    scopeHash: 'a'.repeat(64),
+    documentsHash: 'b'.repeat(64),
+    e: {
+      ref: 'fixture',
+      devId: 17,
+      request: { a: 1 },
+      controllerUid: 2,
+      witnessUid: 3,
+      runnerUid: 4,
+      supervisorControlGid: 10,
+      witnessReadGid: 11,
+    },
+    spec: { gateUid: 5, documents: { runnerGid: 12 } },
+  };
+  const roles = { scopeHash: context.scopeHash, admissionUid: 6, operatorUid: 7, effectUid: 8, controlGid: 13 };
+  checkLaunchRoles(roles, context);
+  for (const uid of [0, 2, 3, 4, 5, 7, 8])
+    assert.throws(() => checkLaunchRoles({ ...roles, admissionUid: uid }, context));
+  const events = [];
+  const receipt = { claimIdentity: randomUUID() };
+  const launch = async (ref, id, r, save) => {
+    assert.deepEqual([ref, id, r], ['fixture', 17, { a: 1 }]);
+    events.push('start');
+    if (!(await save(receipt))) throw Error();
+    events.push('consume');
+    return { state: 'started', receipt };
+  };
+  const validate = () => {};
+  const server = createServer(
+    (socket) =>
+      void exchangeLaunch(socket, context, launch, () => events.push('intent'), validate).catch(() => socket.destroy()),
+  );
+  t.after(() => {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  server.listen(path);
+  await once(server, 'listening');
+  const result = await requestLaunch(
+    createConnection(path),
+    context,
+    (r) => {
+      assert.deepEqual(r, receipt);
+      events.push('saved');
+      return true;
+    },
+    validate,
+  );
+  assert.deepEqual(result, { state: 'started', receipt });
+  assert.deepEqual(events, ['intent', 'start', 'saved', 'consume']);
+  await assert.rejects(requestLaunch(createConnection(path), context, () => false, validate));
+  assert.equal(events.at(-1), 'start');
+});
+import { pairRequest } from '../supervised-pair.mjs';
+test('Мост проверяет точную область, фазу и квитанцию отдельно от handshake', () => {
+  const r = {
+    project: 'fixture',
+    queueId: randomUUID(),
+    generation: 2,
+    attempt: 1,
+    expectedRev: 7,
+    claimIdentity: randomUUID(),
+    invocation: randomUUID(),
+  };
+  const e = { devId: 17, request: r, taskServiceStateVersion: 5 };
+  const p = {
+    pairScope: ['admission:x', 'controller:x'],
+    target: { admissionId: 'a'.repeat(32) },
+    digest: 'b'.repeat(64),
+  };
+  const req = {
+    operation: 'handshake',
+    protocol: 'ocw-paired-authority/v1',
+    target: p.target,
+    nonce: randomUUID(),
+    data: {},
+  };
+  assert.equal(pairRequest(req, p, e).operation, 'handshake');
+  const start = {
+    schema: 1,
+    state: 'current',
+    holder: 'ocworker',
+    devId: 17,
+    project: r.project,
+    queueId: r.queueId,
+    generation: 2,
+    attempt: 1,
+    claimIdentity: r.claimIdentity,
+    committedRev: 8,
+  };
+  for (const phase of ['start', 'consume', 'terminal']) {
+    const binding = {
+      principal: 'controller:x',
+      start,
+      admissionDigest: p.digest,
+      stateVersion: 5,
+      ...(phase === 'terminal'
+        ? { completionId: randomUUID(), fence: 'e'.repeat(64) }
+        : { phase, invocation: r.invocation }),
+    };
+    const message = JSON.stringify(['ocw-admission-pair-v1', p.pairScope, phase, binding, Date.now(), randomUUID()]);
+    for (const request of [
+      { ...req, operation: 'attest', data: { message } },
+      { ...req, operation: 'exclude', data: { binding } },
+    ]) {
+      assert.equal(pairRequest(request, p, e).phase, phase);
+      assert.throws(() => pairRequest(request, p, { ...e, taskServiceStateVersion: 6 }));
+      assert.throws(() => pairRequest(request, p, { ...e, request: { ...r, claimIdentity: randomUUID() } }));
+      assert.throws(() => pairRequest({ ...request, target: {} }, p, e));
+    }
+  }
 });

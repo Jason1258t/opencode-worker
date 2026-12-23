@@ -705,7 +705,12 @@ export function openSupervisedBroker(id) {
     const saved = row();
     const s = manager(unit);
     pinned(s, e, unit);
-    if (!saved) return { state: 'not-dispatched' };
+    if (!saved)
+      return {
+        state: 'not-dispatched',
+        mode: db.prepare('SELECT value FROM broker_mode WHERE id=?').get(id).value,
+        laneOwner: db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id ?? null,
+      };
     if (saved.scope !== scope || saved.boot !== boot()) return { state: 'held-identity' };
     if (saved.state === 'released') return { state: 'released', boot: saved.boot, managerInvocation: saved.manager };
     if (!saved.manager)

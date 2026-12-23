@@ -42,6 +42,7 @@ function gateIdentity({ scopeHash, descriptor, policy, sessionHash, credential }
   if (free ? policy.budgetBasis !== 'owner-task-budget' : policy.budgetBasis !== 'owner-unlimited') deny();
   const identity = JSON.stringify([
     scopeHash,
+    descriptor.executorId,
     provider,
     model,
     descriptor.transport,

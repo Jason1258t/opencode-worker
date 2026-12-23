@@ -44,8 +44,8 @@ export function boundedUnitExecutionConfig(descriptor, bridge) {
     descriptor.model.length > 128
   )
     reject();
-  const provider =
-    descriptor.executorId === 'main' ? 'nvidia' : descriptor.executorId === 'freellmapi' ? 'freellmapi' : null;
+  if (!['main', 'freellmapi'].includes(descriptor.executorId)) reject();
+  const provider = descriptor.model.split('/')[0];
   if (provider === 'nvidia') {
     if (!/^nvidia\/[a-zA-Z0-9][a-zA-Z0-9_:./-]*$/.test(descriptor.model)) reject();
   } else if (provider === 'freellmapi') {
@@ -59,6 +59,7 @@ export function boundedUnitExecutionConfig(descriptor, bridge) {
     freellmapiUrl: url,
     boundedModelBridge: url,
     boundedExecutorProvider: provider,
+    boundedExecutorId: descriptor.executorId,
     childIdleTimeoutMs: 20000,
     passiveQuotaJournal: true,
   };
@@ -70,7 +71,7 @@ export function boundedOpenCodeEnvironment({ home, config, key }) {
   if (!['nvidia', 'freellmapi'].includes(provider) || !config.model.startsWith(provider + '/')) reject();
   boundedUnitExecutionConfig(
     {
-      executorId: provider === 'nvidia' ? 'main' : 'freellmapi',
+      executorId: config.boundedExecutorId,
       profileId: BOUNDED_DOCS_PROFILE,
       model: config.model,
       transport: 'opencode',

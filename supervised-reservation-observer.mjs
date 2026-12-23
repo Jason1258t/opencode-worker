@@ -28,7 +28,7 @@ export function validateReservationRequest(value, id) {
     value.id !== id ||
     typeof value.nonce !== 'string' ||
     !uuid.test(value.nonce) ||
-    !['read-reservation', 'read-release'].includes(value.op)
+    !['read-reservation', 'read-release', 'read-terminal'].includes(value.op)
   )
     deny();
   return value;
@@ -109,6 +109,17 @@ export function validateReleaseResponse(value, e, id, nonce, boot) {
     [0, 1].includes(f.stopAck);
   if (!unused && !drained) deny();
   return structuredClone(f);
+}
+export function validateTerminalResponse(value, e, id, nonce, boot) {
+  const { mode, cancellation, ...frame } = value.frame;
+  validateReleaseResponse({ ...value, frame }, e, id, nonce, boot);
+  if (
+    !['hold', 'normal'].includes(mode) ||
+    !['none', 'marked'].includes(cancellation) ||
+    ((frame.state === 'reserved' || frame.stopAck === 1) && cancellation !== 'marked')
+  )
+    deny();
+  return structuredClone(value.frame);
 }
 function releaseFrame(e, id, observation) {
   return {
@@ -226,17 +237,20 @@ function createReader(id, op) {
       (op === 'read-reservation' && initial.enrollment.admission.expiresAt <= Date.now())
     )
       deny();
-    return (op === 'read-release' ? validateReleaseResponse : validateReservationResponse)(
-      value,
-      initial.enrollment,
-      id,
-      nonce,
-      boot,
-    );
+    return (
+      op === 'read-terminal'
+        ? validateTerminalResponse
+        : op === 'read-release'
+          ? validateReleaseResponse
+          : validateReservationResponse
+    )(value, initial.enrollment, id, nonce, boot);
   };
 }
 export function createSupervisedReservationReader(id) {
   return createReader(id, 'read-reservation');
+}
+export function createSupervisedTerminalReader(id) {
+  return createReader(id, 'read-terminal');
 }
 export function createSupervisedReleaseReader(id) {
   return createReader(id, 'read-release');
@@ -277,9 +291,31 @@ export async function serveReservationObserver(id) {
         const boot = currentBoot();
         const before = databaseCustody();
         let frame;
-        if (request.op === 'read-release') {
+        if (request.op !== 'read-reservation') {
           frame = releaseFrame(initial.enrollment, id, readSupervisedReleaseObservation(id));
-          validateReleaseResponse(
+          if (request.op === 'read-terminal') {
+            const db = new DatabaseSync('/var/lib/ocw-supervised/supervisor.db', { readOnly: true });
+            try {
+              frame.mode = db.prepare('select value from broker_mode where id=?').get(id).value;
+              frame.cancellation = fs.lstatSync(join(initial.root, 'cancelled'), { throwIfNoEntry: false })
+                ? 'marked'
+                : 'none';
+              if (
+                !isDeepStrictEqual(
+                  {
+                    ...releaseFrame(initial.enrollment, id, readSupervisedReleaseObservation(id)),
+                    mode: frame.mode,
+                    cancellation: frame.cancellation,
+                  },
+                  frame,
+                )
+              )
+                deny();
+            } finally {
+              db.close();
+            }
+          }
+          (request.op === 'read-terminal' ? validateTerminalResponse : validateReleaseResponse)(
             { protocol, id, nonce: request.nonce, frame },
             initial.enrollment,
             id,

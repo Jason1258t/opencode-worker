@@ -10,7 +10,7 @@ import { validateSupervisedDocuments } from './ordinary-fixed-unit.mjs';
 const deny = () => {
   throw Error('Регистрация физического запуска удержана');
 };
-function read(path, uid, limit) {
+export function readRegistrationFile(path, uid, limit) {
   const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const st = fs.fstatSync(fd);
@@ -29,7 +29,7 @@ function read(path, uid, limit) {
 export function registrationContext(id) {
   const { root, enrollment: e } = loadDispatchEnrollment(id);
   const scopeHash = dispatchScopeHash(e);
-  const { data: spec, hash: documentsHash } = read(join(root, 'documents.json'), 0, 65536);
+  const { data: spec, hash: documentsHash } = readRegistrationFile(join(root, 'documents.json'), 0, 65536);
   validateSupervisedDocuments(spec, e);
   const directory = join(root, 'activation'),
     st = fs.lstatSync(directory);
@@ -47,8 +47,8 @@ export function registrationContext(id) {
 
 export function readRegistration(id) {
   const { directory, root, e, spec, scopeHash, documentsHash } = registrationContext(id);
-  const { data: record } = read(join(directory, 'registered.json'), e.controllerUid, 2048);
-  const { data: launched } = read(join(root, 'enrollment.json'), 0, 16384);
+  const { data: record } = readRegistrationFile(join(directory, 'registered.json'), e.controllerUid, 2048);
+  const { data: launched } = readRegistrationFile(join(root, 'enrollment.json'), 0, 16384);
   const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
   if (
     !record ||

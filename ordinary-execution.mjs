@@ -73,6 +73,7 @@ export function validatedOrdinaryProfile(name, project, config) {
   const p = project?.ordinaryFree;
   if (p === undefined) return null;
   const docs = isBoundedDocs(p);
+  const direct = docs && p.route === null && !!config.nvidiaUnlimitedAdmission;
   if (
     !p ||
     typeof p !== 'object' ||
@@ -82,7 +83,8 @@ export function validatedOrdinaryProfile(name, project, config) {
         : 'dataPolicy,files,profile,requiredTools,route,sourceCommit') ||
     (!docs && p.profile !== LOCAL_CODE_PROFILE) ||
     (docs &&
-      ((!config.freellmapiModelAllowlist?.includes(p.route) &&
+      ((!direct &&
+        !config.freellmapiModelAllowlist?.includes(p.route) &&
         !validateBoundedFreellmapiRoutes(config.boundedFreellmapiRoutes).includes(p.route)) ||
         !pilotArtifactName(p.expectedFile) ||
         p.requiredTools?.length !== 2 ||
@@ -91,11 +93,9 @@ export function validatedOrdinaryProfile(name, project, config) {
         ))) ||
     p.dataPolicy !== 'public-source-and-card' ||
     !['preparation', 'site', 'worker', 'npm-library'].includes(projectProfile(name, project)) ||
-    !config.freellmapiEnabled ||
+    (!direct && !config.freellmapiEnabled) ||
     config.agentName?.toLowerCase() !== 'ocworker' ||
-    typeof p.route !== 'string' ||
-    !routeName.test(p.route) ||
-    reserved.has(p.route.slice(5)) ||
+    (!direct && (typeof p.route !== 'string' || !routeName.test(p.route) || reserved.has(p.route.slice(5)))) ||
     !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(p.sourceCommit ?? '') ||
     !Array.isArray(p.requiredTools) ||
     !p.requiredTools.includes('read') ||

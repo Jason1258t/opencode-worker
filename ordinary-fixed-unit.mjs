@@ -281,7 +281,7 @@ export function validateSupervisedDocuments(spec, enrollment) {
     x.profileId !== BOUNDED_DOCS_PROFILE ||
     r.profileId !== x.profileId ||
     x.transport !== 'opencode' ||
-    x.model !== (x.executorId === 'main' ? 'nvidia/' : 'freellmapi/') + d.route ||
+    !['nvidia/' + d.route, 'freellmapi/' + d.route].includes(x.model) ||
     d.controllerUid !== enrollment.controllerUid ||
     d.runnerUid !== enrollment.runnerUid ||
     d.scope.devId !== a.devId ||

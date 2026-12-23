@@ -144,15 +144,21 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
   const budget = ordinaryProfileAssessment(profile, {}).budget;
   try {
     const policy = validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
-    unlimited = executor.id === 'main' && policy?.model === executor.model && policy?.transport === executor.transport;
+    const nvidia = executor.model.startsWith('nvidia/');
+    unlimited = nvidia && policy?.model === executor.model && policy?.transport === executor.transport;
     const freePolicy = validateFreellmapiTaskBudgetAdmission(config.freellmapiTaskBudgetAdmission);
     taskBudget =
-      executor.id === 'freellmapi' &&
+      profile.route !== null &&
+      config.freellmapiEnabled === true &&
       freePolicy?.transport === executor.transport &&
       executor.model === 'freellmapi/' + profile.route &&
       config.boundedFreellmapiRoutes?.includes(profile.route) &&
       freePolicy.maxTaskTokens >= budget.tokens[1];
-    if ((executor.id === 'main' && policy && !unlimited) || (executor.id === 'freellmapi' && freePolicy && !taskBudget))
+    if (
+      (nvidia && !unlimited) ||
+      (profile.route === null && !unlimited) ||
+      (executor.model.startsWith('freellmapi/') && !taskBudget)
+    )
       return reject('quota');
   } catch {
     return reject('quota');

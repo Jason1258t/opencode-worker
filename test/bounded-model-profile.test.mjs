@@ -50,7 +50,7 @@ test('factory не принимает другой executor/profile, общий 
   for (const change of [
     { executorId: 'other' },
     { profileId: 'ordinary-local-code-v1' },
-    { model: 'freellmapi/auto:ocw-groq' },
+    { model: 'other/auto:ocw-groq' },
     { model: 'nvidia/' },
     { transport: 'https://other' },
     { command: '/bad' },
@@ -78,4 +78,13 @@ test('factory не принимает другой executor/profile, общий 
     'http://127.0.0.1:32123/#fragment',
   ])
     assert.throws(() => boundedBridgeURL(url), url);
+});
+
+test('Второй исполнитель получает только NVIDIA при прямом маршруте', () => {
+  const config = boundedUnitExecutionConfig({ ...fixture('main'), executorId: 'freellmapi' }, bridge);
+  const env = boundedOpenCodeEnvironment({ home: '/tmp/fixture', key: 'test', config });
+  assert.equal(config.boundedExecutorId, 'freellmapi');
+  assert.equal(env.NVIDIA_API_KEY, 'test');
+  assert.equal(env.FREELLMAPI_API_KEY, undefined);
+  assert.deepEqual(JSON.parse(env.OPENCODE_CONFIG_CONTENT).enabled_providers, ['nvidia']);
 });

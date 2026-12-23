@@ -1,10 +1,13 @@
+import { join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { brokerCommand } from './supervised-broker-cli.mjs';
 import { loadDispatchEnrollment, dispatchScopeHash } from './supervised-broker.mjs';
 import { checkBoundedExecutorAdmission } from './bounded-executor-admission.mjs';
-import { createTaskServiceLauncher, createOrdinaryTaskServiceReconciliation } from './task-service-reconciliation.mjs';
+import { publishControllerSigner } from './supervised-pair.mjs';
+import { isolatedLauncher } from './supervised-launcher.mjs';
+import { createOrdinaryTaskServiceReconciliation } from './task-service-reconciliation.mjs';
 import { createTaskServiceClient } from './task-service-client.mjs';
-import { registrationContext, registerPhysicalLaunch } from './supervised-registration.mjs';
+import { readRegistration, registrationContext, registerPhysicalLaunch } from './supervised-registration.mjs';
 import { readOrdinaryBrief } from './ordinary-tracker-admission.mjs';
 
 const deny = () => {
@@ -90,19 +93,89 @@ export function supervisedIntent(db, scopeHash, e) {
   };
 }
 
+// Снимок публикует только действующий канал Worker. Ошибка ACK удерживает уже занятый слот.
+export async function publishSupervisedSlot(worker, task, e, policy, stillReady) {
+  const { store, directChannel } = worker;
+  const { request: r } = e;
+  const provider = policy.model.split('/')[0];
+  if (!['nvidia', 'freellmapi'].includes(provider) || policy.executorId !== r.executorId) deny();
+  const ready = () =>
+    stillReady() === true &&
+    !worker.stopping &&
+    worker.directChannel === directChannel &&
+    directChannel?.control.version() === e.taskServiceStateVersion &&
+    !store.paused() &&
+    worker.executorEnabled(r.executorId) &&
+    !worker.executorPaused(r.executorId);
+  if (!directChannel || !ready()) deny();
+  const startedAt = Date.now();
+  const attempt = {
+    number: 1,
+    startedAt,
+    activeMs: 0,
+    branch: r.branch,
+    provider,
+    executorId: r.executorId,
+    model: policy.model,
+    unit: 'ocw-supervised-' + e.admission.id + '.service',
+    supervisedId: e.admission.id,
+    dir: join(dirname(store.file), 'supervised', e.admission.id),
+    ordinaryAdmission: {
+      claimIdentity: r.claimIdentity,
+      queueId: r.queueId,
+      devId: e.devId,
+      project: r.project,
+      generation: r.generation,
+      trackerRev: r.expectedRev,
+      executorId: r.executorId,
+      profileId: r.profileId,
+      digest: policy.scopeDigest,
+    },
+  };
+  let saved;
+  store.db.exec('BEGIN IMMEDIATE');
+  try {
+    if (
+      !ready() ||
+      task.status !== 'pending' ||
+      task.attempts.length ||
+      task.id !== r.queueId ||
+      task.queueGeneration !== r.generation ||
+      task.devId !== e.devId ||
+      task.project !== r.project ||
+      !isDeepStrictEqual(task, store.get(task.id))
+    )
+      deny();
+    saved = store.update(task.id, { status: 'running', slot: provider, startedAt, attempts: [attempt] });
+    if (worker.conflictingSlots(store.runningTasks())) deny();
+    store.db.exec('COMMIT');
+  } catch (error) {
+    store.db.exec('ROLLBACK');
+    throw error;
+  }
+  const current = () =>
+    ready() && isDeepStrictEqual(store.get(task.id), saved) && !worker.conflictingSlots(store.runningTasks());
+  if (!current() || (await worker.publishSnapshot()) !== true || !current()) deny();
+  return current;
+}
+
 // Переходы между процессами возобновляются чтением. Повторный запуск или повтор POST после сбоя запрещён.
-export async function beginSupervisedAttempt({ intent, reserve, launch, stillReady }) {
+export async function beginSupervisedAttempt({ intent, reserve, publish, launch, stillReady }) {
   intent.claim();
   const reservation = await reserve();
   if (reservation?.state !== 'reserved' || stillReady() !== true) deny();
+  const current = await publish();
+  if (current() !== true || stillReady() !== true) deny();
   intent.beforeStart();
-  const result = await launch((receipt) => stillReady() === true && intent.beforeConsume(receipt));
+  const result = await launch(
+    (receipt) => current() === true && stillReady() === true && intent.beforeConsume(receipt),
+  );
   if (result?.state !== 'started') deny();
   intent.consumed(result.receipt);
   return { state: 'consumed' };
 }
 
-export function supervisedAdmission(id, { db, controller, launcherToken, controllerToken, refPrefix }) {
+export function supervisedAdmission(id, { db, worker, controller, controllerToken, refPrefix }) {
   const initial = loadDispatchEnrollment(id);
   const e = initial.enrollment,
     r = e.request,
@@ -112,7 +185,6 @@ export function supervisedAdmission(id, { db, controller, launcherToken, control
     !e.taskServiceOrigin ||
     r.profileId !== 'bounded-docs-review-v1' ||
     e.ref !== refPrefix + e.devId ||
-    launcherToken === controllerToken ||
     !r.note
   )
     deny();
@@ -124,10 +196,8 @@ export function supervisedAdmission(id, { db, controller, launcherToken, control
     profileId: r.profileId,
     admissionNote: r.note,
   };
-  const launch = createTaskServiceLauncher({ ...options, token: launcherToken });
-  const admission = createTaskServiceClient({ ...options, token: launcherToken, instanceId: r.executorId });
   const inspection = createTaskServiceClient({ ...options, token: controllerToken, instanceId: r.executorId });
-  const protocol = createOrdinaryTaskServiceReconciliation({ ...options, token: controllerToken, refPrefix, launch });
+  const protocol = createOrdinaryTaskServiceReconciliation({ ...options, token: controllerToken, refPrefix });
   const command = (op, mode) => brokerCommand(id, op, mode);
   const fresh = () => {
     const context = registrationContext(id);
@@ -135,6 +205,7 @@ export function supervisedAdmission(id, { db, controller, launcherToken, control
     return context;
   };
   return Object.freeze({
+    serveSigner: () => publishControllerSigner(id, intent),
     async submit(input) {
       const { spec, documentsHash } = fresh();
       const policy = checkBoundedExecutorAdmission({ ...input, now: Date.now() });
@@ -142,7 +213,7 @@ export function supervisedAdmission(id, { db, controller, launcherToken, control
       if (
         !policy.ok ||
         policy.scopeDigest !== spec.scopeDigest ||
-        policy.budgetBasis !== (r.executorId === 'main' ? 'owner-unlimited' : 'owner-task-budget') ||
+        policy.budgetBasis !== (policy.model.startsWith('nvidia/') ? 'owner-unlimited' : 'owner-task-budget') ||
         policy.executorId !== r.executorId ||
         policy.model !== spec.descriptor.model ||
         policy.transport !== spec.descriptor.transport ||
@@ -166,17 +237,29 @@ export function supervisedAdmission(id, { db, controller, launcherToken, control
         task,
         profile: project.ordinaryFree,
         attempt: { ordinaryAdmission: { trackerRev: r.expectedRev } },
-        taskService: admission,
+        taskService: inspection,
         taskRef: e.ref,
       });
       if (brief !== spec.documents.brief) deny();
       const stillReady = () => fresh().documentsHash === documentsHash && Date.now() < policy.expiresAt;
-      if (!stillReady()) deny();
+      const launch = isolatedLauncher(id);
+      const before = await command('inspect');
+      if (
+        !stillReady() ||
+        before.state !== 'not-dispatched' ||
+        before.mode !== 'normal' ||
+        before.laneOwner !== null ||
+        !worker?.directChannel ||
+        worker.store.paused() ||
+        worker.executorPaused(r.executorId)
+      )
+        deny();
       return beginSupervisedAttempt({
         intent,
         reserve: () => command('reserve'),
+        publish: () => publishSupervisedSlot(worker, task, e, policy, stillReady),
         stillReady,
-        launch: (save) => launch(e.ref, e.devId, r, save),
+        launch,
       });
     },
     // Разрешение готовит отдельный привилегированный процесс. Broker проверяет его до systemctl.
@@ -203,8 +286,10 @@ export function supervisedAdmission(id, { db, controller, launcherToken, control
         intent.recoverForStop(await inspection.inspectStart(e.ref, e.devId, r));
       }
       const receipt = intent.receipt();
-      const control = await protocol.revoke(receipt, r.invocation);
-      return { physical, control };
+      const registered = controller.status().state !== 'unbound';
+      const terminal = registered ? await controller.stop() : null;
+      const control = await protocol.revoke(receipt, r.invocation, registered);
+      return { physical, control, terminal };
     },
     async publishStopEvidence(binding, source, envelope) {
       const receipt = intent.receipt();
@@ -225,10 +310,23 @@ export function supervisedAdmission(id, { db, controller, launcherToken, control
       return { intent: intent.read(), physical: await command('inspect'), journal: (await command('journal')).journal };
     },
     async reconcile() {
-      if (intent.read()?.phase !== 'registered' || intent.read().stop) deny();
+      const row = intent.read();
+      if (!row) deny();
+      if (row.stop) return controller.stop();
+      if (row.phase === 'dispatch-intent') {
+        const { record } = readRegistration(id);
+        if (!controller.matchesActivation(record, intent.receipt())) deny();
+        intent.registered();
+      }
+      if (intent.read().phase !== 'registered') deny();
       const state = await command('inspect');
       if (state.state !== 'drained-held' || state.drained !== true) deny();
       return controller.tick();
+    },
+    normal: () => {
+      fresh();
+      if (intent.read()) deny();
+      return command('mode', 'normal');
     },
     hold: () => command('mode', 'hold'),
     release: () => command('release'),

@@ -18,7 +18,7 @@ The GH-only native TLS fixture uses a local owner CA, synthetic normalized recei
 
 ## Actual TaskService HTTP composition
 
-`test/supervised-taskservice-composition-native.mjs <absolute server checkout> <full server SHA>` is a separate GH-hosted/root/PID1-systemd harness. It requires a clean exact server checkout. The workflow pins tfc-server 3393332817be0779e22b163c5e9d5be6c2c024df rather than a branch or placeholder. The server fixture uses its IPC contract to pin original TaskRef/taskId/request/controller SPKI/stateVersion and a private credential file before any authority read.
+`test/supervised-taskservice-composition-native.mjs <absolute server checkout> <full server SHA>` is a separate GH-hosted/root/PID1-systemd harness. It requires a clean exact server checkout. The workflow pins tfc-server 7a0b0ecf7fd1863973f8447425d2a11e56d8df4a rather than a branch or placeholder. The server fixture uses its IPC contract to pin original TaskRef/taskId/request/controller SPKI/stateVersion and a private credential file before any authority read.
 
 The Worker fixture owns a temporary Ed25519 controller key used by both isolated test harnesses, an inactive reviewed Type=exec/RemainAfterExit=yes unit and a real signed broker reservation. A TLS relay forwards the exact authority path, raw request headers and entity bytes to the actual OCW loopback gateway and returns the actual HTTP response bytes. It never substitutes a normalized receipt. Credentials are checked privately and omitted from artifacts; request/response byte hashes preserve wire evidence.
 

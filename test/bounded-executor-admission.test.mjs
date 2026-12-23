@@ -449,3 +449,20 @@ test('решение владельца Free допускает неизвест
   delete absent.config.freellmapiTaskBudgetAdmission;
   assert.deepEqual(check(absent), { ok: false, reason: 'quota' });
 });
+
+test('Оба исполнителя допускают один NVIDIA без настройки FreeLLMAPI, с разными grant', () => {
+  for (const id of ids) {
+    const input = fixture(id);
+    input.config.freellmapiEnabled = false;
+    delete input.config.freellmapiModelAllowlist;
+    input.project.ordinaryFree.route = null;
+    input.grant.scopeDigest = ordinaryScopeDigest(input.task.project, input.project.ordinaryFree);
+    input.grant.model = input.executor.model = 'nvidia/approved';
+    input.grant.transport = input.executor.transport = 'opencode';
+    input.config.nvidiaUnlimitedAdmission = { model: input.executor.model, transport: 'opencode' };
+    input.quota = null;
+    assert.equal(check(input).budgetBasis, 'owner-unlimited');
+    input.grant.executorId = id === 'main' ? 'freellmapi' : 'main';
+    assert.equal(check(input).ok, false);
+  }
+});

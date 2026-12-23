@@ -1193,6 +1193,20 @@ export class Worker {
     for (const task of tasks) {
       if (task.status !== 'running') continue;
       const attempt = task.attempts.at(-1);
+      if (attempt?.supervisedId) {
+        const id = attempt.executorId;
+        if (
+          !['main', 'freellmapi'].includes(id) ||
+          slots.has(id) ||
+          attempt.ordinaryAdmission?.executorId !== id ||
+          task.slot !== attempt.provider ||
+          !['nvidia', 'freellmapi'].includes(attempt.provider) ||
+          !attempt.model?.startsWith(attempt.provider + '/')
+        )
+          return true;
+        slots.add(id);
+        continue;
+      }
       const identities = new Set([
         this.attemptExecutorId(attempt),
         this.executorId(this.taskProvider(task)),
@@ -1211,18 +1225,23 @@ export class Worker {
   invalidateAdmission(snapshot) {
     snapshot.admissionConflict = 'ambiguous_running';
     snapshot.current = null;
-    for (const group of [snapshot.currentByExecutor, snapshot.activeByProvider]) {
+    for (const group of [snapshot.currentByExecutor, snapshot.activeByProvider, snapshot.activeByExecutor ?? {}]) {
       for (const id of Object.keys(group)) group[id] = null;
     }
     for (const instance of snapshot.instances) instance.current = null;
     return snapshot;
   }
-  /** Активные задачи по провайдерам: у каждого провайдера свой слот, у задачи — попытка и модель. */
+  /** Для старой панели показываем только однозначную задачу провайдера. */
   activeByProvider(tasks = this.store.list()) {
     const byProvider = { [SLOT_NVIDIA]: null, [SLOT_FREELLM]: null };
+    const seen = new Set();
     for (const task of tasks.filter((t) => t.status === 'running')) {
       const provider = this.taskProvider(task);
-      if (byProvider[provider]) continue;
+      if (seen.has(provider)) {
+        byProvider[provider] = null;
+        continue;
+      }
+      seen.add(provider);
       const attempt = task.attempts.at(-1) ?? null;
       const evaluation = this.evaluateTask(task);
       const model = this.taskModel(task);
@@ -1239,7 +1258,7 @@ export class Worker {
         devId: task.devId,
         queueId: task.id,
         provider,
-        slot: provider === SLOT_FREELLM ? 1 : 0,
+        slot: this.attemptExecutorId(attempt) === 'freellmapi' ? 1 : 0,
         status: task.status,
         ...(attempt?.systemdObservation && { systemdObservation: attempt.systemdObservation }),
         startedAt: task.startedAt ?? null,
@@ -1384,6 +1403,10 @@ export class Worker {
       const active = currentByExecutor[descriptor.id];
       return {
         ...descriptor,
+        ...(active && {
+          provider: active.provider,
+          ...(descriptor.id === 'freellmapi' && active.provider !== SLOT_FREELLM && { name: 'Второй исполнитель' }),
+        }),
         paused,
         status: active ? 'busy' : paused || this.store.paused() ? 'paused' : 'idle',
         current: active ? { devId: active.devId, queueId: active.queueId } : null,
@@ -1454,6 +1477,14 @@ export class Worker {
     const evaluated = running ?? tasks.find((t) => ['pending', 'blocked'].includes(t.status)) ?? null;
     if (evaluated) this.rememberEvaluation(evaluated);
     const activeByProvider = this.activeByProvider(tasks);
+    const activeByExecutor = tasks.some((t) => t.status === 'running' && t.attempts.at(-1)?.supervisedId)
+      ? Object.fromEntries(
+          descriptors.map(({ id }) => {
+            const task = tasks.find((t) => t.status === 'running' && this.attemptExecutorId(t.attempts.at(-1)) === id);
+            return [id, task ? this.activeByProvider([task])[this.taskProvider(task)] : null];
+          }),
+        )
+      : null;
     const activity = await this.backgroundActivity();
     const snapshot = {
       host: os.hostname(),
@@ -1483,6 +1514,7 @@ export class Worker {
       currentByExecutor,
       instances,
       activeByProvider,
+      ...(activeByExecutor && { activeByExecutor }),
       freellmapi: this.freellmapiSnapshotState(),
       analytics: this.analytics ? this.analytics.status() : { configured: false },
       speedProbe: this.speedProbeStatus(),
@@ -1705,6 +1737,11 @@ export class Worker {
     if (task.status === 'completed') throw new Error('Выполненная задача уже завершена; отмена не откатывает выпуск');
     task = this.store.update(id, { cancelRequested: true });
     const attempt = task.attempts.at(-1);
+    if (attempt?.supervisedId) {
+      if (!this.supervisedRuntime) throw Error('Для остановки требуется supervisor');
+      await this.supervisedRuntime.stop(task);
+      return this.store.get(id);
+    }
     let stopped = !attempt;
     try {
       if (attempt) {
@@ -2150,7 +2187,8 @@ export class Worker {
   }
   ordinaryFreeCandidate(task, assignment = queueAssignmentState(task)) {
     const profile = validatedOrdinaryProfile(task.project, this.config.projects?.[task.project], this.config);
-    if (!ordinaryCandidate(profile, task, assignment, this.queueAssignmentNeedsPilot(task))) return null;
+    if (profile?.route === null || !ordinaryCandidate(profile, task, assignment, this.queueAssignmentNeedsPilot(task)))
+      return null;
     return (!this.config.ordinaryTaskService && !isBoundedDocs(profile)) || this.boundedReviewHistoryClear(task)
       ? profile
       : null;
@@ -4207,6 +4245,10 @@ export class Worker {
   async reconcile(task) {
     const attempt = task.attempts.at(-1);
     if (!attempt) throw new Error('Running без попытки');
+    if (attempt.supervisedId) {
+      if (!this.supervisedRuntime) throw Error('Для сверки требуется supervisor');
+      return this.supervisedRuntime.reconcile(task);
+    }
     await this.collector.recordNativeGeneration({
       attemptDir: attempt.dir,
       context: attemptContext({ project: task.project, taskId: task.id, attemptNumber: attempt.number, attempt }),
