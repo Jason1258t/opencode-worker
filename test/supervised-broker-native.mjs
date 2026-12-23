@@ -32,7 +32,7 @@ const createdUsers = [],
   createdGroups = [];
 let namespaceCreated = false,
   sourceCreated = false;
-const ids = Array.from({ length: 8 }, () => randomBytes(16).toString('hex'));
+const ids = Array.from({ length: 9 }, () => randomBytes(16).toString('hex'));
 const source = '/opt/ocw-broker-source-' + tag;
 const evidence = resolve('native-broker-evidence');
 fs.mkdirSync(evidence, { recursive: true });
@@ -411,7 +411,16 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   const beforeReserveRogue = await rogue();
   assert.notEqual(capture('rogue-reserve-denied', call(ids[0], 'reserve')).status, 0);
   await stopService(beforeReserveRogue);
+  await startServer(ids[8]);
+  ok('prestart-mode', call(ids[8], 'mode', 'normal'));
+  assert.equal(ok('prestart-stage', call(ids[8], 'stage')).state, 'staged');
+  assert.equal(ok('prestart-withdraw', call(ids[8], 'withdraw')).state, 'withdrawn');
+  assert.equal(ok('prestart-withdraw-repeat', call(ids[8], 'withdraw')).state, 'withdrawn');
+  assert.equal(ok('prestart-no-regrant', call(ids[8], 'reserve')).state, 'withdrawn');
+  assert.equal(ok('before-ack', call(ids[0], 'stage')).state, 'staged');
+  assert.notEqual(capture('before-ack-no-attest', observe()).status, 0);
   assert.equal(ok('reserve', call(ids[0], 'reserve')).state, 'reserved');
+  assert.notEqual(capture('after-ack-no-withdraw', call(ids[0], 'withdraw')).status, 0);
   const observerChanges = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
   let rowsBefore;
   try {
@@ -552,6 +561,11 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   } finally {
     naturalDb.close();
   }
+  assert.deepEqual(ok('natural-stop-after-drain', call(ids[6], 'stop')), naturalDrain);
+  const marker = fs.readFileSync(natural.root + '/cancelled', 'utf8');
+  assert.equal(JSON.parse(marker).managerInvocation, naturalStart.managerInvocation);
+  assert.deepEqual(ok('natural-stop-after-drain-repeated', call(ids[6], 'stop')), naturalDrain);
+  assert.equal(fs.readFileSync(natural.root + '/cancelled', 'utf8'), marker);
   const beforeStartRogue = await rogue();
   assert.notEqual(capture('rogue-start-denied', call(ids[0], 'start')).status, 0);
   assert.equal(ok('rogue-start-lane-held', call(ids[0], 'inspect')).state, 'reserved');

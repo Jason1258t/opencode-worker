@@ -19,6 +19,7 @@ pairedMatrix(async ({ dir, input, cancel, restart, startAdmission }) => {
     consumes = 0;
   const attempt = () =>
     beginSupervisedAttempt({
+      stage: async () => ({ state: 'staged' }),
       intent,
       reserve: async () => ({ state: 'reserved' }),
       publish: async () => () => true,

@@ -160,13 +160,13 @@ export async function publishSupervisedSlot(worker, task, e, policy, stillReady)
 }
 
 // Переходы между процессами возобновляются чтением. Повторный запуск или повтор POST после сбоя запрещён.
-export async function beginSupervisedAttempt({ intent, reserve, publish, launch, stillReady }) {
+export async function beginSupervisedAttempt({ intent, stage, reserve, publish, launch, stillReady }) {
   intent.claim();
-  const reservation = await reserve();
-  if (reservation?.state !== 'reserved' || stillReady() !== true) deny();
+  if ((await stage())?.state !== 'staged' || stillReady() !== true) deny();
   const current = await publish();
   if (current() !== true || stillReady() !== true) deny();
   intent.beforeStart();
+  if ((await reserve())?.state !== 'reserved' || !current() || stillReady() !== true) deny();
   const result = await launch(
     (receipt) => current() === true && stillReady() === true && intent.beforeConsume(receipt),
   );
@@ -256,6 +256,7 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
         deny();
       return beginSupervisedAttempt({
         intent,
+        stage: () => command('stage'),
         reserve: () => command('reserve'),
         publish: () => publishSupervisedSlot(worker, task, e, policy, stillReady),
         stillReady,
@@ -276,6 +277,15 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
       const result = await registerPhysicalLaunch(id, { controller, taskService: inspection });
       intent.registered();
       return result;
+    },
+    async withdraw() {
+      const row = intent.read();
+      if (!row || row.receipt || !['reserve-intent', 'start-intent'].includes(row.phase)) deny();
+      if (row.phase === 'start-intent' && !['staged', 'withdrawn'].includes((await command('inspect')).state))
+        return false;
+      intent.stop();
+      if ((await command('withdraw')).state !== 'withdrawn') deny();
+      return true;
     },
     async stop() {
       intent.stop();

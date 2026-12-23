@@ -2,7 +2,7 @@ import { gateReady } from './supervised-gate-ready.mjs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { lstatSync, readFileSync } from 'node:fs';
-import { sign, verify, createPublicKey, randomUUID } from 'node:crypto';
+import { createHash, sign, verify, createPublicKey, randomUUID } from 'node:crypto';
 import { supervisedAdmission, supervisedIntent } from './supervised-admission.mjs';
 import { loadDispatchEnrollment, dispatchScopeHash, writeOnce } from './supervised-broker.mjs';
 import { readRegistrationFile, registrationContext } from './supervised-registration.mjs';
@@ -30,7 +30,16 @@ function immutable(directory, name, value, uid) {
 }
 
 // Восстановление по сохранённой квитанции предшествует любой передаче доказательств.
-export async function publishTerminalPair({ protocol, intent, binding, controller, witness, active }) {
+export async function publishTerminalPair({
+  protocol,
+  intent,
+  binding,
+  controller,
+  witness,
+  active,
+  readAck = () => null,
+  saveAck = () => {},
+}) {
   if (await protocol.readReceipt(intent)) return true;
   if (
     !active() ||
@@ -39,12 +48,65 @@ export async function publishTerminalPair({ protocol, intent, binding, controlle
     binding.completionId !== intent.completionId
   )
     deny();
+  const digest = createHash('sha256')
+    .update(JSON.stringify([intent, binding, controller, witness]))
+    .digest('hex');
+  const ack = readAck();
+  if (ack) {
+    if (ack.digest !== digest || !Number.isSafeInteger(ack.validUntil) || ack.validUntil <= Date.now()) deny();
+    return true;
+  }
   await protocol.publishEvidence(binding, 'controller', controller);
   if (!active()) deny();
   const result = await protocol.publishEvidence(binding, 'witness', witness);
-  return (
-    result.proof?.safeTerminal === true && result.proof?.noCompetingClaim === true && result.validUntil > Date.now()
-  );
+  if (
+    result.proof?.safeTerminal !== true ||
+    result.proof?.noCompetingClaim !== true ||
+    !Number.isSafeInteger(result.validUntil) ||
+    result.validUntil <= Date.now()
+  )
+    return false;
+  saveAck({ digest, validUntil: result.validUntil });
+  return active();
+}
+
+export function terminalPacket({ binding, witness, pins, key, expectedInvocation, success }) {
+  const { payload, signature } = witness;
+  if (
+    !verify(
+      null,
+      Buffer.from(payload),
+      createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pins.pairScope[16], 'base64') }),
+      Buffer.from(signature, 'base64'),
+    )
+  )
+    deny();
+  const message = JSON.parse(payload);
+  if (message.protocol !== 'ocw-ordinary-v1' || message.source !== 'witness') deny();
+  const record = message.record;
+  const { issuedAt, validUntil, outcome, invocation } = record;
+  if (
+    !same(record.binding, binding) ||
+    invocation !== expectedInvocation ||
+    !Number.isSafeInteger(issuedAt) ||
+    !Number.isSafeInteger(validUntil) ||
+    issuedAt > Date.now() ||
+    validUntil <= Date.now() ||
+    validUntil - issuedAt > 45000 ||
+    (success ? outcome !== 'success' : !['partial', 'failed'].includes(outcome))
+  )
+    deny();
+  const text = JSON.stringify({
+    protocol: 'ocw-ordinary-v1',
+    source: 'controller',
+    record: { binding, invocation, issuedAt, validUntil, outcome, released: true, exclusiveTerminal: true },
+  });
+
+  return {
+    binding,
+    witness,
+    controller: { payload: text, signature: sign(null, Buffer.from(text), key).toString('base64') },
+  };
 }
 
 function terminalPreparation({ id, pins, e, root, protocol, intent, key }) {
@@ -75,40 +137,17 @@ function terminalPreparation({ id, pins, e, root, protocol, intent, key }) {
     const activation = join(root, 'activation');
     immutable(activation, 'completion.json', binding, e.controllerUid);
     const witness = readRegistrationFile(join(root, 'operator', 'witness.json'), 0, 32768).data;
-    const { payload, signature } = witness;
-    if (
-      !verify(
-        null,
-        Buffer.from(payload),
-        createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pins.pairScope[16], 'base64') }),
-        Buffer.from(signature, 'base64'),
-      )
-    )
-      deny();
-    const record = JSON.parse(payload).record;
-    const { issuedAt, validUntil, outcome, invocation } = record;
-    if (
-      !same(record.binding, binding) ||
-      invocation !== e.request.invocation ||
-      !Number.isSafeInteger(issuedAt) ||
-      !Number.isSafeInteger(validUntil) ||
-      issuedAt > Date.now() ||
-      validUntil <= Date.now() ||
-      validUntil - issuedAt > 45000 ||
-      (success ? outcome !== 'success' : !['partial', 'failed'].includes(outcome))
-    )
-      deny();
-    const text = JSON.stringify({
-      protocol: 'ocw-ordinary-v1',
-      source: 'controller',
-      record: { binding, invocation, issuedAt, validUntil, outcome, released: true, exclusiveTerminal: true },
-    });
+    const packet = terminalPacket({ binding, witness, pins, key, expectedInvocation: e.request.invocation, success });
+    immutable(activation, 'signed-pair.json', packet, e.controllerUid);
     return publishTerminalPair({
       protocol,
       intent: sealed,
-      binding,
-      witness,
-      controller: { payload: text, signature: sign(null, Buffer.from(text), key).toString('base64') },
+      ...packet,
+      readAck: () =>
+        exists(join(root, 'controller', 'evidence-ack.json'))
+          ? readRegistrationFile(join(root, 'controller', 'evidence-ack.json'), e.controllerUid, 1024).data
+          : null,
+      saveAck: (ack) => immutable(join(root, 'controller'), 'evidence-ack.json', ack, e.controllerUid),
       active: () => !intent.read().stop && !exists(join(root, 'cancelled')),
     });
   };
@@ -245,7 +284,46 @@ async function openLane(worker, id, controllerToken) {
       trackerQueueHold: true,
     });
   }
+  async function withdraw(task) {
+    const row = intent.read();
+    if (row?.phase === 'withdrawn') return true;
+    if (!row || row.receipt || !['reserve-intent', 'start-intent'].includes(row.phase)) return false;
+    if (!(await api.withdraw())) return false;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const latest = worker.store.get(task.id);
+      if (!matches(latest) || !same(task, latest)) deny();
+      if (
+        db
+          .prepare(
+            "update supervised_intent set phase='withdrawn' where scope_hash=? and id=? and stop=1 and phase=? and receipt is null",
+          )
+          .run(scopeHash, id, row.phase).changes !== 1
+      )
+        deny();
+      if (latest.status === 'running' && latest.attempts.at(-1)?.supervisedId === id) {
+        const at = Date.now();
+        worker.store.update(latest.id, {
+          status: 'cancelled',
+          finishedAt: at,
+          cancelRequested: false,
+          trackerQueueHold: true,
+          attempts: [
+            { ...latest.attempts.at(-1), finishedAt: at, outcome: 'cancelled', reason: 'withdrawn-before-start' },
+          ],
+        });
+      } else if (latest.status === 'pending' && !latest.attempts.length)
+        worker.store.update(latest.id, { trackerQueueHold: true, blockedReason: 'Предварительный резерв отозван' });
+      db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   async function stop(task) {
+    if (await withdraw(task)) return worker.store.get(task.id);
+
     const { physical, control } = await api.stop();
     if (controller.committedReceipt()) return settle(task);
     let outcome = physical.state === 'released' ? await protocol.revoke(intent.receipt(), r.invocation, true) : control;
@@ -270,54 +348,34 @@ async function openLane(worker, id, controllerToken) {
         deny();
       const activation = join(root, 'activation'),
         name = 'stop-completion.json';
-      const previous = exists(join(activation, name))
-        ? readRegistrationFile(join(activation, name), e.controllerUid, 8192).data
-        : null;
-      const binding = {
+      const prior = exists(join(activation, 'completion.json'));
+      const prevPath = join(activation, prior ? 'completion.json' : name);
+      const previous = exists(prevPath) ? readRegistrationFile(prevPath, e.controllerUid, 8192).data : null;
+      const binding = previous ?? {
         principal: pins.pairScope[1],
         start,
         fence,
         reportId: request.reportId,
-        completionId: previous?.completionId ?? randomUUID(),
+        completionId: randomUUID(),
       };
+      if (
+        !same(binding, {
+          principal: pins.pairScope[1],
+          start,
+          fence,
+          reportId: request.reportId,
+          completionId: binding.completionId,
+        })
+      )
+        deny();
       immutable(activation, name, binding, e.controllerUid);
-      const path = join(root, 'operator', 'stop.json');
+      const path = join(root, 'operator', prior ? 'witness.json' : 'stop.json');
       if (!exists(path)) return;
       const witness = readRegistrationFile(path, 0, 32768).data;
-      if (
-        !verify(
-          null,
-          Buffer.from(witness.payload),
-          createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pins.pairScope[16], 'base64') }),
-          Buffer.from(witness.signature, 'base64'),
-        )
-      )
-        deny();
-      const message = JSON.parse(witness.payload);
-      const { issuedAt, validUntil, outcome: result, invocation } = message.record;
-      if (
-        message.source !== 'witness' ||
-        message.protocol !== 'ocw-ordinary-v1' ||
-        !same(binding, message.record.binding) ||
-        invocation !== r.invocation ||
-        result !== 'failed' ||
-        !Number.isSafeInteger(issuedAt) ||
-        !Number.isSafeInteger(validUntil) ||
-        issuedAt > Date.now() ||
-        validUntil <= Date.now() ||
-        validUntil - issuedAt > 45000
-      )
-        deny();
-      const payload = JSON.stringify({
-        protocol: 'ocw-ordinary-v1',
-        source: 'controller',
-        record: { binding, invocation, issuedAt, validUntil, outcome: result, released: true, exclusiveTerminal: true },
-      });
-      const packet = {
-        binding,
-        witness,
-        controller: { payload, signature: sign(null, Buffer.from(payload), key).toString('base64') },
-      };
+      const success =
+        prior && readRegistrationFile(join(root, 'operator', 'effect.json'), 0, 8192).data.kind === 'accepted';
+      const packet = terminalPacket({ binding, witness, pins, key, expectedInvocation: r.invocation, success });
+      immutable(activation, 'signed-pair.json', packet, e.controllerUid);
       for (const source of ['controller', 'witness']) {
         outcome = await api.publishStopEvidence(packet.binding, source, packet[source]);
         if (outcome.state === 'stopped') break;
@@ -366,10 +424,23 @@ async function openLane(worker, id, controllerToken) {
       if (!(await gateReady(id)) || !active()) deny();
       await api.submit(input);
     },
+    async recoverPending(tasks) {
+      if (intent.read()?.phase !== 'reserve-intent') return;
+      const task = tasks.find(matches);
+      if (task?.status !== 'running' && task) await withdraw(task);
+    },
     async reconcile(task) {
       const row = intent.read();
       if (!row || !matches(task)) deny();
-      if (row.stop || task.cancelRequested) {
+      if (row.phase === 'reserve-intent' || row.phase === 'start-intent') {
+        if (await withdraw(task)) return;
+      }
+      if (
+        row.stop ||
+        task.cancelRequested ||
+        controller.status().state === 'stopping' ||
+        controller.status().reason === 'ordered-revoked'
+      ) {
         return stop(task);
       }
       if (row.phase === 'consumed') {
@@ -383,7 +454,10 @@ async function openLane(worker, id, controllerToken) {
       if (!['registered', 'dispatch-intent'].includes(intent.read().phase)) return;
       const state = (await api.inspect()).physical;
       if (state.state === 'dispatched') return;
-      if (state.state !== 'released') await api.reconcile();
+      if (state.state !== 'released') {
+        const result = await api.reconcile();
+        if (result.state === 'stopping' || result.reason === 'ordered-revoked') return stop(task);
+      }
       await settle(task);
     },
     stop,
@@ -457,6 +531,7 @@ export async function openSupervisedRuntime(worker, filename) {
           ? selectSupervisedWork(tasks, lanes)
           : [];
       const results = await Promise.allSettled([
+        ...lanes.map((lane) => lane.recoverPending(tasks)),
         ...active.map(async (task) => find(task).reconcile(task)),
         ...work.map(({ lane, task }) => lane.submit(task)),
       ]);

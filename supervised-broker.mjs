@@ -153,7 +153,7 @@ export function verifyBrokerEnvelope(e, id, value, now = Date.now(), expectedBoo
     value.boot !== expectedBoot ||
     typeof value.nonce !== 'string' ||
     !uuid.test(value.nonce) ||
-    !['reserve', 'release', 'start', 'inspect', 'stop', 'journal', 'mode'].includes(value.op) ||
+    !['stage', 'withdraw', 'reserve', 'release', 'start', 'inspect', 'stop', 'journal', 'mode'].includes(value.op) ||
     !(value.op === 'mode' ? ['normal', 'hold'].includes(value.mode) : value.mode === null) ||
     !Number.isSafeInteger(value.expiresAt) ||
     value.expiresAt <= now ||
@@ -715,7 +715,7 @@ export function openSupervisedBroker(id) {
     if (saved.state === 'released') return { state: 'released', boot: saved.boot, managerInvocation: saved.manager };
     if (!saved.manager)
       return {
-        state: ['reserved', 'released'].includes(saved.state) ? saved.state : 'dispatch-unknown',
+        state: ['staged', 'withdrawn', 'reserved', 'released'].includes(saved.state) ? saved.state : 'dispatch-unknown',
         boot: saved.boot,
         laneOwner: db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id ?? null,
       };
@@ -820,7 +820,7 @@ export function openSupervisedBroker(id) {
       if (!exact(request, ['op', 'request']) && !exact(request, ['op', 'request', 'mode'])) fail();
       if (
         !isDeepStrictEqual(request.request, e.request) ||
-        !['reserve', 'release', 'start', 'inspect', 'stop', 'journal', 'mode'].includes(request.op)
+        !['stage', 'withdraw', 'reserve', 'release', 'start', 'inspect', 'stop', 'journal', 'mode'].includes(request.op)
       )
         fail();
       if (request.op === 'mode') {
@@ -837,7 +837,26 @@ export function openSupervisedBroker(id) {
       if (request.op === 'inspect') return inspect();
       if (request.op === 'stop') {
         const saved = row();
-        if (['drained-held', 'stop-acked'].includes(saved?.state)) return inspect();
+        if (['drained-held', 'stop-acked'].includes(saved?.state)) {
+          const physical = inspect();
+          if (physical.state === 'drained-held' && physical.drained === true)
+            tx(() => {
+              const current = row();
+              if (
+                current.state !== 'drained-held' ||
+                current.manager !== saved.manager ||
+                current.pid !== saved.pid ||
+                current.scope !== scope ||
+                current.boot !== saved.boot ||
+                db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id
+              )
+                fail();
+              revalidate();
+              assertRunnerAbsent(e.runnerUid);
+              markCancelled(current);
+            });
+          return physical;
+        }
         if (saved?.state === 'released')
           return { state: 'released', boot: saved.boot, managerInvocation: saved.manager };
         if (saved?.state === 'reserved' && saved.manager === null && saved.pid === null) {
@@ -1005,8 +1024,70 @@ export function openSupervisedBroker(id) {
         });
         return { state: 'released' };
       }
-      if (request.op === 'reserve') {
+      if (request.op === 'withdraw') {
+        return tx(() => {
+          const current = row();
+          if (current?.state === 'withdrawn') return { state: 'withdrawn' };
+          if (current) {
+            if (
+              current.state !== 'staged' ||
+              current.manager !== null ||
+              current.pid !== null ||
+              current.stop_ack !== 0 ||
+              db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id
+            )
+              fail();
+            assertRunnerAbsent(e.runnerUid);
+            if (
+              db
+                .prepare(
+                  "update broker_dispatch set state='withdrawn' where id=? and state='staged' and scope=? and boot=?",
+                )
+                .run(id, scope, current.boot).changes !== 1
+            )
+              fail();
+            if (db.prepare('delete from broker_lane where runner=? and id=?').run(e.runnerUid, id).changes !== 1)
+              fail();
+          } else {
+            db.prepare('INSERT INTO broker_grant VALUES (?,?,?)').run(
+              e.request.claimIdentity,
+              e.request.invocation,
+              id,
+            );
+            db.prepare("insert into broker_dispatch(id,scope,boot,state) values(?,?,?,'withdrawn')").run(
+              id,
+              scope,
+              boot(),
+            );
+          }
+          markCancelled(row());
+          log('withdrawn');
+          return { state: 'withdrawn' };
+        });
+      }
+      if (request.op === 'reserve' || request.op === 'stage') {
         if (known) {
+          if (known.state === 'staged' && request.op === 'reserve') {
+            return tx(() => {
+              if (
+                e.admission.expiresAt <= Date.now() ||
+                fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }) ||
+                db.prepare('select value from broker_mode where id=?').get(id)?.value !== 'normal' ||
+                db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id !== id
+              )
+                fail();
+              if (
+                db
+                  .prepare(
+                    "update broker_dispatch set state='reserved' where id=? and state='staged' and scope=? and boot=?",
+                  )
+                  .run(id, scope, known.boot).changes !== 1
+              )
+                fail();
+              log('reserved');
+              return { state: 'reserved' };
+            });
+          }
           if (
             known.scope !== scope ||
             (known.state === 'reserved' &&
@@ -1031,6 +1112,7 @@ export function openSupervisedBroker(id) {
           fail();
         if (e.admission.expiresAt <= Date.now() || fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }))
           fail();
+        const status = request.op === 'stage' ? 'staged' : 'reserved';
         tx(() => {
           if (
             db.prepare('SELECT value FROM broker_mode WHERE id=?').get(id).value !== 'normal' ||
@@ -1043,12 +1125,12 @@ export function openSupervisedBroker(id) {
             id,
             scope,
             boot(),
-            'reserved',
+            status,
           );
           db.prepare('INSERT INTO broker_lane VALUES (?,?)').run(e.runnerUid, id);
-          log('reserved');
+          log(status);
         });
-        return { state: 'reserved' };
+        return { state: status };
       }
       if (!known) fail();
       if (known.state !== 'reserved') return inspect();

@@ -48,10 +48,11 @@ for (const executorId of ['main', 'freellmapi'])
       const seen = [];
       const attempt = () =>
         beginSupervisedAttempt({
+          stage: async () => ({ state: 'staged' }),
           intent,
           stillReady: () => true,
           reserve: async () => {
-            assert.equal(intent.read().phase, 'reserve-intent');
+            assert.equal(intent.read().phase, 'start-intent');
             seen.push('reserve');
             if (fault === 'reserve') throw Error('unknown');
             return { state: 'reserved' };
@@ -370,4 +371,51 @@ test('Историческая квитанция останавливает о�
   committed = false;
   await assert.rejects(run());
   assert.deepEqual(sent, ['controller']);
+});
+
+test('После arm используется сохранённое подтверждение пары, даже при потере ответа доставки', async () => {
+  const intent = { claimIdentity: randomUUID(), completionId: randomUUID(), fence: 'b'.repeat(64) };
+  const binding = {
+    start: { claimIdentity: intent.claimIdentity },
+    completionId: intent.completionId,
+    fence: intent.fence,
+  };
+  let count = 0,
+    saved = null;
+  const protocol = {
+    readReceipt: async () => null,
+    publishEvidence: async () => {
+      count++;
+      return { proof: { safeTerminal: true, noCompetingClaim: true }, validUntil: Date.now() + 10000 };
+    },
+  };
+  const args = {
+    protocol,
+    intent,
+    binding,
+    controller: { payload: 'a' },
+    witness: { payload: 'b' },
+    active: () => true,
+    saveAck: (value) => (saved = JSON.stringify(value)),
+    readAck: () => JSON.parse(saved),
+  };
+  assert.equal(await publishTerminalPair(args), true);
+  assert.equal(await publishTerminalPair(args), true);
+  await assert.rejects(publishTerminalPair({ ...args, witness: { payload: 'x' } }));
+  await assert.rejects(publishTerminalPair({ ...args, readAck: () => ({ ...JSON.parse(saved), validUntil: 0 }) }));
+  assert.equal(count, 2);
+});
+test('Без ACK WSS локальный резерв не превращается в право начала', async () => {
+  const steps = [];
+  await assert.rejects(
+    beginSupervisedAttempt({
+      intent: { claim: () => steps.push('claim'), beforeStart: () => steps.push('beforeStart') },
+      stage: async () => ({ state: 'staged' }),
+      stillReady: () => true,
+      publish: async () => () => false,
+      reserve: async () => steps.push('reserve'),
+      launch: async () => steps.push('launch'),
+    }),
+  );
+  assert.deepEqual(steps, ['claim']);
 });

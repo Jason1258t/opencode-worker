@@ -55,3 +55,13 @@ After the only physical start, bounded paired kernel reads may retry within the 
 A successful blocking, bounded systemctl stop may clear systemd's manager/PID/cgroup properties. The broker records acknowledgement only after that command exits0: a FULL/WAL transaction changes stop-intent to stop-acked and sets same-row stop_ack=1, checking the original scope/boot/manager/PID/lane and durable cancellation. The bit remains through drained-held/released; legacy rows receive0. The journal and empty systemd state never reconstruct this authority fact.
 
 A reset identity can prove drain only with this acknowledgement, matching root cancellation, original boot/lane, double stable pinned inactive/dead observations with all manager/PID/cgroup properties reset, positively empty typed Unit.Job (`(uo) 0 "/"`), the formerly observed cgroup empty or proved absent, and no global runnerUID processes. Partial/new identity holds. Crash before acknowledgement retains stop-intent and cannot recover from an empty identity or silently retry stop. This is process drain evidence, never effect/no-effect or TaskService terminal acknowledgement. Native crash-state edits are explicitly disposable fixture operations performed with that admission's broker stopped.
+
+For the paired runtime, the signed stage command holds the lane and spends
+the single-use grant before WSS publication. A staged row cannot authorize
+start, consume or process dispatch. After acknowledgement the controller
+persists start-intent and promotes stage with reserve. Only a missing or staged
+row accepts withdraw. Withdrawal retains the claim and invocation tombstone.
+Once reserved, release still requires canonical closure. A stop after natural
+drain verifies the drained unit again and persists cancellation without restarting
+it. A sealed terminal pair and its acknowledgement survive restart. Any stop
+after sealing reuses the same completion ID, fence and signed bytes.
