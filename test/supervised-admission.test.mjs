@@ -333,3 +333,41 @@ test('Мост проверяет точную область, фазу и кв�
     }
   }
 });
+
+import { selectSupervisedWork, publishTerminalPair } from '../supervised-runtime.mjs';
+test('Динамический выбор по очереди и доступным исполнителям без повторного назначения', () => {
+  const lanes = ['main', 'freellmapi'].map((executorId) => ({
+    executorId,
+    provider: 'nvidia',
+    accepts: (t) => t.allow.includes(executorId),
+  }));
+  const tasks = [3, 1, 2].map((devId) => ({ devId, status: 'pending', attempts: [], allow: ['main', 'freellmapi'] }));
+  const assignments = () => selectSupervisedWork(tasks, lanes).map(({ lane, task }) => [lane.executorId, task.devId]);
+  assert.deepEqual(assignments(), [
+    ['main', 3],
+    ['freellmapi', 1],
+  ]);
+  tasks[0].allow = ['freellmapi'];
+  assert.deepEqual(assignments(), [
+    ['freellmapi', 3],
+    ['main', 1],
+  ]);
+  tasks[1].status = 'running';
+  tasks[1].attempts.push({ supervisedId: 'active', executorId: 'main' });
+  assert.deepEqual(assignments(), [['freellmapi', 3]]);
+  tasks[0].cancelRequested = true;
+  assert.deepEqual(assignments(), [['freellmapi', 2]]);
+});
+test('Историческая квитанция останавливает отправку, смена режима прерывает вторую подпись', async () => {
+  const intent = { claimIdentity: randomUUID(), completionId: randomUUID(), fence: 'a'.repeat(64) };
+  const binding = { ...intent, start: { claimIdentity: intent.claimIdentity } };
+  const sent = [];
+  let committed = true;
+  const protocol = { readReceipt: async () => committed, publishEvidence: async (_, role) => sent.push(role) };
+  const run = () => publishTerminalPair({ protocol, intent, binding, active: () => !sent.length });
+  assert.equal(await run(), true);
+  assert.equal(sent.length, 0);
+  committed = false;
+  await assert.rejects(run());
+  assert.deepEqual(sent, ['controller']);
+});

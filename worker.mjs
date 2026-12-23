@@ -929,6 +929,7 @@ export class Worker {
           : null;
   }
   executorEnabled(id) {
+    if (this.supervisedRuntime) return this.supervisedRuntime.has(id);
     return (
       id === 'main' ||
       (id === 'freellmapi' && Boolean(this.config.freellmapiEnabled)) ||
@@ -1170,6 +1171,7 @@ export class Worker {
   }
   /** Подходящий провайдер ждущей задачи: null, если ни один провайдер не подходит. */
   waitingFit(task) {
+    if (this.supervisedRuntime) return this.supervisedRuntime.waitingFit(task);
     const evaluation = this.evaluateTask(task);
     const pairs = this.taskPairs(task, evaluation);
     const { assignment, reason } = selectAssignment({ pairs });
@@ -1401,6 +1403,11 @@ export class Worker {
     const instances = descriptors.map((descriptor) => {
       const paused = this.executorPaused(descriptor.id);
       const active = currentByExecutor[descriptor.id];
+      const route = this.supervisedRuntime?.provider(descriptor.id);
+      if (route) {
+        descriptor.provider = route;
+        if (descriptor.id === 'freellmapi') descriptor.name = 'Второй исполнитель';
+      }
       return {
         ...descriptor,
         ...(active && {
@@ -3869,6 +3876,7 @@ export class Worker {
   }
 
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
+    if (this.supervisedRuntime) throw Error('Запуск доступен только через supervisor');
     const id = this.executorId(provider);
     const paused = () => this.store.paused() || this.executorPaused(id);
     if (paused()) return;
@@ -5660,6 +5668,7 @@ export class Worker {
         this.normalSince = 0;
         this.criticalSince ||= Date.now();
       }
+      if (this.supervisedRuntime) return this.supervisedRuntime.tick();
       const tasks = this.store.list();
       for (const task of tasks.filter(
         (t) => t.cancelRequested && t.status !== 'cancelled' && (t.status === 'running' || !t.cleanupError),
@@ -5971,6 +5980,7 @@ export class Worker {
       await this.mutating;
       await this.releaseChain;
       await this.snapshotPublication;
+      this.supervisedRuntime?.close();
       // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.
       this.store.close();
     })();

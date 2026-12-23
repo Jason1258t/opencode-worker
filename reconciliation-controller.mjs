@@ -144,7 +144,12 @@ function effectState(e, binding, checker, wanted, registeredAt, now) {
     positive(e.reportId)
   )
     return 'review';
-  if (wanted === 'releasable' && e.checks === 'not-run' && e.delivery === 'confirmed-no-effect' && e.reportId === null)
+  if (
+    wanted === 'releasable' &&
+    e.checks === 'not-run' &&
+    e.delivery === 'confirmed-no-effect' &&
+    (e.reportId === null || (binding.profileId === 'bounded-docs-review-v1' && positive(e.reportId)))
+  )
     return 'todo';
   return 'mismatch';
 }
@@ -402,6 +407,13 @@ export function openReconciliationController({
     },
     tick,
     ...(orderedControl && { stop: () => stop() }),
+    committedReceipt() {
+      const row = get();
+      if (row?.state !== 'committed') return null;
+      const receipt = validateTerminalReconciliationReceipt(JSON.parse(row.outcome), intentFor(row));
+      if (!receipt || receipt.status !== row.expected) throw Error('Квитанция итога изменилась');
+      return receipt;
+    },
     status: () => summary(get()),
     close: () => db.close(),
   };

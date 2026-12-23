@@ -1,0 +1,406 @@
+import { gateReady } from './supervised-gate-ready.mjs';
+import { join } from 'node:path';
+import { isDeepStrictEqual as same } from 'node:util';
+import { lstatSync, readFileSync } from 'node:fs';
+import { sign, verify, createPublicKey } from 'node:crypto';
+import { supervisedAdmission, supervisedIntent } from './supervised-admission.mjs';
+import { loadDispatchEnrollment, dispatchScopeHash, writeOnce } from './supervised-broker.mjs';
+import { readRegistrationFile, registrationContext } from './supervised-registration.mjs';
+import { createOrdinaryTaskServiceReconciliation } from './task-service-reconciliation.mjs';
+import { openReconciliationController } from './reconciliation-controller.mjs';
+import { openTerminalReconciliationOutbox } from './terminal-reconciliation.mjs';
+import { openSupervisedEvidence, supervisedEffectBinding } from './supervised-evidence.mjs';
+import { loadSupervisedEnrollment } from './supervised-process-witness.mjs';
+import { checkBoundedExecutorAdmission } from './bounded-executor-admission.mjs';
+import { checkLaunchRoles } from './supervised-launcher.mjs';
+import { pairSigningKey } from './supervised-pair.mjs';
+
+const deny = () => {
+  throw Error('Очередь supervisor удержана до сверки');
+};
+const exists = (path) => Boolean(lstatSync(path, { throwIfNoEntry: false }));
+const checkerId = 'document-effect';
+function immutable(directory, name, value, uid) {
+  try {
+    writeOnce(directory, name, value);
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+  }
+  if (!same(readRegistrationFile(join(directory, name), uid, 32768).data, value)) deny();
+}
+
+// Восстановление по сохранённой квитанции предшествует любой передаче доказательств.
+export async function publishTerminalPair({ protocol, intent, binding, controller, witness, active }) {
+  if (await protocol.readReceipt(intent)) return true;
+  if (
+    !active() ||
+    !same(binding.start.claimIdentity, intent.claimIdentity) ||
+    binding.fence !== intent.fence ||
+    binding.completionId !== intent.completionId
+  )
+    deny();
+  await protocol.publishEvidence(binding, 'controller', controller);
+  if (!active()) deny();
+  const result = await protocol.publishEvidence(binding, 'witness', witness);
+  return (
+    result.proof?.safeTerminal === true && result.proof?.noCompetingClaim === true && result.validUntil > Date.now()
+  );
+}
+
+function terminalPreparation({ id, pins, e, root, protocol, intent, key }) {
+  return async (sealed) => {
+    if (await protocol.readReceipt(sealed)) return true;
+    const proof = openSupervisedEvidence(id, checkerId);
+    const frame = proof.readHistoricalLaunch();
+    const effectBinding = supervisedEffectBinding(loadSupervisedEnrollment(id, 'controller').enrollment, frame);
+    const terminal = proof.readWitness(effectBinding),
+      effect = proof.readEffectReceipt(effectBinding);
+    const success = terminal?.phase === 'process-exited-success';
+    if (
+      !effect ||
+      effect.kind !== (success ? 'accepted' : 'releasable') ||
+      !Number.isSafeInteger(effect.reportId) ||
+      effect.reportId <= 0 ||
+      effect.fence !== sealed.fence ||
+      (!success && terminal?.phase !== 'definitive-process-failure')
+    )
+      deny();
+    const binding = {
+      principal: pins.pairScope[1],
+      completionId: sealed.completionId,
+      start: intent.receipt(),
+      reportId: effect.reportId,
+      fence: sealed.fence,
+    };
+    const activation = join(root, 'activation');
+    immutable(activation, 'completion.json', binding, e.controllerUid);
+    const witness = readRegistrationFile(join(root, 'operator', 'witness.json'), 0, 32768).data;
+    const { payload, signature } = witness;
+    if (
+      !verify(
+        null,
+        Buffer.from(payload),
+        createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pins.pairScope[16], 'base64') }),
+        Buffer.from(signature, 'base64'),
+      )
+    )
+      deny();
+    const record = JSON.parse(payload).record;
+    const { issuedAt, validUntil, outcome, invocation } = record;
+    if (
+      !same(record.binding, binding) ||
+      invocation !== e.request.invocation ||
+      !Number.isSafeInteger(issuedAt) ||
+      !Number.isSafeInteger(validUntil) ||
+      issuedAt > Date.now() ||
+      validUntil <= Date.now() ||
+      validUntil - issuedAt > 45000 ||
+      (success ? outcome !== 'success' : !['partial', 'failed'].includes(outcome))
+    )
+      deny();
+    const text = JSON.stringify({
+      protocol: 'ocw-ordinary-v1',
+      source: 'controller',
+      record: { binding, invocation, issuedAt, validUntil, outcome, released: true, exclusiveTerminal: true },
+    });
+    return publishTerminalPair({
+      protocol,
+      intent: sealed,
+      binding,
+      witness,
+      controller: { payload: text, signature: sign(null, Buffer.from(text), key).toString('base64') },
+      active: () => !intent.read().stop && !exists(join(root, 'cancelled')),
+    });
+  };
+}
+
+export function selectSupervisedWork(tasks, lanes) {
+  const selected = [],
+    busy = new Set(),
+    used = new Set();
+  for (const task of tasks)
+    if (task.status === 'running') {
+      const attempt = task.attempts.at(-1);
+      if (!attempt?.supervisedId) deny();
+      busy.add(attempt.executorId);
+      used.add(task.devId);
+    }
+  for (const task of tasks) {
+    if (
+      task.status !== 'pending' ||
+      task.attempts.length ||
+      task.cancelRequested ||
+      task.trackerQueueHold ||
+      used.has(task.devId)
+    )
+      continue;
+    const lane = lanes.find((item) => !busy.has(item.executorId) && item.accepts(task));
+    if (!lane) continue;
+    selected.push({ lane, task });
+    busy.add(lane.executorId);
+    used.add(task.devId);
+  }
+  return selected;
+}
+
+async function openLane(worker, id, controllerToken) {
+  const { root, enrollment: e } = loadDispatchEnrollment(id);
+  const r = e.request,
+    scopeHash = dispatchScopeHash(e);
+  const { refPrefix, project, url } = worker.config.ordinaryTaskService;
+  if (
+    process.getuid() !== e.controllerUid ||
+    project !== r.project ||
+    url !== e.taskServiceOrigin ||
+    worker.tracker.ref(e.devId) !== e.ref
+  )
+    deny();
+  const pins = readRegistrationFile(join(root, 'execution-pins.json'), 0, 65536).data;
+  const spec = readRegistrationFile(join(root, 'documents.json'), 0, 65536).data;
+  checkLaunchRoles(readRegistrationFile(join(root, 'launch-roles.json'), 0, 2048).data, { scopeHash, e, spec });
+  const key = pairSigningKey(pins, 15);
+  const db = worker.store.db;
+  const intent = supervisedIntent(db, scopeHash, e);
+  const protocol = createOrdinaryTaskServiceReconciliation({
+    url,
+    token: controllerToken,
+    project,
+    refPrefix,
+    executorId: r.executorId,
+    profileId: r.profileId,
+    admissionNote: r.note,
+  });
+  const scope = {
+    admissionId: id,
+    devId: e.devId,
+    project,
+    checkerId,
+    queueId: r.queueId,
+    executorId: r.executorId,
+    profileId: r.profileId,
+    attempt: r.attempt,
+    generation: r.generation,
+  };
+  const privateDir = join(root, 'controller');
+  const st = lstatSync(privateDir);
+  if (!st.isDirectory() || st.uid !== e.controllerUid || (st.mode & 0o7777) !== 0o700) deny();
+  const outbox = openTerminalReconciliationOutbox(join(privateDir, 'outbox.db'));
+  const controller = openReconciliationController({
+    enabled: true,
+    filename: join(privateDir, 'terminal.db'),
+    scope,
+    orderedControl: true,
+    outbox,
+    tracker: {
+      ...protocol,
+      revoke: async (receipt) => {
+        const previous = await protocol.revoke(receipt, r.invocation, true);
+        return previous.state === 'unknown' ? protocol.revoke(receipt, r.invocation) : previous;
+      },
+    },
+    readWitness: (binding) => openSupervisedEvidence(id, checkerId).readWitness(binding),
+    readEffectReceipt: (binding) => openSupervisedEvidence(id, checkerId).readEffectReceipt(binding),
+    prepareDelivery: terminalPreparation({ id, pins, e, root, protocol, intent, key }),
+  });
+  const api = supervisedAdmission(id, { db, worker, controller, controllerToken, refPrefix });
+  const signer = await api.serveSigner();
+  const permit = (purpose) => exists(join(root, 'supervisor', purpose + '-permit.json'));
+  const active = () =>
+    !worker.stopping &&
+    !worker.store.paused() &&
+    !worker.executorPaused(r.executorId) &&
+    worker.sample.mode === 'normal' &&
+    worker.directChannel.control.version() === e.taskServiceStateVersion;
+  function matches(task) {
+    return (
+      task.id === r.queueId &&
+      task.project === project &&
+      task.devId === e.devId &&
+      task.queueGeneration === r.generation
+    );
+  }
+  async function settle(task, stopped = null) {
+    const receipt = controller.committedReceipt() ?? stopped;
+    if (!receipt) return;
+    const physical = (await api.inspect()).physical;
+    if (physical.state !== 'released') {
+      if (!permit('release')) return;
+      if ((await api.release()).state !== 'released') deny();
+    }
+    const current = worker.store.get(task.id);
+    if (!matches(current) || current.status !== 'running' || current.attempts.at(-1)?.supervisedId !== id) deny();
+    const ok = receipt.status === 'review',
+      at = Date.now();
+    const attempt = {
+      ...current.attempts.at(-1),
+      finishedAt: at,
+      outcome: receipt === stopped ? 'cancelled' : ok ? 'completed' : 'failed',
+      terminalReceipt: receipt,
+    };
+    worker.store.update(task.id, {
+      attempts: [attempt],
+      status: attempt.outcome,
+      finishedAt: at,
+      cancelRequested: false,
+      trackerQueueHold: true,
+    });
+  }
+  async function stop(task) {
+    const { physical, control } = await api.stop();
+    if (controller.committedReceipt()) return settle(task);
+    let outcome = physical.state === 'released' ? await protocol.revoke(intent.receipt(), r.invocation, true) : control;
+    if (outcome?.state === 'stop-pending') {
+      const path = join(root, 'operator', 'stop.json');
+      if (!exists(path)) return;
+      const packet = readRegistrationFile(path, 0, 65536).data;
+      for (const source of ['controller', 'witness']) {
+        outcome = await api.publishStopEvidence(packet.binding, source, packet[source]);
+        if (outcome.state === 'stopped') break;
+        if (outcome.state !== 'stop-pending') deny();
+      }
+    }
+    if (!['revoked', 'stopped'].includes(outcome?.state)) return;
+    if (outcome.state === 'revoked' && physical.state !== 'released' && physical.neverDispatched !== true) deny();
+    await settle(task, outcome);
+  }
+  return {
+    id,
+    e,
+    executorId: r.executorId,
+    model: spec.descriptor.model,
+    provider: spec.descriptor.model.split('/')[0],
+    matches,
+    accepts: (task) => matches(task) && active() && !intent.read(),
+    async submit(task) {
+      const { spec: current } = registrationContext(id);
+      if (!same(spec, current) || !active()) deny();
+      const row = (await worker.tracker.request('GET', 'tasks/' + task.devId)).task;
+      const { executorId, model, transport } = spec.descriptor;
+      const input = {
+        config: worker.config,
+        project: worker.config.projects[project],
+        task,
+        row,
+        executor: { id: executorId, model, transport, enabled: true, ready: true, busy: false },
+        grant: {
+          version: 1,
+          executorId,
+          model,
+          transport,
+          scopeDigest: spec.scopeDigest,
+          queueId: r.queueId,
+          devId: e.devId,
+          project,
+          generation: r.generation,
+          trackerRev: r.expectedRev,
+          expiresAt: e.admission.expiresAt,
+        },
+      };
+      const policy = checkBoundedExecutorAdmission({ ...input, now: Date.now() });
+      if (!policy.ok || !same(policy, readRegistrationFile(join(root, 'gate-policy.json'), 0, 4096).data)) deny();
+      if (!(await gateReady(id)) || !active()) deny();
+      await api.submit(input);
+    },
+    async reconcile(task) {
+      const row = intent.read();
+      if (!row || !matches(task)) deny();
+      if (row.stop || task.cancelRequested) {
+        return stop(task);
+      }
+      if (row.phase === 'consumed') {
+        if (!active() || !permit('dispatch')) return;
+        await api.dispatch();
+      }
+      if (intent.read().phase === 'dispatch-intent' && !exists(join(root, 'activation/registered.json'))) {
+        if (!active()) return;
+        await api.register();
+      }
+      if (!['registered', 'dispatch-intent'].includes(intent.read().phase)) return;
+      const state = (await api.inspect()).physical;
+      if (state.state === 'dispatched') return;
+      if (state.state !== 'released') await api.reconcile();
+      await settle(task);
+    },
+    stop,
+    close() {
+      signer.close();
+      controller.close();
+      outbox.close();
+    },
+  };
+}
+
+export async function openSupervisedRuntime(worker, filename) {
+  const { store, config } = worker;
+  const marker = store.db.prepare("select value from settings where key='supervised-pool'").get();
+  if (filename === undefined) {
+    if (marker) deny();
+    return null;
+  }
+  if (
+    filename !== '/var/lib/ocw-supervised/pool.json' ||
+    !worker.directChannel ||
+    !config.strictDirectPanel ||
+    !config.ordinaryTaskService ||
+    !process.env.CREDENTIALS_DIRECTORY
+  )
+    deny();
+  const { data: ids } = readRegistrationFile(filename, 0, 1024);
+  if (
+    !Array.isArray(ids) ||
+    ids.length !== 2 ||
+    new Set(ids).size !== 2 ||
+    ids.some((x) => typeof x !== 'string' || !/^[a-f0-9]{32}$/.test(x))
+  )
+    deny();
+  const controllerToken = readFileSync(join(process.env.CREDENTIALS_DIRECTORY, 'controller-token'), 'utf8').trim();
+  if (!/^ocw_[A-Za-z0-9_-]{43}$/.test(controllerToken)) deny();
+  const value = JSON.stringify(ids);
+  if (marker && marker.value !== value) deny();
+  const lanes = [];
+  try {
+    for (const id of ids) lanes.push(await openLane(worker, id, controllerToken));
+    for (const field of ['runnerUid', 'devId']) if (lanes[0].e[field] === lanes[1].e[field]) deny();
+    if (lanes[0].executorId === lanes[1].executorId) deny();
+    if (!marker) store.db.prepare("insert into settings values('supervised-pool',?)").run(value);
+  } catch (error) {
+    for (const lane of lanes) lane.close();
+    throw error;
+  }
+  const find = (task) => {
+    const lane = lanes.find((l) => l.id === task.attempts.at(-1)?.supervisedId && l.matches(task));
+    if (!lane) deny();
+    return lane;
+  };
+  return {
+    waitingFit(task) {
+      const lane = lanes.find((item) => item.matches(task));
+      return {
+        provider: lane?.provider ?? null,
+        model: lane?.model ?? null,
+        reason: lane ? null : 'Нет зарегистрированного допуска',
+        eligibleExecutorIds: lane ? [lane.executorId] : [],
+      };
+    },
+    has: (id) => lanes.some((l) => l.executorId === id),
+    provider: (id) => lanes.find((l) => l.executorId === id)?.provider,
+    async tick() {
+      const tasks = store.list();
+      const active = tasks.filter((t) => t.status === 'running');
+      const work =
+        worker.sample.mode === 'normal' && worker.normalSince && Date.now() - worker.normalSince >= config.settleMs
+          ? selectSupervisedWork(tasks, lanes)
+          : [];
+      const results = await Promise.allSettled([
+        ...active.map(async (task) => find(task).reconcile(task)),
+        ...work.map(({ lane, task }) => lane.submit(task)),
+      ]);
+      if (results.some((r) => r.status === 'rejected')) deny();
+    },
+    reconcile: (task) => find(task).reconcile(task),
+    stop: (task) => find(task).stop(task),
+    close() {
+      for (const lane of lanes) lane.close();
+    },
+  };
+}

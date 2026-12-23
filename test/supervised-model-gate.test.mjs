@@ -60,6 +60,10 @@ for (const free of [false, true])
     assert.throws(() => enrollModelGate(db, options, route));
     assert.throws(() => modelGateRelay({ ...options, db, scopeHash: 'c'.repeat(64) }));
     const deadline = db.prepare('select expires_at from bounded_call_budget').get().expires_at;
+    const report = () =>
+      gateReport(db, options.scopeHash, { executorId, queueId: 'fixture', generation: 1, attempt: 1 });
+    assert.equal(report().events.length, 0);
+    assert.throws(() => gateReport(db, options.scopeHash, { executorId: 'wrong' }));
     const received = [];
     const fixture = http.createServer(async (req, res) => {
       received.push({ headers: req.headers, body: JSON.parse(Buffer.concat(await Array.fromAsync(req))) });
@@ -132,6 +136,14 @@ for (const free of [false, true])
       assert.equal(db.prepare('select expires_at from bounded_call_budget').get().expires_at, deadline);
       assert.equal(db.prepare('select count(*) n from physical_call_observations').get().n, received.length);
       assert.equal(db.prepare('select count(*) n from quota_http_calls where status=429').get().n, 1);
+      const snapshot = report();
+      assert.equal(snapshot.events.length, received.length);
+      assert.equal(snapshot.summary.calls[0].throttled, 1);
+      assert.equal(snapshot.summary.calls[0].unknownUsage, received.length);
+      assert.equal(snapshot.upstreamAttempts, null);
+      assert.equal(JSON.stringify(snapshot).includes(credential), false);
+      assert.equal(new Set(snapshot.events.map((x) => x.physicalCallId)).size, received.length);
+      if (round) assert.ok(snapshot.budget.local_refusals > 0);
       db.close();
     }
     assert.equal(received.length, 12);
@@ -141,3 +153,25 @@ for (const free of [false, true])
       assert.equal(item.body.max_tokens, 1250);
     }
   });
+
+import { gateReport, currentRunner } from '../supervised-gate-service.mjs';
+test('Физический процесс должен одновременно совпасть с UID, PID, cgroup и InvocationID', () => {
+  const id = 'a'.repeat(32),
+    e = { admission: { id }, runnerUid: 45 };
+  const record = { pid: '123', invocation: 'f'.repeat(32) };
+  const state = {
+    MainPID: '123',
+    User: '45',
+    SubState: 'running',
+    ActiveState: 'active',
+    InvocationID: record.invocation,
+    ControlGroup: '/system.slice/ocw-supervised-' + id + '.service',
+  };
+  const match = (changes = {}, uids = '45 45 45 45', cg = state.ControlGroup) =>
+    currentRunner(id, e, record, { ...state, ...changes }, 'Uid:\t' + uids + '\n', '0::' + cg + '\n');
+  assert.equal(match(), true);
+  for (const changed of [{ MainPID: '124' }, { User: '46' }, { InvocationID: '0'.repeat(32) }, { SubState: 'exited' }])
+    assert.equal(match(changed), false);
+  assert.equal(match({}, '45 45 46 45'), false);
+  assert.equal(match({}, undefined, '/other'), false);
+});

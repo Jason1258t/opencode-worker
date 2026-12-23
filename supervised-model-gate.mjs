@@ -233,10 +233,22 @@ export async function publishModelGate(id, { runnerGid, ...options }) {
       gid: runnerGid,
       validateDirectory,
     });
-    return async () => {
+    const close = async () => {
       await relay.close();
       db.close();
     };
+    close.assertReady = () => {
+      validateDirectory();
+      const saved = db.prepare('select calls,expires_at from bounded_call_budget where id=1').get();
+      if (!saved || saved.calls !== 0 || Math.min(saved.expires_at, options.policy.expiresAt) <= Date.now()) deny();
+      if (
+        options.policy.budgetBasis === 'owner-task-budget' &&
+        db.prepare('select route from model_gate where id=1').get()?.route !==
+          routeBinding(options.verifyRoute(scopeHash), options.descriptor.model.slice('freellmapi/'.length))
+      )
+        deny();
+    };
+    return close;
   } catch (e) {
     await relay?.close();
     db.close();

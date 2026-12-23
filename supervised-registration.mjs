@@ -26,23 +26,22 @@ export function readRegistrationFile(path, uid, limit) {
     fs.closeSync(fd);
   }
 }
-export function registrationContext(id) {
+export function registrationArchive(id) {
   const { root, enrollment: e } = loadDispatchEnrollment(id);
   const scopeHash = dispatchScopeHash(e);
   const { data: spec, hash: documentsHash } = readRegistrationFile(join(root, 'documents.json'), 0, 65536);
   validateSupervisedDocuments(spec, e);
   const directory = join(root, 'activation'),
     st = fs.lstatSync(directory);
-  if (
-    !st.isDirectory() ||
-    st.uid !== e.controllerUid ||
-    (st.mode & 0o7777) !== 0o755 ||
-    spec.scopeHash !== scopeHash ||
-    e.admission.expiresAt <= Date.now() ||
-    fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })
-  )
+  if (!st.isDirectory() || st.uid !== e.controllerUid || (st.mode & 0o7777) !== 0o755 || spec.scopeHash !== scopeHash)
     deny();
   return { directory, root, e, spec, scopeHash, documentsHash };
+}
+export function registrationContext(id) {
+  const info = registrationArchive(id);
+  const { e, root } = info;
+  if (e.admission.expiresAt <= Date.now() || fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })) deny();
+  return info;
 }
 
 export function readRegistration(id) {

@@ -56,6 +56,11 @@ const worker = new Worker(config, undefined, undefined, tracker, { directChannel
 worker.store.lock();
 if (config.passiveQuotaJournal === true) installQuotaMonitor(worker.store.db);
 fenceOrdinarySource(worker.store, config.ordinaryTaskService);
+const pool = process.env.OCW_SUPERVISED_POOL_FILE;
+if (pool !== undefined || worker.store.db.prepare("select 1 from settings where key='supervised-pool'").get()) {
+  const { openSupervisedRuntime } = await import('./supervised-runtime.mjs');
+  worker.supervisedRuntime = await openSupervisedRuntime(worker, pool);
+}
 await directChannel?.start(worker, process.env);
 const operator = config.strictDirectPanel ? await startOperatorControl(config.stateDir, directChannel) : null;
 if (operator) console.log('Локальное аварийное управление:', operator.address());
@@ -136,7 +141,7 @@ function updateCycle() {
       if (!worker.stopping) updateTimer = setTimeout(updateCycle, updateCheckMs);
     });
 }
-updateCycle();
+if (!worker.supervisedRuntime) updateCycle();
 // Планировщик заданий (ocw schedule): локальный цикл, без сети
 let scheduleTimer;
 function scheduleCycle() {
@@ -166,7 +171,7 @@ function speedProbeCycle() {
   }
   if (!worker.stopping) speedProbeTimer = setTimeout(speedProbeCycle, config.speedProbeIntervalMs);
 }
-speedProbeCycle();
+if (!worker.supervisedRuntime) speedProbeCycle();
 // Metadata only, fixed local handoff. No token, HTTP, or new installer defaults in the controller.
 let dailyExportTimer;
 const dailyExportTimeZone = process.env.OCW_DAILY_EXPORT_TZ;

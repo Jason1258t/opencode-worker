@@ -102,7 +102,7 @@ export function validateSupervisedEffect(effect, binding, checkerId, now = Date.
       (effect.kind === 'releasable' &&
         effect.checks === 'not-run' &&
         effect.delivery === 'confirmed-no-effect' &&
-        effect.reportId === null)
+        (effect.reportId === null || (binding.profileId === 'bounded-docs-review-v1' && positive(effect.reportId))))
     )
   )
     fail();

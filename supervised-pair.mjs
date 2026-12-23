@@ -130,6 +130,7 @@ function context(id, observer) {
       spec.documents.sourceCommit,
     ]) ||
     p.pairScope.length !== 18 ||
+    !publicKey(p.pairScope[15]).equals(createPublicKey(e.supervisorControlPublicKey)) ||
     p.pairScope[12] !== null ||
     p.pairScope.slice(14).some((x) => publicKey(x).asymmetricKeyType !== 'ed25519')
   )
@@ -159,7 +160,7 @@ function secret(name) {
   if (!process.env.CREDENTIALS_DIRECTORY) deny();
   return readFileSync(join(process.env.CREDENTIALS_DIRECTORY, name));
 }
-function signingKey(p, index) {
+export function pairSigningKey(p, index) {
   const key = createPrivateKey(secret('pair-key'));
   if (!createPublicKey(key).equals(publicKey(p.pairScope[index]))) deny();
   return key;
@@ -181,7 +182,7 @@ function handler(route) {
 export async function publishControllerSigner(id, intent) {
   const initial = context(id, false),
     { p, e, path, gid } = initial;
-  const key = signingKey(p, 15);
+  const key = pairSigningKey(p, 15);
   const validateDirectory = () => {
     if (!same(initial, context(id, false))) deny();
   };
@@ -253,7 +254,7 @@ async function countersign({ path, e, gid, p }, request) {
 export async function servePair(id, host, port) {
   const initial = context(id, true),
     { e, p } = initial;
-  const key = signingKey(p, 17);
+  const key = pairSigningKey(p, 17);
   const cert = secret('bridge-cert');
   if (
     pin(cert) !== p.serverPin ||
