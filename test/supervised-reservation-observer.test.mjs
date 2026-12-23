@@ -7,6 +7,7 @@ import {
   reservationSnapshot,
   validateReservationRequest,
   validateReservationResponse,
+  validateReleaseResponse,
 } from '../supervised-reservation-observer.mjs';
 const id = 'a'.repeat(32),
   boot = '00000000-0000-4000-8000-000000000001';
@@ -91,4 +92,84 @@ test('exact nonce protocol and scope/boot response binding reject cached or alte
   assert.throws(() =>
     validateReservationResponse({ ...response, frame: { ...response.frame, state: 'released' } }, e, id, nonce, boot),
   );
+});
+
+test('read-release protocol is additive; exact ten-field facts bind scope/boot/nonce without expiry', (t) => {
+  const { e } = fixture(t),
+    nonce = randomUUID();
+  const request = { protocol: 'ocw-root-reservation/v1', id, nonce, op: 'read-release' };
+  assert.deepEqual(validateReservationRequest(request, id), request);
+  for (const patch of [{ op: 'release' }, { op: 'inspect' }, { unit: 'other' }, { nonce: 1 }])
+    assert.throws(() => validateReservationRequest({ ...request, ...patch }, id));
+  const frame = {
+    scopeHash: dispatchScopeHash(e),
+    boot,
+    owner: id,
+    runnerUid: e.runnerUid,
+    binding: e.request,
+    managerInvocation: null,
+    pid: null,
+    state: 'reserved',
+    purpose: 'unused-revocation',
+    stopAck: 0,
+  };
+  const response = { protocol: request.protocol, id, nonce, frame };
+  assert.deepEqual(validateReleaseResponse(response, e, id, nonce, boot), frame);
+  assert.equal(Object.keys(frame).length, 10);
+  for (const patch of [
+    { scopeHash: 'f'.repeat(64) },
+    { boot: randomUUID() },
+    { owner: 'other' },
+    { runnerUid: e.controllerUid },
+    { binding: { ...e.request, attempt: 2 } },
+    { state: 'dispatch-unknown' },
+    { state: 'released' },
+    { purpose: 'consume' },
+    { managerInvocation: 'f'.repeat(32) },
+    { pid: '1' },
+    { stopAck: 1 },
+    { permission: true },
+    { mode: 'hold' },
+  ])
+    assert.throws(() => validateReleaseResponse({ ...response, frame: { ...frame, ...patch } }, e, id, nonce, boot));
+  for (const patch of [{ nonce: randomUUID() }, { protocol: 'other' }, { id: 'b'.repeat(32) }, { extra: true }])
+    assert.throws(() => validateReleaseResponse({ ...response, ...patch }, e, id, nonce, boot));
+  assert.throws(() => validateReleaseResponse(response, e, id, nonce, randomUUID()));
+  assert.throws(() => validateReservationResponse(response, e, id, nonce, boot));
+});
+test('read-release known facts require drained-held with exact manager/PID/ack, never partial or unknown', (t) => {
+  const { e } = fixture(t),
+    nonce = randomUUID();
+  const frame = {
+    scopeHash: dispatchScopeHash(e),
+    boot,
+    owner: id,
+    runnerUid: e.runnerUid,
+    binding: e.request,
+    managerInvocation: 'f'.repeat(32),
+    pid: '123',
+    state: 'drained-held',
+    purpose: 'terminal-or-revocation',
+    stopAck: 0,
+  };
+  const response = { protocol: 'ocw-root-reservation/v1', id, nonce, frame };
+  for (const stopAck of [0, 1])
+    assert.equal(
+      validateReleaseResponse({ ...response, frame: { ...frame, stopAck } }, e, id, nonce, boot).stopAck,
+      stopAck,
+    );
+  for (const patch of [
+    { state: 'dispatched' },
+    { state: 'stop-acked' },
+    { state: 'dispatch-unknown' },
+    { state: 'released' },
+    { managerInvocation: null },
+    { managerInvocation: randomUUID() },
+    { pid: null },
+    { pid: '0' },
+    { pid: 123 },
+    { stopAck: 2 },
+    { purpose: 'unused-revocation' },
+  ])
+    assert.throws(() => validateReleaseResponse({ ...response, frame: { ...frame, ...patch } }, e, id, nonce, boot));
 });
