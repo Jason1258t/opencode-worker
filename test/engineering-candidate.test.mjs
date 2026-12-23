@@ -122,3 +122,247 @@ test('no candidate for historical holds, unknown claims, stale source/evidence, 
     assert.throws(() => engineeringCandidateInput(data));
   }
 });
+
+test('native selector respects canonical order, active/held/paused executor and fresh evidence', async () => {
+  const { selectEngineeringCandidate } = await import('../src/app/engineering-provisioner.mjs');
+  const data = fixture();
+  const registry = {
+    schema: 1,
+    revision: 1,
+    gateways: [
+      {
+        id: 'nvidia-api',
+        label: 'NVIDIA',
+        protocol: 'openai-chat-v1',
+        baseURL: 'https://integrate.api.nvidia.com/v1',
+        secretRef: 'nvidia-key',
+        networkProfile: 'tunnel',
+      },
+    ],
+    providers: [{ id: 'nvidia', label: 'NVIDIA', gatewayId: 'nvidia-api', parentProviderId: null }],
+    models: [
+      {
+        id: 'model-a',
+        label: 'Model',
+        providerId: 'nvidia',
+        upstreamModel: 'nvidia/model',
+        tier: 'A',
+        freeUntil: now + 600000,
+        taskTokenLimit: 15000,
+      },
+    ],
+    executors: [{ id: 'main', label: 'Executor A', enabled: true, modelIds: ['model-a'] }],
+  };
+  const input = {
+    policy: data.policy,
+    registry,
+    registrySha256: data.registrySha256,
+    rows: [data.row],
+    local: { tasks: [data.task], pausedExecutors: [] },
+    migrationGate: { observe: () => true, allows: () => true },
+    outstanding: [],
+    now,
+    readEvidence: () => data.evidence,
+  };
+  assert.equal(selectEngineeringCandidate(input).task.id, data.task.id);
+  assert.equal(selectEngineeringCandidate({ ...input, outstanding: ['main'] }), null);
+  assert.equal(selectEngineeringCandidate({ ...input, local: { ...input.local, pausedExecutors: ['main'] } }), null);
+  assert.equal(
+    selectEngineeringCandidate({ ...input, readEvidence: () => ({ ...data.evidence, freeOnly: false }) }),
+    null,
+  );
+  assert.throws(() =>
+    selectEngineeringCandidate({ ...input, migrationGate: { observe: () => false, allows: () => true } }),
+  );
+});
+
+test('native renderer produces fixed draft and validates exact manager fingerprint before seal', async () => {
+  const { renderEngineeringNative } = await import('../src/app/engineering-native-layout.mjs');
+  const { createHash, generateKeyPairSync } = await import('node:crypto');
+  const data = fixture();
+  const candidate = mintEngineeringCandidate(engineeringCandidateInput(data));
+  const control = generateKeyPairSync('ed25519'),
+    semantic = generateKeyPairSync('ed25519');
+  const roles = {
+    controllerUid: 100,
+    runnerUid: 101,
+    witnessUid: 102,
+    admissionUid: 103,
+    operatorUid: 104,
+    effectUid: 105,
+    gateUid: 106,
+    semanticUid: 107,
+    runnerGid: 110,
+    witnessReadGid: 111,
+    supervisorControlGid: 112,
+    controlGid: 113,
+    pairGid: 114,
+    readyGid: 115,
+    semanticGid: 116,
+    testGid: 117,
+    port: 18001,
+    supervisorControlPublicKey: control.publicKey.export({ type: 'spki', format: 'pem' }),
+    semanticPublicKey: semantic.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+  };
+  const text = 'export const a=1;\n';
+  const input = {
+    candidate,
+    task: data.task,
+    row: data.row,
+    roles,
+    brief: 'Fix public fixture',
+    files: [{ path: 'src/a.mjs', text, sha256: createHash('sha256').update(text).digest('hex') }],
+    routePolicy: { nvidiaUnlimitedAdmission: { model: candidate.input.model, transport: 'opencode' } },
+    workerRevision: 'c'.repeat(40),
+    adapterSha256: 'd'.repeat(64),
+    taskServiceOrigin: 'https://example.invalid',
+    taskServiceStateVersion: 1,
+    now,
+  };
+  const draft = renderEngineeringNative(input);
+  assert.equal(draft.sealed, false);
+  assert.equal(draft.dispatchEnrollment, undefined);
+  assert.ok(draft.units[draft.runnerUnit].includes('PrivateNetwork=yes'));
+  assert.throws(() => renderEngineeringNative({ ...input, nativeFingerprint: 'guessed' }));
+  const fingerprint =
+    '{ path=/usr/bin/node ; argv[]=/usr/bin/node /opt/opencode-worker/supervised-documents.mjs ' +
+    candidate.admission.id +
+    ' ; ignore_errors=no';
+  const sealed = renderEngineeringNative({ ...input, nativeFingerprint: fingerprint });
+  assert.equal(sealed.sealed, true);
+  assert.equal(sealed.dispatchEnrollment.request.queueId, candidate.request.queueId);
+  assert.equal(sealed.documents.scopeHash, sealed.launchRoles.scopeHash);
+});
+
+test('signed provisioner CAS reuses exact receipt after lost registration response, never issues another write', async () => {
+  const { engineeringRegistrationClient } = await import('../src/app/engineering-registration.mjs');
+  const { canonicalEngineeringJson } = await import('../src/common/index.mjs');
+  const { generateKeyPairSync, createHash, verify } = await import('node:crypto');
+  const data = fixture();
+  data.now = Date.now();
+  data.source.verifiedAt = data.now;
+  data.route.freeUntil = data.now + 600000;
+  data.evidence.verifiedAt = data.now;
+  data.evidence.freeUntil = data.route.freeUntil;
+  const candidate = mintEngineeringCandidate(engineeringCandidateInput(data));
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519'),
+    profileSha256 = 'f'.repeat(64);
+  let receipt = null,
+    writes = 0;
+  const fetchImpl = async (url, init) => {
+    assert.equal(init.redirect, 'error');
+    assert.ok(init.headers['X-OCW-Provisioner'].startsWith('Bearer tfcv_'));
+    if (url.endsWith('/read'))
+      return receipt ? new Response(JSON.stringify(receipt)) : new Response('', { status: 404 });
+    const { signature, ...body } = JSON.parse(init.body);
+    assert.ok(verify(null, Buffer.from(canonicalEngineeringJson(body)), publicKey, Buffer.from(signature, 'base64')));
+    if (url.endsWith('/register')) {
+      writes++;
+      receipt = {
+        schema: 1,
+        state: 'registered',
+        admissionId: candidate.admission.id,
+        taskRef: candidate.input.taskRef,
+        queueId: candidate.request.queueId,
+        generation: candidate.request.generation,
+        attempt: candidate.request.attempt,
+        executorId: candidate.request.executorId,
+        claimIdentity: candidate.request.claimIdentity,
+        invocation: candidate.request.invocation,
+        profileSha256,
+        candidateSha256: createHash('sha256').update(canonicalEngineeringJson(candidate)).digest('hex'),
+        expiresAt: candidate.admission.expiresAt,
+        replayed: false,
+      };
+      throw Error('reply lost');
+    }
+    if (url.endsWith('/activate')) {
+      receipt = { ...receipt, state: 'ready' };
+      return new Response(JSON.stringify(receipt));
+    }
+    throw Error('unexpected path');
+  };
+  const client = engineeringRegistrationClient({
+    origin: 'https://example.invalid',
+    token: 'tfcv_' + 'a'.repeat(43),
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl,
+  });
+  assert.equal((await client.register(candidate, profileSha256)).state, 'registered');
+  assert.equal((await client.register(candidate, profileSha256)).state, 'registered');
+  assert.equal(writes, 1);
+  assert.equal((await client.activate(candidate, profileSha256, 'e'.repeat(64))).state, 'ready');
+});
+
+test('automatic server stage reconciles pins and registered CAS using same native scope', async () => {
+  const { engineeringRegistrationClient } = await import('../src/app/engineering-registration.mjs');
+  const { canonicalEngineeringJson } = await import('../src/common/index.mjs');
+  const { generateKeyPairSync, createHash, verify } = await import('node:crypto');
+  const data = fixture();
+  data.now = Date.now();
+  data.source.verifiedAt = data.now;
+  data.route.freeUntil = data.now + 600000;
+  data.evidence.verifiedAt = data.now;
+  data.evidence.freeUntil = data.route.freeUntil;
+  const candidate = mintEngineeringCandidate(engineeringCandidateInput(data));
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519'),
+    profileSha256 = 'f'.repeat(64);
+  const native = {
+    rootScopeHash: 'b'.repeat(64),
+    boot: '00000000-0000-4000-8000-000000000001',
+    runnerUid: 101,
+    stateVersion: 4,
+  };
+  let staged = false,
+    writes = 0;
+  const profile = {
+    schema: 1,
+    profileSha256,
+    pins: {
+      target: { admissionId: candidate.admission.id, rootScopeHash: native.rootScopeHash, boot: native.boot },
+      request: candidate.request,
+      stateVersion: native.stateVersion,
+    },
+  };
+  const receipt = {
+    schema: 1,
+    state: 'registered',
+    admissionId: candidate.admission.id,
+    taskRef: candidate.input.taskRef,
+    queueId: candidate.request.queueId,
+    generation: candidate.request.generation,
+    attempt: candidate.request.attempt,
+    executorId: candidate.request.executorId,
+    claimIdentity: candidate.request.claimIdentity,
+    invocation: candidate.request.invocation,
+    profileSha256,
+    candidateSha256: createHash('sha256').update(canonicalEngineeringJson(candidate)).digest('hex'),
+    expiresAt: candidate.admission.expiresAt,
+    replayed: false,
+  };
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith('/pins'))
+      return staged ? new Response(JSON.stringify(profile)) : new Response('', { status: 404 });
+    if (url.endsWith('/read'))
+      return staged ? new Response(JSON.stringify(receipt)) : new Response('', { status: 404 });
+    if (url.endsWith('/stage')) {
+      const { signature, ...body } = JSON.parse(init.body);
+      assert.deepEqual(body.native, native);
+      assert.ok(verify(null, Buffer.from(canonicalEngineeringJson(body)), publicKey, Buffer.from(signature, 'base64')));
+      writes++;
+      staged = true;
+      throw Error('response lost');
+    }
+    throw Error('unexpected path');
+  };
+  const client = engineeringRegistrationClient({
+    origin: 'https://example.invalid',
+    token: 'tfcv_' + 'a'.repeat(43),
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    fetchImpl,
+  });
+  assert.equal((await client.stage(candidate, native)).receipt.admissionId, candidate.admission.id);
+  assert.equal((await client.stage(candidate, native)).profile.profileSha256, profileSha256);
+  assert.equal(writes, 1);
+  await assert.rejects(client.stage(candidate, { ...native, rootScopeHash: 'c'.repeat(64) }));
+});

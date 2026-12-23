@@ -123,7 +123,12 @@ export function engineeringCandidateInput({
     !uuid(task.id) ||
     !positive(task.devId) ||
     !positive(task.queueGeneration) ||
-    !['pending', 'blocked'].includes(task.status) ||
+    task.status !== 'pending' ||
+    task.recovery ||
+    task.blockedReason ||
+    task.cancelRequested ||
+    task.waitNetwork ||
+    (task.notBefore !== undefined && (!Number.isSafeInteger(task.notBefore) || task.notBefore > now)) ||
     !Array.isArray(task.attempts) ||
     task.attempts.length ||
     task.trackerQueueHold ||
