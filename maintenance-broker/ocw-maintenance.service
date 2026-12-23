@@ -1,0 +1,25 @@
+[Unit]
+Description=OCW exact-operation maintenance broker
+Requires=ocw-maintenance.socket
+After=ocw-maintenance.socket
+[Service]
+Type=simple
+User=root
+Group=root
+StateDirectory=ocw-maintenance
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I /opt/ocw-maintenance/broker.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# apt requires host /usr, /etc and /var writable. No user-supplied command/argv is accepted.
