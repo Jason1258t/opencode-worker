@@ -564,7 +564,11 @@ export class Store {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const { seed, task } of candidates) {
-        const rows = this.db.prepare('select id from tasks where id=? or dev_id=?').all(seed.queueId, seed.devId);
+        const rows = this.db
+          .prepare(
+            "select id from tasks where id=? or (dev_id=? and cast(json_extract(data,'$.queueGeneration') as integer)=?)",
+          )
+          .all(seed.queueId, seed.devId, seed.generation);
         const key = 'post-audit-origin:' + seed.queueId;
         const prev = this.db.prepare('select value from settings where key=?').get(key);
         if (rows.length || prev) {

@@ -178,7 +178,7 @@ export function preflightOrdinaryObservation(config, migrationPath) {
       const postAudit = migration.records();
       if (
         migration.gate.seed.some((s) => !sql.some((r) => r.id === s.queueId)) ||
-        new Set(sql.map((r) => r.dev_id)).size !== sql.length
+        new Set(sql.map((r) => JSON.stringify([r.dev_id, JSON.parse(r.data).queueGeneration]))).size !== sql.length
       )
         throw Error('Инженерная очередь имеет постороннюю историю');
       for (const { key, value } of db
@@ -218,7 +218,7 @@ export function preflightOrdinaryObservation(config, migrationPath) {
           if (
             saved !== seed.proofSha256 ||
             t.migrationOrigin?.proofSha256 !== seed.proofSha256 ||
-            t.migrationOrigin?.kind !== 'post-audit-new-origin' ||
+            t.migrationOrigin?.kind !== seed.origin ||
             !Array.isArray(t.attempts) ||
             (t.attempts.length ? !attempted : !heldPost && migrationDigest(JSON.stringify(t)) !== seed.taskSha256)
           )

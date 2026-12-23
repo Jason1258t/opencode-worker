@@ -9,6 +9,7 @@ import {
   validateOriginPolicy,
   validateOriginRecord,
   validateOriginPublishStaging,
+  validateSuccessorPolicy,
   originDigest,
 } from '../src/common/post-audit-origin.mjs';
 import { Store } from '../store.mjs';
@@ -196,6 +197,250 @@ test('adoption is transactional, same identity once, no unproved canonical row g
     await Worker.prototype.adoptTrackerQueue.call(worker, [row(p), unknown]);
     assert.equal(store.list().length, 1);
     assert.equal(migration.allows(store.list()[0]), false);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audited successor needs exact retired predecessor, next canonical generation and preserved local history', async () => {
+  const successorPolicy = { ...policy };
+  const old = gate.seed[0],
+    id = old.devId,
+    scopeHash = 'b'.repeat(64),
+    claimIdentity = randomUUID(),
+    invocation = randomUUID();
+  const retirement = {
+    schema: 1,
+    id: 'a'.repeat(32),
+    scopeHash,
+    queueId: old.queueId,
+    claimIdentity,
+    invocation,
+    generation: old.generation,
+    attempt: 1,
+    devId: id,
+    executorId: 'main',
+    kind: 'never-admitted',
+    completionId: invocation,
+    canonicalClosureSha256: H,
+    rootReleaseSha256: H,
+    physical: 'released',
+    verifiedAt: 1240,
+  };
+  const receipt = {
+    schema: 1,
+    protocol: 'task-authority/v1',
+    kind: retirement.kind,
+    taskRef: 'tfc:pack/pack:' + id,
+    taskId: id,
+    completionId: retirement.completionId,
+    canonicalClosureReceiptSha256: H,
+    stateVersion: 1,
+    controllerSpkiSha256: H,
+    closureProofSha256: H,
+    verifiedRequest: {
+      queueId: old.queueId,
+      generation: 1,
+      attempt: 1,
+      project: old.project,
+      expectedRev: old.rev,
+      profileId: 'bounded-engineering-v1',
+      claimIdentity,
+      invocation,
+      executorId: 'main',
+    },
+  };
+  const physical = {
+    schema: 1,
+    id: retirement.id,
+    scopeHash,
+    released: true,
+    boot: 'boot',
+    managerInvocation: null,
+    pid: null,
+    currentBoot: 'boot',
+    journalSequence: 1,
+  };
+  const clean = {
+    apiVersion: 'task-service/v1',
+    id: 'tfc:pack/pack:' + id,
+    _externalDevId: id,
+    project: old.project,
+    claimId: null,
+    claimHolder: null,
+    claimTtl: null,
+    claimExpiresAt: null,
+    doneAt: null,
+    result: null,
+    createdAt: old.createdAt,
+    title: 'successor',
+    body: 'body',
+    kind: 'feature',
+    area: null,
+  };
+  // policy currently allows repo-a only; add exact approved repo-b for the existing seed.
+  successorPolicy.projects = ['repo-a', 'repo-b'];
+  const parsed2 = validateSuccessorPolicy(
+    { schema: 1, gateSha256: digest, policySha256: originDigest(JSON.stringify(successorPolicy)), enabled: true },
+    validateOriginPolicy(successorPolicy, gate, digest),
+    digest,
+  );
+  const proof = {
+    schema: 1,
+    kind: 'task-service-direct-successor-v1',
+    origin: 'https://fixture.invalid',
+    openObservedAt: 1300,
+    queuedObservedAt: 1400,
+    open: { ...clean, state: 'open', executor: null, workerMayTake: false, rev: 3, queueGeneration: 1, queuedAt: null },
+    queued: {
+      ...clean,
+      state: 'queued',
+      executor: 'OCWorker',
+      workerMayTake: true,
+      rev: 4,
+      queueGeneration: 2,
+      queuedAt: 1350,
+    },
+    predecessor: { seedSha256: originDigest(JSON.stringify(old)), retirement, receipt, physical },
+  };
+  const make = (input = proof) => {
+    const q = input.queued,
+      proofSha256 = originDigest(JSON.stringify(input));
+    const task = {
+      id: randomUUID(),
+      project: q.project,
+      devId: id,
+      text: `Dev-задача #${id} «successor» — dev_get id=${id} — https://fixture.invalid/dev?task=${id}`,
+      status: 'pending',
+      createdAt: q.createdAt,
+      attempts: [],
+      queueGeneration: q.queueGeneration,
+      trackerKind: 'feature',
+      trackerArea: null,
+      migrationOrigin: { kind: 'post-audit-successor', proofSha256 },
+    };
+    const seed = {
+      source: 'post-audit',
+      queueId: task.id,
+      devId: id,
+      project: task.project,
+      generation: q.queueGeneration,
+      queuedAt: q.queuedAt,
+      rowSha256: originDigest(
+        JSON.stringify([
+          task.id,
+          task.project,
+          task.devId,
+          task.status,
+          task.createdAt,
+          JSON.stringify(task),
+          q.queuedAt,
+        ]),
+      ),
+      taskSha256: originDigest(JSON.stringify(task)),
+      origin: 'post-audit-successor',
+      proofSha256,
+      createdAt: task.createdAt,
+      rev: q.rev,
+    };
+    const payload = {
+      schema: 1,
+      kind: 'post-audit-successor-v1',
+      gateSha256: digest,
+      policySha256: originDigest(JSON.stringify(successorPolicy)),
+      issuedAt: 1401,
+      releaseUntil: 2401,
+      proof: input,
+      seed,
+      task,
+    };
+    return { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), privateKey).toString('base64url') };
+  };
+  const signedNext = make(),
+    p = validateOriginRecord(signedNext, gate, digest, parsed2);
+  assert.throws(() => validateOriginRecord(signedNext, gate, digest, parsed));
+  assert.throws(() =>
+    validateOriginRecord(make({ ...proof, queued: { ...proof.queued, queueGeneration: 1 } }), gate, digest, parsed2),
+  );
+  assert.throws(() =>
+    validateOriginRecord(make({ ...proof, queued: { ...proof.queued, queueGeneration: 3 } }), gate, digest, parsed2),
+  );
+  assert.throws(() =>
+    validateOriginRecord(
+      make({ ...proof, predecessor: { ...proof.predecessor, physical: { ...physical, released: false } } }),
+      gate,
+      digest,
+      parsed2,
+    ),
+  );
+  assert.throws(() =>
+    validateOriginRecord(
+      make({ ...proof, predecessor: { ...proof.predecessor, seedSha256: H } }),
+      gate,
+      digest,
+      parsed2,
+    ),
+  );
+  assert.throws(() => validateOriginRecord(make(), gate, digest, parsed2, [...gate.seed, p.seed]));
+  const stoppedId = randomUUID();
+  const stoppedProof = {
+    ...proof,
+    open: { ...proof.open, rev: 4 },
+    queued: { ...proof.queued, rev: 5 },
+    predecessor: {
+      ...proof.predecessor,
+      retirement: { ...retirement, kind: 'stopped', completionId: stoppedId },
+      receipt: { ...receipt, kind: 'stopped', completionId: stoppedId },
+    },
+  };
+  assert.equal(validateOriginRecord(make(stoppedProof), gate, digest, parsed2).seed.generation, 2);
+  assert.throws(() =>
+    validateOriginRecord(
+      make({ ...stoppedProof, open: { ...stoppedProof.open, rev: 3 }, queued: { ...stoppedProof.queued, rev: 4 } }),
+      gate,
+      digest,
+      parsed2,
+    ),
+  );
+
+  const closed = {
+    ...legacyTask,
+    status: 'cancelled',
+    trackerQueueHold: true,
+    attempts: [
+      {
+        number: 1,
+        supervisedId: retirement.id,
+        ordinaryAdmission: {
+          claimIdentity,
+          queueId: old.queueId,
+          devId: id,
+          project: old.project,
+          generation: old.generation,
+          trackerRev: old.rev,
+          profileId: 'bounded-engineering-v1',
+        },
+      },
+    ],
+  };
+  const migration = engineeringMigrationGate(gate, binding, { now: () => 1600, readOrigins: () => [p] });
+  assert.equal(migration.observe([row(p)], []), false);
+  assert.equal(migration.observe([row(p)], [{ ...closed, status: 'running' }]), false);
+  assert.equal(migration.observe([row(p)], [closed]), true);
+  assert.equal(migration.allows(p.task, row(p)), true);
+  assert.equal(migration.allows(legacyTask), false);
+  const dir = mkdtempSync(join(tmpdir(), 'origin-successor-')),
+    store = new Store(join(dir, 'q.db'), { observeOnly: true });
+  try {
+    store.db
+      .prepare('insert into tasks(id,project,dev_id,status,created,data,queue_at) values(?,?,?,?,?,?,?)')
+      .run(closed.id, closed.project, closed.devId, closed.status, old.createdAt, JSON.stringify(closed), old.queuedAt);
+    const worker = { config: { ordinaryTaskService: { engineering: true } }, store, engineeringMigration: migration };
+    await Worker.prototype.adoptTrackerQueue.call(worker, [row(p)]);
+    assert.deepEqual(store.list(), [closed, p.task]);
+    await Worker.prototype.adoptTrackerQueue.call(worker, [row(p)]);
+    assert.deepEqual(store.list(), [closed, p.task]);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

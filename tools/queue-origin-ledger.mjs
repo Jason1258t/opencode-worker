@@ -9,6 +9,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { createTaskServiceQueueReader } from '../task-service-client.mjs';
 import { TrackerClient } from '../tracker-client.mjs';
 import { readAuditManifest } from './queue-route-audit.mjs';
+import { retirementCandidates, readSuccessorEvidence } from './queue-successor-evidence.mjs';
 import {
   validateMigrationGate,
   readRootMigrationFile,
@@ -20,6 +21,8 @@ import {
   originFilename,
   validateOriginPolicy,
   validateOriginProof,
+  validateSuccessorProof,
+  readSuccessorPolicy,
   validateOriginRecord,
 } from '../src/common/post-audit-origin.mjs';
 const require = (ok) => {
@@ -60,7 +63,7 @@ async function scan(spec) {
   rootMigrationDirectory(spec.observationDir);
   require((lstatSync(spec.observationDir).mode & 0o077) === 0 && Number.isSafeInteger(spec.gid) && spec.gid > 0);
   const policy = JSON.parse(readRootMigrationFile(join(dir, 'policy.json'), 65536));
-  const parsed = validateOriginPolicy(policy, gate, digest);
+  const parsed = readSuccessorPolicy(dir, validateOriginPolicy(policy, gate, digest), digest, readRootMigrationFile);
   const key = createPrivateKey(privateFile(spec.signingKeyFile));
   require(
     key.asymmetricKeyType === 'ed25519' &&
@@ -140,9 +143,95 @@ async function scan(spec) {
     } catch {
       continue;
     }
-    const queueId = randomUUID();
+    issue(proof);
+  }
+  // Read only exact retirement identities; do not walk unknown archived rows.
+  if (parsed.allowSuccessors === true) {
+    const retirements = retirementCandidates();
+    const seeds = [...gate.seed.filter((s) => s.origin === 'new-origin'), ...records.map((r) => r.seed)];
+    for (const old of seeds) {
+      if (
+        gate.heldDevIds.includes(old.devId) ||
+        !policy.projects.includes(old.project) ||
+        seeds.some((s) => s.devId === old.devId && s.generation > old.generation)
+      )
+        continue;
+      const matches = retirements.filter(
+        (r) => r.queueId === old.queueId && r.devId === old.devId && r.generation === old.generation,
+      );
+      if (matches.length !== 1) continue;
+      const ref = parsed.refPrefix + old.devId,
+        filename = originFilename(ref, old.generation + 1);
+      const path = join(spec.observationDir, filename);
+      const current = await reader.get(ref);
+      if (current.project !== old.project || current.createdAt !== old.createdAt) continue;
+      if (
+        current.state === 'open' &&
+        current.queueGeneration === old.generation &&
+        !lstatSync(path, { throwIfNoEntry: false })
+      ) {
+        try {
+          const predecessor = await readSuccessorEvidence(old, matches[0], parsed);
+          const open = await reader.get(ref);
+          if (
+            open.state !== 'open' ||
+            open.executor !== null ||
+            open.queueGeneration !== old.generation ||
+            open.project !== old.project ||
+            open.createdAt !== old.createdAt ||
+            open.queuedAt !== null ||
+            open.rev < old.rev + (matches[0].kind === 'stopped' ? 2 : 1) ||
+            !['claimId', 'claimHolder', 'claimTtl', 'claimExpiresAt', 'doneAt', 'result'].every((k) => open[k] === null)
+          )
+            continue;
+          publishOrigin(path, { origin: parsed.origin, openObservedAt: Date.now(), open, predecessor });
+          observations++;
+        } catch {
+          /* Unknown closure/physical state is a hold, not a fresh origin. */
+        }
+      } else if (
+        current.state === 'queued' &&
+        current.queueGeneration === old.generation + 1 &&
+        lstatSync(path, { throwIfNoEntry: false })
+      ) {
+        try {
+          const saved = JSON.parse(privateFile(path));
+          const predecessor = await readSuccessorEvidence(old, matches[0], parsed);
+          require(
+            same(saved.predecessor.retirement, predecessor.retirement) &&
+              same(saved.predecessor.receipt, predecessor.receipt),
+          );
+          const queued = await reader.get(ref);
+          const proof = {
+            schema: 1,
+            kind: 'task-service-direct-successor-v1',
+            origin: saved.origin,
+            openObservedAt: saved.openObservedAt,
+            queuedObservedAt: Date.now(),
+            open: saved.open,
+            queued,
+            predecessor,
+          };
+          validateSuccessorProof(proof, gate, parsed, seeds);
+          issue(proof);
+        } catch {
+          /* Missing or changed proof stays held, no automatic requeue. */
+        }
+      }
+    }
+  }
+  function issue(proof) {
+    const queued = proof.queued,
+      successor = proof.kind === 'task-service-direct-successor-v1';
+    const generation = queued.queueGeneration,
+      origin = successor ? 'post-audit-successor' : 'post-audit-new-origin';
+    const filename = originFilename(queued.id, generation),
+      queueId = randomUUID();
     require(
-      !archived(audit.report, queued._externalDevId, queueId) && !records.some((r) => r.seed.queueId === queueId),
+      !audit.report.inventory.some((r) => r.queueId === queueId || r.jsonQueueId === queueId) &&
+        !audit.report.diagnostics.some((d) => d.evidenceIdSha256 === originDigest(JSON.stringify([queueId]))) &&
+        !gate.seed.some((r) => r.queueId === queueId) &&
+        !records.some((r) => r.seed.queueId === queueId),
     );
     const proofSha256 = originDigest(JSON.stringify(proof));
     const task = {
@@ -153,16 +242,16 @@ async function scan(spec) {
       status: 'pending',
       createdAt: queued.createdAt,
       attempts: [],
-      queueGeneration: 1,
+      queueGeneration: generation,
       trackerKind: queued.kind ?? null,
       trackerArea: queued.area ?? null,
-      migrationOrigin: { kind: 'post-audit-new-origin', proofSha256 },
+      migrationOrigin: { kind: origin, proofSha256 },
     };
     const seed = {
       source: 'post-audit',
       queueId,
       devId: task.devId,
-      generation: 1,
+      generation,
       project: task.project,
       queuedAt: queued.queuedAt,
       rowSha256: originDigest(
@@ -177,7 +266,7 @@ async function scan(spec) {
         ]),
       ),
       taskSha256: originDigest(JSON.stringify(task)),
-      origin: 'post-audit-new-origin',
+      origin,
       proofSha256,
       createdAt: task.createdAt,
       rev: queued.rev,
@@ -185,7 +274,7 @@ async function scan(spec) {
     const issuedAt = Date.now(),
       payload = {
         schema: 1,
-        kind: 'post-audit-origin-v1',
+        kind: successor ? 'post-audit-successor-v1' : 'post-audit-origin-v1',
         gateSha256: digest,
         policySha256: originDigest(JSON.stringify(policy)),
         issuedAt,
@@ -195,7 +284,7 @@ async function scan(spec) {
         task,
       };
     const record = { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), key).toString('base64url') };
-    validateOriginRecord(record, gate, digest, parsed);
+    validateOriginRecord(record, gate, digest, parsed, [...gate.seed, ...records.map((r) => r.seed)]);
     // Exclusive root publication is the durable identity burn. Never overwrite.
     publishOrigin(join(dir, filename), record, spec.gid);
     records.push(payload);

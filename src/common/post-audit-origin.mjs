@@ -12,7 +12,8 @@ const exact = (v, keys) =>
 const check = (v) => {
   if (!v) throw Error('Post-audit origin held');
 };
-export const originFilename = (ref) => originDigest(ref) + '.json';
+export const originFilename = (ref, generation = 1) =>
+  originDigest(generation === 1 ? ref : JSON.stringify(['successor', ref, generation])) + '.json';
 export function validateOriginPolicy(policy, gate, digest) {
   const [url, projects, refPrefix, marker] = JSON.parse(gate.sourceMarker);
   check(
@@ -94,7 +95,119 @@ export function validateOriginProof(proof, gate, parsed) {
   );
   return queued;
 }
-export function validateOriginRecord(record, gate, digest, parsed) {
+// A successor can extend only a previously signed, independently released identity.
+export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
+  check(
+    parsed.allowSuccessors === true &&
+      exact(proof, 'schema,kind,origin,openObservedAt,queuedObservedAt,open,queued,predecessor') &&
+      proof.schema === 1 &&
+      proof.kind === 'task-service-direct-successor-v1' &&
+      proof.origin === parsed.origin &&
+      pos(proof.openObservedAt) &&
+      pos(proof.queuedObservedAt),
+  );
+  const { open, queued, predecessor: p } = proof,
+    id = queued?._externalDevId;
+  check(exact(p, 'seedSha256,retirement,receipt,physical') && hash(p.seedSha256));
+  const old = priorSeeds.find((x) => originDigest(JSON.stringify(x)) === p.seedSha256);
+  const r = p.retirement,
+    c = p.receipt,
+    v = p.physical;
+  check(
+    old &&
+      ['new-origin', 'post-audit-new-origin', 'post-audit-successor'].includes(old.origin) &&
+      old.devId === id &&
+      !gate.heldDevIds.includes(id) &&
+      exact(
+        r,
+        'schema,id,scopeHash,queueId,claimIdentity,invocation,generation,attempt,devId,executorId,kind,completionId,canonicalClosureSha256,rootReleaseSha256,physical,verifiedAt',
+      ) &&
+      r.schema === 1 &&
+      /^[a-f0-9]{32}$/.test(r.id) &&
+      hash(r.scopeHash) &&
+      r.queueId === old.queueId &&
+      r.devId === id &&
+      r.generation === old.generation &&
+      r.attempt === 1 &&
+      ['never-admitted', 'stopped'].includes(r.kind) &&
+      uuid(r.claimIdentity) &&
+      uuid(r.invocation) &&
+      uuid(r.completionId) &&
+      (r.kind !== 'never-admitted' || r.completionId === r.invocation) &&
+      r.physical === 'released' &&
+      pos(r.verifiedAt) &&
+      r.verifiedAt <= proof.openObservedAt &&
+      hash(r.rootReleaseSha256) &&
+      hash(r.canonicalClosureSha256) &&
+      c?.schema === 1 &&
+      c.protocol === 'task-authority/v1' &&
+      c.kind === r.kind &&
+      c.taskRef === parsed.refPrefix + id &&
+      c.taskId === id &&
+      pos(c.stateVersion) &&
+      hash(c.controllerSpkiSha256) &&
+      hash(c.closureProofSha256) &&
+      c.completionId === r.completionId &&
+      c.canonicalClosureReceiptSha256 === r.canonicalClosureSha256 &&
+      c.verifiedRequest?.queueId === old.queueId &&
+      c.verifiedRequest?.generation === old.generation &&
+      c.verifiedRequest?.attempt === 1 &&
+      c.verifiedRequest?.project === old.project &&
+      c.verifiedRequest?.expectedRev === old.rev &&
+      c.verifiedRequest?.profileId === 'bounded-engineering-v1' &&
+      c.verifiedRequest?.claimIdentity === r.claimIdentity &&
+      c.verifiedRequest?.invocation === r.invocation &&
+      c.verifiedRequest?.executorId === r.executorId &&
+      exact(v, 'schema,id,scopeHash,released,boot,managerInvocation,pid,journalSequence,currentBoot') &&
+      v.schema === 1 &&
+      v.id === r.id &&
+      v.scopeHash === r.scopeHash &&
+      v.released === true &&
+      v.managerInvocation === null &&
+      v.pid === null &&
+      pos(v.journalSequence) &&
+      typeof v.boot === 'string' &&
+      typeof v.currentBoot === 'string',
+  );
+  const clean = (q) =>
+    q?.apiVersion === 'task-service/v1' &&
+    q.id === parsed.refPrefix + id &&
+    q._externalDevId === id &&
+    q.project === old.project &&
+    parsed.policy.projects.includes(q.project) &&
+    q.createdAt === old.createdAt &&
+    ['claimId', 'claimHolder', 'claimTtl', 'claimExpiresAt', 'doneAt', 'result'].every((k) => q[k] === null);
+  check(
+    clean(open) &&
+      clean(queued) &&
+      open.state === 'open' &&
+      open.executor === null &&
+      open.queueGeneration === old.generation &&
+      open.queuedAt === null &&
+      pos(open.rev) &&
+      open.rev >= old.rev + (r.kind === 'stopped' ? 2 : 1) &&
+      queued.state === 'queued' &&
+      queued.workerMayTake === true &&
+      typeof queued.executor === 'string' &&
+      queued.executor.length > 0 &&
+      queued.queueGeneration === old.generation + 1 &&
+      queued.rev === open.rev + 1 &&
+      pos(queued.queuedAt) &&
+      queued.queuedAt >= proof.openObservedAt &&
+      queued.queuedAt <= proof.queuedObservedAt &&
+      typeof queued.title === 'string' &&
+      queued.title.length > 0 &&
+      queued.title.length <= 1000 &&
+      typeof queued.body === 'string' &&
+      open.title === queued.title &&
+      open.body === queued.body &&
+      same(open.kind, queued.kind) &&
+      same(open.area, queued.area) &&
+      !queued.blockedReason,
+  );
+  return queued;
+}
+export function validateOriginRecord(record, gate, digest, parsed, priorSeeds = gate.seed) {
   check(
     exact(record, 'payload,signature') &&
       typeof record.signature === 'string' &&
@@ -104,14 +217,17 @@ export function validateOriginRecord(record, gate, digest, parsed) {
   check(
     exact(p, 'schema,kind,gateSha256,policySha256,issuedAt,releaseUntil,proof,seed,task') &&
       p.schema === 1 &&
-      p.kind === 'post-audit-origin-v1' &&
+      ['post-audit-origin-v1', 'post-audit-successor-v1'].includes(p.kind) &&
       p.gateSha256 === digest &&
       p.policySha256 === originDigest(JSON.stringify(parsed.policy)) &&
       pos(p.issuedAt) &&
       p.releaseUntil === p.issuedAt + parsed.policy.grantMs &&
       verify(null, Buffer.from(JSON.stringify(p)), parsed.key, Buffer.from(record.signature, 'base64url')),
   );
-  const q = validateOriginProof(p.proof, gate, parsed),
+  const successor = p.kind === 'post-audit-successor-v1';
+  const q = successor
+      ? validateSuccessorProof(p.proof, gate, parsed, priorSeeds)
+      : validateOriginProof(p.proof, gate, parsed),
     proofSha256 = originDigest(JSON.stringify(p.proof));
   const s = p.seed,
     t = p.task;
@@ -123,16 +239,16 @@ export function validateOriginRecord(record, gate, digest, parsed) {
         'source,queueId,devId,generation,project,queuedAt,rowSha256,taskSha256,origin,proofSha256,createdAt,rev',
       ) &&
       s.source === 'post-audit' &&
-      s.origin === 'post-audit-new-origin' &&
+      s.origin === (successor ? 'post-audit-successor' : 'post-audit-new-origin') &&
       uuid(s.queueId) &&
       s.devId === q._externalDevId &&
       s.project === q.project &&
-      s.generation === 1 &&
+      s.generation === q.queueGeneration &&
       s.rev === q.rev &&
       s.createdAt === q.createdAt &&
       s.queuedAt === q.queuedAt &&
       s.proofSha256 === proofSha256 &&
-      !gate.seed.some((x) => x.queueId === s.queueId) &&
+      !priorSeeds.some((x) => x.queueId === s.queueId || (x.devId === s.devId && x.generation >= s.generation)) &&
       exact(
         t,
         'id,project,devId,text,status,createdAt,attempts,queueGeneration,trackerKind,trackerArea,migrationOrigin',
@@ -144,13 +260,13 @@ export function validateOriginRecord(record, gate, digest, parsed) {
       t.status === 'pending' &&
       Array.isArray(t.attempts) &&
       t.attempts.length === 0 &&
-      t.queueGeneration === 1 &&
+      t.queueGeneration === s.generation &&
       t.text ===
         `Dev-задача #${q._externalDevId} «${q.title}» — dev_get id=${q._externalDevId} — ${parsed.policy.trackerSiteUrl}?task=${q._externalDevId}` &&
       t.text.length <= 4096 &&
       same(t.trackerKind, q.kind ?? null) &&
       same(t.trackerArea, q.area ?? null) &&
-      same(t.migrationOrigin, { kind: 'post-audit-new-origin', proofSha256 }) &&
+      same(t.migrationOrigin, { kind: s.origin, proofSha256 }) &&
       hash(s.taskSha256) &&
       hash(s.rowSha256) &&
       s.taskSha256 === originDigest(JSON.stringify(t)) &&
@@ -158,6 +274,22 @@ export function validateOriginRecord(record, gate, digest, parsed) {
         originDigest(JSON.stringify([t.id, t.project, t.devId, t.status, t.createdAt, JSON.stringify(t), s.queuedAt])),
   );
   return p;
+}
+// Separate opt-in keeps all previously signed fresh-origin policy digests immutable.
+export function validateSuccessorPolicy(value, parsed, digest) {
+  check(
+    exact(value, 'schema,gateSha256,policySha256,enabled') &&
+      value.schema === 1 &&
+      value.enabled === true &&
+      value.gateSha256 === digest &&
+      value.policySha256 === originDigest(JSON.stringify(parsed.policy)),
+  );
+  return { ...parsed, allowSuccessors: true };
+}
+export function readSuccessorPolicy(dir, parsed, digest, readRootMigrationFile) {
+  const path = join(dir, 'successor-policy.json');
+  if (!lstatSync(path, { throwIfNoEntry: false })) return parsed;
+  return validateSuccessorPolicy(JSON.parse(readRootMigrationFile(path, 65536)), parsed, digest);
 }
 // Root-private staging directory is the only non-record entry exempted.
 // The controller need not traverse it; a final record still requires nlink=1.
@@ -169,29 +301,24 @@ export function validateOriginPublishStaging(path) {
 export function readPostAuditOrigins(dir, gate, digest, { readRootMigrationFile, rootMigrationDirectory }) {
   if (!lstatSync(dir, { throwIfNoEntry: false })) return [];
   rootMigrationDirectory(dir);
-  const parsed = validateOriginPolicy(JSON.parse(readRootMigrationFile(join(dir, 'policy.json'), 65536)), gate, digest);
-  const files = readdirSync(dir).filter((n) => {
-    if (n === '.publish') {
-      validateOriginPublishStaging(join(dir, n));
-      return false;
-    }
-    return n !== 'policy.json';
-  });
-  check(files.length < 10000 && files.every((n) => /^[a-f0-9]{64}\.json$/.test(n)));
-  const records = files.map((name) => {
-    const p = validateOriginRecord(
-      JSON.parse(readRootMigrationFile(join(dir, name), 1024 * 1024)),
-      gate,
-      digest,
-      parsed,
-    );
-    check(name === originFilename(p.proof.queued.id));
-    return p;
-  });
-  check(
-    new Set(records.map((r) => r.seed.devId)).size === records.length &&
-      new Set(records.map((r) => r.seed.queueId)).size === records.length,
+  const parsed = readSuccessorPolicy(
+    dir,
+    validateOriginPolicy(JSON.parse(readRootMigrationFile(join(dir, 'policy.json'), 65536)), gate, digest),
+    digest,
+    readRootMigrationFile,
   );
+  const files=readdirSync(dir).filter(n=>{if(n==='.publish'){validateOriginPublishStaging(join(dir,n));return false;}return !['policy.json','successor-policy.json'].includes(n);});
+  check(files.length < 10000 && files.every((n) => /^[a-f0-9]{64}\.json$/.test(n)));
+  const raw = files.map((name) => ({ name, record: JSON.parse(readRootMigrationFile(join(dir, name), 1024 * 1024)) }));
+  raw.sort((a, b) => (a.record?.payload?.seed?.generation ?? 0) - (b.record?.payload?.seed?.generation ?? 0));
+  const records = [],
+    priorSeeds = [...gate.seed];
+  for (const { name, record } of raw) {
+    const p = validateOriginRecord(record, gate, digest, parsed, priorSeeds);
+    check(name === originFilename(p.proof.queued.id, p.seed.generation));
+    records.push(p);
+    priorSeeds.push(p.seed);
+  }
   return records;
 }
 export const originMatches = (row, p) => {
@@ -202,7 +329,7 @@ export const originMatches = (row, p) => {
     row.project === s.project &&
     row.status === 'queued' &&
     row.workerMayTake === true &&
-    row.queueGeneration === 1 &&
+    row.queueGeneration === s.generation &&
     row.rev === s.rev &&
     row.createdAt === s.createdAt &&
     row.queuedAt === s.queuedAt &&

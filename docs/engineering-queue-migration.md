@@ -223,3 +223,41 @@ incomplete records. Final files remain root-owned 0440 with one link; a crash
 that leaves a temporary link holds the final record until a root operator
 independently verifies no active issuer and reconciles that exact file. Never
 overwrite or regenerate a prior queue identity.
+
+## Stage 2E: audited successor only after canonical closure and physical release
+
+An existing signed fresh-origin grant (initial new-origin seed or post-audit
+record) may receive **exactly one next generation**, not a new identity for the
+same generation. Enable the separate root-owned
+`<gatePath>.origins/successor-policy.json` with
+`{"schema":1,"gateSha256":"<original digest>","policySha256":"<SHA256 of JSON.stringify(parsed original policy)>","enabled":true}`.
+This separate policy never changes a prior signed origin policy or record.
+Do not delete it while successor history exists.
+
+The same issuer timer then checks root-retained Stage2C retirement receipts,
+the exact root enrollment, cached verified canonical closure and matching root
+release permit, re-reads closure independently using the scope's authority
+credential, and invokes Stage2C's root read-only released-reservation observer.
+No successor grant is made for absent/ambiguous retirement, active processes,
+unproved closure, previously used generation, or an arbitrary archived dev ID.
+Only canonical `never-admitted` or `stopped` with an **unused** physical reservation released (null manager/PID and unused-revocation permit) are
+eligible, bound to the exact preceding signed seed, claim and attempt 1.
+
+The issuer must see the old generation in canonical `open` with no active
+claim after retirement; then it must see the explicit new queued generation
+exactly old+1, revision exactly previous observed revision+1, preserved project
+and creation timestamp. For a never-admitted fence with task still queued,
+withdraw it first; the issuer must see this open incarnation before requeue.
+For a stopped return the canonical todo itself may supply the open proof.
+If a user requeues too fast to observe open, it stays held. The issuer does
+not mutate or requeue canonical tasks. Once a successor proof is independently
+confirmed, issue and adoption are automatic within the approved project policy.
+
+The signed successor record binds the prior seed digest, root retirement
+receipt, fresh canonical authority receipt and fresh physical released
+observation. It uses a different deterministic ledger filename and a new
+queue UUID. The local queue preserves the previous terminal record, attempt
+and marker, and adopts only if that exact old local cancellation matches the
+root retired claim/scope. No old record can be revived when a later signed
+generation exists. Unknown historical IDs and ambiguous old effects remain
+held. This source is not live proof of a release, tracker requeue or execution.
