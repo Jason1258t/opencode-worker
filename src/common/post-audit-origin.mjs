@@ -159,11 +159,24 @@ export function validateOriginRecord(record, gate, digest, parsed) {
   );
   return p;
 }
+// Root-private staging directory is the only non-record entry exempted.
+// The controller need not traverse it; a final record still requires nlink=1.
+export function validateOriginPublishStaging(path) {
+  const st = lstatSync(path);
+  check(st.isDirectory() && st.uid === 0 && (st.mode & 0o7777) === 0o700);
+  return path;
+}
 export function readPostAuditOrigins(dir, gate, digest, { readRootMigrationFile, rootMigrationDirectory }) {
   if (!lstatSync(dir, { throwIfNoEntry: false })) return [];
   rootMigrationDirectory(dir);
   const parsed = validateOriginPolicy(JSON.parse(readRootMigrationFile(join(dir, 'policy.json'), 65536)), gate, digest);
-  const files = readdirSync(dir).filter((n) => n !== 'policy.json');
+  const files = readdirSync(dir).filter((n) => {
+    if (n === '.publish') {
+      validateOriginPublishStaging(join(dir, n));
+      return false;
+    }
+    return n !== 'policy.json';
+  });
   check(files.length < 10000 && files.every((n) => /^[a-f0-9]{64}\.json$/.test(n)));
   const records = files.map((name) => {
     const p = validateOriginRecord(

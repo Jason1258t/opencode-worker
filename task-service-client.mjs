@@ -42,7 +42,7 @@ export function isTaskServiceInvocationScope(executorId, profileId) {
   );
 }
 
-function taskServiceTransport({ url, token, timeoutMs = 10000 }) {
+function taskServiceTransport({ url, token, timeoutMs = 10000, readRetries = 0 }) {
   const base = new URL(url);
   valid(
     (base.protocol === 'https:' || (base.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(base.hostname))) &&
@@ -54,13 +54,14 @@ function taskServiceTransport({ url, token, timeoutMs = 10000 }) {
   );
   valid(typeof token === 'string' && token.trim());
   valid(Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
-  async function call(path, method = 'GET', body) {
+  valid(Number.isInteger(readRetries) && readRetries >= 0 && readRetries <= 2);
+  async function once(path, method = 'GET', body) {
     let status;
     try {
       const response = await fetch(base.origin + path, {
         method,
         signal: AbortSignal.timeout(timeoutMs),
-        redirect: 'error',
+        redirect: method === 'GET' && readRetries > 0 ? 'manual' : 'error',
         headers: { Authorization: 'Bearer ' + token, 'Task-Service-Version': 'v1', 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
@@ -77,7 +78,23 @@ function taskServiceTransport({ url, token, timeoutMs = 10000 }) {
       });
     }
   }
-  return call;
+  return async function call(path, method = 'GET', body) {
+    for (let n = 0; ; n++) {
+      try {
+        return await once(path, method, body);
+      } catch (error) {
+        // Retry only independent read transport failure or HTTP 5xx. Auth,
+        // conflicts, malformed HTTP200 and every mutation remain single-shot.
+        if (
+          method !== 'GET' ||
+          n >= readRetries ||
+          !(error.statusCode === undefined || (error.statusCode >= 500 && error.statusCode < 600))
+        )
+          throw error;
+        await new Promise((resolve) => setTimeout(resolve, 300 * (n + 1)));
+      }
+    }
+  };
 }
 
 // One canonical queue read, not a series of independently filtered project reads.

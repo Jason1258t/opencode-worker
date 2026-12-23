@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, readdirSync, lstatSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { engineeringMigrationGate } from '../src/common/engineering-migration.mjs';
-import { validateOriginPolicy, validateOriginRecord, originDigest } from '../src/common/post-audit-origin.mjs';
+import {
+  validateOriginPolicy,
+  validateOriginRecord,
+  validateOriginPublishStaging,
+  originDigest,
+} from '../src/common/post-audit-origin.mjs';
 import { Store } from '../store.mjs';
 import { Worker } from '../worker.mjs';
+import { publishOrigin } from '../tools/origin-publish.mjs';
 
 const H = 'a'.repeat(64),
   sourceMarker = JSON.stringify(['https://fixture.invalid', ['repo-a', 'repo-b'], 'tfc:pack/pack:', 'engineering-v1']);
@@ -195,3 +201,46 @@ test('adoption is transactional, same identity once, no unproved canonical row g
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Origin publication stays in target parent, exclusive and durable; unsafe staging rejected', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'origin-publish-'));
+  try {
+    const target = join(dir, 'receipt.json');
+    publishOrigin(target, { schema: 1, id: 1186 });
+    assert.deepEqual(JSON.parse(readFileSync(target)), { schema: 1, id: 1186 });
+    assert.equal(lstatSync(target).nlink, 1);
+    assert.deepEqual(readdirSync(dir), ['receipt.json']);
+    assert.throws(() => publishOrigin(target, { schema: 1, id: 1199 }), { code: 'EEXIST' });
+    assert.deepEqual(JSON.parse(readFileSync(target)), { schema: 1, id: 1186 });
+    assert.deepEqual(readdirSync(dir), ['receipt.json']);
+    const fake = join(dir, '.publish');
+    symlinkSync(dir, fake);
+    assert.throws(() => validateOriginPublishStaging(fake));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  'Native root publication keeps signed record staging on exact ledger mount',
+  { skip: process.platform !== 'linux' || process.getuid() !== 0 },
+  () => {
+    const dir = mkdtempSync('/var/lib/ocw-origin-publish-test-');
+    try {
+      const target = join(dir, 'receipt.json');
+      publishOrigin(target, { schema: 1, id: 1186 }, 0);
+      const st = lstatSync(target);
+      assert.equal(st.uid, 0);
+      assert.equal(st.mode & 0o7777, 0o440);
+      assert.equal(st.nlink, 1);
+      const staging = join(dir, '.publish');
+      assert.equal(validateOriginPublishStaging(staging), staging);
+      assert.deepEqual(readdirSync(staging), []);
+      assert.throws(() => publishOrigin(target, { schema: 1, id: 1199 }, 0), { code: 'EEXIST' });
+      assert.deepEqual(JSON.parse(readFileSync(target)), { schema: 1, id: 1186 });
+      assert.deepEqual(readdirSync(staging), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

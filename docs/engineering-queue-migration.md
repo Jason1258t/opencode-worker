@@ -203,3 +203,23 @@ receipt; observe an explicit canonical withdrawal/requeue or another authorized
 new generation; bind the new revision, generation and distinct UUID to the
 predecessor proof; retain all archived and local history. Until implemented,
 such tasks remain held. Unknown historical IDs must never be treated as new.
+
+### Issuer read transport and protected mount durability
+
+The dedicated origin issuer opts into at most two retries (three read attempts
+total), with bounded 300/600ms backoff, for an independent canonical GET
+transport failure or HTTP 5xx. Authentication/access and other 4xx, redirects,
+malformed successful responses and every mutation remain single-shot. No
+cached list or inferred proof replaces a failed exact GET. A failed scan
+preserves the prior immutable open observation and does not issue a grant.
+
+Under systemd `ProtectSystem=strict`, the public ledger and root-private
+observation directory may be distinct bind mount IDs even if the device is
+identical. Public signed records are staged inside the ledger's exact
+root-owned mode0700 `.publish` directory and linked exclusively on that same
+mount; observations are staged inside their own target parent. The controller
+ignores only this validated private directory, not arbitrary entries or
+incomplete records. Final files remain root-owned 0440 with one link; a crash
+that leaves a temporary link holds the final record until a root operator
+independently verifies no active issuer and reconciles that exact file. Never
+overwrite or regenerate a prior queue identity.

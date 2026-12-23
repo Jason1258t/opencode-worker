@@ -2,19 +2,9 @@
 // Run as a root-owned periodic oneshot with the pinned config. Read-only canonical
 // GETs; only root-private observation files and signed immutable ledger are written.
 import { createPrivateKey, createPublicKey, randomUUID, sign } from 'node:crypto';
-import {
-  chmodSync,
-  chownSync,
-  closeSync,
-  constants,
-  fsyncSync,
-  linkSync,
-  lstatSync,
-  openSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { publishOrigin } from './origin-publish.mjs';
 import { isDeepStrictEqual as same } from 'node:util';
 import { createTaskServiceQueueReader } from '../task-service-client.mjs';
 import { TrackerClient } from '../tracker-client.mjs';
@@ -40,35 +30,6 @@ const privateFile = (p) => {
   require((lstatSync(p).mode & 0o077) === 0);
   return b;
 };
-const syncdir = (p) => {
-  const fd = openSync(p, constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-};
-function publish(path, value, privateDir, gid = null) {
-  const tmp = join(privateDir, '.origin-' + randomUUID());
-  const fd = openSync(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_WRONLY, 0o600);
-  try {
-    writeFileSync(fd, JSON.stringify(value));
-    if (gid !== null) {
-      chownSync(tmp, 0, gid);
-      chmodSync(tmp, 0o440);
-    }
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    linkSync(tmp, path);
-    syncdir(dirname(path));
-  } finally {
-    unlinkSync(tmp);
-    syncdir(privateDir);
-  }
-}
 function archived(report, id, queueId = null) {
   return (
     report.conflicts.includes(id) ||
@@ -116,7 +77,7 @@ async function scan(spec) {
       same(audit.report.sources, gate.archives),
   );
   const token = privateFile(spec.readerTokenFile).toString().trim();
-  const reader = createTaskServiceQueueReader({ url: parsed.origin, token });
+  const reader = createTaskServiceQueueReader({ url: parsed.origin, token, readRetries: 2 });
   const records = readPostAuditOrigins(dir, gate, digest, { readRootMigrationFile, rootMigrationDirectory });
   const excluded = (id) =>
     !Number.isSafeInteger(id) ||
@@ -151,7 +112,7 @@ async function scan(spec) {
       if (lstatSync(path, { throwIfNoEntry: false })) continue;
       const open = await reader.get(entry.id);
       if (!cleanOpen(open) || excluded(open._externalDevId)) continue;
-      publish(path, { origin: parsed.origin, openObservedAt: Date.now(), open }, spec.observationDir);
+      publishOrigin(path, { origin: parsed.origin, openObservedAt: Date.now(), open });
       observations++;
     }
     if (page.length < 200 || page.at(-1)?.createdAt <= gate.createdAt) break;
@@ -236,7 +197,7 @@ async function scan(spec) {
     const record = { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), key).toString('base64url') };
     validateOriginRecord(record, gate, digest, parsed);
     // Exclusive root publication is the durable identity burn. Never overwrite.
-    publish(join(dir, filename), record, spec.observationDir, spec.gid);
+    publishOrigin(join(dir, filename), record, spec.gid);
     records.push(payload);
     issued++;
   }
