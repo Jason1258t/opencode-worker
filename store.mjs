@@ -560,6 +560,29 @@ export class Store {
     this.mutex?.close();
     this.db.close();
   }
+  adoptPostAuditOrigins(candidates) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { seed, task } of candidates) {
+        const rows = this.db.prepare('select id from tasks where id=? or dev_id=?').all(seed.queueId, seed.devId);
+        const key = 'post-audit-origin:' + seed.queueId;
+        const prev = this.db.prepare('select value from settings where key=?').get(key);
+        if (rows.length || prev) {
+          if (rows.length !== 1 || rows[0].id !== seed.queueId || prev?.value !== seed.proofSha256)
+            throw Error('Post-audit origin held');
+          continue;
+        }
+        this.db
+          .prepare('insert into tasks(id,project,dev_id,status,created,data,queue_at) values(?,?,?,?,?,?,?)')
+          .run(task.id, task.project, task.devId, task.status, task.createdAt, JSON.stringify(task), seed.queuedAt);
+        this.db.prepare('insert into settings(key,value) values(?,?)').run(key, seed.proofSha256);
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
   get(id) {
     const row = this.db.prepare('SELECT data FROM tasks WHERE id=?').get(id);
     if (!row) throw Object.assign(new Error('Задача очереди не найдена'), { statusCode: 404 });
