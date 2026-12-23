@@ -490,6 +490,17 @@ async function stopRetiredActors(pool) {
       if ((await systemctl(['show', '--value', '-p', 'LoadState', unit])) === 'not-found') continue;
       if ((await systemctl(['show', '--value', '-p', 'ActiveState', unit])) !== 'inactive')
         await systemctl(['stop', unit]);
+      // systemd stop leaves a previously failed, already-dead actor in failed
+      // state. Normalize only the exact independently retired unit after
+      // checking there is no tracked process or cgroup; never touch a runner.
+      if ((await systemctl(['show', '--value', '-p', 'ActiveState', unit])) === 'failed') {
+        if (
+          (await systemctl(['show', '--value', '-p', 'MainPID', unit])) !== '0' ||
+          (await systemctl(['show', '--value', '-p', 'ControlGroup', unit])) !== ''
+        )
+          deny();
+        await systemctl(['reset-failed', unit]);
+      }
       if ((await systemctl(['show', '--value', '-p', 'ActiveState', unit])) !== 'inactive') deny();
     }
     immutableWrite(marker, { schema: 1, id, scopeHash: receipt.scopeHash, physical: 'released', actors: 'stopped' });
