@@ -164,3 +164,10 @@ test('known drained-held permits natural retained identity, never unknown/releas
     }
   }
 });
+
+test('Отмена до consume привязана к исходному invocation и не заменяет stopped', () => {
+  const unused = { ...receipt, kind: 'unused', completionId: e.request.invocation };
+  assert.deepEqual(validateVerifiedClosureReceipt(unused, e, 'unused', e.request.invocation), unused);
+  assert.throws(() => validateVerifiedClosureReceipt({ ...unused, completionId }, e, 'unused', completionId));
+  assert.throws(() => validateVerifiedClosureReceipt(unused, e, 'stopped', e.request.invocation));
+});

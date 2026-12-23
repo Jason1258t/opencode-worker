@@ -34,9 +34,10 @@ export function validateVerifiedClosureReceipt(value, e, kind, completionId) {
     'canonicalClosureReceiptSha256',
   ];
   if (
-    !['stopped', 'terminal'].includes(kind) ||
+    !['stopped', 'terminal', 'unused'].includes(kind) ||
     typeof completionId !== 'string' ||
     !uuid.test(completionId) ||
+    (kind === 'unused' && completionId !== e.request.invocation) ||
     !value ||
     typeof value !== 'object' ||
     Array.isArray(value) ||
@@ -61,7 +62,7 @@ export async function prepareReleasePermit(id, kind, completionId) {
   if (
     process.platform !== 'linux' ||
     process.getuid() !== 0 ||
-    !['stopped', 'terminal'].includes(kind) ||
+    !['stopped', 'terminal', 'unused'].includes(kind) ||
     typeof completionId !== 'string' ||
     !uuid.test(completionId)
   )
@@ -77,7 +78,7 @@ export async function prepareReleasePermit(id, kind, completionId) {
   const caPath = join(authority, 'ca.pem');
   const ca = fs.lstatSync(caPath, { throwIfNoEntry: false }) ? readOwned(caPath, 0o444, 65536) : undefined;
   const before = readSupervisedReleaseObservation(id);
-  if (before.purpose === 'unused-revocation' && kind !== 'stopped') fail();
+  if (before.purpose === 'unused-revocation' ? !['unused', 'stopped'].includes(kind) : kind === 'unused') fail();
   const receipt = validateVerifiedClosureReceipt(
     await queryAuthority(e, config.token, ca, kind, completionId),
     e,
