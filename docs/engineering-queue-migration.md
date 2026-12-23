@@ -261,3 +261,36 @@ and marker, and adopts only if that exact old local cancellation matches the
 root retired claim/scope. No old record can be revived when a later signed
 generation exists. Unknown historical IDs and ambiguous old effects remain
 held. This source is not live proof of a release, tracker requeue or execution.
+
+### Future project expansion without rewriting the ledger (next source step)
+
+The initial production pilot policy should contain only the explicitly approved
+project, e.g. `tfc-server`. The current reader intentionally rejects any added
+unrecognized policy files; **do not edit its policy.json or add files for new
+projects yet**. A policy epoch support change is required before expansion.
+
+- Retain the original `policy.json` as epoch 0 at its existing digest, with the
+  original public key and all grant/closure records untouched.
+- Add an immutable root-owned `policy-<sha256>.json` for each separately approved
+  superset of projects (all must remain exact registered projects from the
+  unchanged original gate). The canonical digest is SHA256 of
+  `JSON.stringify(parsedPolicy)`; the file name pins that digest. Keep prior
+  policy public keys, even when rotating a signer.
+- Maintain a root-owned active-policy pointer with previous/current policy
+  digests and monotonic epoch, updated by an exact compare-and-swap only after
+  checking the new policy and signer. It controls **issuance only**. Never
+  invalidate verifiable historical records or extend expired dispatch windows.
+- The reader indexes retained policies by digest and verifies every signed
+  record with the exact `policySha256` in its signed payload; the active pointer
+  is not a substitute for its original policy or signature. Successor opt-in
+  is independently scoped to the issuing epoch. A successor can link to an
+  older epoch's exact prior seed only after verifying its original record and
+  the same canonical closure/physical release proof.
+- On rollback, restore only the active issuance pointer with its CAS receipt;
+  keep all new policy files and grants. Unknown records, changed revisions or
+  missing epochs fail closed. Never regenerate UUIDs or replay historical IDs.
+
+Do not attempt this rollout with only the present single-policy implementation.
+The next source task must provide tests for mixed old/new epoch signature
+validation, project expansion and denial, signer rotation, pointer CAS,
+rollback, missing prior epoch and historical successor across epochs.
