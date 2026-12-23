@@ -78,6 +78,16 @@ export async function registerPhysicalLaunch(id, { controller, taskService }) {
   const result = await registerTaskServiceAdmission({
     controller,
     taskService,
+    readLaunchAuthorization: (observed) => {
+      const current = readRegistrationFile(join(initial.root, 'enrollment.json'), 0, 16384).data;
+      if (
+        !isDeepStrictEqual(current.admission, initial.e.admission) ||
+        !isDeepStrictEqual(current.request, initial.e.request) ||
+        current.managerInvocation !== observed.launch.invocation
+      )
+        deny();
+      return current.launchAuthorization;
+    },
     readTrustedLaunch: async () => {
       frame = await live();
       if (

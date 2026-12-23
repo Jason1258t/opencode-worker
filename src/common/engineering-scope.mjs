@@ -198,3 +198,25 @@ export function validateEngineeringEffect(request, devId, descriptor, artifact, 
     deny();
   return effect;
 }
+// Short physical-launch authorization is distinct from the root-approved
+// engineering admission lease. It binds the independently verified consume
+// receipt and never extends the absolute admission/free deadline.
+export function validEngineeringLaunchAuthorization(value, absoluteExpiresAt, now = Date.now()) {
+  return (
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value).sort().join(',') === 'issuedAt,receiptSha256,validUntil' &&
+    Number.isSafeInteger(value.issuedAt) &&
+    Number.isSafeInteger(value.validUntil) &&
+    Number.isSafeInteger(absoluteExpiresAt) &&
+    Number.isSafeInteger(now) &&
+    value.issuedAt > 0 &&
+    value.issuedAt <= now &&
+    value.validUntil > now &&
+    value.validUntil <= absoluteExpiresAt &&
+    value.validUntil - value.issuedAt <= 120000 &&
+    typeof value.receiptSha256 === 'string' &&
+    /^[a-f0-9]{64}$/.test(value.receiptSha256)
+  );
+}

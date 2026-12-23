@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 import * as fs from 'node:fs';
-import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  validateEngineeringScope,
+  validEngineeringLaunchAuthorization,
+} from './src/common/index.mjs';
 import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
 
 import { join, dirname } from 'node:path';
@@ -961,8 +965,24 @@ export function openSupervisedBroker(id) {
   };
   function permit(name, managerInvocation, boundBoot, purpose) {
     const value = parse(readFile(join(dir, name), 0o444));
+    const engineering = purpose === 'consume' && e.request.profileId === ENGINEERING_PROFILE;
+    const launchAuthorization = engineering ? value?.launchAuthorization : undefined;
     if (
-      !exact(value, ['schema', 'scopeHash', 'boot', 'managerInvocation', 'receiptSha256', 'source', 'purpose']) ||
+      !exact(value, [
+        'schema',
+        'scopeHash',
+        'boot',
+        'managerInvocation',
+        'receiptSha256',
+        'source',
+        'purpose',
+        ...(launchAuthorization ? ['launchAuthorization'] : []),
+      ]) ||
+      (engineering &&
+        (launchAuthorization
+          ? !validEngineeringLaunchAuthorization(launchAuthorization, e.admission.expiresAt) ||
+            launchAuthorization.receiptSha256 !== value.receiptSha256
+          : e.admission.expiresAt - Date.now() > 120000)) ||
       value.schema !== 1 ||
       value.scopeHash !== createHash('sha256').update(scope).digest('hex') ||
       value.boot !== boundBoot ||
@@ -972,6 +992,7 @@ export function openSupervisedBroker(id) {
       value.purpose !== purpose
     )
       fail();
+    return launchAuthorization;
   }
   const inspect = () => {
     revalidate();
@@ -1446,7 +1467,7 @@ export function openSupervisedBroker(id) {
       )
         fail();
       assertRunnerAbsent(e.runnerUid);
-      permit('dispatch-permit.json', null, known.boot, 'consume');
+      const launchAuthorization = permit('dispatch-permit.json', null, known.boot, 'consume');
       const s = manager(unit);
       pinned(s, e, unit);
       if (
@@ -1457,6 +1478,8 @@ export function openSupervisedBroker(id) {
       )
         fail();
       tx(() => {
+        if (!isDeepStrictEqual(launchAuthorization, permit('dispatch-permit.json', null, known.boot, 'consume')))
+          fail();
         if (
           db.prepare('SELECT value FROM broker_mode WHERE id=?').get(id).value !== 'normal' ||
           fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }) ||
@@ -1474,6 +1497,8 @@ export function openSupervisedBroker(id) {
         log('dispatch-unknown');
       });
       // Неопределённый ответ навсегда оставляет tombstone. Повторный start только читает inspect.
+      if (launchAuthorization && !validEngineeringLaunchAuthorization(launchAuthorization, e.admission.expiresAt))
+        return { state: 'dispatch-unknown' };
       execFileSync('/usr/bin/systemctl', ['start', '--no-block', unit], {
         timeout: 5000,
         maxBuffer: 1024,
@@ -1526,7 +1551,13 @@ export function openSupervisedBroker(id) {
         ...witnessEnrollment
       } = e;
       try {
-        writeOnce(root, 'enrollment.json', { ...witnessEnrollment, managerInvocation: live.InvocationID });
+        if (launchAuthorization && !validEngineeringLaunchAuthorization(launchAuthorization, e.admission.expiresAt))
+          return { state: 'dispatch-unknown' };
+        writeOnce(root, 'enrollment.json', {
+          ...witnessEnrollment,
+          managerInvocation: live.InvocationID,
+          ...(launchAuthorization && { launchAuthorization }),
+        });
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
         return { state: 'dispatch-unknown' };
