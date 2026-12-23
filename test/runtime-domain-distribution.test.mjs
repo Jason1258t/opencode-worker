@@ -17,7 +17,7 @@ test('staged installed runtime resolves protected domain imports; symlink destin
     [
       '--input-type=module',
       '-e',
-      "await import('./ordinary-fixed-unit.mjs');await import('./supervised-review.mjs');await import('./src/app/engineering-delivery.mjs');await import('./src/app/engineering-test-runner.mjs');await import('./supervised-model-gate.mjs');await import('./src/app/gateway-registry.mjs');await import('./src/app/engineering-provisioner.mjs');",
+      "await import('./ordinary-fixed-unit.mjs');await import('./supervised-review.mjs');await import('./src/app/engineering-delivery.mjs');await import('./src/app/engineering-test-runner.mjs');await import('./supervised-model-gate.mjs');await import('./src/app/gateway-registry.mjs');await import('./src/app/engineering-provisioner.mjs');await import('./tools/engineering-lifecycle.mjs');",
     ],
     { cwd: dir },
   );
@@ -31,6 +31,7 @@ test('staged installed runtime resolves protected domain imports; symlink destin
     'origin-policy-io.mjs',
     'queue-origin-policy.mjs',
     'engineering-pool-transition.mjs',
+    'engineering-lifecycle.mjs',
   ])
     assert.deepEqual(await readFile(join(dir, 'tools', name)), await readFile(join(root, 'tools', name)));
   const tool = spawnSync(process.execPath, [join(dir, 'tools', 'queue-route-seed.mjs')], { encoding: 'utf8' });

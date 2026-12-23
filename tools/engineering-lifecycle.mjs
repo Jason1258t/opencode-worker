@@ -1,0 +1,755 @@
+#!/usr/bin/env node
+// Root-only scoped lifecycle driver. This never launches the runner directly,
+// changes queue status, invokes a model, pushes arbitrary branches, or writes
+// controller SQLite. Existing native role units and independent TaskService
+// receipts remain the exclusive authorities for each irreversible transition.
+import fs from 'node:fs';
+import { join } from 'node:path';
+import { createHash, createPublicKey, randomUUID, X509Certificate } from 'node:crypto';
+import { request as httpsRequest } from 'node:https';
+import { checkServerIdentity } from 'node:tls';
+import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual as same } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { run } from '../process.mjs';
+import {
+  loadDispatchEnrollment,
+  dispatchScopeHash,
+  readSupervisedReleaseObservation,
+  writeOnce,
+} from '../supervised-broker.mjs';
+import { readRegistrationFile } from '../supervised-registration.mjs';
+import { prepareDispatchPermit } from '../supervised-dispatch-permit.mjs';
+import { prepareReleasePermit } from '../supervised-release-permit.mjs';
+import { validateProvisionerConfig } from '../src/app/engineering-provisioner.mjs';
+import {
+  readRootMigrationFile,
+  rootMigrationDirectory,
+  verifyPoolMembership,
+  dynamicPoolValue,
+  canonicalEngineeringJson,
+  poolSha256,
+  ENGINEERING_PROFILE,
+} from '../src/common/index.mjs';
+
+const base = '/var/lib/ocw-supervised',
+  cfgPath = '/etc/ocw/engineering-provisioner.json',
+  policyPath = '/etc/ocw/engineering-lifecycle.json';
+const deny = () => {
+  throw Error('Protected engineering lifecycle held');
+};
+const id = (v) => typeof v === 'string' && /^[a-f0-9]{32}$/.test(v);
+const uuid = (v) => typeof v === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
+const hex = (v) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+const pos = (v) => Number.isSafeInteger(v) && v > 0;
+const exact = (v, ks) => v && typeof v === 'object' && !Array.isArray(v) && same(Object.keys(v).sort(), [...ks].sort());
+const exists = (p) => Boolean(fs.lstatSync(p, { throwIfNoEntry: false }));
+const hash = (v) => poolSha256(canonicalEngineeringJson(v));
+const rootRead = (p, max = 1048576) => JSON.parse(readRootMigrationFile(p, max));
+const env = { PATH: '/usr/bin:/bin', LC_ALL: 'C' };
+
+export function lifecyclePolicyAllows(policy, candidate, criterion) {
+  if (
+    !exact(policy, ['schema', 'enabled', 'projects']) ||
+    policy.schema !== 1 ||
+    policy.enabled !== true ||
+    !Array.isArray(policy.projects) ||
+    policy.projects.length > 128 ||
+    new Set(policy.projects.map((p) => p?.project)).size !== policy.projects.length ||
+    typeof criterion !== 'string'
+  )
+    return false;
+  const i = candidate?.input;
+  if (!i) return false;
+  const p = policy.projects.find((p) => p.project === i.project);
+  return Boolean(
+    exact(p, ['project', 'repository', 'policySha256', 'checksSha256', 'criterionSha256']) &&
+    p.repository === i.repository &&
+    p.policySha256 === i.policySha256 &&
+    p.checksSha256 === hash(i.checks) &&
+    p.criterionSha256 === poolSha256(criterion) &&
+    [p.policySha256, p.checksSha256, p.criterionSha256].every(hex),
+  );
+}
+function rootDirectory(path, mode = 0o700) {
+  if (!exists(path)) {
+    fs.mkdirSync(path, { mode });
+    fs.chmodSync(path, mode);
+  }
+  rootMigrationDirectory(path);
+  if ((fs.lstatSync(path).mode & 0o7777) !== mode) deny();
+}
+function immutable(dir, name, value) {
+  try {
+    writeOnce(dir, name, value);
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+  }
+  if (!same(readRegistrationFile(join(dir, name), 0, 2 * 1024 * 1024).data, value)) deny();
+  return value;
+}
+function readLocal(cfg) {
+  const filename = join(cfg.stateDir, 'queue.db'),
+    st = fs.lstatSync(filename);
+  if (!st.isFile() || st.uid !== cfg.controllerUid || st.nlink !== 1 || (st.mode & 0o077) !== 0) deny();
+  // Never create root-owned SQLite sidecars in the controller's data directory.
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecar = fs.lstatSync(filename + suffix);
+    if (!sidecar.isFile() || sidecar.uid !== cfg.controllerUid || sidecar.nlink !== 1 || (sidecar.mode & 0o077) !== 0)
+      deny();
+  }
+  const db = new DatabaseSync(filename, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const setting = (k) => db.prepare('select value from settings where key=?').get(k)?.value;
+    const table = db.prepare("select 1 from sqlite_master where type='table' and name='supervised_intent'").get();
+    const result = {
+      marker: setting('supervised-pool'),
+      paused: setting('paused') === 'true',
+      pausedExecutors: ['main', 'freellmapi'].filter((id) => setting('executor-paused:' + id) === 'true'),
+      controlVersion: db.prepare('select version from control_state where id=1').get()?.version,
+      tasks: db
+        .prepare("select data from tasks where status='running'")
+        .all()
+        .map((row) => JSON.parse(row.data)),
+      intents: table ? db.prepare('select * from supervised_intent').all() : [],
+    };
+    db.exec('COMMIT');
+    return result;
+  } finally {
+    db.close();
+  }
+}
+function currentPool(local) {
+  const file = join(base, 'pool.json'),
+    key = join('/etc/ocw-supervised', 'pool-signing.pub');
+  let publicKey;
+  function verified(value) {
+    if (!publicKey) {
+      if ((fs.lstatSync(key).mode & 0o7777) !== 0o444) deny();
+      publicKey = createPublicKey(readRootMigrationFile(key, 8192));
+    }
+    const p = verifyPoolMembership(value, publicKey),
+      encoded = dynamicPoolValue(p),
+      archive = join(base, 'pool-membership-history', String(p.record.version) + '.json');
+    if (dynamicPoolValue(rootRead(archive, 32768)) !== encoded) deny();
+    return { p, encoded };
+  }
+  try {
+    if ((fs.lstatSync(file).mode & 0o7777) !== 0o444) deny();
+    const data = rootRead(file, 32768);
+    if (Array.isArray(data)) {
+      if (JSON.stringify(data) !== local.marker) deny();
+      return { slots: [], dispatchAllowed: false };
+    }
+    const { p, encoded } = verified(data);
+    if (
+      local.marker !== encoded ||
+      exists(join(base, 'pool-membership-history', String(p.record.version + 1) + '.json'))
+    )
+      deny();
+    return { slots: p.record.slots, dispatchAllowed: true };
+  } catch {
+    if (!local.marker || Array.isArray(JSON.parse(local.marker))) deny();
+    const { p, encoded } = verified(JSON.parse(local.marker));
+    if (encoded !== local.marker) deny();
+    return { slots: p.record.slots, dispatchAllowed: false };
+  }
+}
+function brokerRow(e) {
+  const filename = join(base, 'supervisor.db'),
+    s = fs.lstatSync(filename);
+  if (!s.isFile() || s.uid !== 0 || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600) deny();
+  // Never create root-owned SQLite sidecars in the controller's data directory.
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecar = fs.lstatSync(filename + suffix);
+    if (!sidecar.isFile() || sidecar.uid !== cfg.controllerUid || sidecar.nlink !== 1 || (sidecar.mode & 0o077) !== 0)
+      deny();
+  }
+  const db = new DatabaseSync(filename, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const id = e.admission.id,
+      saved = db.prepare('select * from broker_dispatch where id=?').get(id),
+      grant = db.prepare('select * from broker_grant where owner=?').get(id),
+      lane = db.prepare('select * from broker_lane where runner=?').get(e.runnerUid),
+      profile = db.prepare('select scopeHash from broker_profile where id=?').get(id);
+    if (profile?.scopeHash !== dispatchScopeHash(e)) deny();
+    if (
+      saved &&
+      (saved.scope !== JSON.stringify(e) ||
+        grant?.claim !== e.request.claimIdentity ||
+        grant.invocation !== e.request.invocation)
+    )
+      deny();
+    if (saved && !['released', 'withdrawn'].includes(saved.state) && lane?.id !== id) deny();
+    const result = {
+      state: saved?.state ?? 'not-dispatched',
+      mode: db.prepare('select value from broker_mode where id=?').get(id)?.value,
+      manager: saved?.manager ?? null,
+      pid: saved?.pid ?? null,
+    };
+    db.exec('COMMIT');
+    return result;
+  } finally {
+    db.close();
+  }
+}
+function exactTask(local, e) {
+  const r = e.request,
+    row = local.intents.find((x) => x.id === e.admission.id);
+  const task = local.tasks.find(
+    (t) =>
+      t.id === r.queueId &&
+      t.project === r.project &&
+      t.devId === e.devId &&
+      t.queueGeneration === r.generation &&
+      t.attempts.at(-1)?.supervisedId === e.admission.id,
+  );
+  if (
+    !row ||
+    !task ||
+    row.scope_hash !== dispatchScopeHash(e) ||
+    row.claim !== r.claimIdentity ||
+    row.invocation !== r.invocation ||
+    row.queue !== r.queueId ||
+    row.generation !== r.generation
+  )
+    return null;
+  return { row, task };
+}
+function credentials(scopeId) {
+  const dir = process.env.CREDENTIALS_DIRECTORY;
+  if (!id(scopeId) || dir !== '/run/credentials/ocw-engineering-lifecycle@' + scopeId + '.service') deny();
+  const token = readRootMigrationFile(join(dir, 'controller-token'), 128).toString('utf8').trim();
+  if (!/^ocw_[A-Za-z0-9_-]{43}$/.test(token)) deny();
+  return token;
+}
+export function privateLifecycleTransport({ cfg, token, ca }) {
+  const origin = cfg.registrationOrigin,
+    pin = cfg.registrationServerSpkiSha256;
+  if (
+    new URL(origin).origin !== origin ||
+    new URL(origin).protocol !== 'https:' ||
+    origin === cfg.source.url ||
+    !hex(pin) ||
+    !/^ocw_[A-Za-z0-9_-]{43}$/.test(token)
+  )
+    deny();
+  return async function post(ref, action, body) {
+    if (
+      !/^tfc:[\w.-]+\/[\w.-]+:[1-9]\d*$/.test(ref) ||
+      !['reconciliation-report', 'reconciliation-check-signed'].includes(action)
+    )
+      deny();
+    const bytes = Buffer.from(JSON.stringify(body));
+    if (bytes.length > 32768) deny();
+    const url = new URL('/tasks/' + encodeURIComponent(ref) + '/' + action, origin);
+    return new Promise((resolve, reject) => {
+      const req = httpsRequest(
+        url,
+        {
+          method: 'POST',
+          agent: false,
+          signal: AbortSignal.timeout(10000),
+          rejectUnauthorized: true,
+          ...(ca && { ca }),
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Task-Service-Version': 'v1',
+            'Content-Type': 'application/json',
+            'Content-Length': bytes.length,
+          },
+          checkServerIdentity(host, cert) {
+            const normal = checkServerIdentity(host, cert);
+            if (normal) return normal;
+            try {
+              const actual = createHash('sha256')
+                .update(new X509Certificate(cert.raw).publicKey.export({ type: 'spki', format: 'der' }))
+                .digest('hex');
+              if (actual !== pin) return Error('Pinned private lifecycle TLS identity mismatch');
+            } catch {
+              return Error('Pinned private lifecycle TLS identity mismatch');
+            }
+          },
+        },
+        (res) => {
+          if (res.statusCode !== 200 && res.statusCode !== 201) {
+            res.destroy();
+            return reject(Error('Scoped lifecycle report/check held'));
+          }
+          const chunks = [];
+          let n = 0;
+          res.on('data', (b) => {
+            n += b.length;
+            if (n > 32768) res.destroy(Error());
+            else chunks.push(b);
+          });
+          res.on('error', reject);
+          res.on('end', () => {
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+            } catch {
+              reject(Error());
+            }
+          });
+        },
+      );
+      req.on('error', reject);
+      req.end(bytes);
+    });
+  };
+}
+async function publicRead(e, token, action, query) {
+  // Existing already-authorized direct controller read paths, never report or approval writes.
+  if (!['reconciliation-fence', 'reconcile-receipt', 'reconciliation-control'].includes(action)) deny();
+  const url = new URL('/tasks/' + encodeURIComponent(e.ref) + '/' + action, e.taskServiceOrigin);
+  for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+  const res = await fetch(url, {
+    headers: { Authorization: 'Bearer ' + token, 'Task-Service-Version': 'v1' },
+    signal: AbortSignal.timeout(5000),
+    redirect: 'error',
+  });
+  if (!res.ok) {
+    await res.body?.cancel();
+    return null;
+  }
+  const chunks = [];
+  let n = 0;
+  for await (const b of res.body ?? []) {
+    n += b.length;
+    if (n > 32768) deny();
+    chunks.push(b);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+function actualScope(slot, cfg) {
+  const { root, enrollment: e } = loadDispatchEnrollment(slot.id),
+    r = e.request;
+  if (
+    r.profileId !== ENGINEERING_PROFILE ||
+    e.taskServiceOrigin !== cfg.source.url ||
+    e.controllerUid !== cfg.controllerUid ||
+    slot.scopeHash !== dispatchScopeHash(e)
+  )
+    deny();
+  const candidate = rootRead(join(root, 'candidate.json'));
+  const ready = rootRead(join(root, 'provisioner-ready.json'), 32768);
+  const pins = rootRead(join(root, 'execution-pins.json'), 65536);
+  const plan = rootRead(join(base, 'native-plans', slot.id + '.json'), 2 * 1024 * 1024);
+  if (
+    !same(candidate.admission, e.admission) ||
+    !same(candidate.request, r) ||
+    !same(plan.candidate, candidate) ||
+    !same(plan.sealed.dispatchEnrollment, e) ||
+    ready.state !== 'ready' ||
+    ready.admissionId !== slot.id ||
+    ready.candidateSha256 !== hash(candidate) ||
+    !same(pins.request, r)
+  )
+    deny();
+  const life = join(root, 'lifecycle');
+  rootDirectory(life);
+  return { root, e, r, candidate, pins, plan, life, slot, cfg };
+}
+function rootOutput(path, max = 2 * 1024 * 1024) {
+  const bytes = readRootMigrationFile(path, max);
+  return JSON.parse(bytes.toString('utf8'));
+}
+async function command(program, args, timeout = 15000) {
+  const r = await run(program, args, { env, timeout, allowFailure: true });
+  if (r.code !== 0 || r.timedOut) deny();
+  return r.stdout.trim();
+}
+async function systemctl(args, timeout = 15000) {
+  return command('/usr/bin/systemctl', args, timeout);
+}
+async function fixedUnit(ctx, role, output, timeout) {
+  const name = 'ocw-' + role + '-' + ctx.slot.id + '.service',
+    text = ctx.plan.sealed.units?.[name];
+  if (typeof text !== 'string' || !text.includes(' ' + ctx.slot.id + '\n')) deny();
+  const fragment = await systemctl(['show', '--value', '-p', 'FragmentPath', name]);
+  if (
+    !['/run/systemd/system/' + name, '/etc/systemd/system/' + name].includes(fragment) ||
+    readRootMigrationFile(fragment, 65536).toString('utf8') !== text ||
+    (await systemctl(['show', '--value', '-p', 'DropInPaths', name])) !== '' ||
+    (await systemctl(['show', '--value', '-p', 'NeedDaemonReload', name])) !== 'no'
+  )
+    deny();
+  const marker = role + '-intent.json',
+    path = join(ctx.life, marker),
+    out = join('/run/ocw-supervised', ctx.slot.id, output);
+  if (!exists(path)) {
+    // No ambiguous replay of an already started effect-bearing role.
+    if (exists(out)) deny();
+    immutable(ctx.life, marker, { schema: 1, id: ctx.slot.id, scopeHash: ctx.slot.scopeHash, role });
+    await systemctl(['start', name], timeout);
+  } else if (
+    !same(readRegistrationFile(path, 0, 4096).data, { schema: 1, id: ctx.slot.id, scopeHash: ctx.slot.scopeHash, role })
+  )
+    deny();
+  if (
+    (await systemctl(['show', '--value', '-p', 'ActiveState', name])) !== 'inactive' ||
+    (await systemctl(['show', '--value', '-p', 'Result', name])) !== 'success' ||
+    (await systemctl(['show', '--value', '-p', 'ExecMainStatus', name])) !== '0' ||
+    !exists(out)
+  )
+    deny();
+  return rootOutput(out);
+}
+async function controllerEvidence(ctx) {
+  const { e, cfg, slot } = ctx;
+  const text = await command('/usr/bin/setpriv', [
+    '--reuid=' + e.controllerUid,
+    '--regid=' + cfg.controllerGid,
+    '--groups=' + e.witnessReadGid,
+    '--inh-caps=-all',
+    '--ambient-caps=-all',
+    '--no-new-privs',
+    '--',
+    '/usr/bin/node',
+    '/opt/opencode-worker/supervised-evidence.mjs',
+    'terminal',
+    slot.id,
+    'code-effect',
+  ]);
+  const data = JSON.parse(text);
+  if (data.historical !== true) deny();
+  return data.evidence;
+}
+function reportReceipt(response, ctx, intent) {
+  const { e, r } = ctx;
+  if (
+    !exact(response, [
+      'schema',
+      'taskId',
+      'claimIdentity',
+      'invocation',
+      'completionId',
+      'artifact',
+      'reportId',
+      'recordedAt',
+      'replayed',
+    ]) ||
+    response.schema !== 1 ||
+    response.taskId !== e.devId ||
+    response.claimIdentity !== r.claimIdentity ||
+    response.invocation !== r.invocation ||
+    response.completionId !== intent.completionId ||
+    response.artifact !== intent.artifact ||
+    !pos(response.reportId) ||
+    !pos(response.recordedAt) ||
+    typeof response.replayed !== 'boolean'
+  )
+    deny();
+  const { replayed: _replayed, ...fixed } = response;
+  return fixed;
+}
+function hold(ctx, reason) {
+  const dir = join(ctx.root, 'operator'),
+    path = join(dir, 'lifecycle-hold.json');
+  if (!exists(path))
+    immutable(dir, 'lifecycle-hold.json', {
+      schema: 1,
+      id: ctx.slot.id,
+      scopeHash: ctx.slot.scopeHash,
+      claimIdentity: ctx.r.claimIdentity,
+      invocation: ctx.r.invocation,
+      reason,
+      recordedAt: Date.now(),
+    });
+  return { state: 'held', reason };
+}
+async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
+  const { root, e, r, slot, life } = ctx,
+    operator = join(root, 'operator');
+  const opRead = (name) => readRegistrationFile(join(operator, name), 0, 2 * 1024 * 1024).data;
+  const opPut = (name, data) => immutable(operator, name, data);
+  const local = readLocal(ctx.cfg),
+    current = exactTask(local, e),
+    broker = brokerRow(e);
+  if (!current) return { state: 'idle' };
+  const { row } = current;
+  if (broker.state === 'reserved' && row.phase === 'consumed' && !row.stop) {
+    if (
+      !dispatchAllowed ||
+      local.paused ||
+      local.pausedExecutors.includes(r.executorId) ||
+      local.controlVersion !== e.taskServiceStateVersion ||
+      broker.mode !== 'normal'
+    )
+      return { state: 'held-paused' };
+    if (e.admission.expiresAt <= Date.now()) return hold(ctx, 'consumed-admission-expired-before-dispatch');
+    // Real authority receipt plus root physical reserved observation, not a local inference.
+    const permit = join(root, 'supervisor/dispatch-permit.json');
+    if (exists(permit)) {
+      const existing = readRegistrationFile(permit, 0, 16384).data;
+      if (existing.launchAuthorization && existing.launchAuthorization.validUntil <= Date.now())
+        return hold(ctx, 'consumed-short-launch-authorization-expired');
+      return { state: 'dispatch-permit-ready' };
+    }
+    await prepareDispatchPermit(slot.id);
+    return { state: 'dispatch-permit-ready' };
+  }
+  if (broker.state !== 'drained-held' && broker.state !== 'reserved') return { state: 'waiting-physical' };
+  const completion = join(root, 'activation/completion.json'),
+    stopCompletion = join(root, 'activation/stop-completion.json');
+  if (exists(completion)) {
+    const binding = readRegistrationFile(completion, e.controllerUid, 16384).data;
+    if (!uuid(binding.completionId) || binding.start?.claimIdentity !== r.claimIdentity) deny();
+    const committed = await publicRead(e, token, 'reconcile-receipt', { completionId: binding.completionId });
+    if (committed?.receipt?.completionId === binding.completionId) {
+      await prepareReleasePermit(slot.id, 'terminal', binding.completionId);
+      return { state: 'terminal-release-ready' };
+    }
+  }
+  if (exists(stopCompletion)) {
+    const binding = readRegistrationFile(stopCompletion, e.controllerUid, 16384).data;
+    const control = await publicRead(e, token, 'reconciliation-control', { claimIdentity: r.claimIdentity });
+    if (control?.control?.state === 'stopped') {
+      await prepareReleasePermit(slot.id, 'stopped', binding.completionId);
+      return { state: 'stop-release-ready' };
+    }
+  }
+  if (broker.state !== 'drained-held' || row.phase !== 'registered' || row.stop || exists(join(root, 'cancelled')))
+    return { state: 'waiting-terminal' };
+  const observed = readSupervisedReleaseObservation(slot.id),
+    terminal = await controllerEvidence(ctx);
+  if (terminal?.phase === 'definitive-process-failure')
+    return hold(ctx, 'native-process-failure-needs-no-effect-recovery');
+  if (
+    terminal?.phase !== 'process-exited-success' ||
+    terminal.exit !== 0 ||
+    terminal.invocation !== observed.managerInvocation ||
+    terminal.boot !== observed.boot
+  )
+    return { state: 'waiting-witness' };
+  return driveEngineeringSuccess(ctx, observed, {
+    post,
+    policy,
+    io: {
+      has: (area, name) => exists(join(area === 'operator' ? operator : life, name)),
+      get: (area, name) => (area === 'operator' ? opRead(name) : rootRead(join(life, name))),
+      put: (area, name, v) => (area === 'operator' ? opPut(name, v) : immutable(life, name, v)),
+      hold: (reason) => hold(ctx, reason),
+      collect: () => command('/usr/bin/node', ['/opt/opencode-worker/supervised-review.mjs', 'collect', slot.id]),
+      unit: (role, output, timeout) => fixedUnit(ctx, role, output, timeout),
+      readFence: () => publicRead(e, token, 'reconciliation-fence', { claimIdentity: r.claimIdentity }),
+      effect: () => command('/usr/bin/node', ['/opt/opencode-worker/supervised-review.mjs', 'effect', slot.id]),
+      completion: () => (exists(completion) ? readRegistrationFile(completion, e.controllerUid, 16384).data : null),
+    },
+  });
+}
+// Pure phase composition with explicit adapters. Production above supplies only
+// pinned Root/native role and protected TaskService adapters. Tests can drive
+// the same ordering with isolated artifact/role/transport fixtures.
+export async function driveEngineeringSuccess(ctx, observed, { post, policy, io }) {
+  const { e, r, slot } = ctx;
+  if (io.has('operator', 'lifecycle-hold.json'))
+    return { state: 'held', reason: io.get('operator', 'lifecycle-hold.json').reason };
+  if (!lifecyclePolicyAllows(policy, ctx.candidate, ctx.pins.pairScope[13]))
+    return io.hold('objective-auto-approval-policy-not-enrolled');
+  // Collect actual native runner artifact; root helper never creates a fabricated review.
+  if (!io.has('operator', 'artifact.json')) {
+    try {
+      await io.collect();
+    } catch {
+      return io.hold('native-artifact-invalid-or-unverified');
+    }
+  }
+  const collected = io.get('operator', 'artifact.json');
+  if (
+    collected.action !== 'collect' ||
+    collected.scopeHash !== slot.scopeHash ||
+    collected.invocation !== observed.managerInvocation ||
+    collected.boot !== observed.boot ||
+    collected.pid !== observed.saved.pid
+  )
+    deny();
+  const digest = poolSha256(JSON.stringify(collected.artifact));
+  const intent = io.has('lifecycle', 'report-intent.json')
+    ? io.get('lifecycle', 'report-intent.json')
+    : io.put('lifecycle', 'report-intent.json', {
+        claimIdentity: r.claimIdentity,
+        invocation: r.invocation,
+        completionId: randomUUID(),
+        artifact: digest,
+      });
+  if (
+    !same(intent, {
+      claimIdentity: r.claimIdentity,
+      invocation: r.invocation,
+      completionId: intent.completionId,
+      artifact: digest,
+    }) ||
+    !uuid(intent.completionId)
+  )
+    deny();
+  const report = io.has('lifecycle', 'report-receipt.json')
+    ? io.get('lifecycle', 'report-receipt.json')
+    : io.put(
+        'lifecycle',
+        'report-receipt.json',
+        reportReceipt(await post(e.ref, 'reconciliation-report', intent), ctx, intent),
+      );
+  if (
+    !same(report, {
+      schema: 1,
+      taskId: e.devId,
+      ...intent,
+      reportId: report.reportId,
+      recordedAt: report.recordedAt,
+    }) ||
+    !pos(report.reportId) ||
+    !pos(report.recordedAt)
+  )
+    deny();
+  io.put('operator', 'decision.json', {
+    scopeHash: slot.scopeHash,
+    approvedDigest: digest,
+    reportId: report.reportId,
+    completionId: intent.completionId,
+  });
+  if (!io.has('operator', 'engineering-prepared.json')) {
+    try {
+      const prepared = await io.unit('engineering-prepare', 'engineering-prepare.json', 185000);
+      if (
+        !prepared?.semanticReceipt ||
+        prepared.effect?.artifactSha256 !== digest ||
+        prepared.checkScope?.reportId !== report.reportId
+      )
+        deny();
+      io.put('operator', 'engineering-prepared.json', prepared);
+    } catch {
+      return io.hold('objective-semantic-check-failed-or-unverified');
+    }
+  }
+  const prepared = io.get('operator', 'engineering-prepared.json');
+  if (!io.has('operator', 'approval.json')) {
+    // Root policy is consent only for the exact independent check receipt and
+    // canonical create-only branch. No general admin token or runner approval.
+    const approval = await io.unit('review-approve', 'approve.json', 15000);
+    if (
+      !approval?.scope ||
+      approval.scope.artifact !== digest ||
+      approval.scope.reportId !== report.reportId ||
+      !approval.operatorSignature
+    )
+      deny();
+    io.put('operator', 'approval.json', approval);
+  }
+  if (!io.has('operator', 'engineering-receipt.json')) {
+    try {
+      const delivered = await io.unit('engineering-execute', 'engineering-execute.json', 185000);
+      if (
+        delivered.state !== 'verified' ||
+        !delivered.receipt ||
+        !same(delivered.receipt.record?.effect, prepared.effect)
+      )
+        return io.hold('git-effect-unknown-or-unverified');
+      io.put('operator', 'engineering-receipt.json', delivered.receipt);
+    } catch {
+      return io.hold('git-effect-unknown-or-unverified');
+    }
+  }
+  if (!io.has('operator', 'check.json')) {
+    const check = await io.unit('review-check', 'check.json', 15000);
+    if (
+      !check.signature ||
+      !check.operatorSignature ||
+      check.scope?.artifact !== digest ||
+      check.scope.reportId !== report.reportId
+    )
+      deny();
+    io.put('operator', 'check.json', check);
+  }
+  const check = io.get('operator', 'check.json');
+  if (!io.has('lifecycle', 'check-ack.json')) {
+    const ack = await post(e.ref, 'reconciliation-check-signed', check);
+    if (!same(ack, { applied: { done: [] } })) deny();
+    io.put('lifecycle', 'check-ack.json', ack);
+  }
+  if (!io.has('operator', 'fence.json')) {
+    const response = await io.readFence();
+    if (!hex(response?.fence)) deny();
+    io.put('operator', 'fence.json', {
+      scopeHash: slot.scopeHash,
+      reportId: report.reportId,
+      fence: response.fence,
+      completionId: intent.completionId,
+    });
+  }
+  if (!io.has('operator', 'effect.json')) await io.effect();
+  const binding = io.completion();
+  if (!binding) return { state: 'waiting-controller-seal' };
+  if (
+    binding.completionId !== intent.completionId ||
+    binding.reportId !== report.reportId ||
+    binding.start?.claimIdentity !== r.claimIdentity
+  )
+    deny();
+  if (!io.has('operator', 'witness.json')) {
+    const witness = await io.unit('review-witness', 'witness.json', 15000);
+    io.put('operator', 'witness.json', witness);
+  }
+  return { state: 'waiting-canonical-terminal' };
+}
+function lifecycleConfig() {
+  if (process.platform !== 'linux' || process.getuid() !== 0) deny();
+  if ((fs.lstatSync(cfgPath).mode & 0o7777) !== 0o444) deny();
+  return validateProvisionerConfig(rootRead(cfgPath));
+}
+export async function engineeringLifecycleScan() {
+  const cfg = lifecycleConfig(),
+    { slots } = currentPool(readLocal(cfg));
+  return Promise.all(
+    slots.map(async (slot) => {
+      const unit = 'ocw-engineering-lifecycle@' + slot.id + '.service';
+      if (['active', 'activating'].includes(await systemctl(['show', '--value', '-p', 'ActiveState', unit])))
+        return { id: slot.id, state: 'busy' };
+      await systemctl(['start', '--no-block', unit]);
+      return { id: slot.id, state: 'scheduled' };
+    }),
+  );
+}
+export async function engineeringLifecycleTick(scopeId) {
+  if (!id(scopeId)) deny();
+  const cfg = lifecycleConfig(),
+    token = credentials(scopeId);
+  if ((fs.lstatSync(policyPath).mode & 0o7777) !== 0o444) deny();
+  const policy = rootRead(policyPath, 65536),
+    membership = currentPool(readLocal(cfg)),
+    slot = membership.slots.find((s) => s.id === scopeId);
+  if (!slot) return { id: scopeId, state: 'not-member' };
+  let ca;
+  if (cfg.registrationCaSha256 !== null) {
+    ca = readRootMigrationFile('/etc/ocw/provisioner/registration-ca.pem', 65536);
+    if (poolSha256(ca) !== cfg.registrationCaSha256) deny();
+  }
+  const post = privateLifecycleTransport({ cfg, token, ca });
+  try {
+    return {
+      id: scopeId,
+      ...(await processScope(actualScope(slot, cfg), {
+        post,
+        token,
+        policy,
+        dispatchAllowed: membership.dispatchAllowed,
+      })),
+    };
+  } catch {
+    return { id: scopeId, state: 'held-unverified' };
+  }
+}
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    const [op, scopeId, ...extra] = process.argv.slice(2);
+    if (extra.length || !((op === 'scan' && scopeId === undefined) || (op === 'scope' && id(scopeId)))) deny();
+    console.log(
+      JSON.stringify(op === 'scan' ? await engineeringLifecycleScan() : await engineeringLifecycleTick(scopeId)),
+    );
+  } catch {
+    console.error('Protected engineering lifecycle held');
+    process.exitCode = 78;
+  }
+}

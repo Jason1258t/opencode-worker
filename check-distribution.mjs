@@ -54,6 +54,7 @@ const REQUIRED = [
   'src/storage/pool-membership.mjs',
   'src/app/dynamic-pool-policy.mjs',
   'tools/engineering-pool-transition.mjs',
+  'tools/engineering-lifecycle.mjs',
   'src/common/engineering-scope.mjs',
   'src/common/engineering-artifact.mjs',
   'src/common/engineering-route.mjs',
@@ -72,6 +73,9 @@ const REQUIRED = [
   'deploy/engineering-provisioner/ocw-engineering-provisioner.service',
   'deploy/engineering-provisioner/ocw-engineering-provisioner-preflight.service',
   'deploy/engineering-provisioner/ocw-engineering-provisioner.timer',
+  'deploy/engineering-provisioner/ocw-engineering-lifecycle.service',
+  'deploy/engineering-provisioner/ocw-engineering-lifecycle@.service',
+  'deploy/engineering-provisioner/ocw-engineering-lifecycle.timer',
 ];
 // Root-установщик запускается владельцем вручную, а не воркером; его обращения к системным
 // путям — часть штатной установки, поэтому из деструктивного скана он исключён (bash -n всё равно проверяется).

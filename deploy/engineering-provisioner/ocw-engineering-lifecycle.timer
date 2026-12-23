@@ -1,0 +1,10 @@
+[Unit]
+Description=Drive protected OCW engineering lifecycle without per-task root
+
+[Timer]
+OnBootSec=45
+OnUnitInactiveSec=2
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

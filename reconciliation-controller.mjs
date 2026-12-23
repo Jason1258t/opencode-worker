@@ -135,7 +135,13 @@ function effectBinding(d, scope) {
 function effectState(e, binding, checker, wanted, registeredAt, now) {
   if (e == null) return 'pending';
   if (
-    !keys(e, EFFECT) ||
+    !keys(
+      e,
+      binding.profileId === ENGINEERING_PROFILE && Object.hasOwn(e, 'completionId')
+        ? 'binding,checkerId,checks,completionId,delivery,fence,kind,recordedAt,reportId,schema'
+        : EFFECT,
+    ) ||
+    (e.completionId !== undefined && !xmatch(e.completionId, UUID)) ||
     e.schema !== 1 ||
     e.checkerId !== checker ||
     e.kind !== wanted ||
@@ -311,7 +317,7 @@ export function openReconciliationController({
       else if (now() >= row.deadline) held.run('proof-timeout');
       else if (state !== 'pending') {
         // Seal the independently observed fence exactly once; no tracker refresh/re-fence path.
-        save.run(JSON.stringify(terminalIntent(d.receipt, e.fence)), state);
+        save.run(JSON.stringify(terminalIntent(d.receipt, e.fence, e.completionId)), state);
       }
     }
     return get();

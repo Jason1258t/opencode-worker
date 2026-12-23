@@ -84,7 +84,14 @@ export function validateSupervisedTerminal(enrollment, frame, terminal, binding)
 /** Эффект подтверждает отдельный оператор; отсутствие файла означает ожидание, а не отсутствие эффекта. */
 export function validateSupervisedEffect(effect, binding, checkerId, now = Date.now()) {
   if (
-    !exact(effect, 'binding,checkerId,checks,delivery,fence,kind,recordedAt,reportId,schema') ||
+    !exact(
+      effect,
+      binding.profileId === 'bounded-engineering-v1' && Object.hasOwn(effect ?? {}, 'completionId')
+        ? 'binding,checkerId,checks,completionId,delivery,fence,kind,recordedAt,reportId,schema'
+        : 'binding,checkerId,checks,delivery,fence,kind,recordedAt,reportId,schema',
+    ) ||
+    (effect?.completionId !== undefined &&
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(effect.completionId)) ||
     effect.schema !== 1 ||
     typeof checkerId !== 'string' ||
     !slug.test(checkerId) ||
