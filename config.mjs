@@ -1,5 +1,6 @@
 import {
   validateNvidiaUnlimitedAdmission,
+  validateSybilFreeAdmission,
   validateFreellmapiTaskBudgetAdmission,
 } from './bounded-executor-admission.mjs';
 import { validateTrackerPrivateRoute } from './tracker-private-route.mjs';
@@ -441,6 +442,7 @@ export function loadConfig(file = defaultConfigPath()) {
   if (config.trackerPrivateRoute !== undefined) validateTrackerPrivateRoute(config.trackerPrivateRoute);
   validateQuotaSources(config.trustedQuotaSources);
   validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
+  validateSybilFreeAdmission(config.sybilFreeAdmission);
   validateFreellmapiTaskBudgetAdmission(config.freellmapiTaskBudgetAdmission);
   validateBoundedFreellmapiRoutes(config.boundedFreellmapiRoutes);
   return config;

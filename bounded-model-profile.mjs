@@ -1,4 +1,4 @@
-import { ENGINEERING_PROFILE } from './src/common/index.mjs';
+import { ENGINEERING_PROFILE, SYBIL_MODELS } from './src/common/index.mjs';
 import { pilotOpenCodeEnvironment } from './freellmapi.mjs';
 import { BOUNDED_DOCS_PROFILE, validateBoundedFreellmapiRoutes } from './ordinary-execution.mjs';
 
@@ -41,7 +41,11 @@ export function boundedUnitExecutionConfig(descriptor, bridge) {
     !exact(descriptor, ['executorId', 'profileId', 'model', 'transport']) ||
     ![BOUNDED_DOCS_PROFILE, ENGINEERING_PROFILE].includes(descriptor.profileId) ||
     (descriptor.profileId === ENGINEERING_PROFILE &&
-      (descriptor.transport !== 'opencode' || !descriptor.model?.startsWith('nvidia/'))) ||
+      (descriptor.transport !== 'opencode' ||
+        !(
+          descriptor.model?.startsWith('nvidia/') ||
+          (descriptor.executorId === 'freellmapi' && SYBIL_MODELS.includes(descriptor.model))
+        ))) ||
     !/^[a-z][a-z0-9-]{0,62}$/.test(descriptor.transport ?? '') ||
     typeof descriptor.model !== 'string' ||
     descriptor.model.length > 128
@@ -51,6 +55,13 @@ export function boundedUnitExecutionConfig(descriptor, bridge) {
   const provider = descriptor.model.split('/')[0];
   if (provider === 'nvidia') {
     if (!/^nvidia\/[a-zA-Z0-9][a-zA-Z0-9_:./-]*$/.test(descriptor.model)) reject();
+  } else if (provider === 'sybil') {
+    if (
+      descriptor.profileId !== ENGINEERING_PROFILE ||
+      descriptor.executorId !== 'freellmapi' ||
+      !SYBIL_MODELS.includes(descriptor.model)
+    )
+      reject();
   } else if (provider === 'freellmapi') {
     if (!descriptor.model.startsWith('freellmapi/')) reject();
     validateBoundedFreellmapiRoutes([descriptor.model.slice('freellmapi/'.length)]);
@@ -72,7 +83,7 @@ export function boundedUnitExecutionConfig(descriptor, bridge) {
 export function boundedOpenCodeEnvironment({ home, config, key }) {
   const provider = config.boundedExecutorProvider;
   const url = boundedBridgeURL(config.boundedModelBridge);
-  if (!['nvidia', 'freellmapi'].includes(provider) || !config.model.startsWith(provider + '/')) reject();
+  if (!['nvidia', 'freellmapi', 'sybil'].includes(provider) || !config.model.startsWith(provider + '/')) reject();
   boundedUnitExecutionConfig(
     {
       executorId: config.boundedExecutorId,
@@ -97,9 +108,10 @@ export function boundedOpenCodeEnvironment({ home, config, key }) {
   const entry = inline.provider.freellmapi;
   inline.enabled_providers = [provider];
   inline.model = inline.small_model = config.model;
-  inline.provider = { nvidia: { ...entry, name: 'NVIDIA', env: ['NVIDIA_API_KEY'] } };
+  const keyName = provider === 'sybil' ? 'SYBIL_API_KEY' : 'NVIDIA_API_KEY';
+  inline.provider = { [provider]: { ...entry, name: provider === 'sybil' ? 'Sybil' : 'NVIDIA', env: [keyName] } };
   delete env.FREELLMAPI_API_KEY;
-  env.NVIDIA_API_KEY = key;
+  env[keyName] = key;
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify(inline);
   return env;
 }

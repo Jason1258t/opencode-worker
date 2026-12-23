@@ -17,7 +17,7 @@ import { monitorCall, eventModel } from './quota-monitor.mjs';
 export async function openQuotaSession({ provider, dir, config }, env) {
   if (
     config.boundedModelBridge !== undefined &&
-    (!['nvidia', 'freellmapi'].includes(provider) || config.boundedExecutorProvider !== provider)
+    (!['nvidia', 'freellmapi', 'sybil'].includes(provider) || config.boundedExecutorProvider !== provider)
   )
     throw Error('Несовместимый ограниченный model bridge');
   const base =
@@ -179,6 +179,7 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
       // Legacy большие тела передаются без ограничения длины, но не разбираются.
       const model = bytes <= 1048576 ? eventModel(Buffer.concat(chunks).toString('utf8')) : undefined;
       if (abort.signal.aborted) return;
+      gate?.beforeDispatch?.();
       const call = monitorCall(provider, model, 'opencode', 'live', journal);
       if (budget && !call) throw Error('Нет журнала ограниченного вызова');
       let upstream;
@@ -193,6 +194,7 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
       upstream.once('error', (error) => call?.failure(error));
       const received = once(upstream, 'response').then(([response]) => {
         call?.headers(response);
+        gate?.response?.(response);
         return response;
       });
       const send = pipeline(
@@ -243,7 +245,13 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
     const done = exchange()
       .catch((error) => {
         if (res.destroyed) return;
-        if (!res.headersSent) res.writeHead(error.boundedRejection === true ? error.statusCode : 502).end();
+        if (!res.headersSent)
+          res
+            .writeHead(
+              error.boundedRejection === true ? error.statusCode : 502,
+              error.retryAfter ? { 'retry-after': String(error.retryAfter) } : {},
+            )
+            .end();
         else res.destroy();
       })
       .finally(() => {

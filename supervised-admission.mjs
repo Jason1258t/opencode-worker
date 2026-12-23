@@ -99,7 +99,15 @@ export async function publishSupervisedSlot(worker, task, e, policy, stillReady)
   const { store, directChannel } = worker;
   const { request: r } = e;
   const provider = policy.model.split('/')[0];
-  if (!['nvidia', 'freellmapi'].includes(provider) || policy.executorId !== r.executorId) deny();
+  if (
+    !['nvidia', 'freellmapi', 'sybil'].includes(provider) ||
+    (provider === 'sybil' &&
+      (r.executorId !== 'freellmapi' ||
+        r.engineeringScope?.providerRoute?.model !== policy.model ||
+        r.engineeringScope.providerRoute.freeUntil <= Date.now())) ||
+    policy.executorId !== r.executorId
+  )
+    deny();
   const ready = () =>
     stillReady() === true &&
     !worker.stopping &&
@@ -118,6 +126,7 @@ export async function publishSupervisedSlot(worker, task, e, policy, stillReady)
     provider,
     executorId: r.executorId,
     model: policy.model,
+    ...(provider === 'sybil' && { transport: policy.transport }),
     unit: 'ocw-supervised-' + e.admission.id + '.service',
     supervisedId: e.admission.id,
     dir: join(dirname(store.file), 'supervised', e.admission.id),
@@ -219,7 +228,13 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
       if (
         !policy.ok ||
         policy.scopeDigest !== spec.scopeDigest ||
-        policy.budgetBasis !== (policy.model.startsWith('nvidia/') ? 'owner-unlimited' : 'owner-task-budget') ||
+        policy.budgetBasis !==
+          (policy.model.startsWith('nvidia/')
+            ? 'owner-unlimited'
+            : policy.model.startsWith('sybil/')
+              ? 'owner-sybil-free'
+              : 'owner-task-budget') ||
+        !isDeepStrictEqual(policy.providerRoute, r.engineeringScope?.providerRoute) ||
         policy.executorId !== r.executorId ||
         policy.model !== spec.descriptor.model ||
         policy.transport !== spec.descriptor.transport ||

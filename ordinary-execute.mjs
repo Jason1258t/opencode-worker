@@ -47,7 +47,7 @@ export async function executeOrdinaryBrief({
     !(
       isBoundedEngineering(profile) &&
       config.boundedProfileId === profile.profile &&
-      config.boundedExecutorProvider === 'nvidia' &&
+      ['nvidia', 'sybil'].includes(config.boundedExecutorProvider) &&
       profile.requiredTools.join(',') === 'read,edit'
     )
   )

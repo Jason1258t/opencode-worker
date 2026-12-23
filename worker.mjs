@@ -473,6 +473,7 @@ export class Worker {
       trustedQuota: this.trustedQuota?.snapshot() ?? { routingEnabled: false, slots: {} },
       // Решение владельца отделено от наблюдений провайдера; само не включает bounded runtime.
       nvidiaUnlimitedAdmission: this.config.nvidiaUnlimitedAdmission ?? null,
+      ...(this.config.sybilFreeAdmission && { sybilFreeAdmission: this.config.sybilFreeAdmission }),
       freellmapiTaskBudgetAdmission: this.config.freellmapiTaskBudgetAdmission ?? null,
       opencode: this.opencodeUpdateState(),
       speedProbe: this.speedProbeStatus(),
@@ -916,6 +917,7 @@ export class Worker {
   /** Провайдер задачи: провайдер запущенной попытки, иначе слот из стора, иначе NVIDIA. */
   taskProvider(task) {
     const attempt = task?.attempts?.at(-1);
+    if (attempt?.supervisedId && attempt.provider === 'sybil') return 'sybil';
     if (attempt?.provider === SLOT_FREELLM || task?.slot === SLOT_FREELLM) return SLOT_FREELLM;
     if (attempt?.provider === SLOT_OLLAMA || task?.slot === SLOT_OLLAMA) return SLOT_OLLAMA;
     if (attempt?.provider === SLOT_NVIDIA || task?.slot === SLOT_NVIDIA) return SLOT_NVIDIA;
@@ -1211,7 +1213,8 @@ export class Worker {
           slots.has(id) ||
           attempt.ordinaryAdmission?.executorId !== id ||
           task.slot !== attempt.provider ||
-          !['nvidia', 'freellmapi'].includes(attempt.provider) ||
+          !['nvidia', 'freellmapi', 'sybil'].includes(attempt.provider) ||
+          (attempt.provider === 'sybil' && (id !== 'freellmapi' || attempt.transport !== 'opencode')) ||
           !attempt.model?.startsWith(attempt.provider + '/')
         )
           return true;
@@ -1277,6 +1280,7 @@ export class Worker {
           ? { number: attempt.number, startedAt: attempt.startedAt ?? null, branch: attempt.branch ?? null }
           : null,
         model,
+        ...(attempt?.provider === 'sybil' && { transport: attempt.transport }),
         tier: evaluation?.tier ?? null,
         reason: parts.length ? parts.join(' — ') : null,
       };
@@ -1361,6 +1365,7 @@ export class Worker {
         startedAt: task.startedAt,
         provider: this.taskProvider(task),
         model: this.taskModel(task),
+        ...(attempt.provider === 'sybil' && { transport: attempt.transport }),
         attempt: {
           number: attempt.number,
           startedAt: attempt.startedAt,

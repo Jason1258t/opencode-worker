@@ -175,3 +175,143 @@ test('Физический процесс должен одновременно 
   assert.equal(match({}, '45 45 46 45'), false);
   assert.equal(match({}, undefined, '/other'), false);
 });
+
+test('Sybil direct account budget is global, durable, capped and never silently falls back', async (t) => {
+  const { sybilAccountLedger, SYBIL_FREE_UNTIL } = await import('../src/common/index.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'sybil-account-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Synthetic credential, isolated DB and fake clock; no actual Sybil key/network.
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-24T00:00:00Z'));
+  let now = Date.now() - 120000;
+  const accountHash = 'f'.repeat(64),
+    accountPath = join(dir, 'account.db');
+  let account = new DatabaseSync(accountPath);
+  let ledger = sybilAccountLedger(account, { identity: accountHash, initialize: true, now: () => now });
+  const scope = 'a'.repeat(64),
+    other = 'b'.repeat(64),
+    until = Math.min(Date.now() + 90000, SYBIL_FREE_UNTIL);
+  assert.equal(ledger.ready(scope, until), false);
+  now += 60001;
+  for (let i = 0; i < 7; i++) ledger.reserve(i % 2 ? scope : other, until);
+  account.close();
+  account = new DatabaseSync(accountPath);
+  ledger = sybilAccountLedger(account, { identity: accountHash, now: () => now });
+  ledger.reserve(scope, until);
+  assert.throws(
+    () => ledger.reserve(other, until),
+    (e) => e.statusCode === 429 && e.retryAfter === 60,
+  );
+  now += 60001;
+  assert.equal(ledger.ready(other, until), true);
+  const model = 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
+    credential = 'fixture-sybil-upstream-credential',
+    runner = 'fixture-sybil-runner-credential';
+  const descriptor = {
+    executorId: 'freellmapi',
+    profileId: 'bounded-engineering-v1',
+    model: 'sybil/' + model,
+    transport: 'opencode',
+  };
+  const options = {
+    scopeHash: scope,
+    descriptor,
+    credential,
+    sessionHash: createHash('sha256').update(runner).digest('hex'),
+    policy: {
+      ...descriptor,
+      scopeDigest: 'c'.repeat(64),
+      ok: true,
+      reserveTokens: 15000,
+      budgetBasis: 'owner-sybil-free',
+      expiresAt: until,
+      providerRoute: { provider: 'sybil', model: descriptor.model, transport: 'opencode', freeUntil: SYBIL_FREE_UNTIL },
+    },
+    verifyLive: () => true,
+    accountGate: ledger,
+  };
+  const calls = new DatabaseSync(join(dir, 'calls.db'));
+  enrollModelGate(calls, options, null);
+  assert.throws(() => modelGateRelay({ ...options, accountGate: null, db: calls }));
+  const observed = [];
+  const fixture = http.createServer(async (req, res) => {
+    observed.push({
+      body: JSON.parse(Buffer.concat(await Array.fromAsync(req))),
+      authorization: req.headers.authorization,
+    });
+    if (observed.length === 2) {
+      res.writeHead(429, { 'retry-after': '90' });
+      res.end('{}');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_x","type":"function","function":{"name":"edit","arguments":"{}"}}]}}]}\n\n',
+    );
+    res.end('data: [DONE]\n\n');
+  });
+  fixture.listen(0, '127.0.0.1');
+  await once(fixture, 'listening');
+  t.after(() => fixture.close());
+  const request = http.request;
+  t.mock.method(https, 'request', (url, init) => {
+    assert.equal(url.href, 'https://api.hub.sybil.com/v1/chat/completions');
+    return request('http://127.0.0.1:' + fixture.address().port, { ...init, agent: false });
+  });
+  const relay = modelGateRelay({ ...options, db: calls });
+  relay.server.listen(join(dir, 'model.sock'));
+  await once(relay.server, 'listening');
+  const send = (extra = {}) =>
+    new Promise((resolve, reject) => {
+      const req = request(
+        {
+          socketPath: join(dir, 'model.sock'),
+          path: '/v1/chat/completions',
+          method: 'POST',
+          headers: { authorization: 'Bearer ' + runner, 'content-type': 'application/json' },
+        },
+        async (res) =>
+          resolve({
+            status: res.statusCode,
+            body: Buffer.concat(await Array.fromAsync(res)).toString(),
+            retry: res.headers['retry-after'],
+          }),
+      );
+      req.on('error', reject);
+      req.end(
+        JSON.stringify({
+          model,
+          messages: [],
+          stream: true,
+          tools: [{ type: 'function', function: { name: 'edit', parameters: { type: 'object' } } }],
+          ...extra,
+        }),
+      );
+    });
+  try {
+    assert.equal((await send({ model: 'other' })).status, 403);
+    const first = await send();
+    assert.equal(first.status, 200);
+    assert.match(first.body, /tool_calls/);
+    const throttled = await send();
+    assert.equal(throttled.status, 429);
+    assert.equal(throttled.retry, '90');
+    assert.equal((await send()).status, 429);
+    assert.equal(observed.length, 2);
+    assert.ok(observed.every((x) => x.authorization === 'Bearer ' + credential && x.body.model === model));
+    assert.equal(calls.prepare('select count(*) n from quota_http_calls').get().n, 2);
+  } finally {
+    await relay.close();
+    calls.close();
+    account.close();
+  }
+  account = new DatabaseSync(accountPath);
+  ledger = sybilAccountLedger(account, { identity: accountHash, now: () => now });
+  assert.equal(ledger.ready(other, SYBIL_FREE_UNTIL), false);
+  now += 90001;
+  assert.equal(ledger.ready(other, SYBIL_FREE_UNTIL), true);
+  assert.equal(ledger.ready(scope, SYBIL_FREE_UNTIL), false);
+  now = SYBIL_FREE_UNTIL;
+  assert.equal(ledger.ready(other, SYBIL_FREE_UNTIL), false);
+  assert.throws(() => sybilAccountLedger(account, { identity: '0'.repeat(64), now: () => now }));
+  account.close();
+});

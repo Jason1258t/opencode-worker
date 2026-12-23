@@ -262,6 +262,7 @@ async function openLane(worker, id, controllerToken) {
       profile.repository !== descriptor.repository ||
       profile.sourceCommit !== descriptor.sourceCommit ||
       !same(profile.files, descriptor.files) ||
+      !same(profile.providerRoute, descriptor.providerRoute) ||
       !same(pins.pairScope[18], r.engineeringScope) ||
       pins.protocols?.engineeringEffect !== 'git-branch-created-v1'
     )

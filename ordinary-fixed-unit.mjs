@@ -293,7 +293,9 @@ export function validateSupervisedDocuments(spec, enrollment) {
     r.profileId !== x.profileId ||
     x.transport !== 'opencode' ||
     !(engineering
-      ? x.model === 'nvidia/' + d.route
+      ? r.engineeringScope?.providerRoute
+        ? x.model === r.engineeringScope.providerRoute.model && x.model === 'sybil/' + d.route
+        : x.model === 'nvidia/' + d.route
       : ['nvidia/' + d.route, 'freellmapi/' + d.route].includes(x.model)) ||
     d.controllerUid !== enrollment.controllerUid ||
     d.runnerUid !== enrollment.runnerUid ||

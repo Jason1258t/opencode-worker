@@ -1,3 +1,4 @@
+import { validSybilRoute } from './src/common/index.mjs';
 import { readRegistration, registrationContext } from './supervised-registration.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -38,8 +39,20 @@ function gateIdentity({ scopeHash, descriptor, policy, sessionHash, credential }
     !hex(policy.scopeDigest)
   )
     deny();
-  const free = provider === 'freellmapi';
-  if (free ? policy.budgetBasis !== 'owner-task-budget' : policy.budgetBasis !== 'owner-unlimited') deny();
+  const free = provider === 'freellmapi',
+    sybil = provider === 'sybil';
+  if (
+    sybil
+      ? policy.budgetBasis !== 'owner-sybil-free' ||
+        !validSybilRoute(policy.providerRoute, descriptor.executorId) ||
+        policy.providerRoute.model !== descriptor.model ||
+        policy.expiresAt > policy.providerRoute.freeUntil ||
+        Date.now() >= policy.providerRoute.freeUntil
+      : free
+        ? policy.budgetBasis !== 'owner-task-budget'
+        : policy.budgetBasis !== 'owner-unlimited'
+  )
+    deny();
   const identity = JSON.stringify([
     scopeHash,
     descriptor.executorId,
@@ -51,8 +64,9 @@ function gateIdentity({ scopeHash, descriptor, policy, sessionHash, credential }
     policy.budgetBasis,
     sessionHash,
     digest(credential).toString('hex'),
+    ...(sybil ? [policy.providerRoute] : []),
   ]);
-  return { identity, model, provider, free };
+  return { identity, model, provider, free, sybil };
 }
 
 function routeBinding(route, model) {
@@ -88,19 +102,34 @@ export function enrollModelGate(db, options, route) {
 }
 
 export function modelGateRelay(options) {
-  const { db, scopeHash, sessionHash, credential, verifyLive, verifyRoute, env = {}, policy } = options;
-  const { identity, model, provider, free } = gateIdentity(options);
-  if (typeof verifyLive !== 'function' || (free && typeof verifyRoute !== 'function')) deny();
+  const { db, scopeHash, sessionHash, credential, verifyLive, verifyRoute, env = {}, policy, accountGate } = options;
+  const { identity, model, provider, free, sybil } = gateIdentity(options);
+  if (
+    typeof verifyLive !== 'function' ||
+    (free && typeof verifyRoute !== 'function') ||
+    (sybil && (!accountGate || typeof accountGate.reserve !== 'function' || typeof accountGate.throttle !== 'function'))
+  )
+    deny();
   if (!db.prepare('select 1 from bounded_call_budget where id=1').get()) deny();
   const pinned = db.prepare('select identity from model_gate where id=1').get();
   if (pinned?.identity !== identity) deny();
   const budget = boundedCallBudget(db, model);
   budget.deadline = Math.min(budget.deadline, policy.expiresAt);
   const target = new URL(
-    (free ? 'http://127.0.0.1:3001' : 'https://integrate.api.nvidia.com') + '/v1/chat/completions',
+    (free ? 'http://127.0.0.1:3001' : sybil ? 'https://api.hub.sybil.com' : 'https://integrate.api.nvidia.com') +
+      '/v1/chat/completions',
   );
   const gate = {
     authorization: 'Bearer ' + credential,
+    ...(sybil && {
+      beforeDispatch() {
+        if (Date.now() >= budget.deadline || verifyLive(scopeHash) !== true) deny();
+        accountGate.reserve(scopeHash, policy.providerRoute.freeUntil);
+      },
+      response(r) {
+        if (r.statusCode === 429) accountGate.throttle(scopeHash, r.headers['retry-after']);
+      },
+    }),
     authenticated(req) {
       const tokens = req.headersDistinct.authorization;
       return (
@@ -241,6 +270,11 @@ export async function publishModelGate(id, { runnerGid, ...options }) {
       validateDirectory();
       const saved = db.prepare('select calls,expires_at from bounded_call_budget where id=1').get();
       if (!saved || saved.calls !== 0 || Math.min(saved.expires_at, options.policy.expiresAt) <= Date.now()) deny();
+      if (
+        options.policy.budgetBasis === 'owner-sybil-free' &&
+        options.accountGate.ready(scopeHash, options.policy.providerRoute.freeUntil) !== true
+      )
+        deny();
       if (
         options.policy.budgetBasis === 'owner-task-budget' &&
         db.prepare('select route from model_gate where id=1').get()?.route !==

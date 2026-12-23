@@ -1,7 +1,7 @@
 import { monitorCall, observedText } from './quota-monitor.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
-import { ENGINEERING_PROFILE, validEngineeringFiles } from './src/common/index.mjs';
+import { ENGINEERING_PROFILE, validEngineeringFiles, validSybilRoute } from './src/common/index.mjs';
 import { projectProfile } from './project-profiles.mjs';
 
 export const LOCAL_CODE_PROFILE = 'ordinary-local-code-v1';
@@ -92,7 +92,15 @@ export function validatedOrdinaryProfile(name, project, config) {
       !p ||
       typeof p !== 'object' ||
       Object.keys(p).sort().join(',') !==
-        'dataPolicy,devId,expectedRev,files,generation,profile,repository,requiredTools,route,sourceCommit' ||
+        'dataPolicy,devId,expectedRev,files,generation,profile,' +
+          (Object.hasOwn(p, 'providerRoute') ? 'providerRoute,' : '') +
+          'repository,requiredTools,route,sourceCommit' ||
+      (Object.hasOwn(p, 'providerRoute') &&
+        (!validSybilRoute(p.providerRoute, 'freellmapi') ||
+          !config.sybilFreeAdmission ||
+          p.providerRoute.model !== config.sybilFreeAdmission.model ||
+          p.providerRoute.transport !== config.sybilFreeAdmission.transport ||
+          p.providerRoute.freeUntil !== config.sybilFreeAdmission.freeUntil)) ||
       p.profile !== ENGINEERING_PROFILE ||
       p.route !== null ||
       p.dataPolicy !== 'public-source-and-card' ||
@@ -169,7 +177,13 @@ export function ordinaryScopeDigest(project, profile) {
         profile.files,
         profile.expectedFile ?? null,
         ...(isBoundedEngineering(profile)
-          ? [profile.repository, profile.devId, profile.generation, profile.expectedRev]
+          ? [
+              profile.repository,
+              profile.devId,
+              profile.generation,
+              profile.expectedRev,
+              ...(profile.providerRoute ? [profile.providerRoute] : []),
+            ]
           : []),
       ]),
     )
