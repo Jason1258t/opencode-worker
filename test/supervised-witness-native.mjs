@@ -1,4 +1,5 @@
 // Одноразовая приёмка GitHub-hosted Linux. На установленном воркере не запускать.
+import { copyRuntimeDomains } from './native-runtime-copy.mjs';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -107,6 +108,7 @@ try {
     'reconciliation-controller.mjs',
   ])
     fs.copyFileSync(resolve(file), join(source, file));
+  copyRuntimeDomains(source);
   fs.writeFileSync(
     unitFile,
     `[Unit]\nDescription=Disposable OCW witness proof\n[Service]\nType=oneshot\nRemainAfterExit=yes\nUser=${uids[1]}\nDynamicUser=no\nExecStart=/usr/bin/sleep 20\nNoNewPrivileges=yes\nKillMode=control-group\nPrivateNetwork=yes\nRuntimeMaxSec=30\nTimeoutStartSec=25\n`,

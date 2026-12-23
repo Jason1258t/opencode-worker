@@ -1,4 +1,5 @@
 // GH-only actual HTTP composition. Подписи/исключение fixture не подтверждают production custody/lock.
+import { copyRuntimeDomains } from './native-runtime-copy.mjs';
 import * as fs from 'node:fs';
 import { join, resolve, isAbsolute } from 'node:path';
 import { fork, execFileSync, spawnSync, spawn } from 'node:child_process';
@@ -392,6 +393,7 @@ try {
     'protected-socket-publication.mjs',
   ])
     fs.copyFileSync(new URL('../' + name, import.meta.url), source + '/' + name);
+  copyRuntimeDomains(source);
   const as = (user, args) => {
     const result = spawnSync('/usr/sbin/runuser', ['-u', user, '--', process.execPath, ...args], {
       encoding: 'utf8',

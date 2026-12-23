@@ -9,7 +9,8 @@ src=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 export FIXTURE_LOG="$work/argv" FIXTURE_LATER="$work/after"
 mkdir -p "$work/repo" "$work/bin"
-cp "$src/"*.mjs "$src/"*.json "$src/README.md" "$src/update.sh" "$src/self-update.sh" "$work/repo/"
+cp "$src/"*.mjs "$src/"*.json "$src/README.md" "$src/update.sh" "$src/self-update.sh" "$src/copy-runtime-domains.sh" "$work/repo/"
+bash "$src/copy-runtime-domains.sh" "$src" "$work/repo"
 printf 'fixture-revision\n' > "$work/repo/REVISION"
 cat > "$work/repo/setup-tools.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -54,6 +55,7 @@ if [[ $rc != 23 ]]; then cat "$work/failed.log"; echo "expected 23, actual $rc";
 # Complete the fixture installation, then repeat; persistent config must not be replaced.
 bash "$src/install.sh" >"$work/first.log" 2>&1 || { cat "$work/first.log"; exit 1; }
 [[ $(cat /opt/opencode-worker/REVISION) == fixture-revision ]]
+(cd /opt/opencode-worker && /usr/bin/node --input-type=module -e "await import('./ordinary-fixed-unit.mjs');await import('./supervised-review.mjs');await import('./src/app/engineering-delivery.mjs')")
 [[ $(cat "$FIXTURE_LATER") == updater ]]
 config=/var/lib/ocworker/agent/.config/ocw/config.json
 before=$(sha256sum "$config")

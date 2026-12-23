@@ -1,4 +1,5 @@
 // GH-only TLS fixture. Нормализованная квитанция синтетическая, не настоящий TaskService/Pack proof.
+import { copyRuntimeDomains } from './native-runtime-copy.mjs';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
@@ -68,6 +69,7 @@ try {
     'protected-socket-publication.mjs',
   ])
     fs.copyFileSync(resolve(file), join(source, file));
+  copyRuntimeDomains(source);
   execFileSync(
     '/usr/bin/openssl',
     [

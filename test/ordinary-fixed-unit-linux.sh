@@ -117,6 +117,7 @@ install -d -o ocw-ordinary-request -g ocw-ordinary-request -m 2750 "$root/reques
 install -m 0755 "$f" "$base/bin/opencode"
 install -m 0755 "$node" "$base/bin/node"
 install -m 0644 ./*.mjs "$base"
+bash ./copy-runtime-domains.sh "$PWD" "$base"
 ( umask 077; printf '%s\n' fixture-model-token-ordinary-unit >"$cfg/inference" ); chmod 0400 "$cfg/inference"
 # Root-only current-boot marker opts into the disposable proof, never the ordinary runner.
 jq -cn --arg boot "$(cat /proc/sys/kernel/random/boot_id)" '{schema:1,disposableProof:true,boot:$boot}' >"$root/operator/fixture.json"

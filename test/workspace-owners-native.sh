@@ -12,6 +12,7 @@ base=/opt/ocw-fixture
 sudo mkdir -m 755 "$base/test"
 sudo install -m 755 "$(command -v node)" "$base/node"
 sudo install -m 644 ./*.mjs ./*.json "$base/"
+sudo bash ./copy-runtime-domains.sh "$PWD" "$base"
 sudo install -m 644 test/workspace-owners-native.mjs "$base/test/"
 for role in archive repair read; do
   sudo useradd --system --no-create-home --user-group "fixture-$role"

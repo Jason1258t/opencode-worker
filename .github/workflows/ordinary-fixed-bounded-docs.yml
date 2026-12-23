@@ -4,6 +4,8 @@ on:
     paths:
       [
         'ordinary-*.mjs',
+        'src/**',
+        'copy-runtime-domains.sh',
         'bounded-*.mjs',
         'quota-opencode.mjs',
         'test/pilot-cli-native-fixture.mjs',
@@ -15,6 +17,8 @@ on:
     paths:
       [
         'ordinary-*.mjs',
+        'src/**',
+        'copy-runtime-domains.sh',
         'bounded-*.mjs',
         'quota-opencode.mjs',
         'test/pilot-cli-native-fixture.mjs',
