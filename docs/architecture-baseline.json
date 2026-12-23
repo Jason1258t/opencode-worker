@@ -1371,24 +1371,6 @@
       "owner": "tasks"
     },
     {
-      "id": "direct-storage:5b0298252f321dbdfaa731334ce5d1cd7c0154a69d6c227fb86735a65bc94153:1",
-      "kind": "direct-storage",
-      "file": "ordinary-task-service.mjs",
-      "line": 58,
-      "column": 18,
-      "site": "store.db",
-      "owner": "tasks"
-    },
-    {
-      "id": "direct-storage:32d59275859663024ee6438adfeca401cdfab73c676217c27ef7945d47dabdb6:1",
-      "kind": "direct-storage",
-      "file": "ordinary-task-service.mjs",
-      "line": 63,
-      "column": 5,
-      "site": "store.db",
-      "owner": "tasks"
-    },
-    {
       "id": "legacy-edge:684230a1cdf5c5b8c2106105f2ec219b918e9fc46807cc72100e99d769a73761:1",
       "kind": "legacy-edge",
       "file": "ordinary-tracker-admission.mjs",
@@ -2078,15 +2060,6 @@
       "file": "serve.mjs",
       "line": 57,
       "column": 62,
-      "site": "worker.store.db",
-      "owner": "app"
-    },
-    {
-      "id": "direct-storage:77000d6ea57be2d40a373c39d9868172ae61e3474a49017990fb5b21cbb2669c:1",
-      "kind": "direct-storage",
-      "file": "serve.mjs",
-      "line": 60,
-      "column": 27,
       "site": "worker.store.db",
       "owner": "app"
     },
@@ -3405,15 +3378,6 @@
       "owner": "app"
     },
     {
-      "id": "legacy-edge:5d18f9d1b57d38a55c03a031c4a651a0414317f0a3bbfc78cc84b0ed12871b8e:1",
-      "kind": "legacy-edge",
-      "file": "worker.mjs",
-      "line": 5,
-      "column": 32,
-      "site": "worker.mjs->quality-cases.mjs",
-      "owner": "app"
-    },
-    {
       "id": "legacy-edge:3ca943e9cdc6f92faf4348bedcb129c00fc1a34754d414bda3569b615edf4424:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
@@ -3806,15 +3770,6 @@
       "file": "worker.mjs",
       "line": 212,
       "column": 50,
-      "site": "this.store.db",
-      "owner": "app"
-    },
-    {
-      "id": "direct-storage:3790dcba585ad915a86dff1c6794d7905253815b3ebf75667f95a1f4e2c1d173:1",
-      "kind": "direct-storage",
-      "file": "worker.mjs",
-      "line": 1531,
-      "column": 42,
       "site": "this.store.db",
       "owner": "app"
     },

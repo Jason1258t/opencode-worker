@@ -17,6 +17,8 @@ import { Store } from '../store.mjs';
 import { readAuditManifest } from '../tools/queue-route-audit.mjs';
 import { engineeringMigrationGate, migrationMarker } from '../src/common/index.mjs';
 import { ordinarySourceMarker } from '../ordinary-task-service.mjs';
+if (process.env.OCW_MIGRATION_ROOT_FIXTURE === 'networkless-oci')
+  assert.equal(process.getuid(), 0, 'root fixture must not silently skip');
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const digest = (p) => sha(readFileSync(p));
 const source = {

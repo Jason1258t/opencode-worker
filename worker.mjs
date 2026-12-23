@@ -2,7 +2,6 @@ import { weeklySnapshotJob } from './weekly-workspace-audit.mjs';
 import { workspaceTelemetry } from './workspace-telemetry.mjs';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { qualitySummary } from './quality-cases.mjs';
 import { TrustedQuota } from './trusted-quota.mjs';
 import { runReleaseChecks, safeReleaseFailure, releaseFailureReason } from './release-checks.mjs';
 import { IsolatedControllerCanary } from './isolated-controller-canary.mjs';
@@ -1539,7 +1538,7 @@ export class Worker {
         : {
             stats: this.store.modelStats(),
             passiveStats: this.passiveStatsSnapshot(),
-            qualityCases: qualitySummary(this.store.db),
+            qualityCases: this.store.qualitySummary(),
           }),
       history,
       workspace: workspaceTelemetry({

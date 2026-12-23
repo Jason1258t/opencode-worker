@@ -37,6 +37,17 @@ jobs:
           node test/architecture-check.mjs . --ratchet-against "$tmp/prior.json"
       - run: npm run check
       - run: sudo -n "$(command -v node)" test/trusted-quota-custody.mjs
+      - name: Prove root-owned queue migration and actual worker UID in disposable Linux
+        run: |
+          image='docker.io/library/node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
+          docker pull "$image"
+          docker run --rm --network none --read-only --user 0:0 \
+            --cap-drop ALL --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID \
+            --tmpfs /run:rw,nosuid,nodev,size=128m,mode=755 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            -e OCW_MIGRATION_ROOT_FIXTURE=networkless-oci \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
+            --workdir /src "$image" node --test test/queue-route-audit.test.mjs test/queue-route-seed.test.mjs
 
   install-tools-argv:
     runs-on: ubuntu-latest

@@ -221,20 +221,17 @@ export function preflightOrdinaryObservation(config, migrationPath) {
 
 export function fenceOrdinarySource(store, source) {
   const name = 'ordinary-task-service';
-  const marker = store.db.prepare('SELECT value FROM settings WHERE key=?').get(name);
+  const marker = store.getSetting(name);
   const value = ordinarySourceMarker(source);
-  if (marker && marker.value !== value) throw Error('Для смены источника требуется отдельный stateDir');
+  if (marker !== undefined && marker !== value) throw Error('Для смены источника требуется отдельный stateDir');
   if (source?.observeOnly && store.list().some((task) => task.status === 'running' || task.attempts.length))
     throw Error('Каталог наблюдения содержит попытки; нужна ручная сверка');
   if (source?.observeOnly && marker && !store.paused()) throw Error('Каталог наблюдения должен оставаться на паузе');
-  if (
-    source?.engineering &&
-    (!marker || !store.db.prepare('SELECT value FROM settings WHERE key=?').get(migrationMarker))
-  )
+  if (source?.engineering && (marker === undefined || store.getSetting(migrationMarker) === undefined))
     throw Error('Инженерная очередь требует проверенную миграцию');
-  if (!marker && source) {
+  if (marker === undefined && source) {
     if (store.list().length) throw Error('ordinaryTaskService требует отдельный stateDir');
     if (source.observeOnly || source.engineering) store.pause(true);
-    store.db.prepare('INSERT INTO settings VALUES (?,?)').run(name, value);
+    store.insertSetting(name, value);
   }
 }

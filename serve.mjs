@@ -70,7 +70,7 @@ fenceOrdinarySource(worker.store, config.ordinaryTaskService);
 const pool = process.env.OCW_SUPERVISED_POOL_FILE;
 if (
   (!engineeringMigration || engineeringMigration.gate.mode !== 'hold') &&
-  (pool !== undefined || worker.store.db.prepare("select 1 from settings where key='supervised-pool'").get())
+  (pool !== undefined || worker.store.getSetting('supervised-pool') !== undefined)
 ) {
   const { openSupervisedRuntime } = await import('./supervised-runtime.mjs');
   worker.supervisedRuntime = await openSupervisedRuntime(worker, pool);
