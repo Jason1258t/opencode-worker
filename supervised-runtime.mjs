@@ -48,6 +48,52 @@ function immutable(directory, name, value, uid) {
   if (!same(readRegistrationFile(join(directory, name), uid, 32768).data, value)) deny();
 }
 
+// A claimed task correctly disappears from the canonical queued list. The
+// root consume permit is an independent proof for only this already-existing
+// intent; it must never authorize reserve, submit or a different generation.
+export function engineeringConsumedContinuation({
+  baseActive,
+  row,
+  e,
+  scopeHash,
+  boot,
+  receipt,
+  permit,
+  now = Date.now(),
+}) {
+  const r = e.request;
+  return (
+    baseActive === true &&
+    row?.id === e.admission.id &&
+    row.scope_hash === scopeHash &&
+    row.queue === r.queueId &&
+    row.generation === r.generation &&
+    row.claim === r.claimIdentity &&
+    row.invocation === r.invocation &&
+    ['consumed', 'dispatch-intent'].includes(row.phase) &&
+    row.stop === 0 &&
+    receipt?.state === 'current' &&
+    receipt.holder === 'ocworker' &&
+    receipt.devId === e.devId &&
+    receipt.project === r.project &&
+    receipt.queueId === r.queueId &&
+    receipt.generation === r.generation &&
+    receipt.attempt === r.attempt &&
+    receipt.claimIdentity === r.claimIdentity &&
+    receipt.committedRev === r.expectedRev + 1 &&
+    permit?.schema === 1 &&
+    permit.scopeHash === scopeHash &&
+    permit.boot === boot &&
+    permit.managerInvocation === null &&
+    permit.source === 'taskservice-authority' &&
+    permit.purpose === 'consume' &&
+    typeof permit.receiptSha256 === 'string' &&
+    /^[a-f0-9]{64}$/.test(permit.receiptSha256) &&
+    permit.launchAuthorization?.receiptSha256 === permit.receiptSha256 &&
+    validEngineeringLaunchAuthorization(permit.launchAuthorization, e.admission.expiresAt, now)
+  );
+}
+
 // Восстановление по сохранённой квитанции предшествует любой передаче доказательств.
 export async function publishTerminalPair({
   protocol,
@@ -560,17 +606,32 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
   const api = supervisedAdmission(id, { db, worker, controller, controllerToken, refPrefix });
   const signer = await api.serveSigner();
   const permit = (purpose) => exists(join(root, 'supervisor', purpose + '-permit.json'));
-  const active = () =>
+  const baseActive = () =>
     !worker.stopping &&
     worker.supervisedRuntime?.membershipReady(id) === true &&
     !worker.store.paused() &&
     !worker.executorPaused(r.executorId) &&
     worker.sample.mode === 'normal' &&
+    worker.directChannel.control.version() === e.taskServiceStateVersion;
+  const active = () =>
+    baseActive() &&
     (!engineering ||
       (!worker.syncError &&
         Number.isSafeInteger(worker.engineeringQueueCheckedAt) &&
-        Date.now() - worker.engineeringQueueCheckedAt <= worker.config.queueOrderTtlMs)) &&
-    worker.directChannel.control.version() === e.taskServiceStateVersion;
+        Date.now() - worker.engineeringQueueCheckedAt <= worker.config.queueOrderTtlMs));
+  const continuing = () => {
+    if (!engineering) return active();
+    if (!baseActive() || !permit('dispatch')) return false;
+    return engineeringConsumedContinuation({
+      baseActive: true,
+      row: intent.read(),
+      e,
+      scopeHash,
+      boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+      receipt: intent.receipt(),
+      permit: readRegistrationFile(join(root, 'supervisor', 'dispatch-permit.json'), 0, 16384).data,
+    });
+  };
   function matches(task) {
     return (
       task.id === r.queueId &&
@@ -930,7 +991,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
         return;
       }
       if (row.phase === 'consumed') {
-        if (!active() || !permit('dispatch')) return;
+        if (!continuing() || !permit('dispatch')) return;
         if (engineering) {
           const p = readRegistrationFile(join(root, 'supervisor', 'dispatch-permit.json'), 0, 16384).data;
           if (
@@ -943,7 +1004,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
         await api.dispatch();
       }
       if (intent.read().phase === 'dispatch-intent' && !exists(join(root, 'activation/registered.json'))) {
-        if (!active()) return;
+        if (!continuing()) return;
         await api.register();
       }
       if (!['registered', 'dispatch-intent'].includes(intent.read().phase)) return;

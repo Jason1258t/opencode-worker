@@ -335,7 +335,7 @@ test('Мост проверяет точную область, фазу и кв�
   }
 });
 
-import { selectSupervisedWork, publishTerminalPair } from '../supervised-runtime.mjs';
+import { selectSupervisedWork, publishTerminalPair, engineeringConsumedContinuation } from '../supervised-runtime.mjs';
 test('Динамический выбор по очереди и доступным исполнителям без повторного назначения', () => {
   const lanes = ['main', 'freellmapi'].map((executorId) => ({
     executorId,
@@ -508,4 +508,80 @@ test('После отправки check до completion остановка со�
   assert.equal(route(), 'checked');
   files.add('/lane/activation/completion.json');
   assert.equal(route(), 'sealed');
+});
+
+test('sole queued origin can disappear after consume without stranding exact authorized continuation', () => {
+  const now = 100000,
+    scopeHash = 'a'.repeat(64),
+    boot = randomUUID(),
+    receiptSha256 = 'c'.repeat(64);
+  const e = {
+    devId: 1186,
+    admission: { id: 'b'.repeat(32), expiresAt: now + 900000 },
+    request: {
+      project: 'fixture',
+      executorId: 'freellmapi',
+      queueId: randomUUID(),
+      generation: 3,
+      attempt: 1,
+      expectedRev: 6,
+      claimIdentity: randomUUID(),
+      invocation: randomUUID(),
+    },
+  };
+  const r = e.request;
+  const receipt = {
+    schema: 1,
+    state: 'current',
+    holder: 'ocworker',
+    devId: e.devId,
+    project: r.project,
+    queueId: r.queueId,
+    generation: r.generation,
+    attempt: r.attempt,
+    claimIdentity: r.claimIdentity,
+    committedRev: 7,
+  };
+  const permit = {
+    schema: 1,
+    scopeHash,
+    boot,
+    managerInvocation: null,
+    receiptSha256,
+    source: 'taskservice-authority',
+    purpose: 'consume',
+    launchAuthorization: { issuedAt: now, validUntil: now + 120000, receiptSha256 },
+  };
+  const db = new DatabaseSync(':memory:');
+  try {
+    const intent = supervisedIntent(db, scopeHash, e);
+    const queued = [r.queueId];
+    const input = () => ({ baseActive: true, row: intent.read(), e, scopeHash, boot, receipt, permit, now });
+    assert.equal(engineeringConsumedContinuation(input()), false);
+    intent.claim();
+    assert.equal(engineeringConsumedContinuation(input()), false);
+    intent.beforeStart();
+    intent.beforeConsume(receipt);
+    intent.consumed(receipt);
+    queued.pop(); // normal canonical queue snapshot after consuming its only origin
+    assert.equal(queued.length, 0);
+    assert.deepEqual(intent.receipt(), receipt);
+    assert.equal(engineeringConsumedContinuation(input()), true);
+    for (const patch of [
+      { baseActive: false },
+      { now: now + 120000 },
+      { boot: randomUUID() },
+      { receipt: { ...receipt, claimIdentity: randomUUID() } },
+      { row: { ...intent.read(), generation: 4 } },
+      { permit: { ...permit, scopeHash: 'd'.repeat(64) } },
+      { permit: null },
+    ])
+      assert.equal(engineeringConsumedContinuation({ ...input(), ...patch }), false);
+    intent.beforeDispatch();
+    assert.equal(engineeringConsumedContinuation(input()), true);
+    intent.stop();
+    assert.equal(engineeringConsumedContinuation(input()), false);
+  } finally {
+    db.close();
+  }
 });
