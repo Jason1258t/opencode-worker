@@ -152,7 +152,7 @@ export function createTerminalReconciliation({
     return ['revoked', 'committed', 'stop-pending', 'stopped'].includes(r.state) ? r : result('unknown');
   }
 
-  async function negotiate(requireOutcome = false) {
+  async function negotiate(requireOutcome = false, requireStop = false) {
     try {
       const r = await get('worker/reconciliation-capability');
       const c = r.body?.reconciliation;
@@ -160,6 +160,7 @@ export function createTerminalReconciliation({
         r.status === 200 &&
         c?.exactStartReceipt === true &&
         (!requireOutcome || c.revokeOutcome === 'terminal-launch-v1') &&
+        (!requireStop || c.stopEvidence === 'revoked-pair-v1') &&
         (!signedEvidence || c.evidence === 'signed-pair-v1') &&
         c?.terminalReceipt === true &&
         (exclusiveLaunch
@@ -174,7 +175,7 @@ export function createTerminalReconciliation({
       return 'unavailable';
     }
   }
-  async function publishEvidence(binding, source, { payload, signature }) {
+  async function sendEvidence(binding, source, { payload, signature }, stopInvocation) {
     const { start } = binding;
     if (
       !['controller', 'witness'].includes(source) ||
@@ -192,13 +193,29 @@ export function createTerminalReconciliation({
       !isDeepStrictEqual(message.record?.binding, binding)
     )
       throw new TypeError('Свидетельство другой попытки');
-    if ((await negotiate()) !== supported) throw Error('Публикация не подтверждена');
-    const r = await post('tasks/' + start.devId + '/reconciliation-evidence', {
-      claimIdentity: start.claimIdentity,
-      source,
-      payload,
-      signature,
-    });
+    const stop = stopInvocation !== null;
+    if (stop && (!uuid(stopInvocation) || message.record.invocation !== stopInvocation))
+      throw Error('Другая остановка');
+    if ((await negotiate(stop, stop)) !== supported) throw Error('Публикация не подтверждена');
+    const r = await post(
+      'tasks/' + start.devId + (stop ? '/reconciliation-stop-evidence' : '/reconciliation-evidence'),
+      {
+        claimIdentity: start.claimIdentity,
+        source,
+        payload,
+        signature,
+      },
+    );
+    if (stop) {
+      const state = r.body?.stop?.state;
+      if (
+        r.status !== 200 ||
+        !['evidence-pending', 'stopped'].includes(state) ||
+        !isDeepStrictEqual(r.body.stop, { state, claimIdentity: start.claimIdentity, invocation: stopInvocation })
+      )
+        throw Error('Нет подтверждения записи остановки');
+      return { state };
+    }
     if (r.status !== 200 || !isDeepStrictEqual(r.body?.binding, binding))
       throw Error('Нет подтверждения записи свидетельства');
     return r.body;
@@ -341,7 +358,15 @@ export function createTerminalReconciliation({
   }
   return {
     negotiate,
-    ...(signedEvidence ? { publishEvidence } : {}),
+    ...(signedEvidence
+      ? {
+          publishEvidence: (binding, source, envelope) => sendEvidence(binding, source, envelope, null),
+          publishStopEvidence: (binding, source, envelope, invocation) => {
+            if (!uuid(invocation)) throw Error('Не указан запуск');
+            return sendEvidence(binding, source, envelope, invocation);
+          },
+        }
+      : {}),
     ...(exclusiveLaunch ? { startExclusive } : { startExact }),
     readStart,
     readFence,

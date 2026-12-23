@@ -8,6 +8,7 @@ import { join, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { BOUNDED_DOCS_PROFILE } from './ordinary-execution.mjs';
+import { boundedUnitExecutionConfig } from './bounded-model-profile.mjs';
 import { executeOrdinaryBrief } from './ordinary-execute.mjs';
 
 const rootPattern = /^\/var\/lib\/ocw-ordinary-ci-enrollment\/[0-9a-f]{16}$/;
@@ -55,11 +56,14 @@ function utf(text, limit) {
 }
 
 export function validateEnrollment(value, id) {
+  if (!enrollmentPattern.test(id)) reject();
+  return validateDocuments(value, id);
+}
+function validateDocuments(value, id) {
   if (
     !exact(value, enrollmentKeys) ||
     value.schema !== 1 ||
     !exact(value.scope, scopeKeys) ||
-    !enrollmentPattern.test(id) ||
     value.scope.id !== id ||
     !projectPattern.test(value.scope.project ?? '') ||
     !queuePattern.test(value.scope.queueId ?? '') ||
@@ -250,19 +254,116 @@ async function run(root) {
     evidence.boot !== current.boot
   )
     reject();
-  const work = join(root, 'runner');
-  await dir(work, a.runnerUid, [0o700]);
-  // One fixed root-enrolled broker socket, no host address, environment-file
-  // loading or arbitrary endpoint in the runner protocol.
-  const socketPath = join(operator, 'model.sock');
-  const socket = await fs.lstat(socketPath);
-  if (!socket.isSocket() || socket.uid !== 0 || socket.gid !== a.runnerGid || mode(socket) !== 0o660) reject();
-  const credentials = process.env.CREDENTIALS_DIRECTORY;
+  await runDocuments(root, a, operator, 0, 'ocw-ordinary-bounded-docs@' + a.scope.id + '.service', {
+    executorId: 'freellmapi',
+    profileId: BOUNDED_DOCS_PROFILE,
+    model: 'freellmapi/' + a.route,
+    transport: 'opencode',
+  });
+}
+
+export function validateSupervisedDocuments(spec, enrollment) {
+  const { request: r, admission: a } = enrollment;
   if (
-    !/^\/run\/credentials\/ocw-ordinary-bounded-docs@[0-9a-f]{16}\.service$/.test(credentials ?? '') ||
-    basename(credentials) !== 'ocw-ordinary-bounded-docs@' + a.scope.id + '.service'
+    !exact(spec, ['scopeHash', 'scopeDigest', 'descriptor', 'gateUid', 'documents']) ||
+    !hex.test(spec.scopeHash) ||
+    !hex.test(spec.scopeDigest) ||
+    !invocationPattern.test(a.id) ||
+    !pos(spec.gateUid) ||
+    [enrollment.controllerUid, enrollment.runnerUid, enrollment.witnessUid].includes(spec.gateUid)
   )
     reject();
+  const d = validateDocuments(spec.documents, a.id);
+  const x = spec.descriptor;
+  if (
+    !x ||
+    x.executorId !== r.executorId ||
+    x.profileId !== BOUNDED_DOCS_PROFILE ||
+    r.profileId !== x.profileId ||
+    x.transport !== 'opencode' ||
+    !['nvidia/' + d.route, 'freellmapi/' + d.route].includes(x.model) ||
+    d.controllerUid !== enrollment.controllerUid ||
+    d.runnerUid !== enrollment.runnerUid ||
+    d.scope.devId !== a.devId ||
+    d.scope.queueId !== r.queueId ||
+    d.scope.generation !== r.generation ||
+    d.scope.attempt !== r.attempt ||
+    d.scope.project !== r.project ||
+    d.scope.trackerRev !== r.expectedRev ||
+    d.expiresAt !== a.expiresAt ||
+    !utf(r.note, 1024) ||
+    !r.note.trim() ||
+    r.note.trim() !== r.note ||
+    d.expectedFile !== 'review.md'
+  )
+    reject();
+  boundedUnitExecutionConfig(x, 'http://127.0.0.1:1');
+  return d;
+}
+
+export async function runSupervisedDocuments(id) {
+  process.umask(0o077);
+  if (process.platform !== 'linux' || !invocationPattern.test(id)) reject();
+  const { loadDispatchEnrollment, dispatchScopeHash } = await import('./supervised-broker.mjs');
+  const { root, enrollment } = loadDispatchEnrollment(id);
+  const bytes = await boundedFile(join(root, 'documents.json'), 0, [0o444], MAX);
+  const spec = json(bytes),
+    a = validateSupervisedDocuments(spec, enrollment);
+  if (
+    spec.scopeHash !== dispatchScopeHash(enrollment) ||
+    process.getuid() !== a.runnerUid ||
+    process.getgid() !== a.runnerGid
+  )
+    reject();
+  const current = await invocation();
+  const deadline = Math.min(a.expiresAt, Date.now() + 30000);
+  const activation = join(root, 'activation');
+  await dir(activation, a.controllerUid, [0o755]);
+  for (;;) {
+    if (Date.now() >= deadline) reject();
+    try {
+      await fs.lstat(join(root, 'cancelled'));
+      reject();
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    try {
+      const data = json(await boundedFile(join(activation, 'registered.json'), a.controllerUid, [0o444], 2048));
+      if (
+        !exact(data, ['scopeHash', 'documentsHash', 'boot', 'invocation', 'pid']) ||
+        data.scopeHash !== spec.scopeHash ||
+        data.documentsHash !== hash(bytes) ||
+        data.boot !== current.boot ||
+        data.invocation !== current.invocation ||
+        data.pid !== String(process.pid)
+      )
+        reject();
+      break;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const operator = join(root, 'model');
+  if ((await dir(operator, spec.gateUid, [0o750])).gid !== a.runnerGid) reject();
+  await runDocuments(root, a, operator, spec.gateUid, 'ocw-supervised-' + id + '.service', spec.descriptor);
+}
+
+async function runDocuments(root, a, operator, gateUid, unit, descriptor) {
+  const work = join(root, 'runner');
+  await dir(work, a.runnerUid, [0o700]);
+  const socketPath = join(operator, 'model.sock');
+  const socket = await fs.lstat(socketPath);
+  if (
+    !socket.isSocket() ||
+    socket.uid !== gateUid ||
+    socket.gid !== a.runnerGid ||
+    socket.nlink !== 1 ||
+    mode(socket) !== 0o660
+  )
+    reject();
+  const credentials = process.env.CREDENTIALS_DIRECTORY;
+  if (credentials !== '/run/credentials/' + unit) reject();
   const keyFile = join(credentials, 'inference');
   const keyStat = await fs.lstat(keyFile);
   if (keyStat.uid !== 0 && keyStat.uid !== a.runnerUid) reject();
@@ -286,12 +387,7 @@ async function run(root) {
   const bridge = await modelBridge(socketPath);
   try {
     await executeOrdinaryBrief({
-      config: {
-        opencode: binary,
-        model: 'freellmapi/' + a.route,
-        freellmapiUrl: bridge.url,
-        childIdleTimeoutMs: 20000,
-      },
+      config: { ...boundedUnitExecutionConfig(descriptor, bridge.url), passiveQuotaJournal: gateUid === 0 },
       profile: { profile: BOUNDED_DOCS_PROFILE, requiredTools: ['read', 'edit'], expectedFile: a.expectedFile },
       snapshot: { workspace, commit: a.sourceCommit, inputs },
       attemptDir: work,

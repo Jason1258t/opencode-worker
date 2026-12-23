@@ -56,6 +56,11 @@ const worker = new Worker(config, undefined, undefined, tracker, { directChannel
 worker.store.lock();
 if (config.passiveQuotaJournal === true) installQuotaMonitor(worker.store.db);
 fenceOrdinarySource(worker.store, config.ordinaryTaskService);
+const pool = process.env.OCW_SUPERVISED_POOL_FILE;
+if (pool !== undefined || worker.store.db.prepare("select 1 from settings where key='supervised-pool'").get()) {
+  const { openSupervisedRuntime } = await import('./supervised-runtime.mjs');
+  worker.supervisedRuntime = await openSupervisedRuntime(worker, pool);
+}
 await directChannel?.start(worker, process.env);
 const operator = config.strictDirectPanel ? await startOperatorControl(config.stateDir, directChannel) : null;
 if (operator) console.log('Локальное аварийное управление:', operator.address());
@@ -81,11 +86,17 @@ if (config.v1Diagnostic.enabled) {
     console.error(`Ошибка запуска v1 диагностического API: ${e.message}`);
   }
 }
+const background = new Set();
+const track = (promise) => {
+  background.add(promise);
+  void promise.finally(() => background.delete(promise)).catch(() => {});
+  return promise;
+};
 let timer;
 let lastCycleError = null;
 async function cycle() {
   try {
-    await worker.tick();
+    await track(worker.tick());
     lastCycleError = null;
   } catch (e) {
     // Стек в журнал — один раз на новую ошибку: повтор каждые pollMs завалил бы systemd-журнал.
@@ -100,8 +111,7 @@ void cycle();
 // Очередь трекера сверяется своим циклом: он медленный (сеть), тик ресурсов — быстрый и локальный
 let trackerTimer;
 function trackerCycle() {
-  worker
-    .syncTracker()
+  track(worker.syncTracker())
     .catch((e) => {
       worker.error = e.message;
       console.error(`Ошибка сверки очереди: ${e.message}`);
@@ -114,8 +124,7 @@ trackerCycle();
 // Живой снимок воркера для сайта — своим циклом: он сетевой, тик ресурсов — быстрый и локальный
 let snapshotTimer;
 function snapshotCycle() {
-  worker
-    .publishSnapshot()
+  track(worker.publishSnapshot())
     .catch((e) => console.error(`Ошибка публикации снимка: ${e.message}`))
     .finally(() => {
       if (!worker.stopping) snapshotTimer = setTimeout(snapshotCycle, config.snapshotPollMs);
@@ -126,19 +135,17 @@ snapshotCycle();
 let updateTimer;
 const updateCheckMs = config.workerUpdate?.checkMs ?? 3600000;
 function updateCycle() {
-  worker
-    .checkWorkerUpdate()
+  track(worker.checkWorkerUpdate())
     .catch((e) => console.error(`Ошибка проверки обновления воркера: ${e.message}`))
     .finally(() => {
       if (!worker.stopping) updateTimer = setTimeout(updateCycle, updateCheckMs);
     });
 }
-updateCycle();
+if (!worker.supervisedRuntime) updateCycle();
 // Планировщик заданий (ocw schedule): локальный цикл, без сети
 let scheduleTimer;
 function scheduleCycle() {
-  scheduler
-    .runDue()
+  track(scheduler.runDue())
     .catch((e) => console.error(`Ошибка планировщика: ${e.message}`))
     .finally(() => {
       if (!worker.stopping) scheduleTimer = setTimeout(scheduleCycle, config.schedulePollMs);
@@ -156,8 +163,7 @@ function speedProbeCycle() {
     // Пропускаем этот запуск: есть работающая попытка или зонд уже идёт.
   } else {
     speedProbeRunning = true;
-    worker.speedProbe
-      .run()
+    track(worker.speedProbe.run())
       .catch((e) => console.error(`Ошибка зонда скорости: ${e.message}`))
       .finally(() => {
         speedProbeRunning = false;
@@ -165,7 +171,7 @@ function speedProbeCycle() {
   }
   if (!worker.stopping) speedProbeTimer = setTimeout(speedProbeCycle, config.speedProbeIntervalMs);
 }
-speedProbeCycle();
+if (!worker.supervisedRuntime) speedProbeCycle();
 // Metadata only, fixed local handoff. No token, HTTP, or new installer defaults in the controller.
 let dailyExportTimer;
 const dailyExportTimeZone = process.env.OCW_DAILY_EXPORT_TZ;
@@ -210,7 +216,14 @@ async function shutdown() {
     v1Server.close();
     v1Server.closeIdleConnections();
   }
-  await worker.shutdown();
+  await worker.shutdown({
+    background: [...background],
+    beforeStoreClose: async () => {
+      // Активные API streams закрываются после сохранения результатов безопасных мутаций.
+      await server.drainRequests();
+      v1Server?.closeAllConnections();
+    },
+  });
 }
 process.on('SIGTERM', () =>
   shutdown().catch(() => {

@@ -25,6 +25,8 @@ jobs:
         run: node test/opencode-persistence-linux.mjs "$RUNNER_TEMP/opencode-persistence"
         env:
           OCW_PERSISTENCE_PROOF: ${{ runner.temp }}/opencode-persistence-proof.json
+      - name: Проверить SDK HTTPS CONNECT и NO_PROXY без inference
+        run: node test/opencode-persistence-proxy.mjs "$RUNNER_TEMP/opencode-persistence"
       - name: Проверить неизменность компонента после proof
         run: node tools/opencode-persistence/check.mjs "$RUNNER_TEMP/opencode-persistence"
       - name: Подготовить отдельный детерминированный компонент для review

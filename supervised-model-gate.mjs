@@ -1,0 +1,257 @@
+import { readRegistration, registrationContext } from './supervised-registration.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { boundedCallBudget } from './bounded-call-budget.mjs';
+import { boundedUnitExecutionConfig } from './bounded-model-profile.mjs';
+import { quotaJournal } from './quota-journal.mjs';
+import { createQuotaRelay } from './quota-opencode.mjs';
+import { publishProtectedSocket } from './protected-socket-publication.mjs';
+import { dispatchScopeHash, loadDispatchEnrollment } from './supervised-broker.mjs';
+const deny = () => {
+  throw Error('Канал модели удержан');
+};
+const digest = (value) => createHash('sha256').update(value).digest();
+const hex = (x) => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
+const safe = (x) => typeof x === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(x);
+
+// База создаётся один раз при зачислении. Запуск после сбоя никогда не создаёт отсутствующую базу.
+function gateIdentity({ scopeHash, descriptor, policy, sessionHash, credential }) {
+  const { boundedExecutorProvider: provider } = boundedUnitExecutionConfig(descriptor, 'http://127.0.0.1:1');
+  const model = descriptor.model.slice(provider.length + 1);
+  if (
+    !hex(scopeHash) ||
+    !hex(sessionHash) ||
+    typeof credential !== 'string' ||
+    !/^[!-~]{16,512}$/.test(credential) ||
+    digest(credential).toString('hex') === sessionHash ||
+    descriptor.transport !== 'opencode' ||
+    policy?.executorId !== descriptor.executorId ||
+    policy.model !== descriptor.model ||
+    policy.transport !== descriptor.transport ||
+    !Number.isSafeInteger(policy.expiresAt) ||
+    policy.expiresAt <= Date.now() ||
+    policy.reserveTokens !== 15000 ||
+    policy.ok !== true ||
+    !hex(policy.scopeDigest)
+  )
+    deny();
+  const free = provider === 'freellmapi';
+  if (free ? policy.budgetBasis !== 'owner-task-budget' : policy.budgetBasis !== 'owner-unlimited') deny();
+  const identity = JSON.stringify([
+    scopeHash,
+    descriptor.executorId,
+    provider,
+    model,
+    descriptor.transport,
+    policy.scopeDigest,
+    policy.expiresAt,
+    policy.budgetBasis,
+    sessionHash,
+    digest(credential).toString('hex'),
+  ]);
+  return { identity, model, provider, free };
+}
+
+function routeBinding(route, model) {
+  if (
+    route?.profile !== model ||
+    route.freeOnly !== true ||
+    route.fallback !== false ||
+    route.retries !== 0 ||
+    ![route.provider, route.model, route.keyRecord].every(safe) ||
+    !['groq', 'cloudflare', 'ovh', 'openrouter', 'unorouter'].includes(route.provider) ||
+    !Number.isSafeInteger(route.expiresAt) ||
+    route.expiresAt <= Date.now()
+  )
+    deny();
+  return JSON.stringify([route.provider, route.model, route.keyRecord]);
+}
+
+export function enrollModelGate(db, options, route) {
+  const { identity, model, free } = gateIdentity(options);
+  const binding = free ? routeBinding(route, model) : null;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (db.prepare("select 1 from sqlite_master where type='table'").get()) deny();
+    db.exec('CREATE TABLE model_gate(id INTEGER PRIMARY KEY CHECK(id=1),identity TEXT NOT NULL,route TEXT)');
+    db.prepare('INSERT INTO model_gate VALUES(1,?,?)').run(identity, binding);
+    boundedCallBudget(db, model);
+    quotaJournal(db);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function modelGateRelay(options) {
+  const { db, scopeHash, sessionHash, credential, verifyLive, verifyRoute, env = {}, policy } = options;
+  const { identity, model, provider, free } = gateIdentity(options);
+  if (typeof verifyLive !== 'function' || (free && typeof verifyRoute !== 'function')) deny();
+  if (!db.prepare('select 1 from bounded_call_budget where id=1').get()) deny();
+  const pinned = db.prepare('select identity from model_gate where id=1').get();
+  if (pinned?.identity !== identity) deny();
+  const budget = boundedCallBudget(db, model);
+  budget.deadline = Math.min(budget.deadline, policy.expiresAt);
+  const target = new URL(
+    (free ? 'http://127.0.0.1:3001' : 'https://integrate.api.nvidia.com') + '/v1/chat/completions',
+  );
+  const gate = {
+    authorization: 'Bearer ' + credential,
+    authenticated(req) {
+      const tokens = req.headersDistinct.authorization;
+      return (
+        tokens?.length === 1 &&
+        tokens[0].startsWith('Bearer ') &&
+        timingSafeEqual(digest(tokens[0].slice(7)), Buffer.from(sessionHash, 'hex'))
+      );
+    },
+    allow(bytes) {
+      if (Date.now() >= budget.deadline || verifyLive(scopeHash) !== true) return false;
+      let body;
+      try {
+        body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      } catch {
+        return false;
+      }
+      if (
+        !body ||
+        body.model !== model ||
+        !Array.isArray(body.messages) ||
+        Object.keys(body).some(
+          (k) =>
+            ![
+              'model',
+              'messages',
+              'tools',
+              'tool_choice',
+              'stream',
+              'stream_options',
+              'max_tokens',
+              'max_completion_tokens',
+              'temperature',
+              'top_p',
+              'stop',
+              'seed',
+              'presence_penalty',
+              'frequency_penalty',
+              'n',
+              'best_of',
+              'parallel_tool_calls',
+            ].includes(k),
+        )
+      )
+        return false;
+      if (!free) return budget.deadline;
+      try {
+        const route = verifyRoute(scopeHash);
+        return db.prepare('select route from model_gate where id=1').get()?.route === routeBinding(route, model)
+          ? Math.min(budget.deadline, route.expiresAt)
+          : false;
+      } catch {
+        return false;
+      }
+    },
+  };
+  return createQuotaRelay({ target, provider, prefix: '/v1', env, journal: quotaJournal(db), budget, gate });
+}
+
+export async function publishModelGate(id, { runnerGid, ...options }) {
+  const { root, enrollment } = loadDispatchEnrollment(id);
+  const scopeHash = dispatchScopeHash(enrollment);
+  const uid = process.getuid();
+  if (
+    !uid ||
+    [enrollment.controllerUid, enrollment.runnerUid, enrollment.witnessUid].includes(uid) ||
+    [enrollment.supervisorControlGid, enrollment.witnessReadGid].includes(runnerGid) ||
+    enrollment.request.executorId !== options.descriptor.executorId ||
+    enrollment.request.profileId !== options.descriptor.profileId ||
+    enrollment.admission.expiresAt < options.policy.expiresAt
+  )
+    deny();
+  const { spec } = registrationContext(id);
+  if (
+    spec.scopeDigest !== options.policy.scopeDigest ||
+    spec.gateUid !== uid ||
+    spec.documents.runnerGid !== runnerGid ||
+    !isDeepStrictEqual(spec.descriptor, options.descriptor)
+  )
+    deny();
+  const directory = join(root, 'model-private');
+  const path = join(directory, 'calls.db');
+  let identity;
+  function validateDirectory() {
+    if (dispatchScopeHash(loadDispatchEnrollment(id).enrollment) !== scopeHash) deny();
+    const dir = lstatSync(directory),
+      file = lstatSync(path);
+    const current = [dir.dev, dir.ino, file.dev, file.ino];
+    if (identity && !isDeepStrictEqual(identity, current)) deny();
+    identity = current;
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      const side = lstatSync(path + suffix, { throwIfNoEntry: false });
+      if (side && (!side.isFile() || side.uid !== uid || side.nlink !== 1 || (side.mode & 0o7077) !== 0)) deny();
+    }
+    if (
+      !dir.isDirectory() ||
+      dir.uid !== uid ||
+      (dir.mode & 0o7777) !== 0o700 ||
+      !file.isFile() ||
+      file.nlink !== 1 ||
+      file.uid !== uid ||
+      (file.mode & 0o7777) !== 0o600
+    )
+      deny();
+  }
+  validateDirectory();
+  const db = new DatabaseSync(path);
+  let relay;
+  try {
+    validateDirectory();
+    relay = modelGateRelay({
+      ...options,
+      db,
+      scopeHash,
+      verifyLive: () => {
+        try {
+          validateDirectory();
+          const { record, spec: registered } = readRegistration(id);
+          return (
+            record.scopeHash === scopeHash &&
+            isDeepStrictEqual(spec, registered) &&
+            options.verifyLive(scopeHash, record) === true
+          );
+        } catch {
+          return false;
+        }
+      },
+    });
+    await publishProtectedSocket(relay.server, join(root, 'model/model.sock'), {
+      uid,
+      gid: runnerGid,
+      validateDirectory,
+    });
+    const close = async () => {
+      await relay.close();
+      db.close();
+    };
+    close.assertReady = () => {
+      validateDirectory();
+      const saved = db.prepare('select calls,expires_at from bounded_call_budget where id=1').get();
+      if (!saved || saved.calls !== 0 || Math.min(saved.expires_at, options.policy.expiresAt) <= Date.now()) deny();
+      if (
+        options.policy.budgetBasis === 'owner-task-budget' &&
+        db.prepare('select route from model_gate where id=1').get()?.route !==
+          routeBinding(options.verifyRoute(scopeHash), options.descriptor.model.slice('freellmapi/'.length))
+      )
+        deny();
+    };
+    return close;
+  } catch (e) {
+    await relay?.close();
+    db.close();
+    throw e;
+  }
+}

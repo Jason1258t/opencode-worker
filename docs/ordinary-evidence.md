@@ -188,3 +188,56 @@ invocation и обеих частей ответа. При `terminal=revoked` д
 При независимом прогоне задайте `OCW_EXPECT_LEGACY_RESERVATION=1` для Pack с защитой
 или `0` для прежней версии. Несовпадение схемы и ожидаемой версии вызывает отказ теста.
 Привязки CI этой адаптацией не изменяются.
+
+## Bounded invocation factories
+
+The TaskService client accepts the legacy `freellmapi/ordinary-local-code-v1` invocation pair
+and the exact `main|freellmapi` with `bounded-docs-review-v1` pairs. No other invocation scope
+is accepted. Reconciliation and admission factories keep their legacy defaults; a caller must
+explicitly supply the bounded executor/profile and a frozen nonempty `admissionNote`.
+The note is sent unchanged in start, inspect and consume so the independent authority can
+recompute the canonical request digest from its enrolled descriptor. A known receipt is not
+physical launch permission.
+
+These factories make no process launch or producer call. The existing admission helper persists
+its exact receipt before consume and holds if persistence or receipt matching fails. An ambiguous
+consume never becomes permission. The outer controller still owns the durable budget/intent,
+supervisor reservation, genuine independent permit producer and ordered cancellation. The root
+supervisor is the only physical launcher. A second launcher or legacy runner fallback is forbidden.
+The client allowing a pair does not prove that the installed server authorizes it; unsupported
+server policy or missing producer keeps the route not-ready. No source factory enables polling,
+model readiness probes, production enrollment or a live canary.
+
+The shared bounded model factory consumes an exact executor/profile/model/transport descriptor
+and the loopback address created by the existing root model.sock bridge. It emits one provider,
+one model and one inference credential environment name. Main uses NVIDIA; Free uses its exact
+approved profile alias. Both keep read/edit only, an isolated HOME, no MCP and no ambient publisher,
+tracker, SSH or proxy credentials. The passive transport ledger observes that same loopback bridge;
+there is no new external upstream endpoint or independent launcher. A bridge address's syntax is
+not evidence of root custody or free eligibility. The root-enrolled CLI remains CI-only: its
+custody, disposable-proof and single-use checks are unchanged. Production enrollment and budget
+enforcement remain requirements of the supervisor integration before runtime readiness.
+
+The shared bridge applies the same local resource limits to both factories: at most12 physical
+exchanges including SDK retries, at most1250 requested output tokens per exchange and15000
+reserved output tokens per attempt,128KiB request bodies,256KiB response bodies and140 seconds.
+Multiplicity fields n/best_of must be absent or1. Each physical exchange durably reserves its full requested output allocation before dispatch.
+Failures and missing usage do not refill it. Reopening its ledger preserves the original deadline
+and reservations. Local pre-dispatch refusals are separate from physical provider calls.
+These are local request/output/time caps, not proof of total input tokens, upstream billing or
+provider remaining. Reported input/total usage and unknown usage remain separate observations.
+A durable exclusive marker refuses any second bounded model session in the same attempt directory,
+even after a startup failure, close or process crash; it is never removed by session cleanup.
+The parent root grant and single-use runner enrollment also prohibit a replacement attempt
+from resetting an uncertain attempt's budget. A model factory or writable runner ledger cannot
+attest independent root custody, effect, a canonical consume or terminal permission.
+
+The12-call cap measures the Worker's physical exchanges with its existing model bridge. For
+FreeLLMAPI this is the worker→gateway boundary: the gateway can make internal upstream attempts.
+It is not proof of at most12 gateway→provider sends or15000 aggregate upstream output tokens.
+The gateway's existing attempt trace must be assessed separately by request identity and ordinal;
+a trace iteration alone does not prove dispatch, and its final request row must not be added as
+another upstream call. A named profile holds its model chain without default fallback, but its
+name alone proves neither paid-route exclusion nor a single provider key or attempt. Free-only
+eligibility and the exact installed profile/key/model binding remain operator inputs. Do not send
+invented no_fallback/max_retries options or generate a probe to fill these observations.

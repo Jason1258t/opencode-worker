@@ -509,3 +509,19 @@ test('Инспекция TaskService привязывает только точ�
   assert.equal((await f.controller.tick()).state, 'admitted');
   assert.equal(f.calls.length, 0);
 });
+
+test('process success waits for independent effect across restart', async (t) => {
+  const f = await fixture(t);
+  f.controller.recordAdmission(f.spec);
+  const { proof, effect } = f.prove();
+  f.setProof({ ...proof, phase: 'process-exited-success' });
+  f.setEffect(null);
+  assert.equal((await f.controller.tick()).state, 'admitted');
+  assert.equal(f.calls.length, 0);
+  f.restart();
+  assert.equal((await f.controller.tick()).state, 'admitted');
+  assert.equal(f.calls.length, 0);
+  f.setEffect(effect);
+  await f.controller.tick();
+  assert.equal(f.calls.length, 1);
+});

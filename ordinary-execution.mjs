@@ -1,5 +1,5 @@
-import { monitorCall } from './quota-monitor.mjs';
-import { createHash } from 'node:crypto';
+import { monitorCall, observedText } from './quota-monitor.mjs';
+import { createHash, randomUUID } from 'node:crypto';
 import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 
@@ -44,6 +44,18 @@ const reserved = new Set([
   'balanced',
 ]);
 
+export function validateBoundedFreellmapiRoutes(routes) {
+  if (routes === undefined) return [];
+  if (
+    !Array.isArray(routes) ||
+    routes.length > 16 ||
+    new Set(routes).size !== routes.length ||
+    routes.some((route) => typeof route !== 'string' || !routeName.test(route) || reserved.has(route.slice(5)))
+  )
+    throw new Error('boundedFreellmapiRoutes: нужны разные точные защищённые маршруты auto:<profile>');
+  return routes;
+}
+
 // Only normal tracked source/text files explicitly approved by the operator. Dotfiles,
 // deployment workflows, package lifecycle hooks and model config never enter the workspace.
 export function ordinarySourcePath(value) {
@@ -61,6 +73,7 @@ export function validatedOrdinaryProfile(name, project, config) {
   const p = project?.ordinaryFree;
   if (p === undefined) return null;
   const docs = isBoundedDocs(p);
+  const direct = docs && p.route === null && !!config.nvidiaUnlimitedAdmission;
   if (
     !p ||
     typeof p !== 'object' ||
@@ -70,7 +83,9 @@ export function validatedOrdinaryProfile(name, project, config) {
         : 'dataPolicy,files,profile,requiredTools,route,sourceCommit') ||
     (!docs && p.profile !== LOCAL_CODE_PROFILE) ||
     (docs &&
-      (!config.freellmapiModelAllowlist?.includes(p.route) ||
+      ((!direct &&
+        !config.freellmapiModelAllowlist?.includes(p.route) &&
+        !validateBoundedFreellmapiRoutes(config.boundedFreellmapiRoutes).includes(p.route)) ||
         !pilotArtifactName(p.expectedFile) ||
         p.requiredTools?.length !== 2 ||
         !p.files?.every?.(
@@ -78,11 +93,9 @@ export function validatedOrdinaryProfile(name, project, config) {
         ))) ||
     p.dataPolicy !== 'public-source-and-card' ||
     !['preparation', 'site', 'worker', 'npm-library'].includes(projectProfile(name, project)) ||
-    !config.freellmapiEnabled ||
+    (!direct && !config.freellmapiEnabled) ||
     config.agentName?.toLowerCase() !== 'ocworker' ||
-    typeof p.route !== 'string' ||
-    !routeName.test(p.route) ||
-    reserved.has(p.route.slice(5)) ||
+    (!direct && (typeof p.route !== 'string' || !routeName.test(p.route) || reserved.has(p.route.slice(5)))) ||
     !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(p.sourceCommit ?? '') ||
     !Array.isArray(p.requiredTools) ||
     !p.requiredTools.includes('read') ||
@@ -173,10 +186,14 @@ export function ordinaryCandidate(profile, task, assignment, legacyPilot) {
 /** Inference-only forced tool-call smoke; never forwards project/task material. */
 export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetch }) {
   if (!key || !routeName.test(route) || reserved.has(route.slice(5))) return false;
+  let observation;
   try {
     const target = new URL(url);
     if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) return false;
-    const observation = monitorCall('freellmapi', route, 'tool-check');
+    observation = monitorCall('freellmapi', route, 'tool-check', 'probe', undefined, {
+      logicalRequestId: randomUUID(),
+      retryIndex: 0,
+    });
     const r = await fetchImpl(`${url.replace(/\/+$/, '')}/v1/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -200,12 +217,10 @@ export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetc
       }),
     });
     observation?.headers(r);
-    if (!r.ok) {
-      observation?.finish(r, null);
-      return false;
-    }
-    const body = await r.json();
-    observation?.finish(r, body?.usage);
+    const text = await observedText(r, observation);
+    observation?.finish({ status: r.status, headers: r.headers, body: text });
+    if (!r.ok) return false;
+    const body = JSON.parse(text);
     const tools = body.choices?.[0]?.message?.tool_calls;
     return (
       Array.isArray(tools) &&
@@ -213,7 +228,8 @@ export async function probeOrdinaryToolRoute({ url, route, key, fetchImpl = fetc
       tools[0].function?.name === 'local_probe' &&
       JSON.parse(tools[0].function.arguments).ready === true
     );
-  } catch {
+  } catch (error) {
+    observation?.failure(error);
     return false;
   }
 }

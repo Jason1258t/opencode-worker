@@ -1,4 +1,4 @@
-import { checkWeeklyJob } from './weekly-workspace-audit.mjs';
+import { weeklySnapshotJob } from './weekly-workspace-audit.mjs';
 import { workspaceTelemetry } from './workspace-telemetry.mjs';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -197,6 +197,7 @@ export class Worker {
     if (directChannel && tracker?.requiresAdmissionSnapshot?.(config))
       throw Error('Прямой канал OCW несовместим с запуском по снимку трекера');
     if (isolatedCanary) isolatedCanaries.set(this, isolatedCanary);
+    this.shutdownController = new AbortController();
     this.config = config;
     this.executor = executor;
     this.sensor = sensor;
@@ -468,6 +469,9 @@ export class Worker {
       // читает тот же снимок и подаёт его в существующий taskPairs → eligiblePairs.
       quotaSnapshot: this.quotaSnapshot(),
       trustedQuota: this.trustedQuota?.snapshot() ?? { routingEnabled: false, slots: {} },
+      // Решение владельца отделено от наблюдений провайдера; само не включает bounded runtime.
+      nvidiaUnlimitedAdmission: this.config.nvidiaUnlimitedAdmission ?? null,
+      freellmapiTaskBudgetAdmission: this.config.freellmapiTaskBudgetAdmission ?? null,
       opencode: this.opencodeUpdateState(),
       speedProbe: this.speedProbeStatus(),
     };
@@ -545,6 +549,7 @@ export class Worker {
    * в снимке отдельно от подбора.
    */
   async ensureAvailability({ force = false, now = Date.now() } = {}) {
+    if (this.stopping) return this.availability;
     // Ручной запрос ждёт уже идущий проход, а не возвращает промежуточное состояние и не запускает дубль.
     if (this._availabilityCheckPromise) return this._availabilityCheckPromise;
     if (!force && this.availability.checkedAt && now - this.availability.checkedAt < this.config.modelAvailabilityTtlMs)
@@ -600,11 +605,13 @@ export class Worker {
             prov.catalog =
               prov.name === PROVIDER_FREELLM
                 ? await freellmFetchCatalog({
+                    signal: this.shutdownController?.signal,
                     url: this.config.freellmapiUrl,
                     key: freellmKey,
                     timeoutMs: this.config.freellmapiCatalogTimeoutMs,
                   })
                 : await fetchCatalog({
+                    signal: this.shutdownController?.signal,
                     url: this.config.modelCatalogUrl,
                     key: nvidiaKey,
                     timeoutMs: this.config.modelCatalogTimeoutMs,
@@ -619,6 +626,7 @@ export class Worker {
       if (freellmKey) {
         try {
           this.freellm.gateways = await fetchGateways({
+            signal: this.shutdownController?.signal,
             url: this.config.freellmapiUrl,
             key: freellmKey,
             timeoutMs: this.config.freellmapiCatalogTimeoutMs,
@@ -647,8 +655,20 @@ export class Worker {
           if (!prov) return { ok: false, detail: 'провайдер пробы не найден' };
           const key = prov.name === PROVIDER_FREELLM ? freellmKey : nvidiaKey;
           return prov.name === PROVIDER_FREELLM
-            ? freellmControlRequest({ url: prov.url, key, model: record.id, timeoutMs: prov.controlTimeoutMs })
-            : controlRequest({ url: prov.url, key, model: record.id, timeoutMs: prov.controlTimeoutMs });
+            ? freellmControlRequest({
+                signal: this.shutdownController?.signal,
+                url: prov.url,
+                key,
+                model: record.id,
+                timeoutMs: prov.controlTimeoutMs,
+              })
+            : controlRequest({
+                signal: this.shutdownController?.signal,
+                url: prov.url,
+                key,
+                model: record.id,
+                timeoutMs: prov.controlTimeoutMs,
+              });
         },
       });
       const probed = new Map(done.map((r) => [r.id, r]));
@@ -715,6 +735,7 @@ export class Worker {
   }
   /** Начать или присоединиться к ручной проверке; HTTP transport в жизненный цикл job не входит. */
   startModelCheck() {
+    if (this.stopping) throw Object.assign(new Error('Контроллер останавливается'), { statusCode: 503 });
     if (this._modelCheckJob?.status === 'running') return this.modelCheckState();
     const startedAt = Date.now();
     const deadlineMs = this.config.modelCheckDeadlineMs + this.config.modelAvailabilityDeadlineMs;
@@ -734,7 +755,7 @@ export class Worker {
     this._modelCheckJobs.set(job.jobId, job);
     while (this._modelCheckJobs.size > 20) this._modelCheckJobs.delete(this._modelCheckJobs.keys().next().value);
     // Работа начинается после ответа маршрута и не привязана к req/res: обрыв клиента её не отменяет.
-    void Promise.resolve().then(async () => {
+    this._modelCheckJobPromise = Promise.resolve().then(async () => {
       try {
         const model = await this.ensureModel({ force: true });
         job.progress = { phase: 'availability', percent: 50 };
@@ -908,6 +929,7 @@ export class Worker {
           : null;
   }
   executorEnabled(id) {
+    if (this.supervisedRuntime) return this.supervisedRuntime.has(id);
     return (
       id === 'main' ||
       (id === 'freellmapi' && Boolean(this.config.freellmapiEnabled)) ||
@@ -1149,6 +1171,7 @@ export class Worker {
   }
   /** Подходящий провайдер ждущей задачи: null, если ни один провайдер не подходит. */
   waitingFit(task) {
+    if (this.supervisedRuntime) return this.supervisedRuntime.waitingFit(task);
     const evaluation = this.evaluateTask(task);
     const pairs = this.taskPairs(task, evaluation);
     const { assignment, reason } = selectAssignment({ pairs });
@@ -1172,6 +1195,20 @@ export class Worker {
     for (const task of tasks) {
       if (task.status !== 'running') continue;
       const attempt = task.attempts.at(-1);
+      if (attempt?.supervisedId) {
+        const id = attempt.executorId;
+        if (
+          !['main', 'freellmapi'].includes(id) ||
+          slots.has(id) ||
+          attempt.ordinaryAdmission?.executorId !== id ||
+          task.slot !== attempt.provider ||
+          !['nvidia', 'freellmapi'].includes(attempt.provider) ||
+          !attempt.model?.startsWith(attempt.provider + '/')
+        )
+          return true;
+        slots.add(id);
+        continue;
+      }
       const identities = new Set([
         this.attemptExecutorId(attempt),
         this.executorId(this.taskProvider(task)),
@@ -1190,18 +1227,23 @@ export class Worker {
   invalidateAdmission(snapshot) {
     snapshot.admissionConflict = 'ambiguous_running';
     snapshot.current = null;
-    for (const group of [snapshot.currentByExecutor, snapshot.activeByProvider]) {
+    for (const group of [snapshot.currentByExecutor, snapshot.activeByProvider, snapshot.activeByExecutor ?? {}]) {
       for (const id of Object.keys(group)) group[id] = null;
     }
     for (const instance of snapshot.instances) instance.current = null;
     return snapshot;
   }
-  /** Активные задачи по провайдерам: у каждого провайдера свой слот, у задачи — попытка и модель. */
+  /** Для старой панели показываем только однозначную задачу провайдера. */
   activeByProvider(tasks = this.store.list()) {
     const byProvider = { [SLOT_NVIDIA]: null, [SLOT_FREELLM]: null };
+    const seen = new Set();
     for (const task of tasks.filter((t) => t.status === 'running')) {
       const provider = this.taskProvider(task);
-      if (byProvider[provider]) continue;
+      if (seen.has(provider)) {
+        byProvider[provider] = null;
+        continue;
+      }
+      seen.add(provider);
       const attempt = task.attempts.at(-1) ?? null;
       const evaluation = this.evaluateTask(task);
       const model = this.taskModel(task);
@@ -1218,7 +1260,7 @@ export class Worker {
         devId: task.devId,
         queueId: task.id,
         provider,
-        slot: provider === SLOT_FREELLM ? 1 : 0,
+        slot: this.attemptExecutorId(attempt) === 'freellmapi' ? 1 : 0,
         status: task.status,
         ...(attempt?.systemdObservation && { systemdObservation: attempt.systemdObservation }),
         startedAt: task.startedAt ?? null,
@@ -1286,12 +1328,7 @@ export class Worker {
     return null;
   }
   async snapshot(statisticsProtocol) {
-    let workspaceJob = this.scheduler?.get(this.config.weeklyWorkspaceAuditJobId);
-    try {
-      if (workspaceJob) checkWeeklyJob(workspaceJob, this.scheduler.list(), this.config);
-    } catch {
-      workspaceJob = null;
-    }
+    const workspaceJob = weeklySnapshotJob(this.config, this.scheduler);
     const tasks = this.store.list();
     const workspaceResults = new Map(
       this.store.recentWorkspaceReports(40).map((row) => [`${row.taskId}:${row.number}`, row]),
@@ -1361,8 +1398,17 @@ export class Worker {
     const instances = descriptors.map((descriptor) => {
       const paused = this.executorPaused(descriptor.id);
       const active = currentByExecutor[descriptor.id];
+      const route = this.supervisedRuntime?.provider(descriptor.id);
+      if (route) {
+        descriptor.provider = route;
+        if (descriptor.id === 'freellmapi') descriptor.name = 'Второй исполнитель';
+      }
       return {
         ...descriptor,
+        ...(active && {
+          provider: active.provider,
+          ...(descriptor.id === 'freellmapi' && active.provider !== SLOT_FREELLM && { name: 'Второй исполнитель' }),
+        }),
         paused,
         status: active ? 'busy' : paused || this.store.paused() ? 'paused' : 'idle',
         current: active ? { devId: active.devId, queueId: active.queueId } : null,
@@ -1433,6 +1479,14 @@ export class Worker {
     const evaluated = running ?? tasks.find((t) => ['pending', 'blocked'].includes(t.status)) ?? null;
     if (evaluated) this.rememberEvaluation(evaluated);
     const activeByProvider = this.activeByProvider(tasks);
+    const activeByExecutor = tasks.some((t) => t.status === 'running' && t.attempts.at(-1)?.supervisedId)
+      ? Object.fromEntries(
+          descriptors.map(({ id }) => {
+            const task = tasks.find((t) => t.status === 'running' && this.attemptExecutorId(t.attempts.at(-1)) === id);
+            return [id, task ? this.activeByProvider([task])[this.taskProvider(task)] : null];
+          }),
+        )
+      : null;
     const activity = await this.backgroundActivity();
     const snapshot = {
       host: os.hostname(),
@@ -1462,6 +1516,7 @@ export class Worker {
       currentByExecutor,
       instances,
       activeByProvider,
+      ...(activeByExecutor && { activeByExecutor }),
       freellmapi: this.freellmapiSnapshotState(),
       analytics: this.analytics ? this.analytics.status() : { configured: false },
       speedProbe: this.speedProbeStatus(),
@@ -1684,6 +1739,11 @@ export class Worker {
     if (task.status === 'completed') throw new Error('Выполненная задача уже завершена; отмена не откатывает выпуск');
     task = this.store.update(id, { cancelRequested: true });
     const attempt = task.attempts.at(-1);
+    if (attempt?.supervisedId) {
+      if (!this.supervisedRuntime) throw Error('Для остановки требуется supervisor');
+      await this.supervisedRuntime.stop(task);
+      return this.store.get(id);
+    }
     let stopped = !attempt;
     try {
       if (attempt) {
@@ -1829,51 +1889,123 @@ export class Worker {
    * (отмена владельцем после старта агента).
    */
   trackOutcome(task, started, { dropped = false } = {}) {
+    if (this.config.ordinaryTaskService && !task.attempts.length) return;
     if (!this.tracker || task.status === 'completed' || task.attempts.at(-1)?.ordinaryAdmission) return;
-    this.store.update(task.id, { trackerOutcome: !started || dropped ? 'release' : 'note' });
+    this.store.update(task.id, {
+      trackerOutcome: !started || dropped ? 'release' : 'note',
+      trackerOutcomeId: randomUUID(),
+    });
+  }
+  /** Локальный исход и решение о возврате фиксируются вместе до сверки очереди. */
+  finishNetworkWait(task) {
+    this.store.update(task.id, {
+      status: 'failed',
+      finishedAt: Date.now(),
+      waitNetwork: false,
+      notBefore: 0,
+      ...(this.tracker &&
+        !task.attempts.at(-1)?.ordinaryAdmission && { trackerOutcome: 'release', trackerOutcomeId: randomUUID() }),
+    });
   }
   /** Отдельное уведомление: повтор шага, восстановление, диагностика — уходит в трекер один раз. */
   notice(task, text) {
-    this.store.update(task.id, { notice: text });
+    this.store.update(task.id, { notice: text, noticeId: randomUUID() });
   }
-  /** Доставить в трекер отложенные итоги (release/note) и уведомления; ошибка — повторим на следующем такте */
+  /** Неизвестный исход допускает только чтение, в том числе после аварийного выхода. */
   async flushTracker() {
     if (!this.tracker) return;
-    for (const t of this.store.list().filter((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) {
-      const reason = t.error ?? 'причина не указана';
-      const attempts = t.attempts.length;
-      const text =
-        t.trackerOutcome === 'release'
+    for (const field of ['trackerOutcome', 'notice']) {
+      const key = field + 'Hold';
+      for (const task of this.store.list()) {
+        const pending = field === 'notice' ? !!task.notice : ['release', 'note'].includes(task.trackerOutcome);
+        if (!pending && !task[key]) continue;
+        try {
+          await this.flushTrackerItem(task, field, key);
+        } catch (e) {
+          this.error = `Доставка в трекер (#${task.devId}): ${e.message}`;
+          if (this.stopping || e.network) return;
+        }
+      }
+    }
+  }
+  async flushTrackerItem(task, field, key) {
+    const notice = field === 'notice';
+    const release = !notice && task.trackerOutcome === 'release';
+    const cleared = notice ? null : 'done';
+    const fingerprint = (t) =>
+      createHash('sha256')
+        .update(JSON.stringify([t.devId, t[field + 'Id'], t[field]]))
+        .digest('hex');
+    const digest = (text) => createHash('sha256').update(text.trim()).digest('hex');
+    let hold = task[key];
+    if (hold) {
+      const { task: remote, notes } = await this.tracker.request('GET', `tasks/${hold.devId}`);
+      if (
+        remote?.id !== hold.devId ||
+        !hold.author ||
+        !Array.isArray(notes) ||
+        !notes.some(
+          (n) =>
+            n?.task === hold.devId &&
+            n.kind === 'note' &&
+            n.author === hold.author &&
+            typeof n.text === 'string' &&
+            digest(n.text) === hold.hash,
+        )
+      )
+        throw new Error(`Нет подтверждения записи ${hold.id}, повтор запрещён`);
+    } else {
+      const deliveryId = task[field + 'Id'];
+      if (
+        typeof deliveryId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(deliveryId)
+      )
+        throw new Error('Старая запись без UUID требует сверки, отправка запрещена');
+      const reason = task.error ?? 'причина не указана';
+      const attempts = task.attempts.length;
+      const text = notice
+        ? task.notice
+        : release
           ? `Очередь воркера: ${attempts ? `попытка ${attempts} остановлена, задача возвращена в «Надо»` : 'запуск не состоялся, задача возвращена в «Надо»'} — ${reason}`
           : `Очередь воркера: попытка ${attempts} остановлена — ${reason}`;
-      try {
-        const state = await this.devState(t.devId);
-        if (!state?.status) {
-          this.error = `Статус трекера (#${t.devId}) не подтверждён; отчёт отложен`;
-          continue;
+      if (!notice) {
+        const state = await this.devState(task.devId);
+        if (!state?.status) throw new Error('Статус трекера не подтверждён, отчёт отложен');
+        if (['done', 'review'].includes(state.status)) {
+          this.store.compareTrackerDelivery(task, { [field]: cleared, [field + 'Id']: null });
+          return;
         }
-        if (state.status === 'done' || state.status === 'review') {
-          this.store.update(t.id, { trackerOutcome: 'done' });
-          continue;
+      }
+      if (this.stopping) return;
+      const id = randomUUID();
+      const message = text.trim() + '\n\n[ocw:' + id + ']';
+      hold = {
+        id,
+        devId: task.devId,
+        author: this.tracker.agentName,
+        hash: digest(message),
+        pending: fingerprint(task),
+      };
+      if (!this.store.compareTrackerDelivery(task, { [key]: hold })) return;
+      if (release) {
+        try {
+          await this.tracker.release(task.devId, message, { unlessQueuedAfter: task.updatedAt ?? 0 });
+        } catch (error) {
+          // Только подтверждённая ошибка предварительного GET исключает мутацию.
+          if (error.delivery === 'not-sent') {
+            const latest = this.store.get(task.id);
+            if (latest[key]?.id === id) this.store.compareTrackerDelivery(latest, { [key]: null });
+          }
+          throw error;
         }
-        await (t.trackerOutcome === 'release'
-          ? this.tracker.release(t.devId, text, { unlessQueuedAfter: t.updatedAt ?? 0 })
-          : this.tracker.note(t.devId, text));
-        this.store.update(t.id, { trackerOutcome: 'done' });
-      } catch (e) {
-        this.error = `Отчёт трекеру (#${t.devId}): ${e.message}`;
-        return;
-      }
+      } else await this.tracker.note(task.devId, message);
     }
-    for (const t of this.store.list().filter((x) => x.notice)) {
-      try {
-        await this.tracker.note(t.devId, t.notice);
-        this.store.update(t.id, { notice: null });
-      } catch (e) {
-        this.error = `Уведомление трекеру (#${t.devId}): ${e.message}`;
-        return;
-      }
-    }
+    const current = this.store.get(task.id);
+    if (current[key]?.id !== hold.id) return;
+    this.store.compareTrackerDelivery(current, {
+      [key]: null,
+      ...(fingerprint(current) === hold.pending && { [field]: cleared, [field + 'Id']: null }),
+    });
   }
   /**
    * Сверка с очередью трекера: он — источник правды (задача в queued ждёт воркер).
@@ -1995,7 +2127,8 @@ export class Worker {
         if (!t.project || !this.config.projects[t.project])
           this.store.update(created.id, { blockedReason: `Проект ${t.project || '(не задан)'} недоступен воркеру` });
         else if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
-        await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
+        if (!this.config.ordinaryTaskService)
+          await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
       } catch (e) {
         this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;
         return;
@@ -2058,7 +2191,8 @@ export class Worker {
   }
   ordinaryFreeCandidate(task, assignment = queueAssignmentState(task)) {
     const profile = validatedOrdinaryProfile(task.project, this.config.projects?.[task.project], this.config);
-    if (!ordinaryCandidate(profile, task, assignment, this.queueAssignmentNeedsPilot(task))) return null;
+    if (profile?.route === null || !ordinaryCandidate(profile, task, assignment, this.queueAssignmentNeedsPilot(task)))
+      return null;
     return (!this.config.ordinaryTaskService && !isBoundedDocs(profile)) || this.boundedReviewHistoryClear(task)
       ? profile
       : null;
@@ -2070,7 +2204,12 @@ export class Worker {
     const cacheKey = `ordinary-free:${profile.route}:${fingerprint}`;
     return { key, cacheKey, fingerprint };
   }
+  ordinaryRouteAutoProbeAllowed(profile) {
+    // Новые bounded-маршруты ждут отдельного допуска, а не фоновых генераций readiness.
+    return !(isBoundedDocs(profile) && this.config.boundedFreellmapiRoutes?.includes(profile.route));
+  }
   ordinaryRouteReady(profile) {
+    if (!this.ordinaryRouteAutoProbeAllowed(profile)) return false;
     const state = this.ordinaryRouteState(profile);
     const cached = state && this.dispatchProbes?.get(state.cacheKey);
     return Boolean(cached?.value === true && Date.now() - cached.at < 30000);
@@ -2376,6 +2515,7 @@ export class Worker {
         return false;
       }
       const catalog = await freellmFetchCatalog({
+        signal: this.shutdownController?.signal,
         url: this.config.freellmapiUrl,
         key,
         timeoutMs: this.config.freellmapiCatalogTimeoutMs,
@@ -2395,6 +2535,7 @@ export class Worker {
       }
       const model = freellmProviderModel(ordered[0]);
       const control = await freellmControlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.freellmapiUrl,
         key,
         model,
@@ -2451,6 +2592,7 @@ export class Worker {
       const env = this.environment();
       const key = resolveOllamaKey(this.config, env);
       const catalog = await ollamaFetchCatalog({
+        signal: this.shutdownController?.signal,
         url: this.config.ollamaUrl,
         key,
         timeoutMs: this.config.modelCatalogTimeoutMs,
@@ -2468,6 +2610,7 @@ export class Worker {
       }
       const model = ollamaProviderModel(ordered[0]);
       const control = await ollamaControlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.ollamaUrl,
         key,
         model,
@@ -2540,6 +2683,7 @@ export class Worker {
         };
   }
   async ensureModel({ force = false, background = false } = {}) {
+    if (this.stopping) return this.modelReadiness();
     if (this._modelCheckPromise) return background ? this.modelReadiness() : this._modelCheckPromise;
     const now = Date.now();
     const wait = this.model.failed ? 60000 : this.config.modelCheckMs;
@@ -2593,6 +2737,7 @@ export class Worker {
     let freellmCatalog;
     try {
       nvidiaCatalog = await fetchCatalog({
+        signal: this.shutdownController?.signal,
         url: this.config.modelCatalogUrl,
         key: nvidiaKey,
         timeoutMs: budget(this.config.modelCatalogTimeoutMs),
@@ -2630,6 +2775,7 @@ export class Worker {
       if (this.config.freellmapiEnabled && freellmKey) {
         try {
           freellmCatalog = await freellmFetchCatalog({
+            signal: this.shutdownController?.signal,
             url: this.config.freellmapiUrl,
             key: freellmKey,
             timeoutMs: budget(this.config.freellmapiCatalogTimeoutMs),
@@ -2655,6 +2801,7 @@ export class Worker {
     if (this.config.freellmapiEnabled && freellmKey) {
       try {
         freellmCatalog = await freellmFetchCatalog({
+          signal: this.shutdownController?.signal,
           url: this.config.freellmapiUrl,
           key: freellmKey,
           timeoutMs: budget(this.config.freellmapiCatalogTimeoutMs),
@@ -2681,8 +2828,20 @@ export class Worker {
             ck,
             (async () => {
               const result = await (providerName === PROVIDER_FREELLM
-                ? freellmControlRequest({ url: chatUrl, key, model, timeoutMs: budget(controlTimeoutMs) })
-                : controlRequest({ url: chatUrl, key, model, timeoutMs: budget(controlTimeoutMs) }));
+                ? freellmControlRequest({
+                    signal: this.shutdownController?.signal,
+                    url: chatUrl,
+                    key,
+                    model,
+                    timeoutMs: budget(controlTimeoutMs),
+                  })
+                : controlRequest({
+                    signal: this.shutdownController?.signal,
+                    url: chatUrl,
+                    key,
+                    model,
+                    timeoutMs: budget(controlTimeoutMs),
+                  }));
               return { ...result, durationMs: result.durationMs ?? Date.now() - started };
             })(),
           );
@@ -2882,6 +3041,7 @@ export class Worker {
     let chosen = '';
     for (const id of decision.candidates.slice(0, 3)) {
       const control = await controlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.modelChatUrl,
         key: nvidiaKey,
         model: id,
@@ -3010,6 +3170,7 @@ export class Worker {
       const cand = flCandidates[0];
       const model = cand.fullModel;
       const control = await freellmControlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.freellmapiUrl,
         key: freellmKey,
         model,
@@ -3027,6 +3188,7 @@ export class Worker {
     let chosen = '';
     for (const id of decision.candidates.slice(0, 3)) {
       const control = await controlRequest({
+        signal: this.shutdownController?.signal,
         url: this.config.modelChatUrl,
         key: nvidiaKey,
         model: id,
@@ -3105,6 +3267,7 @@ export class Worker {
    */
   async checkWorkerUpdate() {
     const state = this.workerUpdate;
+    if (this.stopping) return { skipped: 'stopping' };
     if (!state.enabled) return { skipped: 'disabled' };
     if (state.checking) return { skipped: 'checking' };
     const now = Date.now();
@@ -3152,7 +3315,8 @@ export class Worker {
         message,
         error: lsRemoteError,
       };
-      if (available && state.autoApply && latestRevision) await this.submitWorkerUpdate(latestRevision);
+      if (!this.stopping && available && state.autoApply && latestRevision)
+        await this.submitWorkerUpdate(latestRevision);
       return { ok: true, available, current, currentRevision, latestRevision };
     } catch (e) {
       this.workerUpdate = {
@@ -3174,9 +3338,14 @@ export class Worker {
    * перезапускается этот же API, статус задания остаётся доступным через updater.
    */
   async submitWorkerUpdate(revision) {
+    if (this.stopping) return { skipped: 'stopping' };
     const state = this.workerUpdate;
     try {
-      const job = await updaterRequest('/jobs', { method: 'POST', body: { revision, timeout: 120 } });
+      const job = await updaterRequest('/jobs', {
+        signal: this.shutdownController?.signal,
+        method: 'POST',
+        body: { revision, timeout: 120 },
+      });
       this.workerUpdate = {
         ...state,
         lastJobId: job.jobId ?? null,
@@ -3328,6 +3497,7 @@ export class Worker {
    * targetVersion null — «latest»: установленная версия считается актуальной.
    */
   async checkOpencodeVersion({ force = false } = {}) {
+    if (this.stopping) return { skipped: 'stopping' };
     const auto = this.config.openCodeAutoUpdate ?? {};
     if (!auto.enabled && !force) return { skipped: 'disabled' };
     const interval = Math.max(60000, Number(auto.intervalMs) || 86400000);
@@ -3345,6 +3515,7 @@ export class Worker {
     };
     try {
       const installed = await this.installedOpencodeVersion();
+      if (this.stopping) return { skipped: 'stopping' };
       const target = String(auto.targetVersion ?? '').trim();
       const goal = target || LATEST_VERSION;
       if (!installed.version) {
@@ -3702,6 +3873,7 @@ export class Worker {
   }
 
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
+    if (this.supervisedRuntime) throw Error('Запуск доступен только через supervisor');
     const id = this.executorId(provider);
     const paused = () => this.store.paused() || this.executorPaused(id);
     if (paused()) return;
@@ -4078,6 +4250,10 @@ export class Worker {
   async reconcile(task) {
     const attempt = task.attempts.at(-1);
     if (!attempt) throw new Error('Running без попытки');
+    if (attempt.supervisedId) {
+      if (!this.supervisedRuntime) throw Error('Для сверки требуется supervisor');
+      return this.supervisedRuntime.reconcile(task);
+    }
     await this.collector.recordNativeGeneration({
       attemptDir: attempt.dir,
       context: attemptContext({ project: task.project, taskId: task.id, attemptNumber: attempt.number, attempt }),
@@ -5450,7 +5626,11 @@ export class Worker {
     if (isolatedCanary) return this.serial(() => (this.stopping ? undefined : isolatedCanary.tick()));
     this.pollApprovedAnalytics(); // Independent of queue pause/dispatch; never waits on the receiver.
     // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
-    this.checkOpencodeVersion().catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`));
+    this._opencodeVersionCheck ??= this.checkOpencodeVersion()
+      .catch((e) => console.error(`Ошибка проверки версии Open Code CLI: ${e.message}`))
+      .finally(() => {
+        this._opencodeVersionCheck = null;
+      });
     return this.serial(async () => {
       if (this.stopping) return;
       for (const row of this.store.list()) {
@@ -5459,6 +5639,7 @@ export class Worker {
             await this.trustedUnits.cleanup(row, attempt, this.executor).catch(() => false);
         }
       }
+      this.error = null;
       try {
         await this.flushTracker();
       } catch (e) {
@@ -5473,7 +5654,6 @@ export class Worker {
           if (Date.now() - this.recoverySince < this.config.settleMs) mode = 'pressure';
         } else this.recoverySince = 0;
         this.sample = { ...snapshot, mode, reason: memoryPolicy({ ...snapshot, mode }, this.config, 0).reason };
-        this.error = null;
         if (mode === 'normal') this.normalSince ||= Date.now();
         else this.normalSince = 0;
         if (mode === 'critical') this.criticalSince ||= Date.now();
@@ -5485,6 +5665,7 @@ export class Worker {
         this.normalSince = 0;
         this.criticalSince ||= Date.now();
       }
+      if (this.supervisedRuntime) return this.supervisedRuntime.tick();
       const tasks = this.store.list();
       for (const task of tasks.filter(
         (t) => t.cancelRequested && t.status !== 'cancelled' && (t.status === 'running' || !t.cleanupError),
@@ -5600,12 +5781,7 @@ export class Worker {
           const canResume = lastResult.resumeable === true && next.recovery?.sessionId === lastResult.sessionId;
           const canRetry = lastResult.retryable === true && next.retryCount < this.config.maxAttempts;
           if (!canResume && !canRetry) {
-            const released = this.store.update(next.id, {
-              status: 'pending',
-              waitNetwork: false,
-              notBefore: 0,
-            });
-            this.trackOutcome(released, this.agentStarted(lastAttempt), { dropped: true });
+            this.finishNetworkWait(next);
             return;
           }
         }
@@ -5640,7 +5816,7 @@ export class Worker {
       const ordinaryPending = this.store.list().filter((task) => {
         if (!['pending', 'blocked'].includes(task.status)) return false;
         const profile = this.ordinaryFreeCandidate(task);
-        return Boolean(profile && knownOrdinaryQuota);
+        return Boolean(profile && knownOrdinaryQuota && this.ordinaryRouteAutoProbeAllowed(profile));
       });
       const ordinaryProfiles = new Map(
         ordinaryPending.map((task) => {
@@ -5751,12 +5927,7 @@ export class Worker {
           const canResume = lastResult.resumeable === true && next.task.recovery?.sessionId === lastResult.sessionId;
           const canRetry = lastResult.retryable === true && next.task.retryCount < this.config.maxAttempts;
           if (!canResume && !canRetry) {
-            const released = this.store.update(next.task.id, {
-              status: 'pending',
-              waitNetwork: false,
-              notBefore: 0,
-            });
-            this.trackOutcome(released, this.agentStarted(lastAttempt), { dropped: true });
+            this.finishNetworkWait(next.task);
             continue;
           }
         }
@@ -5783,15 +5954,33 @@ export class Worker {
       }
     });
   }
-  async shutdown() {
+  async shutdown({ background = [], beforeStoreClose } = {}) {
+    if (this.shutdownPromise) return this.shutdownPromise;
     this.stopping = true;
+    this.shutdownController?.abort();
+    this.tracker?.stop?.();
     this.cancelSpeedProbe();
     this.analytics.stop();
-    this.sessions?.stop();
-    await this._analyticsPulse;
-    await this.mutating;
-    await this.releaseChain;
-    // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.
-    this.store.close();
+    const sessionDrain = this.sessions?.stop();
+    this.shutdownPromise = (async () => {
+      // Callbacks ещё могут сохранять unknown/квитанции: SQLite закрывается только после drain.
+      await Promise.allSettled([...background, sessionDrain]);
+      await this._analyticsPulse;
+      await this._modelCheckJobPromise;
+      await this._modelCheckPromise;
+      await this._availabilityCheckPromise;
+      await this._opencodeVersionCheck;
+      await this.mutating;
+      await this.releaseChain;
+      await this.snapshotPublication;
+      await beforeStoreClose?.();
+      await this.mutating;
+      await this.releaseChain;
+      await this.snapshotPublication;
+      this.supervisedRuntime?.close();
+      // Исполнение живёт в отдельных unit: остановка API не обрывает задачу.
+      this.store.close();
+    })();
+    return this.shutdownPromise;
   }
 }

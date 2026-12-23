@@ -1,3 +1,7 @@
+import {
+  validateNvidiaUnlimitedAdmission,
+  validateFreellmapiTaskBudgetAdmission,
+} from './bounded-executor-admission.mjs';
 import { validateTrackerPrivateRoute } from './tracker-private-route.mjs';
 import { validateQuotaSources } from './trusted-quota.mjs';
 import {
@@ -5,7 +9,7 @@ import {
   validateScreenshotApproval,
   validateScreenshotCanaryLimits,
 } from './trusted-screenshot.mjs';
-import { validatedOrdinaryProfile } from './ordinary-execution.mjs';
+import { validatedOrdinaryProfile, validateBoundedFreellmapiRoutes } from './ordinary-execution.mjs';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
 import { projectProfile } from './project-profiles.mjs';
 import fs from 'node:fs';
@@ -436,6 +440,9 @@ export function loadConfig(file = defaultConfigPath()) {
   config.trustedScreenshotCanary = validateScreenshotCanaryLimits(config.trustedScreenshotCanary);
   if (config.trackerPrivateRoute !== undefined) validateTrackerPrivateRoute(config.trackerPrivateRoute);
   validateQuotaSources(config.trustedQuotaSources);
+  validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
+  validateFreellmapiTaskBudgetAdmission(config.freellmapiTaskBudgetAdmission);
+  validateBoundedFreellmapiRoutes(config.boundedFreellmapiRoutes);
   return config;
 }
 

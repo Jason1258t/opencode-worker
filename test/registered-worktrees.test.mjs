@@ -403,7 +403,19 @@ test('отдельный допуск, восстановимый архив и 
   assert.equal(fs.existsSync(source), false);
   assert.equal(git(path.join(dir, 'tree'), 'rev-parse', 'HEAD').trim(), head);
   await assert.rejects(api.apply(request));
-  const receipt = await api.apply(grant(plan, archiveId));
+  const operationId = createHash('sha256').update(request.grantId).digest('hex');
+  const held = await api.archiveReceipt(plan, 'quarantine', operationId);
+  assert.equal(held.status, 'quarantined');
+  assert.equal(held.sha256, sha256);
+  assert.equal(held.queueId, id);
+  await assert.rejects(api.archiveReceipt(plan, 'quarantine', 'a'.repeat(64)));
+  const restore = grant(plan, archiveId);
+  const receipt = await api.apply(restore);
+  await assert.rejects(api.archiveReceipt(plan, 'quarantine', operationId));
+  assert.equal(
+    (await api.archiveReceipt(plan, 'restore', createHash('sha256').update(restore.grantId).digest('hex'))).status,
+    'restored',
+  );
   assert.equal(receipt.sha256, sha256);
   assert.equal(fs.readFileSync(path.join(source, 'tracked'), 'utf8'), 'delivered');
   assert.equal(git(repo, 'show-ref'), refs);
@@ -607,4 +619,114 @@ PATH=\${PATH#*:} exec git "$@"
     { project: 'healthy', counts: { cleanMerged: 1 } },
   ]);
   assert.ok(!JSON.stringify(audit).includes('unverified-history'));
+});
+
+test('после обрыва weekly сохраняет следующий срок без повтора и старого успеха', async (t) => {
+  const { config, project } = registry(t);
+  const repo = project('first');
+  const setup = new Scheduler(config, () => []);
+  const job = setup.add({ ...weekly, cwd: repo });
+  const started = Date.now() - weekly.everyMs * 2 - 60000;
+  config.weeklyWorkspaceAuditJobId = job.id;
+  Object.assign(job, {
+    status: 'running',
+    runs: 3,
+    lastRunAt: started,
+    runAt: started - 500,
+    lastResult: { code: 0, finishedAt: started - 1000, audit: { complete: true } },
+  });
+  setup.save();
+  let called = false;
+  const restarted = new Scheduler(config, () => {
+    called = true;
+    return [];
+  });
+  await restarted.runDue();
+  const saved = restarted.get(job.id);
+  assert.equal(saved.status, 'scheduled');
+  assert.equal(saved.runAt, started + 3 * weekly.everyMs);
+  assert.equal(saved.runs, 3);
+  assert.equal(saved.lastResult.code, 1);
+  assert.equal(saved.lastResult.audit, undefined);
+  assert.equal(saved.lastResult.startedAt, started);
+  assert.match(saved.lastError, /прервано/);
+  assert.equal(called, false);
+  assert.deepEqual(new Scheduler(config, () => []).list(), [saved]);
+});
+
+test('прерванные команды без однозначной привязки read-only не перезапускаются', async (t) => {
+  for (const variant of ['apply', 'duplicate', 'other-id', 'no-id', 'bad-time', 'future', 'other-command', 'same-id']) {
+    await t.test(variant, (t) => {
+      const { config, project } = registry(t);
+      const repo = project('first');
+      const setup = new Scheduler(config, () => []);
+      const job = setup.add({ ...weekly, cwd: repo });
+      config.weeklyWorkspaceAuditJobId = job.id;
+      Object.assign(job, { status: 'running', runs: 1, lastRunAt: Date.now() });
+      if (variant === 'apply') job.args = ['scripts/workspaces.mjs', '--apply', '--remote', '--json'];
+      if (variant === 'duplicate') setup.add({ ...weekly, cwd: repo });
+      if (variant === 'same-id') setup.jobs.push({ ...job, status: 'cancelled' });
+      if (variant === 'other-id') config.weeklyWorkspaceAuditJobId = 'sch-other';
+      if (variant === 'no-id') delete config.weeklyWorkspaceAuditJobId;
+      if (variant === 'bad-time') job.lastRunAt = null;
+      if (variant === 'future') job.lastRunAt += 60000;
+      if (variant === 'other-command') job.args = ['other.mjs', '--json'];
+      setup.save();
+      assert.equal(new Scheduler(config, () => []).get(job.id).status, 'failed');
+    });
+  }
+});
+
+import { weeklySnapshotJob } from '../weekly-workspace-audit.mjs';
+import { workspaceTelemetry } from '../workspace-telemetry.mjs';
+test('прямой Офис читает единственный внешний weekly и не запускает копию', async (t) => {
+  const { config, project } = registry(t);
+  const cwd = project('only');
+  const id = 'sch-fixture';
+  const scheduler = new Scheduler(config, () => assert.fail('повтор аудита'));
+  const job = scheduler.add({ ...weekly, cwd });
+  const source = {
+    weeklyWorkspaceAuditJobId: id,
+    stateDir: '/var/lib/ocworker/control',
+    projects: { ...config.projects },
+  };
+  for (let i = 1; i < 19; i++) source.projects['repo' + i] = { repo: '/fixture/' + i };
+  const rows = Object.keys(source.projects).map((project) => ({ project, counts: { dirty: 1 } }));
+  const external = {
+    ...job,
+    id,
+    lastResult: { finishedAt: 123, code: 0, audit: { complete: true, dryRun: true, projects: rows } },
+  };
+  const store = { version: 1, jobs: [external] };
+  const read = (file) => (file === '/etc/ocw-direct/weekly.json' ? source : store);
+  Object.assign(config, { strictDirectPanel: true, weeklyWorkspaceAuditJobId: id });
+  const snapshot = () => weeklySnapshotJob(config, scheduler, read);
+  assert.equal(snapshot(), null);
+  assert.throws(() => scheduler.add({ ...weekly, cwd }), /таймер/);
+  await scheduler.runDue();
+  assert.match(job.lastError, /таймер/);
+  scheduler.cancel(job.id);
+  const before = JSON.stringify(store);
+  const view = workspaceTelemetry({ job: snapshot(), jobId: id, tasks: [] });
+  assert.equal(view.weekly.lastAudit.projectCount, 19);
+  assert.equal(view.weekly.lastAudit.counts.dirty, 19);
+  assert.equal(JSON.stringify(store), before);
+  external.runAt++;
+  assert.equal(snapshot().runAt, external.runAt);
+  rows.pop();
+  assert.equal(snapshot().lastResult, null);
+  store.jobs.push({ ...external });
+  assert.equal(snapshot(), null);
+  store.jobs.pop();
+  external.args = ['scripts/workspaces.mjs', '--apply', '--remote', '--json'];
+  assert.equal(snapshot(), null);
+  external.args = weekly.args;
+  source.weeklyWorkspaceAuditJobId = 'sch-wrong';
+  assert.equal(snapshot(), null);
+  assert.equal(
+    weeklySnapshotJob(config, scheduler, () => {
+      throw Error('нет прав');
+    }),
+    null,
+  );
 });

@@ -42,6 +42,33 @@ const quotaKeys = [
 ];
 const reject = (reason) => ({ ok: false, reason });
 
+/** Явное решение владельца, не наблюдение остатка провайдера и не разрешение запуска. */
+export function validateNvidiaUnlimitedAdmission(policy) {
+  if (policy === undefined || policy === null) return null;
+  if (
+    !exact(policy, ['model', 'transport']) ||
+    !modelId(policy.model) ||
+    !/^nvidia\/[a-zA-Z0-9][a-zA-Z0-9_:./-]*$/.test(policy.model) ||
+    !identifier(policy.transport)
+  )
+    throw new Error('nvidiaUnlimitedAdmission: нужны точные NVIDIA model и transport');
+  return policy;
+}
+
+/** Локальный бюджет задачи FreeLLMAPI, не оставшаяся квота upstream. */
+export function validateFreellmapiTaskBudgetAdmission(policy) {
+  if (policy === undefined || policy === null) return null;
+  if (
+    !exact(policy, ['transport', 'maxTaskTokens']) ||
+    !identifier(policy.transport) ||
+    !Number.isSafeInteger(policy.maxTaskTokens) ||
+    policy.maxTaskTokens < 1 ||
+    policy.maxTaskTokens > 15000
+  )
+    throw new Error('freellmapiTaskBudgetAdmission: нужны точный transport и maxTaskTokens от1 до15000');
+  return policy;
+}
+
 /**
  * Чистая проверка согласованности доверенных входов, без подключения к запуску.
  * Не подтверждает происхождение grant/quota, не резервирует бюджет и не выполняет CAS.
@@ -112,20 +139,46 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
   )
     return reject('grant');
   const reserveTokens = ordinaryProfileAssessment(profile, {}).budget.tokens[0] * FREE_LLM_QUOTA_RESERVE;
+  let unlimited = false;
+  let taskBudget = false;
+  const budget = ordinaryProfileAssessment(profile, {}).budget;
+  try {
+    const policy = validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
+    const nvidia = executor.model.startsWith('nvidia/');
+    unlimited = nvidia && policy?.model === executor.model && policy?.transport === executor.transport;
+    const freePolicy = validateFreellmapiTaskBudgetAdmission(config.freellmapiTaskBudgetAdmission);
+    taskBudget =
+      profile.route !== null &&
+      config.freellmapiEnabled === true &&
+      freePolicy?.transport === executor.transport &&
+      executor.model === 'freellmapi/' + profile.route &&
+      config.boundedFreellmapiRoutes?.includes(profile.route) &&
+      freePolicy.maxTaskTokens >= budget.tokens[1];
+    if (
+      (nvidia && !unlimited) ||
+      (profile.route === null && !unlimited) ||
+      (executor.model.startsWith('freellmapi/') && !taskBudget)
+    )
+      return reject('quota');
+  } catch {
+    return reject('quota');
+  }
   if (
-    !exact(quota, quotaKeys) ||
-    quota.executorId !== executor.id ||
-    quota.model !== executor.model ||
-    quota.transport !== executor.transport ||
-    quota.trust !== 'known' ||
-    quota.unknown !== false ||
-    !Number.isSafeInteger(quota.remainingTokens) ||
-    quota.remainingTokens < reserveTokens ||
-    !positive(quota.observedAt) ||
-    quota.observedAt > now ||
-    !positive(quota.expiresAt) ||
-    quota.expiresAt <= now ||
-    quota.expiresAt - quota.observedAt > 30000
+    !unlimited &&
+    !taskBudget &&
+    (!exact(quota, quotaKeys) ||
+      quota.executorId !== executor.id ||
+      quota.model !== executor.model ||
+      quota.transport !== executor.transport ||
+      quota.trust !== 'known' ||
+      quota.unknown !== false ||
+      !Number.isSafeInteger(quota.remainingTokens) ||
+      quota.remainingTokens < reserveTokens ||
+      !positive(quota.observedAt) ||
+      quota.observedAt > now ||
+      !positive(quota.expiresAt) ||
+      quota.expiresAt <= now ||
+      quota.expiresAt - quota.observedAt > 30000)
   )
     return reject('quota');
   return {
@@ -134,7 +187,10 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     model: executor.model,
     transport: executor.transport,
     scopeDigest,
-    reserveTokens,
-    expiresAt: Math.min(grant.expiresAt, quota.expiresAt),
+    reserveTokens: unlimited || taskBudget ? budget.tokens[1] : reserveTokens,
+    ...((unlimited || taskBudget) && { taskBudget: { tokens: budget.tokens[1], timeMs: budget.timeMs[1] } }),
+    ...(taskBudget && { budgetBasis: 'owner-task-budget' }),
+    ...(unlimited && { budgetBasis: 'owner-unlimited' }),
+    expiresAt: unlimited || taskBudget ? grant.expiresAt : Math.min(grant.expiresAt, quota.expiresAt),
   };
 }

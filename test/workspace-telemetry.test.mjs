@@ -211,3 +211,25 @@ test('native sparse counts и alias допустимы, missing и truncation н
   ])
     assert.equal(run(rows).lastRunStatus, 'partial');
 });
+
+import { projectReceipt } from '../workspace-receipts.mjs';
+test('Квитанции не переносят текст, пути и секреты, требуют источник и точную схему', () => {
+  const r = {
+    source: 'repair-owner',
+    status: 'applied',
+    tool: 'fixture',
+    sha256: 'a'.repeat(64),
+    operationId: 'b'.repeat(32),
+    observedAt: 123,
+  };
+  assert.deepEqual(projectReceipt('repair', { ...r, secret: 'token', reason: '/private' }), r);
+  for (const bad of [
+    { source: 'archive-owner' },
+    { tool: '../token' },
+    { status: 'ok' },
+    { sha256: null },
+    { observedAt: 0 },
+  ])
+    assert.throws(() => projectReceipt('repair', { ...r, ...bad }));
+  assert.throws(() => projectReceipt('archive', r));
+});

@@ -3325,7 +3325,7 @@ export function linkWorkspaces(wt) {
       nw.worker.normalSince = Date.now() - 60000;
       await nw.worker.tick();
       const back = nw.worker.store.get(task.id);
-      assert.equal(back.status, 'pending', 'при возврате сети задача без продолжения возвращается в «Надо»');
+      assert.equal(back.status, 'failed', 'после возврата сети без продолжения локальный запуск завершён');
       assert.equal(back.waitNetwork, false);
       assert.equal(back.trackerOutcome, 'release', 'итог ждёт доставки в трекер');
       await nw.worker.flushTracker();

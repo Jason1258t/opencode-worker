@@ -101,7 +101,17 @@ test('без повторной загрузки, ремонт по хэшу и 
   fs.chmodSync(broken, 0o500);
   assert.throws(() => api.resolve('fixture'));
   assert.equal((await run('install', '2.0')).reason, 'repair-required');
-  assert.equal((await run('repair', '2.0')).state, 'applied');
+  const repair = await run('repair', '2.0');
+  assert.equal(repair.state, 'applied');
+  assert.throws(() => api.repairReceipt(first.id));
+  assert.deepEqual(open().repairReceipt(repair.id), {
+    source: 'repair-owner',
+    status: 'applied',
+    observedAt: repair.events.at(-1).at_ms,
+    operationId: repair.id,
+    tool: 'fixture',
+    sha256: repair.sha256,
+  });
   assert.notEqual(api.resolve('fixture'), broken);
   assert.equal((await run('rollback', '1.0')).state, 'applied');
   assert.equal(open().resolve('fixture'), before);

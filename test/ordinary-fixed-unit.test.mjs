@@ -35,3 +35,53 @@ test('fixed enrollment admits only reviewed public docs, scope and model id', ()
     assert.throws(() => validateEnrollment(change, id), /Rejected/);
   assert.throws(() => validateEnrollment(base, '2'.repeat(16)), /Rejected/);
 });
+
+test('Отдельный 32-значный допуск не открывает вход CI и связывает обе линии с документами', async () => {
+  const { validateSupervisedDocuments } = await import('../ordinary-fixed-unit.mjs');
+  for (const executorId of ['main', 'freellmapi']) {
+    const scope = { ...base.scope, id: '1'.repeat(32) };
+    const route = executorId === 'main' ? 'synthetic/docs' : 'auto:test-docs';
+    const spec = {
+      scopeHash: '2'.repeat(64),
+      scopeDigest: '3'.repeat(64),
+      gateUid: 1050,
+      documents: { ...base, scope, route },
+      descriptor: {
+        executorId,
+        profileId: 'bounded-docs-review-v1',
+        transport: 'opencode',
+        model: (executorId === 'main' ? 'nvidia/' : 'freellmapi/') + route,
+      },
+    };
+    const e = {
+      admission: { id: scope.id, devId: scope.devId, expiresAt: base.expiresAt },
+      runnerUid: base.runnerUid,
+      controllerUid: base.controllerUid,
+      witnessUid: 1051,
+      request: {
+        executorId,
+        profileId: spec.descriptor.profileId,
+        project: scope.project,
+        queueId: scope.queueId,
+        expectedRev: scope.trackerRev,
+        attempt: scope.attempt,
+        generation: scope.generation,
+        note: base.brief,
+      },
+    };
+    assert.equal(validateSupervisedDocuments(spec, e), spec.documents);
+    assert.throws(() => validateEnrollment(spec.documents, scope.id));
+    for (const alter of [
+      (x) => (x.gateUid = e.witnessUid),
+      (x) => x.documents.scope.generation++,
+      (x) => (x.documents.brief = ''),
+      (x) => (x.descriptor.executorId = 'other'),
+      (x) => (x.documents.files[0].text += '!'),
+      (x) => x.documents.scope.trackerRev++,
+    ]) {
+      const changed = structuredClone(spec);
+      alter(changed);
+      assert.throws(() => validateSupervisedDocuments(changed, e));
+    }
+  }
+});

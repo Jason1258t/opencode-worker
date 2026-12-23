@@ -41,6 +41,7 @@ export async function runOrdinaryCode({
     model: config.model,
     freellmapiUrl: config.freellmapiUrl,
     childIdleTimeoutMs: config.childIdleTimeoutMs,
+    passiveQuotaJournal: config.passiveQuotaJournal === true,
   };
   return executeOrdinaryBrief({
     config: execution,

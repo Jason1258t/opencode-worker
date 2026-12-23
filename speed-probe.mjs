@@ -321,7 +321,11 @@ export class SpeedProbe {
         const timeout = AbortSignal.timeout(Math.max(100, Math.min(20_000, config.modelControlTimeoutMs ?? 20_000)));
         const signal = this._cancellation ? AbortSignal.any([timeout, this._cancellation.signal]) : timeout;
         physicalCallId = telemetryUUID();
-        observation = monitorCall(this.providerId, model, 'speed', 'benchmark');
+        observation = monitorCall(this.providerId, model, 'speed', 'benchmark', undefined, {
+          logicalRequestId: physicalCallId,
+          retryIndex: 0,
+        });
+        physicalCallId = observation?.id ?? physicalCallId;
         response = await this.fetcher(this.endpoint, {
           method: 'POST',
           redirect: 'error',
@@ -341,7 +345,8 @@ export class SpeedProbe {
         observation?.headers(response);
         httpStatus = response.status ?? null;
         if (!response.ok || !response.body) {
-          observation?.finish(response, null);
+          await response.body?.cancel();
+          observation?.failure({ name: 'AbortError' });
           errorClass =
             httpStatus === 401 || httpStatus === 403
               ? 'auth'
@@ -353,6 +358,7 @@ export class SpeedProbe {
           errorMessage = errorClass;
         }
       } catch (e) {
+        observation?.failure(e);
         errorClass = e?.name === 'TimeoutError' ? 'timeout' : e?.name === 'AbortError' ? 'aborted' : 'network';
         errorMessage = errorClass;
       }
@@ -407,6 +413,7 @@ export class SpeedProbe {
           reasoning += parsed.reasoning;
         }
       } catch (e) {
+        observation?.failure(e);
         errorClass = e?.name === 'TimeoutError' ? 'timeout' : e?.name === 'AbortError' ? 'aborted' : 'stream';
         errorMessage = errorClass;
       } finally {

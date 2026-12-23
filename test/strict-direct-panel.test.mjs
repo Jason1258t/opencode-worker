@@ -229,3 +229,39 @@ test('Старое управление → строгая панель → от
     }
   }
 });
+
+test('TaskService принимает очередь без POST до захвата и не возвращает снятые задания в трекер', async (t) => {
+  const settings = fixture(t)({
+    strictDirectPanel: true,
+    ordinaryTaskService: { project: 'fixture', url: 'https://ocw.invalid', refPrefix: 'tfc:pack/pack:' },
+  });
+  const calls = [];
+  const tracker = { siteUrl: 'https://example.invalid', note: async (...args) => calls.push(args) };
+  const worker = new Worker(settings, {}, undefined, tracker, { directChannel: {} });
+  t.after(() => worker.store.close());
+  const rows = [41, 42].map((id) => ({
+    id,
+    project: 'fixture',
+    title: 'Документ',
+    body: 'Проверить',
+    kind: 'docs',
+    area: 'public-docs-review',
+    status: 'queued',
+    workerMayTake: true,
+    queueGeneration: 1,
+    queuedAt: Date.now(),
+  }));
+  await worker.adoptTrackerQueue(rows);
+  assert.equal(worker.store.list().length, 2);
+  await worker.adoptTrackerQueue([]);
+  for (const task of worker.store.list()) {
+    assert.equal(task.status, 'cancelled');
+    assert.equal(task.attempts.length, 0);
+    assert.ok(!task.trackerOutcome);
+  }
+  assert.deepEqual(calls, []);
+  await worker.adoptTrackerQueue(rows);
+  assert.equal(worker.store.list().length, 2);
+  await worker.adoptTrackerQueue(rows.map((row) => ({ ...row, queueGeneration: 2 })));
+  assert.equal(worker.store.list().filter((x) => x.status === 'pending').length, 2);
+});
