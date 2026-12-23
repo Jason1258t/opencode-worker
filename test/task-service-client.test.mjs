@@ -13,7 +13,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { createTaskServiceClient } from '../task-service-client.mjs';
+import { createTaskServiceClient, createTaskServiceQueueReader } from '../task-service-client.mjs';
 const apiVersion = 'task-service/v1',
   project = 'demo';
 const current = {
@@ -461,4 +461,56 @@ test('engineering no-start requires explicit capability, exact bound identity an
   outcome = 'verified';
   assert.deepEqual(await client.neverStart(1055, request), exact);
   assert.deepEqual(await client.neverStart(1055, request), exact);
+});
+
+test('Dedicated origin reader retries bounded transport/5xx only; auth, malformed body, redirect and writes are single-shot', async (t) => {
+  let state = '5xx',
+    attempts = 0;
+  const { url, calls } = await fixture(t, (res) => {
+    attempts++;
+    if (state === '5xx' && attempts < 3) {
+      res.writeHead(503).end();
+      return;
+    }
+    if (state === 'transport' && attempts === 1) {
+      res.destroy();
+      return;
+    }
+    if (state === 'denied') {
+      res.writeHead(403).end();
+      return;
+    }
+    if (state === 'redirect') {
+      res.writeHead(307, { Location: '/unexpected' }).end();
+      return;
+    }
+    if (state === 'malformed') {
+      res.end('bad json');
+      return;
+    }
+    if (state === 'write') {
+      res.writeHead(503).end();
+      return;
+    }
+    res.end(JSON.stringify({ apiVersion, tasks: [current], count: 1 }));
+  });
+  const reader = createTaskServiceQueueReader({ url, token: 'secret', readRetries: 2 });
+  assert.equal((await reader.queued()).length, 1);
+  assert.equal(attempts, 3);
+  state = 'transport';
+  attempts = 0;
+  assert.equal((await reader.queued()).length, 1);
+  assert.equal(attempts, 2);
+  for (const s of ['denied', 'redirect', 'malformed']) {
+    state = s;
+    attempts = 0;
+    await assert.rejects(reader.queued());
+    assert.equal(attempts, 1);
+  }
+  state = 'write';
+  attempts = 0;
+  const client = createTaskServiceClient({ url, token: 'secret', project, instanceId: 'main', readRetries: 2 });
+  await assert.rejects(client.note(current, 'test'), { delivery: 'unknown' });
+  assert.equal(attempts, 1);
+  assert.ok(calls.every((c) => c.url.startsWith('/tasks')));
 });

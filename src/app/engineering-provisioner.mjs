@@ -24,6 +24,7 @@ import {
   readRootMigrationFile,
   rootMigrationDirectory,
   loadEngineeringMigration,
+  releasedRegistrationCandidate,
 } from '../common/index.mjs';
 import { ordinaryTaskService, ordinarySourceMarker } from '../../ordinary-task-service.mjs';
 import { readEngineeringQueueSnapshot } from '../storage/index.mjs';
@@ -317,7 +318,8 @@ export function selectEngineeringCandidate({
   }
   return null;
 }
-function outstandingCandidates() {
+function outstandingCandidates(migration) {
+  const registeredRetirements = migration.records();
   const dir = join(root, 'candidates');
   rootMigrationDirectory(dir);
   return readdirSync(dir)
@@ -330,8 +332,9 @@ function outstandingCandidates() {
       return c;
     })
     .filter((c) => {
-      const id = c.admission.id,
-        state = join(root, id),
+      const id = c.admission.id;
+      if (releasedRegistrationCandidate(registeredRetirements, c)) return false;
+      const state = join(root, id),
         releasePath = join(state, 'provisioner-released.json'),
         actorsPath = join(root, 'pool-retirements', id + '.actors-stopped.json');
       if (!lstatSync(releasePath, { throwIfNoEntry: false }) || !lstatSync(actorsPath, { throwIfNoEntry: false }))
@@ -550,7 +553,7 @@ export async function provisionEngineeringCandidate() {
   if (await retirePoolMembers(local, pool)) return null;
   if (pool.legacy || !(await stopRetiredActors(pool)) || local.paused) return null;
   const readEvidence = (route) => readConfig(join(root, 'route-evidence', route.modelId + '.json'), 16384);
-  const outstanding = outstandingCandidates();
+  const outstanding = outstandingCandidates(migration);
   for (const candidate of outstanding) {
     const id = candidate.admission.id;
     if (candidate.admission.expiresAt <= Date.now()) continue;

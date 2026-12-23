@@ -1,7 +1,12 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { loadEngineeringMigration, migrationMarker, migrationDigest } from './src/common/index.mjs';
+import {
+  loadEngineeringMigration,
+  migrationMarker,
+  migrationDigest,
+  registeredPreviousReady,
+} from './src/common/index.mjs';
 import { createTaskServiceClient, createTaskServiceQueueReader } from './task-service-client.mjs';
 
 const validProject = (project) => typeof project === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(project);
@@ -178,7 +183,7 @@ export function preflightOrdinaryObservation(config, migrationPath) {
       const postAudit = migration.records();
       if (
         migration.gate.seed.some((s) => !sql.some((r) => r.id === s.queueId)) ||
-        new Set(sql.map((r) => r.dev_id)).size !== sql.length
+        new Set(sql.map((r) => JSON.stringify([r.dev_id, JSON.parse(r.data).queueGeneration]))).size !== sql.length
       )
         throw Error('Инженерная очередь имеет постороннюю историю');
       for (const { key, value } of db
@@ -192,6 +197,29 @@ export function preflightOrdinaryObservation(config, migrationPath) {
         const post = postAudit.find((p) => p.seed.queueId === row.id);
         const seed = migration.gate.seed.find((s) => s.queueId === row.id) ?? post?.seed;
         const t = JSON.parse(row.data);
+        if (t.migrationRegistrationClosure) {
+          const successor = postAudit.find(
+            (p) => p.proof.predecessor?.registrationOnly?.finalEnvelope.record.readback.queueId === t.id,
+          );
+          if (
+            !successor ||
+            !sql.some((r) => r.id === successor.seed.queueId) ||
+            !registeredPreviousReady(t, successor.proof.predecessor.registrationOnly) ||
+            t.status !== 'cancelled'
+          )
+            throw Error('Registered-only successor held');
+        }
+        if (post?.proof.predecessor?.registrationOnly) {
+          const old = sql.find(
+            (r) => r.id === post.proof.predecessor.registrationOnly.finalEnvelope.record.readback.queueId,
+          );
+          if (
+            !old ||
+            old.status !== 'cancelled' ||
+            !registeredPreviousReady(JSON.parse(old.data), post.proof.predecessor.registrationOnly)
+          )
+            throw Error('Registered-only successor held');
+        }
         let heldPost = false;
         if (post) {
           const saved = db
@@ -218,7 +246,7 @@ export function preflightOrdinaryObservation(config, migrationPath) {
           if (
             saved !== seed.proofSha256 ||
             t.migrationOrigin?.proofSha256 !== seed.proofSha256 ||
-            t.migrationOrigin?.kind !== 'post-audit-new-origin' ||
+            t.migrationOrigin?.kind !== seed.origin ||
             !Array.isArray(t.attempts) ||
             (t.attempts.length ? !attempted : !heldPost && migrationDigest(JSON.stringify(t)) !== seed.taskSha256)
           )

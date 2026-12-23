@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, normalize } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
+import { registeredPreviousReady } from './registered-origin-retirement.mjs';
 import { readPostAuditOrigins, originMatches } from './post-audit-origin.mjs';
 const deny = () => {
   throw Error('Инженерная очередь удержана: нет подтверждённой миграции');
@@ -205,7 +206,7 @@ export function engineeringMigrationGate(
   const activeDynamic = () =>
     dynamic.filter(
       (p) =>
-        dynamicRows.has(p.seed.devId) &&
+        dynamicRows.has(p.seed.queueId) &&
         now() >= p.issuedAt &&
         now() < p.releaseUntil &&
         now() >= dynamicObservedAt &&
@@ -303,14 +304,60 @@ export function engineeringMigrationGate(
       if (full) {
         for (const p of dynamic) {
           const row = rows.find((r) => r.id === p.seed.devId);
-          const locals = localTasks.filter((t) => t.id === p.seed.queueId || t.devId === p.seed.devId);
+          if (dynamic.some((n) => n.seed.devId === p.seed.devId && n.seed.generation > p.seed.generation)) continue;
+          const locals = localTasks.filter(
+            (t) => t.id === p.seed.queueId || (t.devId === p.seed.devId && t.queueGeneration === p.seed.generation),
+          );
+          const registered = p.proof.predecessor?.registrationOnly;
+          let registeredOldId = null;
+          if (registered) {
+            registeredOldId = registered.finalEnvelope.record.readback.queueId;
+            const old = localTasks.find((t) => t.id === registeredOldId);
+            if (!registeredPreviousReady(old, registered)) continue;
+          }
+          const predecessor = p.proof.predecessor?.retirement;
+          if (predecessor) {
+            const old = localTasks.find(
+              (t) =>
+                t.id === predecessor.queueId &&
+                t.devId === p.seed.devId &&
+                t.queueGeneration === predecessor.generation &&
+                t.project === p.seed.project,
+            );
+            const a = old?.attempts?.[0];
+            if (
+              old?.status !== 'cancelled' ||
+              !old.trackerQueueHold ||
+              old.attempts.length !== 1 ||
+              a?.number !== 1 ||
+              a.supervisedId !== predecessor.id ||
+              a.ordinaryAdmission?.claimIdentity !== predecessor.claimIdentity ||
+              a.ordinaryAdmission?.queueId !== predecessor.queueId ||
+              a.ordinaryAdmission?.devId !== p.seed.devId ||
+              a.ordinaryAdmission?.project !== p.seed.project ||
+              a.ordinaryAdmission?.generation !== predecessor.generation ||
+              a.ordinaryAdmission?.trackerRev !== p.proof.predecessor.receipt.verifiedRequest.expectedRev ||
+              a.ordinaryAdmission?.profileId !== 'bounded-engineering-v1'
+            )
+              continue;
+          }
+          if (
+            localTasks.some(
+              (t) =>
+                t.devId === p.seed.devId &&
+                t.id !== registeredOldId &&
+                t.queueGeneration !== p.seed.generation &&
+                ['pending', 'blocked', 'running'].includes(t.status),
+            )
+          )
+            continue;
           if (
             row &&
             originMatches(row, p) &&
             locals.length <= 1 &&
             (!locals.length || migrationDigest(JSON.stringify(locals[0])) === p.seed.taskSha256)
           )
-            dynamicRows.add(p.seed.devId);
+            dynamicRows.add(p.seed.queueId);
         }
         dynamicObservedAt = now();
       }

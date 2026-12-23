@@ -203,3 +203,174 @@ receipt; observe an explicit canonical withdrawal/requeue or another authorized
 new generation; bind the new revision, generation and distinct UUID to the
 predecessor proof; retain all archived and local history. Until implemented,
 such tasks remain held. Unknown historical IDs must never be treated as new.
+
+### Issuer read transport and protected mount durability
+
+The dedicated origin issuer opts into at most two retries (three read attempts
+total), with bounded 300/600ms backoff, for an independent canonical GET
+transport failure or HTTP 5xx. Authentication/access and other 4xx, redirects,
+malformed successful responses and every mutation remain single-shot. No
+cached list or inferred proof replaces a failed exact GET. A failed scan
+preserves the prior immutable open observation and does not issue a grant.
+
+Under systemd `ProtectSystem=strict`, the public ledger and root-private
+observation directory may be distinct bind mount IDs even if the device is
+identical. Public signed records are staged inside the ledger's exact
+root-owned mode0700 `.publish` directory and linked exclusively on that same
+mount; observations are staged inside their own target parent. The controller
+ignores only this validated private directory, not arbitrary entries or
+incomplete records. Final files remain root-owned 0440 with one link; a crash
+that leaves a temporary link holds the final record until a root operator
+independently verifies no active issuer and reconciles that exact file. Never
+overwrite or regenerate a prior queue identity.
+
+## Stage 2E: audited successor only after canonical closure and physical release
+
+An existing signed fresh-origin grant (initial new-origin seed or post-audit
+record) may receive **exactly one next generation**, not a new identity for the
+same generation. Enable the separate root-owned
+`<gatePath>.origins/successor-policy.json` with
+`{"schema":1,"gateSha256":"<original digest>","policySha256":"<SHA256 of JSON.stringify(parsed original policy)>","enabled":true}`.
+This separate policy never changes a prior signed origin policy or record.
+Do not delete it while successor history exists.
+
+The same issuer timer then checks root-retained Stage2C retirement receipts,
+the exact root enrollment, cached verified canonical closure and matching root
+release permit, re-reads closure independently using the scope's authority
+credential, and invokes Stage2C's root read-only released-reservation observer.
+No successor grant is made for absent/ambiguous retirement, active processes,
+unproved closure, previously used generation, or an arbitrary archived dev ID.
+Only canonical `never-admitted` or `stopped` with an **unused** physical reservation released (null manager/PID and unused-revocation permit) are
+eligible, bound to the exact preceding signed seed, claim and attempt 1.
+
+The issuer must see the old generation in canonical `open` with no active
+claim after retirement; then it must see the explicit new queued generation
+exactly old+1, revision exactly previous observed revision+1, preserved project
+and creation timestamp. For a never-admitted fence with task still queued,
+withdraw it first; the issuer must see this open incarnation before requeue.
+For a stopped return the canonical todo itself may supply the open proof.
+If a user requeues too fast to observe open, it stays held. The issuer does
+not mutate or requeue canonical tasks. Once a successor proof is independently
+confirmed, issue and adoption are automatic within the approved project policy.
+
+The signed successor record binds the prior seed digest, root retirement
+receipt, fresh canonical authority receipt and fresh physical released
+observation. It uses a different deterministic ledger filename and a new
+queue UUID. The local queue preserves the previous terminal record, attempt
+and marker, and adopts only if that exact old local cancellation matches the
+root retired claim/scope. No old record can be revived when a later signed
+generation exists. Unknown historical IDs and ambiguous old effects remain
+held. This source is not live proof of a release, tracker requeue or execution.
+
+## Stage 2F: append-only origin project policy epochs
+
+This stage is independent of the initial pilot. Existing `policy.json` is epoch
+0 and **must not be edited**. Existing fresh and successor records remain signed
+against their original policy digest and public key. Do not create the new epoch
+files until this newer reader/issuer and all required tools are installed.
+
+The root-only `tools/queue-origin-policy.mjs` command implements a pointer as a
+contiguous immutable activation-event chain, not an overwriteable configuration.
+The latest event is the active issuance pointer. Each event binds the original
+gate digest, its previous event digest, previous/current policy digest, revision,
+operation and activation time. Its file is published exactly once; a gap or
+mismatched hash fails closed. New policies are retained as
+`policy-<sha256>.json` where SHA256 is over `JSON.stringify(parsedPolicy)`.
+A root-private signer mapping is stored alongside observations; the private
+key itself never enters the public ledger. The issuer and operator serialize
+through the same root-private exclusive lock.
+
+The original issuer spec remains unchanged. As root, with the **new** installed
+source, run:
+
+```sh
+node /opt/opencode-worker/tools/queue-origin-policy.mjs status <root-private-issuer-spec>
+node /opt/opencode-worker/tools/queue-origin-policy.mjs expand <spec> <root-private-new-policy.json> <root-private-ed25519-key.pem> <expected-pointer-revision> <expected-active-policy-sha256>
+node /opt/opencode-worker/tools/queue-origin-policy.mjs rollback <spec> <previously-activated-policy-sha256> <expected-pointer-revision> <expected-active-policy-sha256>
+node /opt/opencode-worker/tools/queue-origin-policy.mjs successors <spec> <expected-pointer-revision> <expected-active-policy-sha256>
+```
+
+Expansion requires the exact same gate/source and tracker page plus an explicit
+registered-project superset of the currently active project list. A new signer
+is allowed even if project coverage is unchanged. The new policy JSON uses the
+same exact Stage2D schema; prepare it and its private signer under verified
+root-only custody. Unactivated staged epochs are inert. The operator validates
+the new signer against the public key, publishes the immutable epoch and private
+mapping, rechecks previous pointer, then appends the single activation event.
+Retry only with a fresh status (a crash before pointer publication can reuse
+identical staged bytes). A crash-left empty `.policy-lock` is not auto-removed;
+root must independently verify there is no live issuer/policy process before
+removing that exact empty private lock directory.
+
+Rollback is another durable event selecting a previously activated retained
+epoch and its matching signer. It controls **issuance only**: past grants retain
+their original per-card expiry and exact admission constraints. Do not delete
+policies, public keys, events or grants. Retain old private signer keys securely
+if rollback issuance is required. Existing grants are validated with their
+original activated epoch and issuance time within that epoch's active interval,
+never against the current pointer. New project observations must be after the
+project's first approval. To stop already-issued grants, use the normal
+independent controller/supervisor holds, not pointer rollback.
+
+Successor opt-in is per epoch (epoch0 uses `successor-policy.json`; newer epochs
+use `successor-policy-<policy-sha256>.json`). It is not inherited automatically.
+A successor may link to an earlier epoch's verified retained seed only through
+the same independently verified closure/physical release and new canonical
+generation proof. Unknown historical IDs remain held.
+
+**Independent execution policy:** expanding origin policy does not authorize
+a candidate, gateway, model, route, repository path or side effect. Stage2B/C
+root project policy and gateway registry must independently add the new project,
+exact source ref, allowed write paths, checks, current gateway registry digest,
+verified network/model capabilities and finite free/budget policy. Their own
+versioned release/rollback and membership validation are required. Until those
+are approved, a newly signed origin may appear pending but no lane can run it.
+Origin epoch rollout never modifies the gateway registry or bypasses its exact
+candidate, physical reservation, canonical admission and execution guards.
+
+### Registered-only predecessor: no fabricated native attempt
+
+A server registration can exist before a native role layout, broker grant or
+local attempt exists. A changed immutable control version or expired registration
+cannot be reused merely because its canonical card is still queued. This narrow
+case is distinct from a physically reserved/released attempt.
+
+The root independent closure procedure must preserve the exact original
+candidate and actual authenticated registration, canonical `never-admitted`
+fence/authority receipt, signed no-effect evidence, exact signed registry release
+request and actual registry release/readback. It writes one immutable root0400
+pool-signed envelope at
+`/var/lib/ocw-supervised/native-abort-receipts/<admission-id>.released.signed.json`.
+No fake broker receipt, native scope, or local attempt is permitted. The nested
+root-signed `never-native-enrolled` receipt establishes pending local task,
+zero attempts, zero broker rows, absent native paths, and an inactive draft
+unit removed to manager not-found/PID0. Alternate evidence versions remain
+archived; only the exact named rich envelope is consumed.
+
+The issuer verifies both root pool signatures and the separately signed
+registration release request against independently protected actual public keys,
+raw physical receipt digest, original candidate/registry identity, root native
+plan scope/version/controller key, server profile pins, and protected canonical
+closure/release files. It freshly reads the registry through the pinned
+read endpoint and verifies current native paths, unit, durable broker ledger
+and pool absence before and after that read. It does not expose private
+native-plan credentials in the ledger. Only then may the original policy's
+registered-only proof participate in Stage2E's same explicit open-old-gen
+and queued-old+1 observation. The root issuer never withdraws/requeues the
+tracker itself.
+
+Controller adoption uses one SQLite transaction: the original exact signed
+pending record must still have zero attempts and unchanged task digest; mark it
+cancelled/held with a distinct `migrationRegistrationClosure` marker, then
+insert the new signed generation with its distinct queue UUID. If insertion
+fails, the original remains untouched. A restart validates the complete
+predecessor/marker and successor history; no attempt is invented. The
+provisioner stops counting only the exact released candidate once the validated
+signed successor is present. It never deletes the protected historical
+candidate journal or assumes that missing native files alone imply release.
+
+Enable successor processing through the active epoch's root opt-in, observe
+the explicit open predecessor before requeueing, then let the issuer and
+controller adopt independently. Restore a compatible source release on
+rollback; older readers cannot understand the new evidence and must hold
+rather than remove ledger records or replay the historical generation.
