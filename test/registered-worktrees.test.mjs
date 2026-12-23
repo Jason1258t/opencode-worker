@@ -620,3 +620,59 @@ PATH=\${PATH#*:} exec git "$@"
   ]);
   assert.ok(!JSON.stringify(audit).includes('unverified-history'));
 });
+
+test('после обрыва weekly сохраняет следующий срок без повтора и старого успеха', async (t) => {
+  const { config, project } = registry(t);
+  const repo = project('first');
+  const setup = new Scheduler(config, () => []);
+  const job = setup.add({ ...weekly, cwd: repo });
+  const started = Date.now() - weekly.everyMs * 2 - 60000;
+  config.weeklyWorkspaceAuditJobId = job.id;
+  Object.assign(job, {
+    status: 'running',
+    runs: 3,
+    lastRunAt: started,
+    runAt: started - 500,
+    lastResult: { code: 0, finishedAt: started - 1000, audit: { complete: true } },
+  });
+  setup.save();
+  let called = false;
+  const restarted = new Scheduler(config, () => {
+    called = true;
+    return [];
+  });
+  await restarted.runDue();
+  const saved = restarted.get(job.id);
+  assert.equal(saved.status, 'scheduled');
+  assert.equal(saved.runAt, started + 3 * weekly.everyMs);
+  assert.equal(saved.runs, 3);
+  assert.equal(saved.lastResult.code, 1);
+  assert.equal(saved.lastResult.audit, undefined);
+  assert.equal(saved.lastResult.startedAt, started);
+  assert.match(saved.lastError, /прервано/);
+  assert.equal(called, false);
+  assert.deepEqual(new Scheduler(config, () => []).list(), [saved]);
+});
+
+test('прерванные команды без однозначной привязки read-only не перезапускаются', async (t) => {
+  for (const variant of ['apply', 'duplicate', 'other-id', 'no-id', 'bad-time', 'future', 'other-command', 'same-id']) {
+    await t.test(variant, (t) => {
+      const { config, project } = registry(t);
+      const repo = project('first');
+      const setup = new Scheduler(config, () => []);
+      const job = setup.add({ ...weekly, cwd: repo });
+      config.weeklyWorkspaceAuditJobId = job.id;
+      Object.assign(job, { status: 'running', runs: 1, lastRunAt: Date.now() });
+      if (variant === 'apply') job.args = ['scripts/workspaces.mjs', '--apply', '--remote', '--json'];
+      if (variant === 'duplicate') setup.add({ ...weekly, cwd: repo });
+      if (variant === 'same-id') setup.jobs.push({ ...job, status: 'cancelled' });
+      if (variant === 'other-id') config.weeklyWorkspaceAuditJobId = 'sch-other';
+      if (variant === 'no-id') delete config.weeklyWorkspaceAuditJobId;
+      if (variant === 'bad-time') job.lastRunAt = null;
+      if (variant === 'future') job.lastRunAt += 60000;
+      if (variant === 'other-command') job.args = ['other.mjs', '--json'];
+      setup.save();
+      assert.equal(new Scheduler(config, () => []).get(job.id).status, 'failed');
+    });
+  }
+});
