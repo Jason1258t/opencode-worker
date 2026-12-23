@@ -436,6 +436,20 @@ test('audited successor needs exact retired predecessor, next canonical generati
     },
   };
   assert.equal(validateOriginRecord(make(stoppedProof), gate, digest, parsed2).seed.generation, 2);
+  const retainedStopped = { ...stoppedProof, open: { ...stoppedProof.open, queuedAt: old.queuedAt } };
+  assert.equal(validateOriginRecord(make(retainedStopped), gate, digest, parsed2).seed.generation, 2);
+  assert.throws(() =>
+    validateOriginRecord(
+      make({ ...retainedStopped, open: { ...retainedStopped.open, queuedAt: old.queuedAt + 1 } }),
+      gate,
+      digest,
+      parsed2,
+    ),
+  );
+  assert.throws(() =>
+    validateOriginRecord(make({ ...proof, open: { ...proof.open, queuedAt: old.queuedAt } }), gate, digest, parsed2),
+  );
+
   assert.throws(() =>
     validateOriginRecord(
       make({ ...stoppedProof, open: { ...stoppedProof.open, rev: 3 }, queued: { ...stoppedProof.queued, rev: 4 } }),
