@@ -61,13 +61,17 @@ if (config.ordinaryTaskService !== undefined) {
     console.error(`Не удалось подключить трекер: только локальная очередь`);
   }
 const observeOnly = config.ordinaryTaskService?.observeOnly === true;
-preflightOrdinaryObservation(config);
+const engineeringMigration = preflightOrdinaryObservation(config, process.env.OCW_ENGINEERING_MIGRATION_MANIFEST);
 const worker = new Worker(config, undefined, undefined, tracker, { directChannel });
 worker.store.lock();
+worker.engineeringMigration = engineeringMigration;
 if (config.passiveQuotaJournal === true) installQuotaMonitor(worker.store.db);
 fenceOrdinarySource(worker.store, config.ordinaryTaskService);
 const pool = process.env.OCW_SUPERVISED_POOL_FILE;
-if (pool !== undefined || worker.store.db.prepare("select 1 from settings where key='supervised-pool'").get()) {
+if (
+  (!engineeringMigration || engineeringMigration.gate.mode !== 'hold') &&
+  (pool !== undefined || worker.store.db.prepare("select 1 from settings where key='supervised-pool'").get())
+) {
   const { openSupervisedRuntime } = await import('./supervised-runtime.mjs');
   worker.supervisedRuntime = await openSupervisedRuntime(worker, pool);
 }

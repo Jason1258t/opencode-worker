@@ -240,6 +240,7 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
       )
         deny();
       if (engineering) {
+        if (worker.engineeringMigration?.allows(task, input.row) !== true) deny();
         const descriptor = engineeringDescriptor({ taskRef: e.ref, devId: e.devId, request: r, files: profile.files });
         if (descriptor.repository !== profile.repository || descriptor.sourceCommit !== profile.sourceCommit) deny();
         // Explicitly refuse engineering start until a trusted delivery route is provisioned.

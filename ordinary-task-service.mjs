@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { loadEngineeringMigration, migrationMarker, migrationDigest } from './src/common/index.mjs';
 import { createTaskServiceClient, createTaskServiceQueueReader } from './task-service-client.mjs';
 
 const validProject = (project) => typeof project === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(project);
@@ -141,17 +142,28 @@ export function ordinaryTaskService(config, env) {
 
 // Before constructing Store, refuse any existing directory except one already
 // initialized by this exact observation configuration. Never touch old queue DBs.
-export function preflightOrdinaryObservation(config) {
+export function preflightOrdinaryObservation(config, migrationPath) {
   const source = config.ordinaryTaskService;
   if (!source?.observeOnly && !source?.engineering) return;
   const dir = config.stateDir;
+  const migration = source.engineering
+    ? loadEngineeringMigration(migrationPath, {
+        stateDir: dir,
+        uid: process.getuid(),
+        sourceMarker: ordinarySourceMarker(source),
+        queueTtlMs: config.queueOrderTtlMs,
+      })
+    : null;
   const info = lstatSync(dir, { throwIfNoEntry: false });
-  if (!info) return;
+  if (!info) {
+    if (migration) throw Error('Инженерный stateDir должен быть инициализирован миграцией');
+    return;
+  }
   if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
     throw Error('Для наблюдения нужен отдельный закрытый каталог');
   const filename = join(dir, 'queue.db');
   if (!existsSync(filename)) {
-    if (readdirSync(dir).length) throw Error('Для наблюдения нужен отдельный пустой каталог');
+    if (migration || readdirSync(dir).length) throw Error('Для наблюдения нужен отдельный пустой каталог');
     return;
   }
   const database = lstatSync(filename);
@@ -160,6 +172,33 @@ export function preflightOrdinaryObservation(config) {
   const db = new DatabaseSync(filename, { readOnly: true });
   try {
     const get = (key) => db.prepare('select value from settings where key=?').get(key)?.value;
+    if (migration) {
+      if (get(migrationMarker) !== migration.digest) throw Error('Инженерная миграция не совпадает');
+      const sql = db.prepare('select id,project,dev_id,status,created,data,queue_at from tasks').all();
+      if (sql.length !== migration.gate.seed.length) throw Error('Инженерная очередь имеет постороннюю историю');
+      for (const row of sql) {
+        const seed = migration.gate.seed.find((s) => s.queueId === row.id);
+        const t = JSON.parse(row.data);
+        if (
+          !seed ||
+          row.project !== seed.project ||
+          row.dev_id !== seed.devId ||
+          row.queue_at !== seed.queuedAt ||
+          t.id !== seed.queueId ||
+          t.project !== seed.project ||
+          t.devId !== seed.devId ||
+          t.queueGeneration !== seed.generation ||
+          ((migration.gate.mode === 'hold' ||
+            (migration.gate.globalHold && seed.origin === 'legacy') ||
+            (['pending', 'blocked'].includes(t.status) && Array.isArray(t.attempts) && !t.attempts.length)) &&
+            ((migration.gate.mode === 'hold' && get('paused') !== 'true') ||
+              migrationDigest(
+                JSON.stringify([row.id, row.project, row.dev_id, row.status, row.created, row.data, row.queue_at]),
+              ) !== seed.rowSha256))
+        )
+          throw Error('Инженерная миграция не совпадает');
+      }
+    }
     if (
       get('ordinary-task-service') !== ordinarySourceMarker(source) ||
       (source.observeOnly &&
@@ -177,6 +216,7 @@ export function preflightOrdinaryObservation(config) {
   } finally {
     db.close();
   }
+  return migration;
 }
 
 export function fenceOrdinarySource(store, source) {
@@ -187,6 +227,11 @@ export function fenceOrdinarySource(store, source) {
   if (source?.observeOnly && store.list().some((task) => task.status === 'running' || task.attempts.length))
     throw Error('Каталог наблюдения содержит попытки; нужна ручная сверка');
   if (source?.observeOnly && marker && !store.paused()) throw Error('Каталог наблюдения должен оставаться на паузе');
+  if (
+    source?.engineering &&
+    (!marker || !store.db.prepare('SELECT value FROM settings WHERE key=?').get(migrationMarker))
+  )
+    throw Error('Инженерная очередь требует проверенную миграцию');
   if (!marker && source) {
     if (store.list().length) throw Error('ordinaryTaskService требует отдельный stateDir');
     if (source.observeOnly || source.engineering) store.pause(true);

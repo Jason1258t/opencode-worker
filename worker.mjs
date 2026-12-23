@@ -462,6 +462,7 @@ export class Worker {
       error: this.error,
       running: tasks.find((t) => t.status === 'running') ?? null,
       waiting: tasks.filter((t) => ['pending', 'blocked'].includes(t.status)).length,
+      ...(this.engineeringMigration && { migrationQueue: this.engineeringMigration.inspect() }),
       stopping: this.stopping,
       model: this.modelState(),
       activeByProvider: this.activeByProvider(tasks),
@@ -1531,6 +1532,7 @@ export class Worker {
       speedProbe: this.speedProbeStatus(),
       evaluation: this.lastEvaluation ?? null,
       waiting,
+      ...(this.engineeringMigration && { migrationQueue: this.engineeringMigration.inspect() }),
       opencode: this.opencodeUpdateState(),
       ...(statisticsProtocol
         ? { statisticsProtocol }
@@ -2034,6 +2036,7 @@ export class Worker {
       } catch (e) {
         this.syncError = `Очередь трекера недоступна: ${e.message}`;
         if (this.config?.ordinaryTaskService?.observeOnly) this.observationQueueError = this.syncError;
+        this.engineeringMigration?.invalidate();
         return;
       }
       if (this.config?.ordinaryTaskService?.observeOnly || this.config?.ordinaryTaskService?.engineering) {
@@ -2077,18 +2080,12 @@ export class Worker {
       }
     }
     if (this.config?.ordinaryTaskService?.engineering) {
-      const locals = this.store.list();
-      if (
-        locals.some(
-          (task) => trackerRows.has(task.devId) && trackerRows.get(task.devId).queueGeneration < task.queueGeneration,
-        )
-      )
-        throw Error('Устаревшее поколение инженерной очереди');
-      for (const task of locals) {
-        const generation = trackerRows.get(task.devId)?.queueGeneration;
-        if (['pending', 'blocked'].includes(task.status) && !task.attempts.length && generation > task.queueGeneration)
-          this.store.update(task.id, { status: 'cancelled', error: 'В трекере появилась новая постановка' });
-      }
+      // Only a root-approved, fresh migration cut may supply engineering
+      // identities. Never recreate a held historical generation with a new UUID.
+      const permitted = this.engineeringMigration?.observe(queued, this.store.list()) === true;
+      this.syncError = permitted ? null : 'Инженерная очередь удержана до сверки миграции';
+      if (!permitted) this.engineeringQueueCheckedAt = null;
+      return;
     }
     this.syncError = null;
     for (const task of this.store.list()) {

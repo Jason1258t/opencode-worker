@@ -59,6 +59,8 @@ export function createApi(worker, scheduler = null) {
       if (config.ordinaryTaskService?.observeOnly && req.method !== 'GET')
         return reply(403, { error: 'Режим наблюдения: только чтение' });
       if (req.method === 'PUT' && (req.url.startsWith('/queue/') || parts[0] === 'queue')) {
+        if (config.ordinaryTaskService?.engineering)
+          return reply(403, { error: 'Инженерная очередь управляется защищённой миграцией и TaskService' });
         const queueId = parseQueueAssignmentPath(req.url);
         if (!queueId) return reply(400, { error: 'Некорректная запись очереди' });
         return reply(200, await worker.assignExecutor(queueId, parseQueueAssignment(await readBody(req))));
@@ -81,6 +83,8 @@ export function createApi(worker, scheduler = null) {
           return res.end(png);
         }
         if (url.pathname === '/status') return reply(200, worker.status());
+        if (url.pathname === '/migration/queue' && worker.engineeringMigration)
+          return reply(200, worker.engineeringMigration.inspect());
         if (url.pathname === '/quota' && !url.search) return reply(200, worker.trustedQuota.snapshot());
         if (url.pathname === '/resources') return reply(200, worker.resources());
         if (url.pathname === '/model') return reply(200, worker.modelState());
@@ -159,6 +163,8 @@ export function createApi(worker, scheduler = null) {
         }
       }
       if (req.method === 'POST') {
+        if (config.ordinaryTaskService?.engineering && parts[0] === 'tasks')
+          return reply(403, { error: 'Инженерная очередь управляется защищённой миграцией и TaskService' });
         const scopedControl = /^\/executors\/(main|freellmapi)\/(pause|resume)$/.exec(url.pathname);
         // Локальный прокси не отличим от оператора по адресу. Произвольная команда
         // от UID службы также могла бы обратиться к аварийному сокету.
