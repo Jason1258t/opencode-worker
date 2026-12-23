@@ -335,7 +335,27 @@ export function createTaskServiceLauncher({
   engineeringRequest,
 }) {
   factoryScope(executorId, profileId, admissionNote);
-  const launcher = createTaskServiceClient({ url, token, project, instanceId: executorId });
+  const launcher = createTaskServiceClient({
+    url,
+    token,
+    project,
+    instanceId: executorId,
+    ...(profileId === ENGINEERING_PROFILE && { readRetries: 1 }),
+  });
+  async function phase(name, action) {
+    try {
+      return await action();
+    } catch (error) {
+      // Preserve only closed diagnostic fields; the service logger never
+      // exposes response bodies, URL/query, authorization or arbitrary errors.
+      const safe = new Error('TaskService launcher held');
+      safe.launchPhase = name;
+      if (Number.isSafeInteger(error?.statusCode)) safe.statusCode = error.statusCode;
+      if (['timeout', 'network', 'unknown', 'http-or-response'].includes(error?.transportClass))
+        safe.transportClass = error.transportClass;
+      throw safe;
+    }
+  }
   return async (ref, devId, params, saveAdmission) => {
     const request = structuredClone(params);
     if (
@@ -348,11 +368,11 @@ export function createTaskServiceLauncher({
       typeof saveAdmission !== 'function'
     )
       return { state: 'rejected' };
-    const current = await launcher.get(ref);
+    const current = await phase('preflight-read', () => launcher.get(ref));
     if (current._externalDevId !== devId || !request.invocation) return { state: 'rejected' };
-    const { startReceipt: receipt } = await launcher.start(current, request);
+    const { startReceipt: receipt } = await phase('start-write-or-readback', () => launcher.start(current, request));
     if ((await saveAdmission(Object.freeze(receipt))) !== true) return { state: 'held' };
-    const granted = await launcher.consumeLaunch(ref, devId, request);
+    const granted = await phase('consume-write-or-readback', () => launcher.consumeLaunch(ref, devId, request));
     if (!isDeepStrictEqual(granted.startReceipt, receipt)) return { state: 'held' };
     return { state: 'started', receipt };
   };

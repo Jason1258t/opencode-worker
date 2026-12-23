@@ -10,6 +10,7 @@ LoadCredential=controller-token:/etc/ocw-supervised/%i/engineering-prepare/contr
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
+BindReadOnlyPaths=/etc/ocw-direct/hosts:/etc/hosts
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

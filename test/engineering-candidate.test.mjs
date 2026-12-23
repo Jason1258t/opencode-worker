@@ -223,6 +223,18 @@ test('native renderer produces fixed draft and validates exact manager fingerpri
   assert.equal(draft.sealed, false);
   assert.equal(draft.dispatchEnrollment, undefined);
   assert.ok(draft.units[draft.runnerUnit].includes('PrivateNetwork=yes'));
+  const scoped = renderEngineeringNative({ ...input, canonicalHosts: true });
+  const bound = Object.entries(scoped.units)
+    .filter(([, text]) => text.includes('BindReadOnlyPaths=/etc/ocw-direct/hosts:/etc/hosts'))
+    .map(([name]) => name);
+  assert.deepEqual(
+    bound.sort(),
+    ['admission', 'pair', 'gate', 'engineering-prepare', 'engineering-execute']
+      .map((role) => 'ocw-' + role + '-' + candidate.admission.id + '.service')
+      .sort(),
+  );
+  assert.ok(!scoped.units[scoped.runnerUnit].includes('BindReadOnlyPaths='));
+  assert.equal(scoped.units[scoped.runnerUnit], draft.units[draft.runnerUnit]);
   assert.throws(() => renderEngineeringNative({ ...input, nativeFingerprint: 'guessed' }));
   const fingerprint =
     '{ path=/usr/bin/node ; argv[]=/usr/bin/node /opt/opencode-worker/supervised-documents.mjs ' +
@@ -651,4 +663,20 @@ test('retired dynamic scope cannot recycle roles while its lifecycle tick remain
   state.LoadState = 'not-found';
   assert.equal(await retiredLifecycleQuiescent(id, ctl), true);
   await assert.rejects(() => retiredLifecycleQuiescent('../other', ctl));
+});
+
+test('canonical hosts map pins only protected Tailnet hostname, never provider names', async () => {
+  const { validCanonicalHostsMap } = await import('../src/app/engineering-provisioner.mjs');
+  const origin = 'https://oc-worker.example.invalid:28789';
+  const good =
+    '127.0.0.1 localhost\n127.0.1.1 fixture-host\n::1 ip6-loopback ip6-localhost\n100.106.174.119 oc-worker.example.invalid\n';
+  assert.equal(validCanonicalHostsMap(good, origin, 'fixture-host'), true);
+  for (const bad of [
+    good + '127.0.0.1 api.hub.sybil.com\n',
+    good + '100.106.174.120 oc-worker.example.invalid\n',
+    good.replace('100.106.174.119', '1.2.3.4'),
+    good.replace('oc-worker.example.invalid', 'foreign.invalid'),
+    good.replace('fixture-host', 'foreign.invalid'),
+  ])
+    assert.equal(validCanonicalHostsMap(bad, origin, 'fixture-host'), false);
 });
