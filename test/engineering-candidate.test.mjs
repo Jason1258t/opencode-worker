@@ -578,3 +578,54 @@ test('native activation starts route-dependent actors only following signed read
     false,
   );
 });
+
+test('retired retained unit is stopped only after exact independent released proof', async () => {
+  const { stopVerifiedRetiredRunner } = await import('../src/app/engineering-native-layout.mjs');
+  const { canonicalEngineeringJson, poolSha256 } = await import('../src/common/index.mjs');
+  const id = 'a'.repeat(32),
+    scopeHash = 'b'.repeat(64),
+    proof = { schema: 1, id, scopeHash, released: true, boot: 'fixture', managerInvocation: 'fixture' };
+  const receipt = {
+    id,
+    scopeHash,
+    physical: 'released',
+    rootReleaseSha256: poolSha256(canonicalEngineeringJson(proof)),
+  };
+  let active = 'active',
+    sub = 'exited',
+    stops = 0,
+    reads = 0;
+  const ctl = async (args) => {
+    if (args[0] === 'stop') {
+      stops++;
+      active = 'inactive';
+      sub = 'dead';
+      return '';
+    }
+    if (args[3] === 'LoadState') return 'loaded';
+    if (args[3] === 'ActiveState') return active;
+    if (args[3] === 'SubState') return sub;
+    throw Error('unexpected command');
+  };
+  await stopVerifiedRetiredRunner(receipt, ctl, () => {
+    reads++;
+    return proof;
+  });
+  assert.equal(stops, 1);
+  assert.equal(reads, 2);
+  active = 'active';
+  sub = 'running';
+  stops = 0;
+  reads = 0;
+  await assert.rejects(() =>
+    stopVerifiedRetiredRunner(receipt, ctl, () => {
+      reads++;
+      return proof;
+    }),
+  );
+  assert.equal(stops, 0);
+  assert.equal(reads, 0);
+  sub = 'exited';
+  await assert.rejects(() => stopVerifiedRetiredRunner(receipt, ctl, () => ({ ...proof, scopeHash: 'c'.repeat(64) })));
+  assert.equal(stops, 0);
+});

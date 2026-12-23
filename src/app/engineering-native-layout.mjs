@@ -26,12 +26,13 @@ import {
   readEngineeringRoute,
   readEngineeringManifest,
   verifyEngineeringRouteManifest,
+  canonicalEngineeringJson,
 } from '../common/index.mjs';
 import { run } from '../../process.mjs';
 import { verifyRegistrationReceipt } from './engineering-registration.mjs';
 import { gateReady } from '../../supervised-gate-ready.mjs';
 import { ordinaryScopeDigest } from '../../ordinary-execution.mjs';
-import { validateDispatchEnrollment, dispatchScopeHash } from '../../supervised-broker.mjs';
+import { validateDispatchEnrollment, dispatchScopeHash, readReleasedReservation } from '../../supervised-broker.mjs';
 import { validateSupervisedDocuments } from '../../ordinary-fixed-unit.mjs';
 import { supervisedUnits } from '../../supervised-units.mjs';
 import { checkBoundedExecutorAdmission } from '../../bounded-executor-admission.mjs';
@@ -874,6 +875,35 @@ export async function awaitEngineeringGateReady(
     }
   }
   deny();
+}
+
+/** A successfully drained retained Type=exec unit can remain active/exited.
+ * Only the exact independently released native reservation may be normalized
+ * after pool retirement: the broker verifier checks pinned unit, empty cgroup,
+ * absent runner UID, no Unit.Job and immutable release identity. */
+export async function stopVerifiedRetiredRunner(receipt, systemctl = manager, readReleased = readReleasedReservation) {
+  if (!receipt || !/^[a-f0-9]{32}$/.test(receipt.id) || receipt.physical !== 'released') deny();
+  const id = receipt.id,
+    unit = 'ocw-supervised-' + id + '.service',
+    show = (property) => systemctl(['show', '--value', '-p', property, unit]);
+  if ((await show('LoadState')) === 'not-found' || (await show('ActiveState')) === 'inactive') return;
+  const active = await show('ActiveState'),
+    sub = await show('SubState');
+  if (!((active === 'active' && sub === 'exited') || (active === 'failed' && sub === 'failed'))) deny();
+  const proof = readReleased(id);
+  if (
+    proof.id !== id ||
+    proof.scopeHash !== receipt.scopeHash ||
+    proof.released !== true ||
+    hash(canonicalEngineeringJson(proof)) !== receipt.rootReleaseSha256
+  )
+    deny();
+  await systemctl(['stop', unit]);
+  if ((await show('ActiveState')) === 'failed') {
+    if ((await show('MainPID')) !== '0' || (await show('ControlGroup')) !== '') deny();
+    await systemctl(['reset-failed', unit]);
+  }
+  if ((await show('ActiveState')) !== 'inactive' || !same(proof, readReleased(id))) deny();
 }
 
 export const engineeringNativeActivationOrder = Object.freeze({

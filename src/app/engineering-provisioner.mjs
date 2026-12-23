@@ -38,6 +38,7 @@ import {
   promoteEngineeringNative,
   activateEngineeringNative,
   renewEngineeringNativeReadiness,
+  stopVerifiedRetiredRunner,
 } from './engineering-native-layout.mjs';
 import { engineeringRegistrationClient, verifyRegistrationReceipt } from './engineering-registration.mjs';
 import { readOrdinaryBrief } from '../../ordinary-tracker-admission.mjs';
@@ -474,12 +475,7 @@ async function stopRetiredActors(pool) {
       if (r.code !== 0 || r.timedOut) deny();
       return r.stdout.trim();
     };
-    const runner = 'ocw-supervised-' + id + '.service';
-    if (
-      (await systemctl(['show', '--value', '-p', 'LoadState', runner])) !== 'not-found' &&
-      (await systemctl(['show', '--value', '-p', 'ActiveState', runner])) !== 'inactive'
-    )
-      deny();
+    await stopVerifiedRetiredRunner(receipt, systemctl);
     for (const role of [
       'gate',
       'engineering-attest',
