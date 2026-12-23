@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $(id -u) == 0 ]] || exit 2
 src=$(cd -- "$(dirname -- "$0")" && pwd)
-for target in /opt/ocw-maintenance /etc/ocw-maintenance /var/lib/ocw-maintenance /run/ocw-maintenance /run/ocw-maintenance-fixture /etc/systemd/system/ocw-maintenance.socket /etc/systemd/system/ocw-maintenance.service /etc/systemd/system/ocw-screenshot.socket /etc/systemd/system/ocw-screenshot.service; do
+for target in /opt/ocw-maintenance /etc/ocw-maintenance /var/lib/ocw-maintenance /run/ocw-maintenance /run/ocw-maintenance-fixture /run/systemd/system/ocw-maintenance.socket /run/systemd/system/ocw-maintenance.service /run/systemd/system/ocw-screenshot.socket /run/systemd/system/ocw-screenshot.service; do
   [[ ! -e "$target" && ! -L "$target" ]] || { echo "Existing target; refusing fixture" >&2; exit 2; }
 done
 for group in ocw-maintenance ocwmaint-fixture-a ocwmaint-fixture-b; do
@@ -12,7 +12,7 @@ done
 for name in ocwmaint-fixture-a ocwmaint-fixture-b; do
   ! id "$name" >/dev/null 2>&1 || exit 2
 done
-# Refuse to replace an installed unit even if it is in a vendor/other unit path.
+# Use transient runtime units only; refuse to replace any installed/vendor unit.
 for unit in ocw-maintenance.socket ocw-maintenance.service ocw-screenshot.socket ocw-screenshot.service; do
   [[ $(systemctl show -p LoadState --value "$unit") == not-found ]] || exit 2
 done
@@ -29,10 +29,10 @@ b=$(id -u ocwmaint-fixture-b)
 install -d -o root -g root -m 0755 /opt/ocw-maintenance
 install -d -o root -g root -m 0700 /etc/ocw-maintenance
 install -o root -g root -m 0644 "$src/broker.py" "$src/client.py" /opt/ocw-maintenance/
-install -o root -g root -m 0644 "$src/ocw-maintenance.service" "$src/ocw-maintenance.socket" /etc/systemd/system/
+install -o root -g root -m 0644 "$src/ocw-maintenance.service" "$src/ocw-maintenance.socket" /run/systemd/system/
 printf '{"requesters":[%s,%s],"enabled":["screenshot.socket.start","screenshot.socket.status"],"auto":[]}\n' "$a" "$b" >/etc/ocw-maintenance/policy.json
 chmod 0600 /etc/ocw-maintenance/policy.json
-cat >/etc/systemd/system/ocw-screenshot.socket <<'UNIT'
+cat >/run/systemd/system/ocw-screenshot.socket <<'UNIT'
 [Unit]
 Description=Disposable no-capture fixture socket
 [Socket]
@@ -40,7 +40,7 @@ ListenStream=/run/ocw-maintenance-fixture/screenshot.sock
 SocketMode=0600
 RemoveOnStop=yes
 UNIT
-cat >/etc/systemd/system/ocw-screenshot.service <<'UNIT'
+cat >/run/systemd/system/ocw-screenshot.service <<'UNIT'
 [Unit]
 Description=Disposable fixture, not Chromium
 [Service]
