@@ -9,11 +9,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Reject expansion of architecture exceptions
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          git cat-file -e "$BASE_SHA^{commit}"
+          if git cat-file -e "$BASE_SHA:docs/architecture-baseline.json" 2>/dev/null; then
+            git show "$BASE_SHA:docs/architecture-baseline.json" > "$tmp/prior.json"
+          else
+            # Initial adoption only: derive the baseline from the untouched PR base.
+            mkdir "$tmp/base"
+            git archive "$BASE_SHA" | tar -xf - -C "$tmp/base"
+            node test/architecture-check.mjs "$tmp/base" --generate-baseline "$tmp/prior.json"
+          fi
+          node test/architecture-check.mjs . --ratchet-against "$tmp/prior.json"
       - run: npm run check
       - run: sudo -n "$(command -v node)" test/trusted-quota-custody.mjs
 
