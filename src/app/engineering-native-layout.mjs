@@ -644,10 +644,11 @@ const compareFile = (path, bytes, mode) => {
 function rootJson(path) {
   return JSON.parse(readRootMigrationFile(path, 2 * 1024 * 1024));
 }
-const manager = async (args) => {
+const manager = async (args, timeout = 15000) => {
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 185000) deny();
   const result = await run('/usr/bin/systemctl', args, {
     env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
-    timeout: 15000,
+    timeout,
     allowFailure: true,
   });
   if (result.code !== 0 || result.timedOut) deny();
@@ -839,6 +840,39 @@ export async function promoteEngineeringNative({ candidate, profileSha256, clien
   return done;
 }
 
+/** One-shot commands are never replayed on an unknown result. Their caller
+ * timeout must exceed the unit's own bounded start timeout, but admission expiry
+ * must not be crossed. The fixed Linux owner units use 90s/180s start budgets. */
+export function engineeringNativeStartTimeout(role, expiresAt, now = Date.now()) {
+  const timeouts = { enroll: 95000, 'ready-writer': 185000, ready: 95000 };
+  if (!Object.hasOwn(timeouts, role)) deny();
+  const timeout = timeouts[role];
+  if (!timeout || !Number.isSafeInteger(expiresAt) || !Number.isSafeInteger(now) || expiresAt - now <= timeout) deny();
+  return timeout;
+}
+
+/** Type=exec establishes exec, not a listening socket. Only retry a missing or
+ * not-yet-listening endpoint; wrong scope/custody and other failures hold. */
+export async function awaitEngineeringGateReady(
+  id,
+  expiresAt,
+  { check = gateReady, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {},
+) {
+  const deadline = Math.min(now() + 10000, expiresAt);
+  while (now() < deadline) {
+    try {
+      if ((await check(id)) !== true || now() >= deadline) deny();
+      return true;
+    } catch (error) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes(error?.code)) throw error;
+      const wait = Math.min(200, deadline - now());
+      if (wait <= 0) break;
+      await sleep(wait);
+    }
+  }
+  deny();
+}
+
 /** Prepare infrastructure only, not the runner. The existing model gate
  * verifies the physical runner separately, so a ready gate never authorizes
  * an inference. CAS ready is recorded only after the actual route witness. */
@@ -901,9 +935,10 @@ export async function activateEngineeringNative({ candidate, profileSha256, clie
     if (lstatSync(enrollmentIntent, { throwIfNoEntry: false })) deny(); // unknown, never repeat enrollment
     const ledger = join(root, 'model-private/calls.db');
     if (lstatSync(ledger).size !== 0) deny();
+    const timeout = engineeringNativeStartTimeout('enroll', candidate.admission.expiresAt);
     put(enrollmentIntent, { id, scopeHash: spec.scopeHash });
     syncDir(stage);
-    await manager(['start', 'ocw-enroll-' + id + '.service']);
+    await manager(['start', 'ocw-enroll-' + id + '.service'], timeout);
     if (lstatSync(ledger).size === 0) deny();
     put(enrollmentReceipt, { id, scopeHash: spec.scopeHash, ledger: identity(ledger) });
     syncDir(stage);
@@ -926,7 +961,7 @@ export async function activateEngineeringNative({ candidate, profileSha256, clie
     'gate',
   ])
     await start(role);
-  if ((await gateReady(id)) !== true) deny();
+  await awaitEngineeringGateReady(id, candidate.admission.expiresAt);
   const file = join(root, 'engineering-ready.json'),
     writer = join(root, 'engineering-writer-ready.json');
   // One fixed route readiness refresh for this activation. A crash or stale
@@ -934,11 +969,21 @@ export async function activateEngineeringNative({ candidate, profileSha256, clie
   // rotate only the signed read-only readiness proof.
   if (!lstatSync(file, { throwIfNoEntry: false })) {
     if (!lstatSync(writer, { throwIfNoEntry: false })) {
-      await manager(['start', 'ocw-engineering-ready-writer-' + id + '.service']);
+      const intent = join(stage, 'writer-ready-intent.json');
+      if (lstatSync(intent, { throwIfNoEntry: false })) deny(); // unknown; never replay a started one-shot
+      const timeout = engineeringNativeStartTimeout('ready-writer', candidate.admission.expiresAt);
+      put(intent, { id, scopeHash: spec.scopeHash });
+      syncDir(stage);
+      await manager(['start', 'ocw-engineering-ready-writer-' + id + '.service'], timeout);
       put(writer, readRootMigrationFile(join('/run/ocw-supervised', id, 'engineering-ready-writer.json'), 8192));
       syncDir(root);
     }
-    await manager(['start', 'ocw-engineering-ready-' + id + '.service']);
+    const intent = join(stage, 'reader-ready-intent.json');
+    if (lstatSync(intent, { throwIfNoEntry: false })) deny();
+    const timeout = engineeringNativeStartTimeout('ready', candidate.admission.expiresAt);
+    put(intent, { id, scopeHash: spec.scopeHash });
+    syncDir(stage);
+    await manager(['start', 'ocw-engineering-ready-' + id + '.service'], timeout);
     put(file, readRootMigrationFile(join('/run/ocw-supervised', id, 'engineering-ready.json'), 8192));
     syncDir(root);
   }
@@ -954,6 +999,7 @@ export async function activateEngineeringNative({ candidate, profileSha256, clie
     hash(await fingerprintOf(runner, id, e.unitSha256)) !== e.unitCommandSha256
   )
     deny();
+  if (candidate.admission.expiresAt <= Date.now()) deny();
   const ready = await client.activate(candidate, profileSha256, hash(readRootMigrationFile(file, 8192)));
   if (verifyRegistrationReceipt(ready, candidate, profileSha256).state !== 'ready') deny();
   put(readyReceiptPath, ready);
