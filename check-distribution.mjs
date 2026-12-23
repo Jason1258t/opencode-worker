@@ -56,7 +56,9 @@ const REQUIRED = [
   'src/app/engineering-delivery.mjs',
   'src/app/engineering-test-runner.mjs',
   'src/providers/index.mjs',
+  'src/tasks/index.mjs',
   'src/app/gateway-registry.mjs',
+  'src/app/engineering-candidate.mjs',
 ];
 // Root-установщик запускается владельцем вручную, а не воркером; его обращения к системным
 // путям — часть штатной установки, поэтому из деструктивного скана он исключён (bash -n всё равно проверяется).
