@@ -124,16 +124,20 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
       return;
     }
     const abort = new AbortController();
-    const deadline =
-      budget &&
-      setTimeout(
+    let deadline;
+    const initialCutoff = budget && (budget.deadline || gate?.preflightDeadline?.());
+    const setDeadline = (cutoff) => {
+      if (deadline) clearTimeout(deadline);
+      deadline = setTimeout(
         () => {
           abort.abort(new DOMException('Bounded deadline', 'TimeoutError'));
           req.destroy();
           res.destroy();
         },
-        Math.max(1, budget.deadline - Date.now()),
+        Math.max(1, cutoff - Date.now()),
       );
+    };
+    if (budget) setDeadline(Number.isSafeInteger(initialCutoff) ? initialCutoff : Date.now());
     res.on('close', () => abort.abort());
     async function exchange() {
       const headers = { 'content-type': req.headers['content-type'], 'accept-encoding': 'identity' };
@@ -166,6 +170,7 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
         if (gate) {
           cutoff = gate.allow(input);
           if (!Number.isSafeInteger(cutoff)) budget.refuse('scope', 403);
+          setDeadline(Math.min(initialCutoff, cutoff));
           for (const k of Object.keys(headers)) delete headers[k];
           headers['content-type'] = 'application/json';
           headers['accept-encoding'] = 'identity';
