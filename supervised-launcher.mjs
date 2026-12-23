@@ -52,7 +52,9 @@ function channel(id, client) {
 }
 function wire(socket) {
   socket.on('error', () => socket.destroy());
-  socket.setTimeout(15000, () => socket.destroy());
+  // Bound the one GET retry plus single start/readback without prematurely
+  // tearing down the protected socket. No mutation is retried.
+  socket.setTimeout(45000, () => socket.destroy());
   let total = 0;
   socket.on('data', (bytes) => {
     if ((total += bytes.length) > 8192) socket.destroy();
@@ -160,7 +162,22 @@ export async function serveLauncher(id, token) {
       launch,
       (key) => writeOnce(dir, 'start-intent.json', key, 0o600),
       validateDirectory,
-    ).catch(() => socket.destroy());
+    ).catch((error) => {
+      const phase = ['preflight-read', 'start-write-or-readback', 'consume-write-or-readback'].includes(
+        error?.launchPhase,
+      )
+        ? error.launchPhase
+        : 'protected-exchange';
+      const status =
+        Number.isSafeInteger(error?.statusCode) && error.statusCode >= 100 && error.statusCode <= 599
+          ? error.statusCode
+          : null;
+      const transport = ['timeout', 'network', 'unknown', 'http-or-response'].includes(error?.transportClass)
+        ? error.transportClass
+        : null;
+      console.error(JSON.stringify({ state: 'launcher-held', id, phase, status, transport }));
+      socket.destroy();
+    });
   });
   server.maxConnections = 1;
   await publishProtectedSocket(server, path, { uid, gid, validateDirectory });

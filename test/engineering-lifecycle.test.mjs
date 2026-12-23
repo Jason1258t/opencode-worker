@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { driveEngineeringSuccess, lifecyclePolicyAllows } from '../tools/engineering-lifecycle.mjs';
+import {
+  driveEngineeringSuccess,
+  lifecyclePolicyAllows,
+  neverAdmittedPermitCandidate,
+} from '../tools/engineering-lifecycle.mjs';
 import { poolSha256, canonicalEngineeringJson } from '../src/common/index.mjs';
 
 function fixture({ failure, wrongReport } = {}) {
@@ -157,4 +161,15 @@ test('root approval is exact policy, criterion, checks and report identity', asy
   assert.equal(lifecyclePolicyAllows(f.policy, f.ctx.candidate, f.ctx.pins.pairScope[13]), true);
   await assert.rejects(f.run(), /held/);
   assert.ok(!f.calls.includes('engineering-prepare'));
+});
+
+test('automatic never-admitted permit only for canceled exact never-dispatched start intent', () => {
+  const row = { phase: 'start-intent', stop: 1, receipt: null };
+  const broker = { state: 'reserved', manager: null, pid: null };
+  assert.equal(neverAdmittedPermitCandidate(row, broker, true), true);
+  assert.equal(neverAdmittedPermitCandidate(row, broker, false), false);
+  for (const bad of [{ stop: 0 }, { receipt: '{}' }, { phase: 'consumed' }])
+    assert.equal(neverAdmittedPermitCandidate({ ...row, ...bad }, broker, true), false);
+  for (const bad of [{ state: 'dispatched' }, { manager: 'actual' }, { pid: 123 }])
+    assert.equal(neverAdmittedPermitCandidate(row, { ...broker, ...bad }, true), false);
 });

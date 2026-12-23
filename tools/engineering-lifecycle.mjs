@@ -610,6 +610,21 @@ async function recoverUnlaunched(ctx, { post, token, policy }) {
 
 const protectedReviewProgram = '/opt/opencode-worker/supervised-review.mjs';
 
+// A start POST may be interrupted before its receipt is durably stored.
+// This branch only requests an independently verified canonical no-start
+// closure for an actual canceled physical reservation; it never retries start.
+export function neverAdmittedPermitCandidate(row, broker, cancelled) {
+  return (
+    row?.phase === 'start-intent' &&
+    row.stop === 1 &&
+    row.receipt === null &&
+    broker.state === 'reserved' &&
+    broker.manager === null &&
+    broker.pid === null &&
+    cancelled === true
+  );
+}
+
 async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
   const { root, e, r, slot, life } = ctx,
     operator = join(root, 'operator');
@@ -620,6 +635,12 @@ async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
     broker = brokerRow(e);
   if (!current) return { state: 'idle' };
   const { row } = current;
+  if (neverAdmittedPermitCandidate(row, broker, exists(join(root, 'cancelled')))) {
+    const observation = readSupervisedReleaseObservation(slot.id);
+    if (observation.purpose !== 'unused-revocation' || observation.managerInvocation !== null) deny();
+    await prepareReleasePermit(slot.id, 'never-admitted', r.invocation);
+    return { state: 'never-admitted-release-ready' };
+  }
   if (broker.state === 'reserved' && row.phase === 'consumed' && !row.stop && !exists(join(root, 'cancelled'))) {
     if (e.admission.expiresAt <= Date.now()) return recoverUnlaunched(ctx, { post, token, policy });
     if (

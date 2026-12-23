@@ -61,6 +61,7 @@ export function renderEngineeringNative({
   adapterSha256,
   taskServiceOrigin,
   taskServiceStateVersion,
+  canonicalHosts = false,
   now,
   nativeFingerprint = null,
 }) {
@@ -72,6 +73,7 @@ export function renderEngineeringNative({
     deny();
   if (
     !candidate ||
+    typeof canonicalHosts !== 'boolean' ||
     candidate.schema !== 1 ||
     admission.expiresAt <= now ||
     !hex40(workerRevision) ||
@@ -197,6 +199,7 @@ export function renderEngineeringNative({
     readyGid: r.readyGid,
     port: r.port,
     engineeringManifest: manifest,
+    ...(canonicalHosts && { canonicalHosts }),
   };
   const units = supervisedUnits(unitInput),
     runnerUnit = 'ocw-supervised-' + id + '.service';

@@ -15,6 +15,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { hostname as localHostname } from 'node:os';
 import { createHash, createPrivateKey, X509Certificate, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { run } from '../../process.mjs';
@@ -734,6 +735,64 @@ function immutableWrite(path, value) {
   }
 }
 
+// Reuse only the root controller's existing scoped hosts bind. Never route a
+// model/runner or an arbitrary task-supplied hostname through this override.
+export function validCanonicalHostsMap(bytes, origin, machine = localHostname()) {
+  const hostname = new URL(origin).hostname;
+  if (new URL(origin).protocol !== 'https:' || typeof bytes !== 'string') return false;
+  const local = new Map([
+    ['127.0.0.1', ['localhost']],
+    ['127.0.1.1', [machine]],
+    ['::1', ['ip6-localhost', 'ip6-loopback']],
+    ['fe00::0', ['ip6-localnet']],
+    ['ff00::0', ['ip6-mcastprefix']],
+    ['ff02::1', ['ip6-allnodes']],
+    ['ff02::2', ['ip6-allrouters']],
+  ]);
+  let canonical = 0;
+  for (const line of bytes.split(/\r?\n/)) {
+    const words = line.split('#')[0].trim().split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    const [ip, ...names] = words;
+    if (!names.length) return false;
+    if (names.includes(hostname)) {
+      const parts = ip.split('.').map(Number);
+      if (
+        names.length !== 1 ||
+        !/^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip) ||
+        parts[1] < 64 ||
+        parts[1] > 127 ||
+        parts.some((x) => !Number.isInteger(x) || x < 0 || x > 255)
+      )
+        return false;
+      canonical++;
+    } else if (!local.has(ip) || !names.every((name) => local.get(ip).includes(name))) return false;
+  }
+  return canonical === 1;
+}
+async function canonicalControllerHosts(origin) {
+  const result = await run(
+    '/usr/bin/systemctl',
+    ['show', '--value', '-p', 'BindReadOnlyPaths', 'ocw-controller.service'],
+    {
+      env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+      timeout: 5000,
+      allowFailure: true,
+    },
+  );
+  if (result.code !== 0 || result.timedOut) deny();
+  const value = result.stdout.trim();
+  if (!value) return false;
+  if (!['/etc/ocw-direct/hosts:/etc/hosts', '/etc/ocw-direct/hosts:/etc/hosts:rbind'].includes(value)) deny();
+  const path = '/etc/ocw-direct/hosts';
+  if (
+    (lstatSync(path).mode & 0o7777) !== 0o644 ||
+    !validCanonicalHostsMap(readRootMigrationFile(path, 16384).toString('utf8'), origin)
+  )
+    deny();
+  return true;
+}
+
 /** Native draft and public scope prepared automatically with root-preapproved template.
  * Server-side profile builder consumes only publicScope, never local plan/credentials. */
 async function prepareEngineeringNativePlan({ candidate, selected, documents, tracker, origin }) {
@@ -776,6 +835,7 @@ async function prepareEngineeringNativePlan({ candidate, selected, documents, tr
     adapterSha256: t.adapterSha256,
     taskServiceOrigin: origin,
     taskServiceStateVersion: selected.controlVersion,
+    canonicalHosts: await canonicalControllerHosts(origin),
     now: Date.now(),
   };
   const draft = renderEngineeringNative(input),

@@ -7,8 +7,20 @@ const deny = () => {
 };
 
 // Только генерация статических файлов. Команда и каталоги не берутся из карточек или переменных окружения.
-export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, engineeringManifest }) {
+export function supervisedUnits({
+  id,
+  e,
+  spec,
+  roles,
+  pairGid,
+  readyGid,
+  port,
+  engineeringManifest,
+  canonicalHosts = false,
+}) {
   if (
+    typeof canonicalHosts !== 'boolean' ||
+    (canonicalHosts && e.request?.profileId !== ENGINEERING_PROFILE) ||
     !/^[a-f0-9]{64}$/.test(spec.scopeHash) ||
     !/^[a-f0-9]{32}$/.test(id) ||
     typeof id !== 'string' ||
@@ -54,6 +66,9 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, e
       'TimeoutStopSec=15',
       'UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH SSH_AUTH_SOCK TFC_PACK_URL TFC_PACK_TOKEN OCW_TOKEN',
       ...(net ? [] : ['PrivateNetwork=yes']),
+      ...(canonicalHosts && ['admission', 'pair', 'gate', 'engineering-prepare', 'engineering-execute'].includes(role)
+        ? ['BindReadOnlyPaths=/etc/ocw-direct/hosts:/etc/hosts']
+        : []),
       ...(uid ? ['CapabilityBoundingSet='] : []),
       ...paths.map((x) => 'ReadWritePaths=' + root + '/' + x),
       ...secrets.map((x) => 'LoadCredential=' + x + ':/etc/ocw-supervised/' + id + '/' + role + '/' + x),

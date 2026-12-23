@@ -71,10 +71,19 @@ function taskServiceTransport({ url, token, timeoutMs = 10000, readRetries = 0 }
         throw Error();
       }
       return await readJson(response);
-    } catch {
+    } catch (error) {
+      const code = error?.cause?.code;
+      const transportClass = status
+        ? 'http-or-response'
+        : error?.name === 'TimeoutError' || error?.name === 'AbortError' || code === 'UND_ERR_CONNECT_TIMEOUT'
+          ? 'timeout'
+          : ['ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN', 'ENOTFOUND'].includes(code)
+            ? 'network'
+            : 'unknown';
       throw Object.assign(Error('Ошибка TaskService ' + method + (status ? ' HTTP ' + status : '')), {
         statusCode: status,
         delivery: method === 'GET' ? 'read' : 'unknown',
+        transportClass,
       });
     }
   }

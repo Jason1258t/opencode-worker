@@ -514,3 +514,60 @@ test('Dedicated origin reader retries bounded transport/5xx only; auth, malforme
   assert.equal(attempts, 1);
   assert.ok(calls.every((c) => c.url.startsWith('/tasks')));
 });
+
+test('engineering launcher retries only independent preflight read and classifies definitive start rejection', async (t) => {
+  const request = {
+    queueId: randomUUID(),
+    generation: 3,
+    attempt: 1,
+    project,
+    expectedRev: 7,
+    claimIdentity: randomUUID(),
+    executorId: 'main',
+    profileId: 'bounded-engineering-v1',
+    invocation: randomUUID(),
+    note: 'approved',
+  };
+  const destinationRef = engineeringDestination({ ...request, devId: 1055 });
+  request.branch = destinationRef.slice(11);
+  request.engineeringScope = {
+    sourceCommit: 'a'.repeat(40),
+    repository: 'owner/demo',
+    destinationRef,
+    scopeSha256: 'b'.repeat(64),
+  };
+  let reads = 0;
+  const { url, calls } = await fixture(t, (res, { url }) => {
+    if (url.endsWith('/start')) {
+      res.writeHead(409);
+      return res.end('ignored-private-body');
+    }
+    if (++reads === 1) {
+      res.writeHead(503);
+      return res.end('temporary');
+    }
+    return res.end(JSON.stringify(current));
+  });
+  const launch = createTaskServiceLauncher({
+    url,
+    token: 'controller',
+    project,
+    executorId: request.executorId,
+    profileId: request.profileId,
+    admissionNote: request.note,
+    engineeringRequest: request,
+  });
+  await assert.rejects(
+    () => launch(current.id, 1055, request, () => true),
+    (error) => {
+      assert.equal(error.launchPhase, 'start-write-or-readback');
+      assert.equal(error.statusCode, 409);
+      assert.equal(error.transportClass, 'http-or-response');
+      assert.equal(error.message, 'TaskService launcher held');
+      return true;
+    },
+  );
+  assert.equal(reads, 2);
+  assert.equal(calls.filter((x) => x.url.endsWith('/start')).length, 1);
+  assert.equal(calls.filter((x) => x.url.endsWith('/start-receipt')).length, 0);
+});

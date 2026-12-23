@@ -13,6 +13,7 @@ LoadCredential=git-proxy:/etc/ocw/provisioner/git-proxy
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
+BindReadOnlyPaths=/etc/ocw-direct/hosts:/etc/hosts
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
