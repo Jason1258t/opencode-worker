@@ -47,8 +47,17 @@ export function readEngineeringQueueSnapshot({ stateDir, uid, sourceMarker, migr
       ? (db.prepare('select version,digest from supervised_pool_membership order by version desc limit 1').get() ??
         null)
       : null;
+    const hasIntent = db.prepare("select 1 from sqlite_master where type='table' and name='supervised_intent'").get();
+    const intentIds = hasIntent
+      ? db
+          .prepare('select id from supervised_intent')
+          .all()
+          .map((row) => row.id)
+      : null;
+    if (intentIds && intentIds.some((id) => !/^[a-f0-9]{32}$/.test(id))) deny();
     return {
       tasks,
+      intentIds,
       poolMarker,
       poolHistory,
       controlVersion,

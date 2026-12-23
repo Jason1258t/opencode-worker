@@ -491,6 +491,13 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
     if (!engineering) return true;
     if (dynamic && !dynamic.modelPolicyFresh()) return false;
     try {
+      if (
+        dynamic &&
+        (lstatSync(join(root, 'readiness-renewal-hold.json'), { throwIfNoEntry: false }) ||
+          readRegistrationFile(join(root, 'engineering-ready.json'), 0, 8192).data.record.validUntil - Date.now() <
+            10000)
+      )
+        return false;
       readEngineeringRoute({
         root,
         scopeHash,

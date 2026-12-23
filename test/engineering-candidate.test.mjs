@@ -559,3 +559,22 @@ test('dynamic native admission pins the already-unpaused operator version, never
   assert.throws(() => engineeringNativeControlVersion({ paused: true, controlVersion: 6 }));
   assert.throws(() => engineeringNativeControlVersion({ paused: false, controlVersion: null }));
 });
+
+test('native activation starts route-dependent actors only following signed reader readiness', async () => {
+  const { engineeringNativeActivationOrder } = await import('../src/app/engineering-native-layout.mjs');
+  assert.deepEqual(engineeringNativeActivationOrder.prerequisite, [
+    'broker',
+    'observer',
+    'witness',
+    'pair',
+    'engineering-semantic',
+    'gate',
+  ]);
+  assert.deepEqual(engineeringNativeActivationOrder.afterReadiness, ['engineering-attest', 'admission']);
+  assert.equal(
+    engineeringNativeActivationOrder.prerequisite.some(
+      (x) => x === 'engineering-attest' || x === 'admission' || x === 'supervised',
+    ),
+    false,
+  );
+});
