@@ -1,0 +1,133 @@
+import { checkLaunchRoles } from './supervised-launcher.mjs';
+import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+const deny = () => {
+  throw Error('Требуются отдельные системные роли');
+};
+
+// Только генерация статических файлов. Команда и каталоги не берутся из карточек или переменных окружения.
+export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port }) {
+  if (
+    !/^[a-f0-9]{64}$/.test(spec.scopeHash) ||
+    !/^[a-f0-9]{32}$/.test(id) ||
+    typeof id !== 'string' ||
+    ![pairGid, readyGid, port].every((x) => Number.isSafeInteger(x) && x > 0) ||
+    port < 1024 ||
+    port > 65535
+  )
+    deny();
+  checkLaunchRoles(roles, { scopeHash: spec.scopeHash, e, spec });
+  const runnerGid = spec.documents.runnerGid;
+  if (new Set([runnerGid, pairGid, readyGid, roles.controlGid, e.supervisorControlGid, e.witnessReadGid]).size !== 6)
+    deny();
+  const root = '/var/lib/ocw-supervised/' + id;
+  const out = {};
+  function unit(
+    role,
+    uid,
+    command,
+    { gid, groups = [], paths = [], secrets = [], options = [], net = false, once = false } = {},
+  ) {
+    const name = 'ocw-' + role + '-' + id + '.service';
+    out[name] = [
+      '[Service]',
+      'Type=' + (once ? 'oneshot' : 'exec'),
+      'User=' + uid,
+      ...(gid ? ['Group=' + gid] : []),
+      ...(groups.length ? ['SupplementaryGroups=' + groups.join(' ')] : []),
+      'ExecStart=/usr/bin/node /opt/opencode-worker/' + command,
+      'DynamicUser=no',
+      'NoNewPrivileges=yes',
+      'RestrictSUIDSGID=yes',
+      'PrivateDevices=yes',
+      'PrivateTmp=yes',
+      'ProtectSystem=strict',
+      'ProtectHome=yes',
+      'ProtectKernelModules=yes',
+      'ProtectKernelTunables=yes',
+      'ProtectControlGroups=yes',
+      'RestrictNamespaces=yes',
+      'UMask=0077',
+      'KillMode=control-group',
+      'Restart=no',
+      'TimeoutStopSec=15',
+      'UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH SSH_AUTH_SOCK TFC_PACK_URL TFC_PACK_TOKEN OCW_TOKEN',
+      ...(net ? [] : ['PrivateNetwork=yes']),
+      ...(uid ? ['CapabilityBoundingSet='] : []),
+      ...paths.map((x) => 'ReadWritePaths=' + root + '/' + x),
+      ...secrets.map((x) => 'LoadCredential=' + x + ':/etc/ocw-supervised/' + id + '/' + role + '/' + x),
+      ...options,
+      '',
+    ].join('\n');
+  }
+  unit('supervised', e.runnerUid, 'supervised-documents.mjs ' + id, {
+    gid: runnerGid,
+    paths: ['runner'],
+    secrets: ['inference'],
+    options: [
+      'RemainAfterExit=yes',
+      'ProtectProc=invisible',
+      'RestrictAddressFamilies=AF_UNIX AF_INET',
+      'InaccessiblePaths=-/run/user -/run/dbus -/run/docker.sock -/run/ocw-updater -/run/ocw-screenshot -/var/lib/ocworker -/var/lib/ocw-daily-inbox -/etc/ocw-supervised',
+      'TasksMax=64',
+      'MemoryMax=512M',
+      'CPUQuota=100%',
+      'RuntimeMaxSec=180',
+    ],
+  });
+  unit('broker', 0, 'supervised-broker-cli.mjs serve ' + id, { options: ['ReadWritePaths=/var/lib/ocw-supervised'] });
+  unit('observer', 0, 'supervised-reservation-observer.mjs serve ' + id, {
+    options: ['ReadWritePaths=/var/lib/ocw-supervised'],
+  });
+  unit('witness', e.witnessUid, 'supervised-watch.mjs ' + id, { groups: [e.witnessReadGid], paths: ['witness'] });
+  unit('pair', e.witnessUid, 'supervised-pair.mjs ' + id + ' 127.0.0.1 ' + port, {
+    net: true,
+    groups: [pairGid, e.witnessReadGid],
+    secrets: ['bridge-cert', 'bridge-ca', 'bridge-key', 'pair-key'],
+  });
+  unit('admission', roles.admissionUid, 'supervised-launcher.mjs ' + id, {
+    net: true,
+    groups: [roles.controlGid],
+    paths: ['admission'],
+    secrets: ['admission-token'],
+  });
+  for (const op of ['enroll', 'serve']) {
+    const role = op === 'serve' ? 'gate' : 'enroll';
+    unit(role, spec.gateUid, 'supervised-gate-service.mjs ' + op + ' ' + id, {
+      once: op === 'enroll',
+      net: op === 'serve',
+      groups: [runnerGid, readyGid],
+      paths: ['model-private', 'model', 'gate-status'],
+      options: [
+        'LoadCredential=inference:/etc/ocw-supervised/' + id + '/supervised/inference',
+        'LoadCredential=upstream:/etc/ocw-supervised/' + id + '/gate/upstream',
+        ...(op === 'serve' ? ['EnvironmentFile=/etc/ocw-supervised/' + id + '/gate/proxy.env'] : []),
+      ],
+    });
+  }
+  for (const action of ['approve', 'check', 'witness']) {
+    const operator = action === 'approve';
+    unit(
+      'review-' + action,
+      operator ? roles.operatorUid : roles.effectUid,
+      'supervised-review.mjs ' + action + ' ' + id,
+      {
+        once: true,
+        options: [
+          'LoadCredential=pair-key:/etc/ocw-supervised/' + id + '/' + (operator ? 'operator' : 'effect') + '/pair-key',
+          'StandardOutput=truncate:/run/ocw-supervised/' + id + '/' + action + '.json',
+          'StandardError=journal',
+        ],
+      },
+    );
+  }
+  return out;
+}
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    console.log(JSON.stringify(supervisedUnits(JSON.parse(readFileSync(0, 'utf8')))));
+  } catch {
+    console.error('Не подтверждены параметры служб');
+    process.exitCode = 78;
+  }
+}

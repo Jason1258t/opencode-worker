@@ -396,7 +396,7 @@ async function openLane(worker, id, controllerToken) {
     accepts: (task) => matches(task) && active() && !intent.read(),
     async submit(task) {
       const { spec: current } = registrationContext(id);
-      if (!same(spec, current) || !active()) deny();
+      if (!same(spec, current) || !active() || !worker.boundedReviewHistoryClear(task)) deny();
       const row = (await worker.tracker.request('GET', 'tasks/' + task.devId)).task;
       const { executorId, model, transport } = spec.descriptor;
       const input = {

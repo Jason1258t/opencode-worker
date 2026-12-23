@@ -419,3 +419,34 @@ test('Без ACK WSS локальный резерв не превращаетс
   );
   assert.deepEqual(steps, ['claim']);
 });
+
+import { supervisedUnits } from '../supervised-units.mjs';
+test('Фиксированные службы отделяют UID и сокеты, независимое наблюдение не запускает исполнителя', () => {
+  const id = 'a'.repeat(32),
+    scopeHash = 'b'.repeat(64);
+  const e = { controllerUid: 201, witnessUid: 202, runnerUid: 203, supervisorControlGid: 500, witnessReadGid: 501 };
+  const roles = { scopeHash, admissionUid: 204, operatorUid: 205, effectUid: 206, controlGid: 502 };
+  const setup = {
+    id,
+    e,
+    roles,
+    spec: { scopeHash, gateUid: 207, documents: { runnerGid: 503 } },
+    readyGid: 504,
+    pairGid: 505,
+    port: 8901,
+  };
+  const units = supervisedUnits(setup);
+  const get = (role) => units['ocw-' + role + '-' + id + '.service'];
+  const runner = get('supervised');
+  assert.match(runner, /User=203\nGroup=503/);
+  assert.match(runner, /PrivateNetwork=yes/);
+  assert.match(runner, /RemainAfterExit=yes/);
+  assert.match(runner, /LoadCredential=inference:/);
+  assert.doesNotMatch(runner, /ExecStartPre|upstream|pair-key|admission-token|SupplementaryGroups|controller-token/);
+  assert.match(get('gate'), /User=207/);
+  assert.match(get('witness'), /supervised-watch.mjs/);
+  assert.match(get('pair'), /127\.0\.0\.1 8901/);
+  for (const unit of Object.values(units)) assert.equal(unit.match(/^ExecStart=/gm).length, 1);
+  for (const change of [{ port: 80 }, { pairGid: 503 }, { id: id + '\n' }, { roles: { ...roles, effectUid: 202 } }])
+    assert.throws(() => supervisedUnits({ ...setup, ...change }));
+});

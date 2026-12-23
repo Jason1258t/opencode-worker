@@ -466,3 +466,38 @@ test('Оба исполнителя допускают один NVIDIA без н
     assert.equal(check(input).ok, false);
   }
 });
+
+import { planPool } from '../supervised-plan.mjs';
+test('До выдачи допуска общая очередь выбирает первого свободного на одном NVIDIA', () => {
+  const { config, project, task, row } = fixture('main');
+  const route = { model: 'nvidia/fixture', transport: 'opencode' };
+  project.ordinaryFree.route = null;
+  Object.assign(config, { projects: { fixture: project }, nvidiaUnlimitedAdmission: route, freellmapiEnabled: false });
+  const ready = ['freellmapi', 'main'].map((id) => ({ id, ...route, enabled: true, ready: true, busy: false }));
+  const args = {
+    tasks: [task, { ...task, id: 'queue-2', devId: 985 }],
+    rows: [row, { ...row, id: 985 }],
+    ready,
+    config,
+    now,
+    expiresAt: now + 60000,
+    allowed: [984, 985],
+  };
+  const run = () => planPool(args).map(({ grant: g }) => [g.devId, g.executorId]);
+  assert.deepEqual(run(), [
+    [984, 'freellmapi'],
+    [985, 'main'],
+  ]);
+  ready[0].busy = true;
+  assert.deepEqual(run(), [[984, 'main']]);
+  ready[0].busy = false;
+  task.queueAssignment = { queueGeneration: 7, executorId: 'main' };
+  assert.deepEqual(run(), [
+    [984, 'main'],
+    [985, 'freellmapi'],
+  ]);
+  row.blockedReason = 'Зависимость';
+  assert.deepEqual(run(), [[985, 'freellmapi']]);
+  args.rows[1].queueGeneration++;
+  assert.deepEqual(run(), []);
+});
