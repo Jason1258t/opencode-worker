@@ -22,6 +22,14 @@ function directory(path, uid, mode) {
   const st = lstatSync(path);
   if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o7777) !== mode) deny();
 }
+export function reviewPrefix(cancelled, prior, action, read) {
+  if (prior) {
+    const original = read('activation/completion');
+    const stop = read('activation/stop-completion');
+    if (!cancelled || !same(original, stop) || !['approve', 'witness'].includes(action)) deny();
+  }
+  return cancelled && !prior ? 'operator/stop-' : 'operator/';
+}
 export async function inspectReview(work, d) {
   directory(work, d.runnerUid, 0o700);
   const artifact = await verifyPilotArtifact(
@@ -155,7 +163,8 @@ async function run(action, id) {
         ? await inspectReview(join(root, 'runner'), spec.documents)
         : { sourceCommit: spec.documents.sourceCommit, changes: [] };
     if (!same(before, readSupervisedReleaseObservation(id))) deny();
-    writeOnce(dir, 'artifact.json', {
+    if (stopped && lstatSync(join(root, 'activation/completion.json'), { throwIfNoEntry: false })) deny();
+    writeOnce(dir, stopped ? 'stop-artifact.json' : 'artifact.json', {
       action,
       scopeHash,
       invocation: before.managerInvocation,
@@ -165,8 +174,11 @@ async function run(action, id) {
     });
     return { report: 'ordinary-review.json sha256 ' + hash(bytes(artifact)), artifact };
   }
-  const candidate = read('operator/artifact'),
-    decision = read('operator/decision');
+  const cancelled = Boolean(lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }));
+  const prior = cancelled && Boolean(lstatSync(join(root, 'activation/completion.json'), { throwIfNoEntry: false }));
+  const prefix = reviewPrefix(cancelled, prior, action, (name) => read(name, e.controllerUid));
+  const candidate = read(prefix + 'artifact'),
+    decision = read(prefix + 'decision');
   const { artifact } = candidate;
   const stopped = candidate.action === 'collect-stop';
   const success = candidate.action === 'collect';
@@ -181,11 +193,12 @@ async function run(action, id) {
     (success
       ? artifact.changes.length !== 1 || artifact.changes[0].file !== 'review.md'
       : !same(artifact.changes, []) || decision.safeRemainder !== true) ||
-    Boolean(lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })) !== stopped
+    (cancelled && !prior) !== stopped ||
+    (prior && success && action !== 'witness')
   )
     deny();
   if (!success && action !== 'effect') {
-    const fence = read('operator/fence');
+    const fence = read(prefix + 'fence');
     if (fence.scopeHash !== scopeHash || fence.reportId !== scope.reportId) deny();
     const binding = read(stopped ? 'activation/stop-completion' : 'activation/completion', e.controllerUid);
     terminalIntent(scope.receipt, fence.fence, binding.completionId);
@@ -217,7 +230,7 @@ async function run(action, id) {
       };
     }
     if (action !== 'witness' || uid !== roles.effectUid) deny();
-    const approval = read('operator/approval');
+    const approval = read(prefix + 'approval');
     const { issuedAt, validUntil, outcome, remainder, invocation } = checkCounter(p, expected, approval);
     return envelope(
       {
@@ -247,7 +260,7 @@ async function run(action, id) {
         operatorSignature: sign(null, counterData(p, ticket), pairSigningKey(pins, 14)).toString('base64'),
       };
     }
-    const approval = read('operator/approval');
+    const approval = read(prefix + 'approval');
     if (action === 'check') {
       if (uid !== roles.effectUid) deny();
       const ticket = checkCounter(p, scope, approval);
@@ -266,7 +279,7 @@ async function run(action, id) {
       deny();
     checkCounter(p, scope, approval, check.scope.issuedAt);
   }
-  const fence = read('operator/fence');
+  const fence = read(prefix + 'fence');
   if (fence.scopeHash !== scopeHash || fence.reportId !== scope.reportId) deny();
   if (action === 'effect') {
     if (uid !== 0 || stopped) deny();

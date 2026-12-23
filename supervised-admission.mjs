@@ -281,10 +281,15 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
     async withdraw() {
       const row = intent.read();
       if (!row || row.receipt || !['reserve-intent', 'start-intent'].includes(row.phase)) deny();
-      if (row.phase === 'start-intent' && !['staged', 'withdrawn'].includes((await command('inspect')).state))
+      if (
+        row.phase === 'start-intent' &&
+        !['staged', 'reserved', 'withdrawn'].includes((await command('inspect')).state)
+      )
         return false;
       intent.stop();
-      if ((await command('withdraw')).state !== 'withdrawn') deny();
+      const result = await command('withdraw');
+      if (result.state === 'held') return false;
+      if (result.state !== 'withdrawn') deny();
       return true;
     },
     async stop() {

@@ -74,3 +74,9 @@ Each connection has an absolute fifteen-second deadline as well as an idle timeo
    подписывает остаток, witness формирует witness.json либо stop.json.
    При неопределённом исходе не выдавайте решение. После записи квитанции
    освобождение требует отдельного разрешения Root.
+
+При отмене до completion храните отдельные stop-artifact.json, stop-decision.json,
+stop-fence.json и stop-approval.json в operator/. Не заменяйте предыдущие файлы.
+Если completion уже существует, дождитесь идентичного stop-completion и
+завершите подпись исходного witness.json с прежним решением, отчётом и fence.
+Повторная приёмка успешного эффекта запрещена.

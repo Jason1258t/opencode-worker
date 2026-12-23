@@ -333,7 +333,8 @@ async function openLane(worker, id, controllerToken) {
         !(physical.state === 'drained-held' && physical.drained === true)
       )
         return;
-      const ticket = join(root, 'operator', 'fence.json');
+      const prior = exists(join(root, 'activation', 'completion.json'));
+      const ticket = join(root, 'operator', prior ? 'fence.json' : 'stop-fence.json');
       if (!exists(ticket)) return;
       const request = readRegistrationFile(ticket, 0, 4096).data;
       const start = intent.receipt(),
@@ -348,7 +349,6 @@ async function openLane(worker, id, controllerToken) {
         deny();
       const activation = join(root, 'activation'),
         name = 'stop-completion.json';
-      const prior = exists(join(activation, 'completion.json'));
       const prevPath = join(activation, prior ? 'completion.json' : name);
       const previous = exists(prevPath) ? readRegistrationFile(prevPath, e.controllerUid, 8192).data : null;
       const binding = previous ?? {

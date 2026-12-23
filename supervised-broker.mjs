@@ -429,6 +429,14 @@ export function assertStableProcessScan(pids, inspect) {
   fail();
 }
 
+// Launcher сначала сохраняет намерение, затем повторно проверяет отмену перед POST.
+// Root проверяет намерение по обе стороны долговечной отмены. Любая гонка удерживает резерв.
+export function fenceUnsentStart(hasIntent, cancel) {
+  if (hasIntent()) return false;
+  cancel();
+  return !hasIntent();
+}
+
 export function assertFencedDispatches(db) {
   for (const row of db
     .prepare('SELECT d.id,d.scope,g.claim,g.invocation FROM broker_dispatch d LEFT JOIN broker_grant g ON g.owner=d.id')
@@ -1046,7 +1054,7 @@ export function openSupervisedBroker(id) {
           if (current?.state === 'withdrawn') return { state: 'withdrawn' };
           if (current) {
             if (
-              current.state !== 'staged' ||
+              !['staged', 'reserved'].includes(current.state) ||
               current.manager !== null ||
               current.pid !== null ||
               current.stop_ack !== 0 ||
@@ -1054,12 +1062,28 @@ export function openSupervisedBroker(id) {
             )
               fail();
             assertRunnerAbsent(e.runnerUid);
+            if (current.state === 'reserved') {
+              const roles = parse(readFile(join(root, 'launch-roles.json'), 0o444));
+              if (!e.taskServiceOrigin || roles.scopeHash !== dispatchScopeHash(e) || current.boot !== boot()) fail();
+              const admission = join(root, 'admission');
+              const hasIntent = () => {
+                const st = fs.lstatSync(admission);
+                if (
+                  !st.isDirectory() ||
+                  !st.uid ||
+                  st.uid !== roles.admissionUid ||
+                  st.gid !== roles.controlGid ||
+                  (st.mode & 0o7777) !== 0o750
+                )
+                  fail();
+                return !!fs.lstatSync(join(admission, 'start-intent.json'), { throwIfNoEntry: false });
+              };
+              if (!fenceUnsentStart(hasIntent, () => markCancelled(current))) return { state: 'held' };
+            }
             if (
               db
-                .prepare(
-                  "update broker_dispatch set state='withdrawn' where id=? and state='staged' and scope=? and boot=?",
-                )
-                .run(id, scope, current.boot).changes !== 1
+                .prepare("update broker_dispatch set state='withdrawn' where id=? and state=? and scope=? and boot=?")
+                .run(id, current.state, scope, current.boot).changes !== 1
             )
               fail();
             if (db.prepare('delete from broker_lane where runner=? and id=?').run(e.runnerUid, id).changes !== 1)

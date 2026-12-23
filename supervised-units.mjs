@@ -123,9 +123,63 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port })
   }
   return out;
 }
+// Единственная системная служба на обе линии. Старый user unit останавливают до запуска.
+export function supervisedControllerUnit(lanes) {
+  if (!Array.isArray(lanes) || lanes.length !== 2) deny();
+  const [a, b] = lanes;
+  for (const lane of lanes) supervisedUnits(lane);
+  if (a.id === b.id || a.e.controllerUid !== b.e.controllerUid || a.e.runnerUid === b.e.runnerUid || a.port === b.port)
+    deny();
+  const groups = new Set(
+    lanes.flatMap((x) => [x.e.supervisorControlGid, x.e.witnessReadGid, x.roles.controlGid, x.readyGid, x.pairGid]),
+  );
+  for (const x of lanes) {
+    if (groups.has(x.spec.documents.runnerGid)) deny();
+    for (const y of lanes)
+      if (
+        [y.roles.admissionUid, y.roles.effectUid, y.roles.operatorUid, y.e.witnessUid, y.spec.gateUid].includes(
+          x.e.runnerUid,
+        )
+      )
+        deny();
+  }
+  return [
+    '[Unit]',
+    'After=network-online.target',
+    '[Service]',
+    'Type=exec',
+    'User=' + a.e.controllerUid,
+    'SupplementaryGroups=' + [...groups].join(' '),
+    'Environment=HOME=/var/lib/ocworker/agent',
+    'Environment=XDG_RUNTIME_DIR=/run/user/' + a.e.controllerUid,
+    'ExecStartPre=/bin/sh -ec \'test "$$(/usr/bin/systemctl --user show ocw.service -p ActiveState --value)" = inactive\'',
+    'Environment=PATH=/opt/ocw-tools/bin:/usr/local/bin:/usr/bin:/bin',
+    'Environment=OCW_SUPERVISED_POOL_FILE=/var/lib/ocw-supervised/pool.json',
+    'LoadCredential=controller-token:/etc/ocw-supervised/controller/controller-token',
+    'LoadCredential=pair-key:/etc/ocw-supervised/controller/pair-key',
+    'ExecStart=/usr/bin/node /opt/opencode-worker/serve.mjs /var/lib/ocworker/agent/.config/ocw/config.json',
+    'NoNewPrivileges=yes',
+    'CapabilityBoundingSet=',
+    'UMask=0077',
+    'KillMode=control-group',
+    'Restart=no',
+    'TimeoutStopSec=30',
+    'MemoryHigh=384M',
+    'MemoryMax=512M',
+    'CPUQuota=50%',
+    'IOWeight=10',
+    '',
+  ].join('\n');
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
-    console.log(JSON.stringify(supervisedUnits(JSON.parse(readFileSync(0, 'utf8')))));
+    const input = JSON.parse(readFileSync(0, 'utf8'));
+    console.log(
+      JSON.stringify(
+        Array.isArray(input) ? { 'ocw-controller.service': supervisedControllerUnit(input) } : supervisedUnits(input),
+      ),
+    );
   } catch {
     console.error('Не подтверждены параметры служб');
     process.exitCode = 78;

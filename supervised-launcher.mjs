@@ -78,6 +78,7 @@ export async function exchangeLaunch(socket, context, launch, claim, validate) {
     deny();
   validate();
   claim(key);
+  validate();
   const result = await launch(e.ref, e.devId, e.request, async (receipt) => {
     validate();
     send({ ...key, receipt });

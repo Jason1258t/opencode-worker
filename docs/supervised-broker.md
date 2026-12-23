@@ -59,9 +59,11 @@ A reset identity can prove drain only with this acknowledgement, matching root c
 For the paired runtime, the signed stage command holds the lane and spends
 the single-use grant before WSS publication. A staged row cannot authorize
 start, consume or process dispatch. After acknowledgement the controller
-persists start-intent and promotes stage with reserve. Only a missing or staged
-row accepts withdraw. Withdrawal retains the claim and invocation tombstone.
-Once reserved, release still requires canonical closure. A stop after natural
+persists start-intent and promotes stage with reserve. A missing or staged row accepts withdraw. For a promoted paired reservation,
+Root checks the protected launcher's intent before and after durable cancellation.
+The launcher must persist its intent and recheck cancellation before POST.
+Withdrawal retains claim and invocation tombstones. An existing intent or
+ambiguous race requires canonical closure. A stop after natural
 drain verifies the drained unit again and persists cancellation without restarting
 it. A sealed terminal pair and its acknowledgement survive restart. Any stop
 after sealing reuses the same completion ID, fence and signed bytes.

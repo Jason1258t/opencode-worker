@@ -420,7 +420,7 @@ test('Без ACK WSS локальный резерв не превращаетс
   assert.deepEqual(steps, ['claim']);
 });
 
-import { supervisedUnits } from '../supervised-units.mjs';
+import { supervisedControllerUnit, supervisedUnits } from '../supervised-units.mjs';
 test('Фиксированные службы отделяют UID и сокеты, независимое наблюдение не запускает исполнителя', () => {
   const id = 'a'.repeat(32),
     scopeHash = 'b'.repeat(64);
@@ -435,6 +435,14 @@ test('Фиксированные службы отделяют UID и сокет
     pairGid: 505,
     port: 8901,
   };
+  const other = { ...setup, id: 'c'.repeat(32), port: 8902, e: { ...e, runnerUid: 208, supervisorControlGid: 506 } };
+  const service = supervisedControllerUnit([setup, other]);
+  assert.match(service, /User=201\nSupplementaryGroups=500 501 502 504 505 506\n/);
+  assert.match(service, /LoadCredential=controller-token:/);
+  assert.match(service, /LoadCredential=pair-key:/);
+  assert.doesNotMatch(service, /upstream|inference|admission-token/);
+  assert.throws(() => supervisedControllerUnit([setup, setup]));
+  assert.throws(() => supervisedControllerUnit([setup, { ...other, e: { ...other.e, runnerUid: 201 } }]));
   const units = supervisedUnits(setup);
   const get = (role) => units['ocw-' + role + '-' + id + '.service'];
   const runner = get('supervised');
@@ -449,4 +457,40 @@ test('Фиксированные службы отделяют UID и сокет
   for (const unit of Object.values(units)) assert.equal(unit.match(/^ExecStart=/gm).length, 1);
   for (const change of [{ port: 80 }, { pairGid: 503 }, { id: id + '\n' }, { roles: { ...roles, effectUid: 202 } }])
     assert.throws(() => supervisedUnits({ ...setup, ...change }));
+});
+
+import { fenceUnsentStart } from '../supervised-broker.mjs';
+import { reviewPrefix } from '../supervised-review.mjs';
+test('Отзыв резерва возможен только до записи launcher с проверкой обеих сторон отмены', () => {
+  for (const at of [0, 1, 2]) {
+    let calls = 0,
+      cancelled = false;
+    assert.equal(
+      fenceUnsentStart(
+        () => calls++ === at,
+        () => {
+          cancelled = true;
+        },
+      ),
+      at === 2,
+    );
+    assert.equal(cancelled, at !== 0);
+  }
+  assert.throws(() =>
+    fenceUnsentStart(
+      () => false,
+      () => {
+        throw Error();
+      },
+    ),
+  );
+});
+test('Остановка после сбора сохраняет артефакт, после completion требует тот же binding', () => {
+  assert.equal(reviewPrefix(true, false, 'approve'), 'operator/stop-');
+  assert.equal(
+    reviewPrefix(true, true, 'witness', () => ({ completionId: 'same' })),
+    'operator/',
+  );
+  assert.throws(() => reviewPrefix(true, true, 'witness', (name) => ({ completionId: name })));
+  assert.throws(() => reviewPrefix(true, true, 'effect', () => ({ completionId: 'same' })));
 });
