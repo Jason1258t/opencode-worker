@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, normalize } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
+import { registeredPreviousReady } from './registered-origin-retirement.mjs';
 import { readPostAuditOrigins, originMatches } from './post-audit-origin.mjs';
 const deny = () => {
   throw Error('Инженерная очередь удержана: нет подтверждённой миграции');
@@ -307,6 +308,13 @@ export function engineeringMigrationGate(
           const locals = localTasks.filter(
             (t) => t.id === p.seed.queueId || (t.devId === p.seed.devId && t.queueGeneration === p.seed.generation),
           );
+          const registered = p.proof.predecessor?.registrationOnly;
+          let registeredOldId = null;
+          if (registered) {
+            registeredOldId = registered.finalEnvelope.record.readback.queueId;
+            const old = localTasks.find((t) => t.id === registeredOldId);
+            if (!registeredPreviousReady(old, registered)) continue;
+          }
           const predecessor = p.proof.predecessor?.retirement;
           if (predecessor) {
             const old = localTasks.find(
@@ -337,6 +345,7 @@ export function engineeringMigrationGate(
             localTasks.some(
               (t) =>
                 t.devId === p.seed.devId &&
+                t.id !== registeredOldId &&
                 t.queueGeneration !== p.seed.generation &&
                 ['pending', 'blocked', 'running'].includes(t.status),
             )

@@ -9,6 +9,7 @@ import { createTaskServiceQueueReader } from '../task-service-client.mjs';
 import { TrackerClient } from '../tracker-client.mjs';
 import { readAuditManifest } from './queue-route-audit.mjs';
 import { retirementCandidates, readSuccessorEvidence } from './queue-successor-evidence.mjs';
+import { registeredRetirementCandidates, readRegisteredSuccessorEvidence } from './queue-registered-successor.mjs';
 import { readRootMigrationFile, rootMigrationDirectory } from '../src/common/engineering-migration.mjs';
 import {
   readPostAuditOrigins,
@@ -124,7 +125,7 @@ async function scan(spec) {
   }
   // Read only exact retirement identities; do not walk unknown archived rows.
   if (parsed.allowSuccessors === true) {
-    const retirements = retirementCandidates();
+    const retirements = [...retirementCandidates(), ...registeredRetirementCandidates()];
     const seeds = [...gate.seed.filter((s) => s.origin === 'new-origin'), ...records.map((r) => r.seed)];
     for (const old of seeds) {
       if (
@@ -148,7 +149,9 @@ async function scan(spec) {
         !lstatSync(path, { throwIfNoEntry: false })
       ) {
         try {
-          const predecessor = await readSuccessorEvidence(old, matches[0], parsed);
+          const predecessor = await (
+            matches[0].registeredOnly ? readRegisteredSuccessorEvidence : readSuccessorEvidence
+          )(old, matches[0], parsed);
           const open = await reader.get(ref);
           if (
             open.state !== 'open' ||
@@ -173,10 +176,14 @@ async function scan(spec) {
       ) {
         try {
           const saved = JSON.parse(privateFile(path));
-          const predecessor = await readSuccessorEvidence(old, matches[0], parsed);
+          const predecessor = await (
+            matches[0].registeredOnly ? readRegisteredSuccessorEvidence : readSuccessorEvidence
+          )(old, matches[0], parsed);
           require(
-            same(saved.predecessor.retirement, predecessor.retirement) &&
-              same(saved.predecessor.receipt, predecessor.receipt),
+            predecessor.registrationOnly
+              ? same(saved.predecessor, predecessor)
+              : same(saved.predecessor.retirement, predecessor.retirement) &&
+                  same(saved.predecessor.receipt, predecessor.receipt),
           );
           const queued = await reader.get(ref);
           const proof = {

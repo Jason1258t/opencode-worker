@@ -19,7 +19,7 @@ done
 # Root operator tools are installed by exact name, never the whole tools tree.
 [[ -d "$source_dir/tools" && ! -L "$source_dir/tools" && ! -L "$destination/tools" ]] || exit 78
 install -d -m 755 "$destination/tools"
-for name in queue-route-audit.mjs queue-route-seed.mjs queue-origin-ledger.mjs origin-publish.mjs queue-successor-evidence.mjs origin-policy-io.mjs queue-origin-policy.mjs engineering-pool-transition.mjs; do
+for name in queue-route-audit.mjs queue-route-seed.mjs queue-origin-ledger.mjs origin-publish.mjs queue-successor-evidence.mjs queue-registered-successor.mjs origin-policy-io.mjs queue-origin-policy.mjs engineering-pool-transition.mjs; do
   [[ -f "$source_dir/tools/$name" && ! -L "$source_dir/tools/$name" && ! -L "$destination/tools/$name" ]] || exit 78
   install -m 644 "$source_dir/tools/$name" "$destination/tools/$name"
 done

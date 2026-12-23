@@ -2,6 +2,7 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
+import { validateRegisteredOriginRetirement } from './registered-origin-retirement.mjs';
 
 export const originDigest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const pos = (v) => Number.isSafeInteger(v) && v > 0;
@@ -108,67 +109,79 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
   );
   const { open, queued, predecessor: p } = proof,
     id = queued?._externalDevId;
-  check(exact(p, 'seedSha256,retirement,receipt,physical') && hash(p.seedSha256));
+  check(
+    (exact(p, 'seedSha256,retirement,receipt,physical') || exact(p, 'seedSha256,registrationOnly')) &&
+      hash(p.seedSha256),
+  );
   const old = priorSeeds.find((x) => originDigest(JSON.stringify(x)) === p.seedSha256);
-  const r = p.retirement,
-    c = p.receipt,
-    v = p.physical;
   check(
     old &&
       ['new-origin', 'post-audit-new-origin', 'post-audit-successor'].includes(old.origin) &&
       old.devId === id &&
-      !gate.heldDevIds.includes(id) &&
+      !gate.heldDevIds.includes(id),
+  );
+  let minimumOpenRev = old.rev + 1;
+  if (p.registrationOnly) {
+    const registered = validateRegisteredOriginRetirement(p.registrationOnly, old, parsed.refPrefix);
+    check(registered.verifiedAt <= proof.openObservedAt);
+  } else {
+    const r = p.retirement,
+      c = p.receipt,
+      v = p.physical;
+    check(
       exact(
         r,
         'schema,id,scopeHash,queueId,claimIdentity,invocation,generation,attempt,devId,executorId,kind,completionId,canonicalClosureSha256,rootReleaseSha256,physical,verifiedAt',
       ) &&
-      r.schema === 1 &&
-      /^[a-f0-9]{32}$/.test(r.id) &&
-      hash(r.scopeHash) &&
-      r.queueId === old.queueId &&
-      r.devId === id &&
-      r.generation === old.generation &&
-      r.attempt === 1 &&
-      ['never-admitted', 'stopped'].includes(r.kind) &&
-      uuid(r.claimIdentity) &&
-      uuid(r.invocation) &&
-      uuid(r.completionId) &&
-      (r.kind !== 'never-admitted' || r.completionId === r.invocation) &&
-      r.physical === 'released' &&
-      pos(r.verifiedAt) &&
-      r.verifiedAt <= proof.openObservedAt &&
-      hash(r.rootReleaseSha256) &&
-      hash(r.canonicalClosureSha256) &&
-      c?.schema === 1 &&
-      c.protocol === 'task-authority/v1' &&
-      c.kind === r.kind &&
-      c.taskRef === parsed.refPrefix + id &&
-      c.taskId === id &&
-      pos(c.stateVersion) &&
-      hash(c.controllerSpkiSha256) &&
-      hash(c.closureProofSha256) &&
-      c.completionId === r.completionId &&
-      c.canonicalClosureReceiptSha256 === r.canonicalClosureSha256 &&
-      c.verifiedRequest?.queueId === old.queueId &&
-      c.verifiedRequest?.generation === old.generation &&
-      c.verifiedRequest?.attempt === 1 &&
-      c.verifiedRequest?.project === old.project &&
-      c.verifiedRequest?.expectedRev === old.rev &&
-      c.verifiedRequest?.profileId === 'bounded-engineering-v1' &&
-      c.verifiedRequest?.claimIdentity === r.claimIdentity &&
-      c.verifiedRequest?.invocation === r.invocation &&
-      c.verifiedRequest?.executorId === r.executorId &&
-      exact(v, 'schema,id,scopeHash,released,boot,managerInvocation,pid,journalSequence,currentBoot') &&
-      v.schema === 1 &&
-      v.id === r.id &&
-      v.scopeHash === r.scopeHash &&
-      v.released === true &&
-      v.managerInvocation === null &&
-      v.pid === null &&
-      pos(v.journalSequence) &&
-      typeof v.boot === 'string' &&
-      typeof v.currentBoot === 'string',
-  );
+        r.schema === 1 &&
+        /^[a-f0-9]{32}$/.test(r.id) &&
+        hash(r.scopeHash) &&
+        r.queueId === old.queueId &&
+        r.devId === id &&
+        r.generation === old.generation &&
+        r.attempt === 1 &&
+        ['never-admitted', 'stopped'].includes(r.kind) &&
+        uuid(r.claimIdentity) &&
+        uuid(r.invocation) &&
+        uuid(r.completionId) &&
+        (r.kind !== 'never-admitted' || r.completionId === r.invocation) &&
+        r.physical === 'released' &&
+        pos(r.verifiedAt) &&
+        r.verifiedAt <= proof.openObservedAt &&
+        hash(r.rootReleaseSha256) &&
+        hash(r.canonicalClosureSha256) &&
+        c?.schema === 1 &&
+        c.protocol === 'task-authority/v1' &&
+        c.kind === r.kind &&
+        c.taskRef === parsed.refPrefix + id &&
+        c.taskId === id &&
+        pos(c.stateVersion) &&
+        hash(c.controllerSpkiSha256) &&
+        hash(c.closureProofSha256) &&
+        c.completionId === r.completionId &&
+        c.canonicalClosureReceiptSha256 === r.canonicalClosureSha256 &&
+        c.verifiedRequest?.queueId === old.queueId &&
+        c.verifiedRequest?.generation === old.generation &&
+        c.verifiedRequest?.attempt === 1 &&
+        c.verifiedRequest?.project === old.project &&
+        c.verifiedRequest?.expectedRev === old.rev &&
+        c.verifiedRequest?.profileId === 'bounded-engineering-v1' &&
+        c.verifiedRequest?.claimIdentity === r.claimIdentity &&
+        c.verifiedRequest?.invocation === r.invocation &&
+        c.verifiedRequest?.executorId === r.executorId &&
+        exact(v, 'schema,id,scopeHash,released,boot,managerInvocation,pid,journalSequence,currentBoot') &&
+        v.schema === 1 &&
+        v.id === r.id &&
+        v.scopeHash === r.scopeHash &&
+        v.released === true &&
+        v.managerInvocation === null &&
+        v.pid === null &&
+        pos(v.journalSequence) &&
+        typeof v.boot === 'string' &&
+        typeof v.currentBoot === 'string',
+    );
+    minimumOpenRev = old.rev + (r.kind === 'stopped' ? 2 : 1);
+  }
   const clean = (q) =>
     q?.apiVersion === 'task-service/v1' &&
     q.id === parsed.refPrefix + id &&
@@ -185,7 +198,7 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
       open.queueGeneration === old.generation &&
       open.queuedAt === null &&
       pos(open.rev) &&
-      open.rev >= old.rev + (r.kind === 'stopped' ? 2 : 1) &&
+      open.rev >= minimumOpenRev &&
       queued.state === 'queued' &&
       queued.workerMayTake === true &&
       typeof queued.executor === 'string' &&

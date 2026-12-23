@@ -33,6 +33,12 @@ import {
 } from '../src/common/post-audit-origin.mjs';
 import { Store } from '../store.mjs';
 import { Worker } from '../worker.mjs';
+import { canonicalEngineeringJson } from '../src/common/engineering-scope.mjs';
+import {
+  validateRegisteredOriginRetirement,
+  registeredPreviousReady,
+  releasedRegistrationCandidate,
+} from '../src/common/registered-origin-retirement.mjs';
 import { publishOrigin } from '../tools/origin-publish.mjs';
 import { withOriginPolicyLock } from '../tools/origin-policy-io.mjs';
 
@@ -756,3 +762,279 @@ test(
     }
   },
 );
+
+// Sanitized wire-shape fixture: fresh public test keys and synthetic identities,
+// exact registered-only evidence fields from the actual independently verified
+// live artifact. No live task body, receipt byte, private key or host identifier.
+test('Registered-only successor retires untouched pending0 without fabricated attempt and atomically adopts generation2', async () => {
+  const prior = validateOriginRecord(signed(), gate, digest, parsed),
+    old = prior.seed,
+    id = old.devId;
+  const pool = generateKeyPairSync('ed25519'),
+    registrationKey = generateKeyPairSync('ed25519'),
+    controller = generateKeyPairSync('ed25519');
+  const pem = (k) => k.export({ format: 'pem', type: 'spki' });
+  const envelope = (record, key) => ({
+    record,
+    signature: sign(null, Buffer.from(canonicalEngineeringJson(record)), key).toString('base64'),
+  });
+  const claimIdentity = randomUUID(),
+    invocation = randomUUID(),
+    admissionId = 'a'.repeat(32);
+  const request = {
+    queueId: old.queueId,
+    generation: 1,
+    attempt: 1,
+    project: old.project,
+    expectedRev: old.rev,
+    claimIdentity,
+    executorId: 'main',
+    profileId: 'bounded-engineering-v1',
+    invocation,
+    note: 'fixture',
+    branch: 'fixture',
+    engineeringScope: {},
+  };
+  const candidate = {
+    schema: 1,
+    input: {
+      taskRef: 'tfc:pack/pack:' + id,
+      devId: id,
+      queueId: old.queueId,
+      generation: 1,
+      attempt: 1,
+      expectedRev: old.rev,
+      project: old.project,
+      executorId: 'main',
+    },
+    admission: { id: admissionId, devId: id, project: old.project, generation: 1, attempt: 1, expiresAt: 2000 },
+    request,
+    profile: {},
+  };
+  const physicalRecord = {
+    schema: 1,
+    kind: 'never-native-enrolled',
+    id: admissionId,
+    scopeHash: H,
+    queueId: old.queueId,
+    devId: id,
+    generation: 1,
+    attempt: 1,
+    claimIdentity,
+    invocation,
+    executorId: 'main',
+    planSha256: H,
+    poolSha256: H,
+    controlStateVersion: 5,
+    controlEpoch: 1200,
+    brokerCounts: { broker_profile: 0, broker_grant: 0, broker_dispatch: 0, broker_lane: 0, broker_journal: 0 },
+    localTaskStatus: 'pending',
+    attempts: 0,
+    nativePathsAbsent: true,
+    draftUnitSha256: H,
+    unitBefore: { LoadState: 'loaded', ActiveState: 'inactive', SubState: 'dead', MainPID: '0', ControlGroup: '' },
+    unitAfter: { LoadState: 'not-found', ActiveState: 'inactive', SubState: 'dead', MainPID: '0', ControlGroup: '' },
+    physical: 'released',
+    verifiedAt: 1300,
+  };
+  const physicalEnvelope = envelope(physicalRecord, pool.privateKey),
+    physicalBytes = Buffer.from(canonicalEngineeringJson(physicalEnvelope));
+  const physicalEnvelopeSha256 = originDigest(physicalBytes);
+  const registration = {
+    schema: 1,
+    state: 'registered',
+    admissionId,
+    taskRef: candidate.input.taskRef,
+    queueId: old.queueId,
+    generation: 1,
+    attempt: 1,
+    executorId: 'main',
+    claimIdentity,
+    invocation,
+    profileSha256: H,
+    candidateSha256: originDigest(canonicalEngineeringJson(candidate)),
+    expiresAt: 2000,
+    replayed: true,
+  };
+  const der = controller.publicKey.export({ format: 'der', type: 'spki' });
+  const canonicalClosure = {
+    schema: 1,
+    protocol: 'task-authority/v1',
+    kind: 'never-admitted',
+    taskRef: registration.taskRef,
+    taskId: id,
+    verifiedRequest: request,
+    stateVersion: 5,
+    controllerSpkiDerBase64: der.toString('base64'),
+    controllerSpkiSha256: originDigest(der),
+    completionId: invocation,
+    closureProofSha256: H,
+    canonicalClosureReceiptSha256: H,
+  };
+  const releaseBody = {
+    schema: 1,
+    admissionId,
+    kind: 'never-admitted',
+    completionId: invocation,
+    receiptSha256: H,
+    physicalReleaseSha256: physicalEnvelopeSha256,
+  };
+  const releaseRequest = {
+    ...releaseBody,
+    signature: sign(null, Buffer.from(canonicalEngineeringJson(releaseBody)), registrationKey.privateKey).toString(
+      'base64',
+    ),
+  };
+  const finalRecord = {
+    schema: 1,
+    kind: 'registered-never-native-released-v1',
+    id: admissionId,
+    candidate,
+    registration,
+    physicalEnvelope,
+    physicalEnvelopeSha256,
+    canonicalClosure,
+    releaseRequest,
+    releaseReceipt: { ...registration, state: 'released', replayed: false },
+    readback: { ...registration, state: 'released' },
+    verifiedAt: 1320,
+  };
+  const evidence = {
+    schema: 1,
+    kind: 'registered-never-native-v1',
+    priorTaskSha256: old.taskSha256,
+    finalEnvelope: envelope(finalRecord, pool.privateKey),
+    physicalBytesBase64: physicalBytes.toString('base64'),
+    poolPublicKey: pem(pool.publicKey),
+    registrationPublicKey: pem(registrationKey.publicKey),
+  };
+  assert.equal(validateRegisteredOriginRetirement(evidence, old, 'tfc:pack/pack:').readback.state, 'released');
+  assert.throws(() => validateRegisteredOriginRetirement({ ...evidence, priorTaskSha256: H }, old, 'tfc:pack/pack:'));
+  assert.throws(() =>
+    validateRegisteredOriginRetirement(
+      { ...evidence, registrationPublicKey: pem(pool.publicKey) },
+      old,
+      'tfc:pack/pack:',
+    ),
+  );
+  const forged = { ...finalRecord, readback: { ...finalRecord.readback, state: 'registered' } };
+  assert.throws(() =>
+    validateRegisteredOriginRetirement(
+      { ...evidence, finalEnvelope: envelope(forged, pool.privateKey) },
+      old,
+      'tfc:pack/pack:',
+    ),
+  );
+  const badPhysical = { ...physicalRecord, brokerCounts: { ...physicalRecord.brokerCounts, broker_dispatch: 1 } },
+    badEnvelope = envelope(badPhysical, pool.privateKey);
+  const badBytes = Buffer.from(canonicalEngineeringJson(badEnvelope));
+  const badFinal = { ...finalRecord, physicalEnvelope: badEnvelope, physicalEnvelopeSha256: originDigest(badBytes) };
+  assert.throws(() =>
+    validateRegisteredOriginRetirement(
+      {
+        ...evidence,
+        physicalBytesBase64: badBytes.toString('base64'),
+        finalEnvelope: envelope(badFinal, pool.privateKey),
+      },
+      old,
+      'tfc:pack/pack:',
+    ),
+  );
+  const proof = {
+    ...prior.proof,
+    kind: 'task-service-direct-successor-v1',
+    openObservedAt: 1350,
+    queuedObservedAt: 1450,
+    open: { ...prior.proof.open, workerMayTake: false, rev: 3, queueGeneration: 1 },
+    queued: { ...prior.proof.queued, rev: 4, queueGeneration: 2, queuedAt: 1400 },
+    predecessor: { seedSha256: originDigest(JSON.stringify(old)), registrationOnly: evidence },
+  };
+  const proofHash = originDigest(JSON.stringify(proof));
+  const task = {
+    ...prior.task,
+    id: randomUUID(),
+    queueGeneration: 2,
+    migrationOrigin: { kind: 'post-audit-successor', proofSha256: proofHash },
+  };
+  const seed = {
+    ...old,
+    queueId: task.id,
+    generation: 2,
+    queuedAt: 1400,
+    rev: 4,
+    origin: 'post-audit-successor',
+    proofSha256: proofHash,
+    rowSha256: originDigest(
+      JSON.stringify([task.id, task.project, task.devId, task.status, task.createdAt, JSON.stringify(task), 1400]),
+    ),
+    taskSha256: originDigest(JSON.stringify(task)),
+  };
+  const payload = { ...prior, kind: 'post-audit-successor-v1', proof, task, seed, issuedAt: 1451, releaseUntil: 2451 };
+  const opt = validateSuccessorPolicy(
+    { schema: 1, gateSha256: digest, policySha256: originDigest(JSON.stringify(policy)), enabled: true },
+    parsed,
+    digest,
+  );
+  const next = validateOriginRecord(
+    { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), privateKey).toString('base64url') },
+    gate,
+    digest,
+    opt,
+    [...gate.seed, old],
+  );
+  assert.equal(releasedRegistrationCandidate([next], candidate), true);
+  assert.throws(() => releasedRegistrationCandidate([next], { ...candidate, profile: { tampered: true } }));
+  assert.equal(releasedRegistrationCandidate([], candidate), false);
+  let records = [prior];
+  const migration = engineeringMigrationGate(gate, binding, { now: () => 1600, readOrigins: () => records });
+  const dir = mkdtempSync(join(tmpdir(), 'registered-successor-'));
+  let store = new Store(join(dir, 'q.db'), { observeOnly: true });
+  try {
+    const worker = { config: { ordinaryTaskService: { engineering: true } }, store, engineeringMigration: migration };
+    await Worker.prototype.adoptTrackerQueue.call(worker, [row(prior)]);
+    assert.deepEqual(store.list(), [prior.task]);
+    records = [prior, next];
+    assert.equal(migration.observe([row(next)], [{ ...prior.task, attempts: [{}] }]), false);
+    store.db.exec(
+      'create trigger fail_successor before insert on tasks when new.dev_id=' +
+        id +
+        " begin select raise(abort,'fixture'); end",
+    );
+    await assert.rejects(Worker.prototype.adoptTrackerQueue.call(worker, [row(next)]));
+    assert.deepEqual(store.list(), [prior.task]);
+    assert.equal(store.getSetting('post-audit-origin:' + task.id), undefined);
+    store.db.exec('drop trigger fail_successor');
+    await Worker.prototype.adoptTrackerQueue.call(worker, [row(next)]);
+    const [closed, newTask] = store.list();
+    assert.equal(closed.id, old.queueId);
+    assert.equal(closed.status, 'cancelled');
+    assert.deepEqual(closed.attempts, []);
+    assert.equal(closed.migrationRegistrationClosure.admissionId, admissionId);
+    assert.equal(registeredPreviousReady(closed, evidence), true);
+    assert.deepEqual(newTask, task);
+    assert.equal(migration.allows(newTask, row(next)), true);
+    assert.equal(migration.allows(prior.task), false);
+    await Worker.prototype.adoptTrackerQueue.call(worker, [row(next)]);
+    assert.equal(store.list().length, 2);
+    assert.equal(
+      registeredPreviousReady(
+        {
+          ...closed,
+          migrationRegistrationClosure: { ...closed.migrationRegistrationClosure, admissionId: 'f'.repeat(32) },
+        },
+        evidence,
+      ),
+      false,
+    );
+    store.close();
+    store = new Store(join(dir, 'q.db'), { observeOnly: true });
+    const recovered = store.list();
+    assert.deepEqual(recovered, [closed, newTask]);
+    assert.equal(migration.observe([row(next)], recovered), true);
+    assert.equal(migration.allows(newTask, row(next)), true);
+    assert.equal(migration.allows(prior.task), false);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

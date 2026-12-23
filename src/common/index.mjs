@@ -5,3 +5,5 @@ export * from './engineering-migration.mjs';
 export * from './sybil-budget.mjs';
 
 export * from './pool-membership.mjs';
+
+export * from './registered-origin-retirement.mjs';

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { retireRegisteredPrevious, registeredPreviousReady } from './src/common/index.mjs';
 import { assessTask, eligiblePairs, FREE_LLM_QUOTA_RESERVE } from './assessment.mjs';
 
 export const ACTIVE = ['pending', 'blocked', 'running'];
@@ -563,7 +564,16 @@ export class Store {
   adoptPostAuditOrigins(candidates) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for (const { seed, task } of candidates) {
+      for (const { seed, task, proof } of candidates) {
+        const registered = proof?.predecessor?.registrationOnly;
+        let old = null;
+        if (registered) {
+          const oldId = registered.finalEnvelope.record.readback.queueId;
+          const row = this.db.prepare('select status,data from tasks where id=?').get(oldId);
+          old = row && JSON.parse(row.data);
+          if (!registeredPreviousReady(old, registered) || row.status !== old.status)
+            throw Error('Registered-only successor held');
+        }
         const rows = this.db
           .prepare(
             "select id from tasks where id=? or (dev_id=? and cast(json_extract(data,'$.queueGeneration') as integer)=?)",
@@ -572,9 +582,23 @@ export class Store {
         const key = 'post-audit-origin:' + seed.queueId;
         const prev = this.db.prepare('select value from settings where key=?').get(key);
         if (rows.length || prev) {
-          if (rows.length !== 1 || rows[0].id !== seed.queueId || prev?.value !== seed.proofSha256)
+          if (
+            rows.length !== 1 ||
+            rows[0].id !== seed.queueId ||
+            prev?.value !== seed.proofSha256 ||
+            (old && old.status !== 'cancelled')
+          )
             throw Error('Post-audit origin held');
           continue;
+        }
+        if (old && old.status !== 'cancelled') {
+          const closed = retireRegisteredPrevious(old, registered);
+          if (
+            this.db
+              .prepare("update tasks set status='cancelled',data=? where id=? and status=? and data=?")
+              .run(JSON.stringify(closed), old.id, old.status, JSON.stringify(old)).changes !== 1
+          )
+            throw Error('Registered-only successor held');
         }
         this.db
           .prepare('insert into tasks(id,project,dev_id,status,created,data,queue_at) values(?,?,?,?,?,?,?)')

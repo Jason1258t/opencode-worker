@@ -327,3 +327,50 @@ versioned release/rollback and membership validation are required. Until those
 are approved, a newly signed origin may appear pending but no lane can run it.
 Origin epoch rollout never modifies the gateway registry or bypasses its exact
 candidate, physical reservation, canonical admission and execution guards.
+
+### Registered-only predecessor: no fabricated native attempt
+
+A server registration can exist before a native role layout, broker grant or
+local attempt exists. A changed immutable control version or expired registration
+cannot be reused merely because its canonical card is still queued. This narrow
+case is distinct from a physically reserved/released attempt.
+
+The root independent closure procedure must preserve the exact original
+candidate and actual authenticated registration, canonical `never-admitted`
+fence/authority receipt, signed no-effect evidence, exact signed registry release
+request and actual registry release/readback. It writes one immutable root0400
+pool-signed envelope at
+`/var/lib/ocw-supervised/native-abort-receipts/<admission-id>.released.signed.json`.
+No fake broker receipt, native scope, or local attempt is permitted. The nested
+root-signed `never-native-enrolled` receipt establishes pending local task,
+zero attempts, zero broker rows, absent native paths, and an inactive draft
+unit removed to manager not-found/PID0. Alternate evidence versions remain
+archived; only the exact named rich envelope is consumed.
+
+The issuer verifies both root pool signatures and the separately signed
+registration release request against independently protected actual public keys,
+raw physical receipt digest, original candidate/registry identity, root native
+plan scope/version/controller key, server profile pins, and protected canonical
+closure/release files. It freshly reads the registry through the pinned
+read endpoint and verifies current native paths, unit, durable broker ledger
+and pool absence before and after that read. It does not expose private
+native-plan credentials in the ledger. Only then may the original policy's
+registered-only proof participate in Stage2E's same explicit open-old-gen
+and queued-old+1 observation. The root issuer never withdraws/requeues the
+tracker itself.
+
+Controller adoption uses one SQLite transaction: the original exact signed
+pending record must still have zero attempts and unchanged task digest; mark it
+cancelled/held with a distinct `migrationRegistrationClosure` marker, then
+insert the new signed generation with its distinct queue UUID. If insertion
+fails, the original remains untouched. A restart validates the complete
+predecessor/marker and successor history; no attempt is invented. The
+provisioner stops counting only the exact released candidate once the validated
+signed successor is present. It never deletes the protected historical
+candidate journal or assumes that missing native files alone imply release.
+
+Enable successor processing through the active epoch's root opt-in, observe
+the explicit open predecessor before requeueing, then let the issuer and
+controller adopt independently. Restore a compatible source release on
+rollback; older readers cannot understand the new evidence and must hold
+rather than remove ledger records or replay the historical generation.
