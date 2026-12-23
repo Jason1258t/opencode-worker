@@ -1915,6 +1915,12 @@ export class Worker {
       )
         throw new Error(`Нет подтверждения записи ${hold.id}, повтор запрещён`);
     } else {
+      const deliveryId = task[field + 'Id'];
+      if (
+        typeof deliveryId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(deliveryId)
+      )
+        throw new Error('Старая запись без UUID требует сверки, отправка запрещена');
       const reason = task.error ?? 'причина не указана';
       const attempts = task.attempts.length;
       const text = notice
@@ -1926,7 +1932,7 @@ export class Worker {
         const state = await this.devState(task.devId);
         if (!state?.status) throw new Error('Статус трекера не подтверждён, отчёт отложен');
         if (['done', 'review'].includes(state.status)) {
-          this.store.compareTrackerDelivery(task, { [field]: cleared });
+          this.store.compareTrackerDelivery(task, { [field]: cleared, [field + 'Id']: null });
           return;
         }
       }
@@ -1958,7 +1964,7 @@ export class Worker {
     if (current[key]?.id !== hold.id) return;
     this.store.compareTrackerDelivery(current, {
       [key]: null,
-      ...(fingerprint(current) === hold.pending && { [field]: cleared }),
+      ...(fingerprint(current) === hold.pending && { [field]: cleared, [field + 'Id']: null }),
     });
   }
   /**

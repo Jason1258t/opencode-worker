@@ -1,3 +1,6 @@
+import { DatabaseSync } from 'node:sqlite';
+import { installQuotaMonitor } from '../quota-monitor.mjs';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -118,7 +121,7 @@ test('real serve SIGTERM drains hung HTTP/SSE tracker and preserves undelivered 
   );
   const initial = new Store(root + '/control/queue.db');
   const task = initial.add('fixture', 'Dev-задача #1', null, 1);
-  initial.update(task.id, { notice: 'pending fixture notice' });
+  initial.update(task.id, { notice: 'pending fixture notice', noticeId: randomUUID() });
   initial.pause(true);
   initial.close();
   const child = spawn(
@@ -300,6 +303,8 @@ test('accepted API queue receipt drains before SQLite close without replay', asy
 });
 
 test('provider shutdown signals abort hung POST transports without replay or waiting their long deadline', async () => {
+  const ledger = new DatabaseSync(':memory:');
+  installQuotaMonitor(ledger);
   const transports = await Promise.all(
     ['model', 'freellmapi', 'ollama'].map(async (name) => (await import(`../${name}.mjs`)).providerFetch),
   );
@@ -319,7 +324,7 @@ test('provider shutdown signals abort hung POST transports without replay or wai
   };
   process.env.NO_PROXY = '127.0.0.1';
   try {
-    for (const transport of transports) {
+    for (const [index, transport] of transports.entries()) {
       const accepted = new Promise((resolve) => (arrived = resolve));
       const ctrl = new AbortController();
       const request = transport(`http://127.0.0.1:${server.address().port}/accepted`, {
@@ -346,6 +351,8 @@ test('provider shutdown signals abort hung POST transports without replay or wai
 });
 
 test('provider abort closes a hung CONNECT tunnel and does not reconnect', async () => {
+  const ledger = new DatabaseSync(':memory:');
+  installQuotaMonitor(ledger);
   const transports = await Promise.all(
     ['model', 'freellmapi', 'ollama'].map(async (name) => (await import(`../${name}.mjs`)).providerFetch),
   );
@@ -355,7 +362,7 @@ test('provider abort closes a hung CONNECT tunnel and does not reconnect', async
     NO_PROXY: process.env.NO_PROXY,
   };
   try {
-    for (const transport of transports) {
+    for (const [index, transport] of transports.entries()) {
       let connected,
         connections = 0;
       const accepted = new Promise((resolve) => (connected = resolve));
@@ -383,6 +390,16 @@ test('provider abort closes a hung CONNECT tunnel and does not reconnect', async
         await assert.rejects(request);
         const end = Date.now() + 1000;
         while (sockets.size && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 10));
+        const rows = ledger
+          .prepare(
+            'select termination,errorClass,dispatchEvidence,retryIndex from physical_call_observations order by rowid',
+          )
+          .all();
+        assert.equal(rows.length, index + 1);
+        assert.deepEqual(
+          { ...rows.at(-1) },
+          { termination: 'cancelled', errorClass: 'cancelled', dispatchEvidence: null, retryIndex: 0 },
+        );
         assert.equal(sockets.size, 0, 'CONNECT socket remains active');
         assert.equal(connections, 1);
       } finally {
@@ -391,6 +408,8 @@ test('provider abort closes a hung CONNECT tunnel and does not reconnect', async
       }
     }
   } finally {
+    installQuotaMonitor(null);
+    ledger.close();
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -447,7 +466,7 @@ for (const kind of ['notice', 'note', 'release']) {
       worker.tracker = {};
       worker.finishNetworkWait(initial.update(id, { status: 'blocked', waitNetwork: true, attempts: [{ number: 1 }] }));
       assert.equal(initial.get(id).status, 'failed');
-    } else initial.update(id, { status: 'failed', [field]: pending });
+    } else initial.update(id, { status: 'failed', [field]: pending, [field + 'Id']: randomUUID() });
     initial.close();
     const notes = [],
       writes = [];
@@ -526,7 +545,7 @@ test('Отказ GET внутри release допускает повтор, но�
   const store = (worker.store = new Store(path.join(dir, 'queue.db')));
   try {
     const task = store.add('fixture', 'Dev-задача #42');
-    store.update(task.id, { trackerOutcome: 'release' });
+    store.update(task.id, { trackerOutcome: 'release', trackerOutcomeId: randomUUID() });
     const tracker = (worker.tracker = new TfcPlansTracker({
       url: 'http://127.0.0.1',
       agentName: 'fixture',
@@ -556,6 +575,40 @@ test('Отказ GET внутри release допускает повтор, но�
     assert.notEqual(after.noticeId, before.noticeId);
   } finally {
     store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Старые уведомления и итоги без UUID остаются на сверке после рестарта', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-legacy-pending-'));
+  const db = path.join(dir, 'queue.db');
+  try {
+    const initial = new Store(db);
+    const id = initial.add('fixture', 'Dev-задача #42').id;
+    initial.update(id, { status: 'failed', notice: 'Старое сообщение', trackerOutcome: 'release' });
+    initial.close();
+    for (let i = 0; i < 2; i++) {
+      const store = new Store(db);
+      try {
+        const calls = [];
+        const record = async () => {
+          calls.push(true);
+          return { task: { id: 42, status: 'doing' } };
+        };
+        const worker = Object.assign(Object.create(Worker.prototype), {
+          store,
+          tracker: { request: record, note: record, release: record },
+        });
+        await worker.flushTracker();
+        assert.deepEqual(calls, []);
+        assert.equal(store.get(id).notice, 'Старое сообщение');
+        assert.equal(store.get(id).trackerOutcome, 'release');
+        assert.match(worker.error, /UUID/);
+      } finally {
+        store.close();
+      }
+    }
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

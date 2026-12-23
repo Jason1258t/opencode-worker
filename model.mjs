@@ -371,11 +371,11 @@ function providerDeadline(timeoutMs, signal) {
     signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
     remaining: () => end - performance.now(),
     mark(stage = context.stage) {
-      if (!controller.signal.aborted) {
+      if (!context.signal.aborted) {
         context.stage = stage;
         if (context.remaining() <= 0) expire();
       }
-      controller.signal.throwIfAborted();
+      context.signal.throwIfAborted();
     },
   };
   const expire = () => controller.abort(new ProviderTransportError(context.stage, 'ETIMEDOUT'));
@@ -655,7 +655,7 @@ function proxyRequest({ observation, target, agent, port, method, headers, body,
       if (error) {
         res?.destroy();
         request.destroy();
-        reject(transportError(error, context.stage));
+        reject(signal.aborted ? signal.reason : transportError(error, context.stage));
       } else {
         resolve(value);
       }

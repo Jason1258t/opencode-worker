@@ -59,13 +59,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Jason1258t/tfc-server
-          ref: bd1d7e808cfd3007614dfa680156ec7cf03c043d
+          ref: 3393332817be0779e22b163c5e9d5be6c2c024df
           path: server-authority-fixture
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Actual TaskService authority composition without process dispatch
-        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-taskservice-composition-native.mjs "$GITHUB_WORKSPACE/server-authority-fixture" bd1d7e808cfd3007614dfa680156ec7cf03c043d
+        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-taskservice-composition-native.mjs "$GITHUB_WORKSPACE/server-authority-fixture" 3393332817be0779e22b163c5e9d5be6c2c024df
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Jason1258t/tfc-server
-          ref: 39d0d23046e911c4580d172bddf1798aa9cdef81
+          ref: 3393332817be0779e22b163c5e9d5be6c2c024df
           path: server-closure-fixture
       - uses: actions/setup-node@v4
         with:
@@ -91,7 +91,7 @@ jobs:
       - name: Actual TaskService closure and root release composition
         env:
           CLOSURE_KIND: ${{ matrix.closure-kind }}
-        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-release-composition-native.mjs "$GITHUB_WORKSPACE/server-closure-fixture" 39d0d23046e911c4580d172bddf1798aa9cdef81 "$CLOSURE_KIND"
+        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-release-composition-native.mjs "$GITHUB_WORKSPACE/server-closure-fixture" 3393332817be0779e22b163c5e9d5be6c2c024df "$CLOSURE_KIND"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
