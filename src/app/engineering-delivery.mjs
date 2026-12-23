@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import { run } from '../../process.mjs';
+import { engineeringGitAuth } from './engineering-git-auth.mjs';
 import * as fs from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
@@ -49,19 +50,22 @@ async function exec(command, args, { maxBuffer = 1024 * 1024, ...options } = {})
   if (result.code !== 0 || result.timedOut || Buffer.byteLength(result.stdout) > maxBuffer) deny();
   return result;
 }
-function readCredential(name) {
+function protectedCredential(name, pathOnly = false) {
   const base = process.env.CREDENTIALS_DIRECTORY;
   if (!base || !/^\/run\/credentials\/ocw-engineering-[a-z-]+-[a-f0-9]{32}\.service$/.test(base)) deny();
-  const fd = fs.openSync(join(base, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  const path = join(base, name);
+  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const st = fs.fstatSync(fd);
     if (!st.isFile() || ![0, process.getuid()].includes(st.uid) || st.nlink !== 1 || st.size > 8192 || st.mode & 0o077)
       deny();
-    return fs.readFileSync(fd, 'utf8').trim();
+    return pathOnly ? path : fs.readFileSync(fd, 'utf8').trim();
   } finally {
     fs.closeSync(fd);
   }
 }
+const credentialPath = (name) => protectedCredential(name, true);
+const readCredential = (name) => protectedCredential(name);
 function context(id) {
   const ctx = registrationArchive(id),
     { root, e, spec, scopeHash } = ctx;
@@ -111,7 +115,7 @@ function resultContext(ctx) {
 }
 // Fixed Git argv, isolated env, no credential in argv/logs, no shell. The root
 // operator provisions separate private bare clones and role-specific credentials.
-function runGit(credential) {
+function runGit(authEnv) {
   return async (args, { cwd, stdin, indexPath } = {}) => {
     const env = {
       PATH: '/usr/bin:/bin',
@@ -121,15 +125,8 @@ function runGit(credential) {
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_TERMINAL_PROMPT: '0',
-      GIT_ALLOW_PROTOCOL: 'https',
       GIT_NO_LAZY_FETCH: '1',
-      GIT_CONFIG_COUNT: '3',
-      GIT_CONFIG_KEY_1: 'http.followRedirects',
-      GIT_CONFIG_VALUE_1: 'false',
-      GIT_CONFIG_KEY_2: 'http.sslVerify',
-      GIT_CONFIG_VALUE_2: 'true',
-      GIT_CONFIG_KEY_0: 'http.https://github.com/.extraHeader',
-      GIT_CONFIG_VALUE_0: 'Authorization: Basic ' + Buffer.from('x-access-token:' + credential).toString('base64'),
+      ...authEnv,
       ...(indexPath && { GIT_INDEX_FILE: indexPath }),
     };
     let fd, name;
@@ -155,15 +152,20 @@ function runGit(credential) {
     }
   };
 }
-function route(ctx, readOnly) {
+async function route(ctx, readOnly) {
   const { root, descriptor } = ctx,
     dir = join(root, readOnly ? 'engineering-reader' : 'engineering-writer');
   const checkout = join(dir, 'objects.git'),
-    scratch = join(dir, 'scratch'),
-    remote = 'https://github.com/' + descriptor.repository + '.git';
-  const credential = readCredential('engineering-git-token');
-  if (!/^[A-Za-z0-9_-]{20,300}$/.test(credential)) deny();
-  const git = runGit(credential);
+    scratch = join(dir, 'scratch');
+  const { remote, env } = await engineeringGitAuth({
+    repository: descriptor.repository,
+    access: ctx.manifest.gitAccess,
+    readOnly,
+    readCredential,
+    credentialPath,
+    run,
+  });
+  const git = runGit(env);
   return {
     adapter: createTrustedEngineeringGit({
       route: { repository: descriptor.repository, remote, checkout, scratch },
@@ -175,7 +177,7 @@ function route(ctx, readOnly) {
   };
 }
 async function verifySource(ctx, readOnly) {
-  const { adapter, git, checkout } = route(ctx, readOnly),
+  const { adapter, git, checkout } = await route(ctx, readOnly),
     d = ctx.descriptor;
   const current = await adapter.inspectRepository(d);
   if (current.baseCommit !== d.sourceCommit || current.destinationTip !== null) deny();
@@ -658,7 +660,7 @@ async function main(action, id) {
   readiness();
   if (action === 'serve-attest') {
     if (uid !== roles.effectUid) deny();
-    const readOnly = route(ctx, true).adapter,
+    const readOnly = (await route(ctx, true)).adapter,
       authorityKey = pairSigningKey(pins, 16);
     return serve(ctx, 'attest', async (req) => {
       const rc = resultContext(ctx);
@@ -675,7 +677,7 @@ async function main(action, id) {
   }
   if (!['prepare', 'execute'].includes(action) || uid !== e.controllerUid) deny();
   const rc = resultContext(ctx),
-    writer = route(ctx, false).adapter,
+    writer = (await route(ctx, false)).adapter,
     semanticCheck = semantic(ctx),
     current = () => prepareCurrent(ctx, rc.candidate);
   if (action === 'prepare')

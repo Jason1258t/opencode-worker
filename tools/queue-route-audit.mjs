@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, normalize } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const refPrefix = 'tfc:pack/pack:';
@@ -535,19 +535,93 @@ function audit(manifest, files, manifestHash) {
   return { ...plan, reportSha256: hash(JSON.stringify(plan)) };
 }
 
-try {
-  valid(process.argv.length === 3, 'usage: node tools/queue-route-audit.mjs /canonical/manifest.json');
-  const manifestFile = readFile(process.argv[2], { content: true, limit: 8 * 1024 * 1024 });
-  const result = audit(
-    parse(manifestFile.data, 'invalid-manifest-json'),
-    new Set([manifestFile.key]),
-    manifestFile.sha256,
-  );
-  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-  if (result.conflicts.length || result.diagnostics.length) process.exitCode = 2;
-} catch (error) {
-  // Do not leak SQLite payloads, task text or filesystem paths in a failure.
-  const reason = /^[a-z0-9-]+$/.test(error?.message ?? '') ? error.message : 'input-unreadable-or-invalid';
-  process.stderr.write(JSON.stringify({ schema: 1, ok: false, reason }) + '\n');
-  process.exitCode = 2;
+// Root initializer reuses exactly the same inventory, never trusts a supplied
+// summary as migration authority.
+export function readAuditManifest(path) {
+  const file = readFile(path, { content: true, limit: 8 * 1024 * 1024 });
+  const manifest = parse(file.data, 'invalid-manifest-json');
+  return { manifest, report: audit(manifest, new Set([file.key]), file.sha256) };
+}
+
+// Only selected, individually unambiguous rows can be exported to a new paused
+// queue. Global collisions remain a global HOLD; this helper does not waive them.
+export function verifiedSeedRows(path, selection) {
+  const { manifest, report } = readAuditManifest(path);
+  valid(Array.isArray(selection) && selection.length <= 1000, 'invalid-seed-selection');
+  const ids = new Set(),
+    devIds = new Set(),
+    rows = [];
+  for (const seed of selection) {
+    valid(
+      exact(seed, ['source', 'queueId', 'devId', 'generation', 'project', 'queuedAt', 'rowSha256']) &&
+        !ids.has(seed.queueId) &&
+        !devIds.has(seed.devId),
+      'invalid-seed-selection',
+    );
+    ids.add(seed.queueId);
+    devIds.add(seed.devId);
+    const matches = report.inventory.filter(
+      (r) =>
+        r.source === seed.source &&
+        r.queueId === seed.queueId &&
+        r.devId === seed.devId &&
+        r.generation === seed.generation &&
+        r.project === seed.project &&
+        r.queuedAt === seed.queuedAt &&
+        r.rowSha256 === seed.rowSha256 &&
+        ['safe-never-started', 'already-present-exact', 'hold-global-collision'].includes(r.verdict),
+    );
+    valid(matches.length === 1, 'seed-not-individually-safe');
+    const spec = manifest.sources.find((s) => s.id === seed.source);
+    const before = readFile(spec.path);
+    valid(before.sha256 === spec.sha256, 'file-digest-mismatch');
+    checkNoSidecars(spec.path);
+    const uri = pathToFileURL(spec.path);
+    uri.searchParams.set('immutable', '1');
+    const db = new DatabaseSync(uri.href, { readOnly: true });
+    let row;
+    try {
+      db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
+      const statement = db.prepare('SELECT id,project,dev_id,status,created,data,queue_at FROM tasks WHERE id=?');
+      statement.setReadBigInts(true);
+      const raw = statement.all(seed.queueId);
+      valid(raw.length === 1, 'seed-row-missing');
+      row = Object.fromEntries(Object.entries(raw[0]).map(([k, v]) => [k, sqlValue(v)]));
+      valid(
+        hash(encode([row.id, row.project, row.dev_id, row.status, row.created, row.data, row.queue_at])) ===
+          seed.rowSha256,
+        'seed-row-changed',
+      );
+    } finally {
+      db.close();
+    }
+    checkNoSidecars(spec.path);
+    const after = readFile(spec.path);
+    valid(after.key === before.key && after.sha256 === before.sha256, 'sqlite-input-changed');
+    rows.push({ seed, row });
+  }
+  rows.sort((a, b) => a.seed.queuedAt - b.seed.queuedAt || a.seed.devId - b.seed.devId);
+  return { manifest, report, rows };
+}
+if (
+  process.argv[1] &&
+  (() => {
+    try {
+      return realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+    } catch {
+      return false;
+    }
+  })()
+) {
+  try {
+    valid(process.argv.length === 3, 'usage: node tools/queue-route-audit.mjs /canonical/manifest.json');
+    const { report: result } = readAuditManifest(process.argv[2]);
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    if (result.conflicts.length || result.diagnostics.length) process.exitCode = 2;
+  } catch (error) {
+    // Do not leak SQLite payloads, task text or filesystem paths in a failure.
+    const reason = /^[a-z0-9-]+$/.test(error?.message ?? '') ? error.message : 'input-unreadable-or-invalid';
+    process.stderr.write(JSON.stringify({ schema: 1, ok: false, reason }) + '\n');
+    process.exitCode = 2;
+  }
 }

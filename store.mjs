@@ -1,4 +1,4 @@
-import { prepareQualityStorage } from './quality-cases.mjs';
+import { prepareQualityStorage, qualitySummary } from './quality-cases.mjs';
 import { prepareProbeStorage, insertProbeSample, readProbeSamples } from './probe-samples.mjs';
 import { assignmentError, assertQueueAssignmentTask, queueAssignmentState } from './queue-assignment.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -303,6 +303,19 @@ export class Store {
     if (nvidiaKey) this._nvidiaKey = nvidiaKey;
     const freellmapiKey = get('freellmapiKey', null);
     if (freellmapiKey) this._freellmapiKey = freellmapiKey;
+  }
+
+  /** Хранилище настроек: неизменяемые маркеры и чтение без передачи SQLite наружу. */
+  getSetting(key) {
+    return this.db.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value;
+  }
+
+  insertSetting(key, value) {
+    this.db.prepare('INSERT INTO settings VALUES (?,?)').run(key, String(value));
+  }
+
+  qualitySummary() {
+    return qualitySummary(this.db);
   }
 
   /** Записать флаг/ключ в настройки. */

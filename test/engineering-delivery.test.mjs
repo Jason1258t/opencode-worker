@@ -116,6 +116,27 @@ test('independent exact route readiness binds adapter revision, manifest, semant
   assert.doesNotMatch(units['ocw-engineering-attest-' + id + '.service'], /controller-token|engineering-writer/);
   assert.match(units['ocw-engineering-execute-' + id + '.service'], /User=1001/);
   assert.throws(() => supervisedUnits({ ...unitInput, engineeringManifest: undefined }));
+  const repository = 'Jason1258t/tfc-server';
+  const gitAccess = {
+    mode: 'ssh-deploy-public-read-v1',
+    repository,
+    deployKeyId: 173084875,
+    keyFingerprint: 'o94VICt1qnWXtrRX6CSNL91e/pBH5ZNZiUOXXPB26SU',
+    knownHostsSha256: hash(
+      'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n',
+    ),
+  };
+  const sshUnits = supervisedUnits({
+    ...unitInput,
+    e: { ...e, request: { ...request, engineeringScope: { ...request.engineeringScope, repository } } },
+    engineeringManifest: { ...manifest, gitAccess },
+  });
+  assert.match(sshUnits['ocw-engineering-execute-' + id + '.service'], /engineering-git-deploy-key/);
+  assert.match(sshUnits['ocw-engineering-execute-' + id + '.service'], /engineering-git-known-hosts/);
+  for (const name of ['attest', 'ready'])
+    assert.doesNotMatch(sshUnits['ocw-engineering-' + name + '-' + id + '.service'], /engineering-git-/);
+  assert.doesNotMatch(sshUnits['ocw-supervised-' + id + '.service'], /engineering-git-/);
+  assert.doesNotMatch(sshUnits['ocw-engineering-semantic-' + id + '.service'], /engineering-git-/);
 });
 
 test('real immutable source archive and pinned Node test execute candidate, reject incorrect answer and test alteration', async (t) => {
@@ -156,4 +177,56 @@ test('real immutable source archive and pinned Node test execute candidate, reje
   await assert.rejects(run('process.exit(0); export const sum=(a,b)=>a+b;\n'));
   await assert.rejects(run(after, [{ ...checks[0], minTests: 2 }]));
   await assert.rejects(run(after, checks, { ...descriptor, files: ['lib/math.mjs', 'test/math.test.mjs'] }));
+});
+
+test('existing scoped deploy keys opt into writer SSH, independent public HTTPS anonymous reader, strict route pins', async (t) => {
+  const { validateEngineeringGitAccess, GITHUB_ENGINEERING_HOST_SHA256, GITHUB_ENGINEERING_HOST_LINE } =
+    await import('../src/common/index.mjs');
+  const { run } = await import('../process.mjs');
+  const { engineeringGitAuth, verifyEngineeringDeployKey } = await import('../src/app/engineering-git-auth.mjs');
+  const access = {
+    mode: 'ssh-deploy-public-read-v1',
+    repository: 'Jason1258t/tfc-scripts',
+    deployKeyId: 173084881,
+    keyFingerprint: 'oKIl+FypBDxFsO/xJWZ8gVw6J97Ls5CXSeswqdqxetw',
+    knownHostsSha256: GITHUB_ENGINEERING_HOST_SHA256,
+  };
+  assert.deepEqual(validateEngineeringGitAccess(access, access.repository), access);
+  assert.throws(() => validateEngineeringGitAccess(access, 'Jason1258t/tfc-server'));
+  assert.throws(() => validateEngineeringGitAccess({ ...access, keyFingerprint: 'x'.repeat(43) }, access.repository));
+  assert.throws(() => validateEngineeringGitAccess({ ...access, knownHostsSha256: '0'.repeat(64) }, access.repository));
+  assert.throws(() => validateEngineeringGitAccess({ ...access, remote: 'evil.invalid' }, access.repository));
+  const noCredential = () => {
+    throw Error('reader must never read credentials');
+  };
+  const reader = await engineeringGitAuth({
+    repository: access.repository,
+    access,
+    readOnly: true,
+    readCredential: noCredential,
+    credentialPath: noCredential,
+  });
+  assert.equal(reader.remote, 'https://github.com/Jason1258t/tfc-scripts.git');
+  assert.equal(reader.env.GIT_ALLOW_PROTOCOL, 'https');
+  assert.ok(!JSON.stringify(reader).includes('Authorization:'));
+  await assert.rejects(() =>
+    engineeringGitAuth({ repository: access.repository, access, readOnly: false, credentialPath: () => '/tmp/key' }),
+  );
+  const legacy = await engineeringGitAuth({
+    repository: access.repository,
+    readOnly: false,
+    readCredential: () => 'synthetic-only-token-long',
+  });
+  assert.equal(legacy.remote, reader.remote);
+  assert.match(JSON.stringify(legacy), /Authorization: Basic/);
+  const dir = await mkdtemp('/tmp/ocw-key-test-');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const keyPath = join(dir, 'key');
+  execFileSync('/usr/bin/ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', keyPath], { stdio: 'ignore' });
+  const generated = execFileSync('/usr/bin/ssh-keygen', ['-lf', keyPath + '.pub'])
+    .toString()
+    .match(/SHA256:([A-Za-z0-9+/]{43})/)[1];
+  await assert.doesNotReject(() => verifyEngineeringDeployKey(keyPath, generated, run));
+  await assert.rejects(() => verifyEngineeringDeployKey(keyPath, access.keyFingerprint, run));
+  assert.equal(hash(GITHUB_ENGINEERING_HOST_LINE), access.knownHostsSha256);
 });

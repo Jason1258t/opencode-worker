@@ -495,12 +495,20 @@ async function openLane(worker, id, controllerToken) {
       matches(task) &&
       active() &&
       !intent.read() &&
-      (!engineering || worker.supervisedRuntime?.engineeringDeliveryReady?.(id)),
+      (!engineering ||
+        (worker.engineeringMigration?.allows(task) === true &&
+          worker.supervisedRuntime?.engineeringDeliveryReady?.(id))),
     async submit(task) {
       const { spec: current } = registrationContext(id);
       if (!same(spec, current) || !active() || !worker.boundedReviewHistoryClear(task)) deny();
-      if (engineering && !worker.supervisedRuntime?.engineeringDeliveryReady?.(id)) deny();
+      if (
+        engineering &&
+        (worker.engineeringMigration?.allows(task) !== true ||
+          !worker.supervisedRuntime?.engineeringDeliveryReady?.(id))
+      )
+        deny();
       const row = (await worker.tracker.request('GET', 'tasks/' + task.devId)).task;
+      if (engineering && worker.engineeringMigration?.allows(task, row) !== true) deny();
       const { executorId, model, transport } = spec.descriptor;
       const input = {
         config: worker.config,
@@ -621,6 +629,13 @@ export async function openSupervisedRuntime(worker, filename) {
     engineeringDeliveryReady: (id) => lanes.find((l) => l.id === id)?.engineeringReady() === true,
     waitingFit(task) {
       const lane = lanes.find((item) => item.matches(task));
+      if (config.ordinaryTaskService.engineering && worker.engineeringMigration?.allows(task) !== true)
+        return {
+          provider: null,
+          model: null,
+          reason: 'Инженерная очередь удержана до сверки миграции',
+          eligibleExecutorIds: [],
+        };
       if (config.ordinaryTaskService.engineering && (!lane || !lane.engineeringReady()))
         return {
           provider: null,
