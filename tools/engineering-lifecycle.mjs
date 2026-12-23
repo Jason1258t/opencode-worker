@@ -160,10 +160,10 @@ function brokerRow(e) {
   const filename = join(base, 'supervisor.db'),
     s = fs.lstatSync(filename);
   if (!s.isFile() || s.uid !== 0 || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600) deny();
-  // Never create root-owned SQLite sidecars in the controller's data directory.
+  // Broker sidecars, unlike controller state, are root-owned; read a live WAL only.
   for (const suffix of ['-wal', '-shm']) {
     const sidecar = fs.lstatSync(filename + suffix);
-    if (!sidecar.isFile() || sidecar.uid !== cfg.controllerUid || sidecar.nlink !== 1 || (sidecar.mode & 0o077) !== 0)
+    if (!sidecar.isFile() || sidecar.uid !== 0 || sidecar.nlink !== 1 || (sidecar.mode & 0o077) !== 0)
       deny();
   }
   const db = new DatabaseSync(filename, { readOnly: true });
