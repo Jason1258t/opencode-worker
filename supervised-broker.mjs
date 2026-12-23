@@ -4,6 +4,10 @@ import {
   ENGINEERING_PROFILE,
   validateEngineeringScope,
   validEngineeringLaunchAuthorization,
+  readRootMigrationFile,
+  canonicalEngineeringJson,
+  verifyPoolMembership,
+  validateDynamicLaneReceipts,
 } from './src/common/index.mjs';
 import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
 
@@ -161,7 +165,7 @@ export function verifyBrokerEnvelope(e, id, value, now = Date.now(), expectedBoo
     typeof value.nonce !== 'string' ||
     !uuid.test(value.nonce) ||
     !['stage', 'withdraw', 'reserve', 'release', 'start', 'inspect', 'stop', 'journal', 'mode'].includes(value.op) ||
-    !(value.op === 'mode' ? ['normal', 'hold'].includes(value.mode) : value.mode === null) ||
+    !(value.op === 'mode' ? ['normal', 'hold', 'initial-normal'].includes(value.mode) : value.mode === null) ||
     !Number.isSafeInteger(value.expiresAt) ||
     value.expiresAt <= now ||
     value.expiresAt - now > 15000 ||
@@ -643,11 +647,15 @@ export function neverReservedSnapshot(db, e, id, currentBoot, { withdrawn = fals
     taskAuthorityKeys(e).length !== 2 ||
     !uuid.test(currentBoot) ||
     db.prepare('select scopeHash from broker_profile where id=?').get(id)?.scopeHash !== dispatchScopeHash(e) ||
+    journal.filter((r) => r.state === 'mode-initial-normal').length > 1 ||
     !['hold', 'normal'].includes(mode) ||
     (requireHold && mode !== 'hold') ||
     db.prepare('select 1 from broker_lane where id=? or runner=?').get(id, e.runnerUid) ||
     journal.some(
-      (r) => !['mode-hold', 'mode-normal', 'withdrawn'].includes(r.state) || !Number.isSafeInteger(r.seq) || r.seq < 1,
+      (r) =>
+        !['mode-hold', 'mode-normal', 'mode-initial-normal', 'withdrawn'].includes(r.state) ||
+        !Number.isSafeInteger(r.seq) ||
+        r.seq < 1,
     )
   )
     fail();
@@ -870,6 +878,80 @@ export function readReleasedReservation(id) {
   } finally {
     db.close();
   }
+}
+
+/** A new dynamic profile starts held. Only its never-used initial default
+ * may transition to normal, atomically with the own one-shot journal entry.
+ * An explicit operator hold, withdrawal, prior dispatch, or unknown history
+ * is not a request to resume by selection. */
+export function initializeDynamicBrokerMode(db, id, e, verifyReady) {
+  if (
+    typeof verifyReady !== 'function' ||
+    verifyReady() !== true ||
+    e.admission.id !== id ||
+    e.request.profileId !== ENGINEERING_PROFILE ||
+    e.admission.expiresAt <= Date.now()
+  )
+    fail();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const mode = db.prepare('select value from broker_mode where id=?').get(id)?.value,
+      journal = db
+        .prepare('select state from broker_journal where id=? order by seq')
+        .all(id)
+        .map((x) => x.state);
+    if (
+      db.prepare('select 1 from broker_dispatch where id=?').get(id) ||
+      db.prepare('select 1 from broker_lane where id=? or runner=?').get(id, e.runnerUid) ||
+      db
+        .prepare('select 1 from broker_grant where owner=? or claim=? or invocation=?')
+        .get(id, e.request.claimIdentity, e.request.invocation)
+    )
+      fail();
+    if (mode === 'normal' && isDeepStrictEqual(journal, ['mode-initial-normal'])) {
+      if (verifyReady() !== true || e.admission.expiresAt <= Date.now()) fail();
+      db.exec('COMMIT');
+      return { mode: 'normal', initial: true, replayed: true };
+    }
+    if (
+      mode !== 'hold' ||
+      journal.length ||
+      verifyReady() !== true ||
+      e.admission.expiresAt <= Date.now() ||
+      db.prepare("update broker_mode set value='normal' where id=? and value='hold'").run(id).changes !== 1
+    )
+      fail();
+    db.prepare('insert into broker_journal(id,state) values(?,?)').run(id, 'mode-initial-normal');
+    db.exec('COMMIT');
+    return { mode: 'normal', initial: true, replayed: false };
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function dynamicBrokerReady(root, e) {
+  const sha = (x) => createHash('sha256').update(x).digest('hex');
+  const read = (path, limit = 1048576) => JSON.parse(readRootMigrationFile(path, limit));
+  const membership = verifyPoolMembership(
+    read(join(base, 'pool.json'), 65536),
+    createPublicKey(readRootMigrationFile('/etc/ocw-supervised/pool-signing.pub', 8192)),
+  );
+  const slot = membership.record.slots.find((s) => s.id === e.admission.id);
+  if (!slot || slot.scopeHash !== dispatchScopeHash(e) || slot.executorId !== e.request.executorId) return false;
+  const candidate = read(join(root, 'candidate.json'));
+  const ready = validateDynamicLaneReceipts({
+    registration: read(join(root, 'provisioner-registration.json'), 16384),
+    ready: read(join(root, 'provisioner-ready.json'), 16384),
+    e,
+    slot,
+  });
+  return (
+    isDeepStrictEqual(candidate.admission, e.admission) &&
+    isDeepStrictEqual(candidate.request, e.request) &&
+    sha(canonicalEngineeringJson(candidate)) === ready.candidateSha256 &&
+    sha(readRootMigrationFile(join(root, 'ordinaryEngineering.json'), 65536)) === slot.profileSha256
+  );
 }
 
 export function openSupervisedBroker(id) {
@@ -1118,7 +1200,10 @@ export function openSupervisedBroker(id) {
       )
         fail();
       if (request.op === 'mode') {
-        if (!exact(request, ['op', 'request', 'mode']) || !['normal', 'hold'].includes(request.mode)) fail();
+        if (!exact(request, ['op', 'request', 'mode']) || !['normal', 'hold', 'initial-normal'].includes(request.mode))
+          fail();
+        if (request.mode === 'initial-normal')
+          return initializeDynamicBrokerMode(db, id, e, () => dynamicBrokerReady(root, e));
         db.prepare('UPDATE broker_mode SET value=? WHERE id=?').run(request.mode, id);
         log('mode-' + request.mode);
         return { mode: request.mode };

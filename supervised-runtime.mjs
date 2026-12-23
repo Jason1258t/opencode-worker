@@ -855,6 +855,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
       const policy = checkBoundedExecutorAdmission({ ...input, now: Date.now() });
       if (!policy.ok || !same(policy, readRegistrationFile(join(root, 'gate-policy.json'), 0, 4096).data)) deny();
       if (!(await gateReady(id)) || !active()) deny();
+      if (dynamic) await api.initialNormal(() => active() && !intent.read() && engineeringReady());
       await api.submit(input);
     },
     async recoverPending(tasks) {

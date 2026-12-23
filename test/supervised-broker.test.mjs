@@ -342,3 +342,39 @@ test('enrolled but never reserved can be identified only before or after actual 
     db.close();
   }
 });
+
+test('actual SQLite default hold is normalized once; explicit hold and prior native actions are never overridden', async () => {
+  const { initializeDynamicBrokerMode } = await import('../supervised-broker.mjs');
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:'),
+    id = 'a'.repeat(32);
+  db.exec(`create table broker_mode(id text primary key,value text);
+    create table broker_journal(seq integer primary key,id text,state text);
+    create table broker_dispatch(id text primary key);
+    create table broker_lane(runner integer,id text);
+    create table broker_grant(owner text,claim text,invocation text);`);
+  const e = {
+    admission: { id, expiresAt: Date.now() + 60000 },
+    request: { profileId: 'bounded-engineering-v1', claimIdentity: 'claim', invocation: 'invocation' },
+    runnerUid: 42,
+  };
+  db.prepare("insert into broker_mode values(?,'hold')").run(id);
+  assert.throws(() => initializeDynamicBrokerMode(db, id, e, () => false));
+  assert.deepEqual(
+    initializeDynamicBrokerMode(db, id, e, () => true),
+    { mode: 'normal', initial: true, replayed: false },
+  );
+  assert.deepEqual(
+    initializeDynamicBrokerMode(db, id, e, () => true),
+    { mode: 'normal', initial: true, replayed: true },
+  );
+  assert.equal(db.prepare('select count(*) n from broker_journal').get().n, 1);
+  db.prepare("update broker_mode set value='hold' where id=?").run(id);
+  db.prepare("insert into broker_journal(id,state) values(?,'mode-hold')").run(id);
+  assert.throws(() => initializeDynamicBrokerMode(db, id, e, () => true));
+  assert.equal(db.prepare('select value from broker_mode where id=?').get(id).value, 'hold');
+  db.prepare('delete from broker_journal').run();
+  db.prepare('insert into broker_dispatch values(?)').run(id);
+  assert.throws(() => initializeDynamicBrokerMode(db, id, e, () => true));
+  db.close();
+});

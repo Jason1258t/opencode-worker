@@ -395,6 +395,13 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
       if (intent.read()) deny();
       return command('mode', 'normal');
     },
+    async initialNormal(stillReady) {
+      fresh();
+      if (!engineering || intent.read() || stillReady() !== true) deny();
+      const result = await command('mode', 'initial-normal');
+      if (result?.mode !== 'normal' || result.initial !== true || stillReady() !== true || intent.read()) deny();
+      return result;
+    },
     hold: () => command('mode', 'hold'),
     release: () => command('release'),
   });
