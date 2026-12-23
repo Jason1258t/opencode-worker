@@ -246,6 +246,9 @@ sudo systemctl start ocw-engineering-provisioner-preflight.service
 sudo journalctl -u ocw-engineering-provisioner-preflight.service -n 10 --no-pager
 # Require migrationReady=true, a fresh actual free/tools route, correct
 # registry/policy pins, and the intended canonical queue incarnation.
+# Confirm the signed pool is empty and prior scopes physically/canonically released.
+# Resume via the ordinary authenticated controller command; verify live unpause.
+# Refresh the bounded free/tool evidence if stale, then stage while unpaused.
 sudo systemctl start ocw-engineering-provisioner.service
 sudo journalctl -u ocw-engineering-provisioner.service -n 10 --no-pager
 ```
@@ -277,3 +280,19 @@ sudo systemctl disable --now ocw-engineering-provisioner.timer
 # Use the ordinary authenticated controller pause; don't stop the runner blindly.
 sudo systemctl status ocw-engineering-provisioner.service --no-pager
 ```
+
+### Updating the protected native template
+
+For a new installed Worker release, the root template's `workerRevision` and
+`adapterSha256` must match the installed protected `/opt/opencode-worker/REVISION`
+and `/opt/opencode-worker/src/app/engineering-delivery.mjs`, respectively. Keep the
+controller paused, the provisioner timer disabled, verify all prior registrations
+are canonically released and no physical lane remains, and verify exact tested
+release source/custody before changing those **two** fields in the root-owned
+`/etc/ocw/provisioner/native/<executor>/<project>/native.json`. Use a root-private
+backup and atomic no-symlink replacement preserving owner/mode and every other
+field; check old/new hashes. Never repin existing candidate/native-plan or historical
+scope files. After restart, check the fresh canonical migration proof, exact
+registry/policy and signed empty pool before any ordinary authenticated resume.
+The controller tracker polling interval must be lower than its queue observation
+TTL (e.g. 3000ms vs 5000ms), not a security TTL relaxation.

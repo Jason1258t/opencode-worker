@@ -369,7 +369,7 @@ function poolState(local) {
     (legacy ||
       (local.poolHistory?.version === value.record.version &&
         local.poolHistory?.digest === createHash('sha256').update(marker).digest('hex')));
-  return { legacy, ids, applied };
+  return { legacy, ids, applied, marker };
 }
 async function rootPoolTool(args) {
   const result = await run('/usr/bin/node', ['/opt/opencode-worker/tools/engineering-pool-transition.mjs', ...args], {
@@ -490,15 +490,38 @@ async function stopRetiredActors(pool) {
       if ((await systemctl(['show', '--value', '-p', 'LoadState', unit])) === 'not-found') continue;
       if ((await systemctl(['show', '--value', '-p', 'ActiveState', unit])) !== 'inactive')
         await systemctl(['stop', unit]);
+      // systemd stop leaves a previously failed, already-dead actor in failed
+      // state. Normalize only the exact independently retired unit after
+      // checking there is no tracked process or cgroup; never touch a runner.
+      if ((await systemctl(['show', '--value', '-p', 'ActiveState', unit])) === 'failed') {
+        if (
+          (await systemctl(['show', '--value', '-p', 'MainPID', unit])) !== '0' ||
+          (await systemctl(['show', '--value', '-p', 'ControlGroup', unit])) !== ''
+        )
+          deny();
+        await systemctl(['reset-failed', unit]);
+      }
       if ((await systemctl(['show', '--value', '-p', 'ActiveState', unit])) !== 'inactive') deny();
     }
     immutableWrite(marker, { schema: 1, id, scopeHash: receipt.scopeHash, physical: 'released', actors: 'stopped' });
   }
   return true;
 }
-async function publishReady(candidate, pool) {
+/** Dynamic native scopes are minted only after authenticated unpause.
+ * Pool membership changes do not mutate the operator control version. */
+export function engineeringNativeControlVersion(local) {
+  if (local?.paused !== false || !Number.isSafeInteger(local.controlVersion) || local.controlVersion < 1) deny();
+  return local.controlVersion;
+}
+async function publishReady(candidate, pool, c, migration) {
   const id = candidate.admission.id;
   if (pool.ids.includes(id)) return true;
+  const local = await readLocal(c, migration);
+  const plan = readConfig(join(root, 'native-plans', id + '.json'), 2 * 1024 * 1024);
+  if (!same(plan.candidate, candidate)) deny();
+  if (local.paused || engineeringNativeControlVersion(local) !== plan.publicScope.scope.stateVersion) return false;
+  const currentPool = poolState(local);
+  if (!currentPool.applied || currentPool.marker !== pool.marker || !same(currentPool.ids, pool.ids)) return false;
   if (pool.legacy || !pool.applied || pool.ids.length >= 2) return false;
   for (const other of pool.ids) {
     const e = readConfig(join(root, other, 'dispatch-enrollment.json'), 65536);
@@ -532,14 +555,13 @@ export async function provisionEngineeringCandidate() {
     const id = candidate.admission.id;
     if (candidate.admission.expiresAt <= Date.now()) continue;
     if (lstatSync(join(root, id, 'provisioner-ready.json'), { throwIfNoEntry: false })) {
-      if (!pool.ids.includes(id) && (await publishReady(candidate, pool))) return candidate;
+      if (!pool.ids.includes(id) && (await publishReady(candidate, pool, c, migration))) return candidate;
       continue;
     }
     if (lstatSync(join(root, 'native-plans', id + '.json'), { throwIfNoEntry: false })) {
       try {
         await finishEngineeringNativePlan(id);
-        await publishReady(candidate, pool);
-        return candidate;
+        if (await publishReady(candidate, pool, c, migration)) return candidate;
       } catch {
         /* exact same candidate held; other lane may progress */
       }
@@ -615,7 +637,7 @@ export async function provisionEngineeringCandidate() {
       const q = currentRows.find((r) => r.id === row.id),
         t = currentLocal.tasks.find((t) => t.id === task.id);
       if (!q || !t || q.rev !== row.rev || q.queueGeneration !== row.queueGeneration || !migration.allows(t, q)) deny();
-      selected = { task: t, row: q, controlVersion: currentLocal.controlVersion };
+      selected = { task: t, row: q, controlVersion: engineeringNativeControlVersion(currentLocal) };
       return {
         taskRef: tracker.ref(q.id),
         task: t,
@@ -630,8 +652,7 @@ export async function provisionEngineeringCandidate() {
   });
   const result = await prepareEngineeringNativePlan({ candidate, selected, documents, tracker, origin: c.source.url });
   await finishEngineeringNativePlan(result.candidate.admission.id);
-  await publishReady(result.candidate, pool);
-  return result.candidate;
+  return (await publishReady(result.candidate, pool, c, migration)) ? result.candidate : null;
 }
 
 function immutableWrite(path, value) {
@@ -708,7 +729,7 @@ async function prepareEngineeringNativePlan({ candidate, selected, documents, tr
     workerRevision: t.workerRevision,
     adapterSha256: t.adapterSha256,
     taskServiceOrigin: origin,
-    taskServiceStateVersion: selected.controlVersion + 1,
+    taskServiceStateVersion: selected.controlVersion,
     now: Date.now(),
   };
   const draft = renderEngineeringNative(input),

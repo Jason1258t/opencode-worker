@@ -23,5 +23,8 @@ RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID
+# Preserve only the intended drop-identity capabilities in the root process.
+# setpriv clears them on transition to the controller identity; NNP remains set.
+AmbientCapabilities=CAP_SETUID CAP_SETGID
 ReadWritePaths=/var/lib/ocw-supervised /etc/ocw-supervised /run/ocw-supervised /run/systemd/system
-TimeoutStartSec=360
+TimeoutStartSec=600

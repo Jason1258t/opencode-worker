@@ -502,3 +502,60 @@ test('read-only local queue snapshot binds exact migration marker and controller
   assert.deepEqual({ ...snap.poolHistory }, { version: 1, digest: 'history' });
   assert.throws(() => readEngineeringQueueSnapshot({ ...options, migrationDigest: 'wrong' }));
 });
+
+test('native activation waits only for an absent/listening gate and respects admission expiry and one-shot budgets', async () => {
+  const { awaitEngineeringGateReady, engineeringNativeStartTimeout } =
+    await import('../src/app/engineering-native-layout.mjs');
+  assert.equal(engineeringNativeStartTimeout('enroll', now + 100000, now), 95000);
+  assert.equal(engineeringNativeStartTimeout('ready-writer', now + 190000, now), 185000);
+  assert.equal(engineeringNativeStartTimeout('ready', now + 100000, now), 95000);
+  assert.throws(() => engineeringNativeStartTimeout('ready-writer', now + 185000, now));
+  assert.throws(() => engineeringNativeStartTimeout('runner', now + 300000, now));
+  let time = now,
+    calls = 0;
+  const clock = () => time,
+    sleep = async (ms) => {
+      time += ms;
+    };
+  const retry = async () => {
+    calls++;
+    if (calls < 3) throw Object.assign(Error('not published yet'), { code: calls === 1 ? 'ENOENT' : 'ECONNREFUSED' });
+    return true;
+  };
+  assert.equal(await awaitEngineeringGateReady('scope', now + 20000, { check: retry, now: clock, sleep }), true);
+  assert.equal(calls, 3);
+  assert.equal(time, now + 400);
+  calls = 0;
+  await assert.rejects(
+    () =>
+      awaitEngineeringGateReady('scope', now + 20000, {
+        check: async () => {
+          calls++;
+          throw Error('wrong scope');
+        },
+        now: clock,
+        sleep,
+      }),
+    /wrong scope/,
+  );
+  assert.equal(calls, 1);
+  calls = 0;
+  await assert.rejects(() =>
+    awaitEngineeringGateReady('scope', time + 300, {
+      check: async () => {
+        calls++;
+        throw Object.assign(Error('not listening'), { code: 'ENOENT' });
+      },
+      now: clock,
+      sleep,
+    }),
+  );
+  assert.equal(calls, 2);
+});
+
+test('dynamic native admission pins the already-unpaused operator version, never a speculative increment', async () => {
+  const { engineeringNativeControlVersion } = await import('../src/app/engineering-provisioner.mjs');
+  assert.equal(engineeringNativeControlVersion({ paused: false, controlVersion: 6 }), 6);
+  assert.throws(() => engineeringNativeControlVersion({ paused: true, controlVersion: 6 }));
+  assert.throws(() => engineeringNativeControlVersion({ paused: false, controlVersion: null }));
+});
