@@ -22,7 +22,16 @@ function directory(path, uid, mode) {
   const st = lstatSync(path);
   if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o7777) !== mode) deny();
 }
-export function reviewPrefix(cancelled, prior, action, read) {
+export function stopReviewRoute(root, present = (path) => Boolean(lstatSync(path, { throwIfNoEntry: false }))) {
+  if (present(join(root, 'activation/completion.json'))) return 'sealed';
+  if (present(join(root, 'operator/check.json'))) return 'checked';
+  return 'remainder';
+}
+export function reviewPrefix(cancelled, prior, action, read, checked = false) {
+  if (checked) {
+    if (!cancelled || prior || !['effect', 'witness'].includes(action)) deny();
+    return 'operator/';
+  }
   if (prior) {
     const original = read('activation/completion');
     const stop = read('activation/stop-completion');
@@ -163,7 +172,7 @@ async function run(action, id) {
         ? await inspectReview(join(root, 'runner'), spec.documents)
         : { sourceCommit: spec.documents.sourceCommit, changes: [] };
     if (!same(before, readSupervisedReleaseObservation(id))) deny();
-    if (stopped && lstatSync(join(root, 'activation/completion.json'), { throwIfNoEntry: false })) deny();
+    if (stopped && stopReviewRoute(root) !== 'remainder') deny();
     writeOnce(dir, stopped ? 'stop-artifact.json' : 'artifact.json', {
       action,
       scopeHash,
@@ -175,8 +184,10 @@ async function run(action, id) {
     return { report: 'ordinary-review.json sha256 ' + hash(bytes(artifact)), artifact };
   }
   const cancelled = Boolean(lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }));
-  const prior = cancelled && Boolean(lstatSync(join(root, 'activation/completion.json'), { throwIfNoEntry: false }));
-  const prefix = reviewPrefix(cancelled, prior, action, (name) => read(name, e.controllerUid));
+  const route = cancelled ? stopReviewRoute(root) : null;
+  const prior = route === 'sealed',
+    checked = route === 'checked';
+  const prefix = reviewPrefix(cancelled, prior, action, (name) => read(name, e.controllerUid), checked);
   const candidate = read(prefix + 'artifact'),
     decision = read(prefix + 'decision');
   const { artifact } = candidate;
@@ -193,7 +204,8 @@ async function run(action, id) {
     (success
       ? artifact.changes.length !== 1 || artifact.changes[0].file !== 'review.md'
       : !same(artifact.changes, []) || decision.safeRemainder !== true) ||
-    (cancelled && !prior) !== stopped ||
+    (route === 'remainder') !== stopped ||
+    (checked && !success) ||
     (prior && success && action !== 'witness')
   )
     deny();
@@ -325,7 +337,7 @@ async function run(action, id) {
     return { state: 'recorded' };
   }
   if (action !== 'witness' || uid !== roles.effectUid) deny();
-  const binding = read('activation/completion', e.controllerUid);
+  const binding = read(checked ? 'activation/stop-completion' : 'activation/completion', e.controllerUid);
   terminalIntent(scope.receipt, fence.fence, binding.completionId);
   if (
     !same(binding, {

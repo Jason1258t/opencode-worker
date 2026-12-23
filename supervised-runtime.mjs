@@ -1,3 +1,4 @@
+import { stopReviewRoute } from './supervised-review.mjs';
 import { gateReady } from './supervised-gate-ready.mjs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
@@ -333,7 +334,8 @@ async function openLane(worker, id, controllerToken) {
         !(physical.state === 'drained-held' && physical.drained === true)
       )
         return;
-      const prior = exists(join(root, 'activation', 'completion.json'));
+      const route = stopReviewRoute(root);
+      const prior = route !== 'remainder';
       const ticket = join(root, 'operator', prior ? 'fence.json' : 'stop-fence.json');
       if (!exists(ticket)) return;
       const request = readRegistrationFile(ticket, 0, 4096).data;
@@ -349,7 +351,7 @@ async function openLane(worker, id, controllerToken) {
         deny();
       const activation = join(root, 'activation'),
         name = 'stop-completion.json';
-      const prevPath = join(activation, prior ? 'completion.json' : name);
+      const prevPath = join(activation, route === 'sealed' ? 'completion.json' : name);
       const previous = exists(prevPath) ? readRegistrationFile(prevPath, e.controllerUid, 8192).data : null;
       const binding = previous ?? {
         principal: pins.pairScope[1],
@@ -374,6 +376,7 @@ async function openLane(worker, id, controllerToken) {
       const witness = readRegistrationFile(path, 0, 32768).data;
       const success =
         prior && readRegistrationFile(join(root, 'operator', 'effect.json'), 0, 8192).data.kind === 'accepted';
+      if (route === 'checked' && !success) deny();
       const packet = terminalPacket({ binding, witness, pins, key, expectedInvocation: r.invocation, success });
       immutable(activation, 'signed-pair.json', packet, e.controllerUid);
       for (const source of ['controller', 'witness']) {

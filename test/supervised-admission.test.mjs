@@ -494,3 +494,18 @@ test('Остановка после сбора сохраняет артефак
   assert.throws(() => reviewPrefix(true, true, 'witness', (name) => ({ completionId: name })));
   assert.throws(() => reviewPrefix(true, true, 'effect', () => ({ completionId: 'same' })));
 });
+
+import { stopReviewRoute } from '../supervised-review.mjs';
+test('После отправки check до completion остановка сохраняет успех и ждёт исходный fence без повторного check', () => {
+  const files = new Set();
+  const route = () => stopReviewRoute('/lane', (path) => files.has(path));
+  assert.equal(route(), 'remainder');
+  files.add('/lane/operator/check.json');
+  assert.equal(route(), 'checked');
+  for (const action of ['approve', 'check']) assert.throws(() => reviewPrefix(true, false, action, null, true));
+  for (const action of ['effect', 'witness']) assert.equal(reviewPrefix(true, false, action, null, true), 'operator/');
+  files.add('/lane/activation/stop-completion.json');
+  assert.equal(route(), 'checked');
+  files.add('/lane/activation/completion.json');
+  assert.equal(route(), 'sealed');
+});
