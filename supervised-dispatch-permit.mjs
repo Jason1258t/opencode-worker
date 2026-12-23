@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { loadDispatchEnrollment } from './supervised-broker.mjs';
 import { reservationSnapshot } from './supervised-reservation-observer.mjs';
+import { ENGINEERING_PROFILE, validEngineeringLaunchAuthorization } from './src/common/index.mjs';
 import { taskAuthorityKeys } from './supervised-task-authority-config.mjs';
 import {
   decode,
@@ -126,6 +127,25 @@ export async function prepareDispatchPermit(id) {
   if (!isDeepStrictEqual(before, after)) fail();
   directory(authority, 0o700);
   directory(supervisor, 0o750, e.supervisorControlGid);
+  const permitPath = join(supervisor, 'dispatch-permit.json');
+  const existing = fs.lstatSync(permitPath, { throwIfNoEntry: false })
+    ? decode(readOwned(permitPath, 0o444, 16384))
+    : null;
+  const issuedAt = Date.now();
+  const launchAuthorization =
+    e.request.profileId === ENGINEERING_PROFILE
+      ? (existing?.launchAuthorization ?? {
+          issuedAt,
+          validUntil: Math.min(e.admission.expiresAt, issuedAt + 120000),
+          receiptSha256: receipt.canonicalReceiptSha256,
+        })
+      : undefined;
+  if (
+    launchAuthorization &&
+    (!validEngineeringLaunchAuthorization(launchAuthorization, e.admission.expiresAt) ||
+      launchAuthorization.receiptSha256 !== receipt.canonicalReceiptSha256)
+  )
+    fail();
   const permit = {
     schema: 1,
     scopeHash: before.scopeHash,
@@ -134,6 +154,7 @@ export async function prepareDispatchPermit(id) {
     receiptSha256: receipt.canonicalReceiptSha256,
     source: 'taskservice-authority',
     purpose: 'consume',
+    ...(launchAuthorization && { launchAuthorization }),
   };
   const exists = Boolean(fs.lstatSync(join(supervisor, 'dispatch-permit.json'), { throwIfNoEntry: false }));
   publish(supervisor, 'dispatch-permit.json', permit, 0o444);

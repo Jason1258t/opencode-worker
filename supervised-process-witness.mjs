@@ -1,6 +1,10 @@
 // Независимый наблюдатель процесса. Полномочий на запуск и подтверждение результата нет.
 import * as fs from 'node:fs';
-import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  validateEngineeringScope,
+  validEngineeringLaunchAuthorization,
+} from './src/common/index.mjs';
 import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
 
 import { isDeepStrictEqual } from 'node:util';
@@ -134,6 +138,9 @@ export function loadSupervisedEnrollment(admissionId, expectedRole) {
       'runnerUid',
       'witnessUid',
       'witnessReadGid',
+      ...(enrollment?.request?.profileId === ENGINEERING_PROFILE && Object.hasOwn(enrollment, 'launchAuthorization')
+        ? ['launchAuthorization']
+        : []),
       ...taskAuthorityKeys(enrollment),
     ])
   )
@@ -281,7 +288,9 @@ export class SupervisedProcessWitness {
     const expected = '/system.slice/' + this.unit;
     if (
       a.expiresAt <= Date.now() ||
-      a.expiresAt > Date.now() + 120_000 ||
+      (this.enrollment.launchAuthorization
+        ? !validEngineeringLaunchAuthorization(this.enrollment.launchAuthorization, a.expiresAt)
+        : a.expiresAt > Date.now() + 120_000) ||
       !hex32.test(s.InvocationID) ||
       s.InvocationID !== this.enrollment.managerInvocation ||
       s.ControlGroup !== expected ||

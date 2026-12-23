@@ -34,9 +34,10 @@ export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
       'schema,kind,priorTaskSha256,finalEnvelope,physicalBytesBase64,poolPublicKey,registrationPublicKey',
     ) &&
       evidence.schema === 1 &&
-      evidence.kind === 'registered-never-native-v1' &&
+      ['registered-never-native-v1', 'registered-native-withdrawn-v1'].includes(evidence.kind) &&
       evidence.priorTaskSha256 === old.taskSha256,
   );
+  const withdrawn = evidence.kind === 'registered-native-withdrawn-v1';
   const r = signedEnvelope(evidence.finalEnvelope, evidence.poolPublicKey);
   check(
     exact(
@@ -44,7 +45,7 @@ export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
       'schema,kind,id,candidate,registration,physicalEnvelope,physicalEnvelopeSha256,canonicalClosure,releaseRequest,releaseReceipt,readback,verifiedAt',
     ) &&
       r.schema === 1 &&
-      r.kind === 'registered-never-native-released-v1' &&
+      r.kind === (withdrawn ? 'registered-native-withdrawn-released-v1' : 'registered-never-native-released-v1') &&
       /^[a-f0-9]{32}$/.test(r.id) &&
       pos(r.verifiedAt),
   );
@@ -64,15 +65,16 @@ export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
   check(
     exact(
       p,
-      'schema,kind,id,scopeHash,queueId,devId,generation,attempt,claimIdentity,invocation,executorId,planSha256,poolSha256,controlStateVersion,controlEpoch,brokerCounts,localTaskStatus,attempts,nativePathsAbsent,draftUnitSha256,unitBefore,unitAfter,physical,verifiedAt',
+      'schema,kind,id,scopeHash,queueId,devId,generation,attempt,claimIdentity,invocation,executorId,planSha256,poolSha256,controlStateVersion,controlEpoch,localTaskStatus,attempts,physical,verifiedAt,' +
+        (withdrawn ? 'withdrawal,retirement' : 'brokerCounts,nativePathsAbsent,draftUnitSha256,unitBefore,unitAfter'),
     ) &&
       p.schema === 1 &&
-      p.kind === 'never-native-enrolled' &&
+      p.kind === (withdrawn ? 'never-reserved-withdrawal' : 'never-native-enrolled') &&
       p.id === r.id &&
       hex(p.scopeHash) &&
       hex(p.planSha256) &&
       hex(p.poolSha256) &&
-      hex(p.draftUnitSha256) &&
+      (withdrawn || hex(p.draftUnitSha256)) &&
       p.queueId === old.queueId &&
       p.devId === old.devId &&
       p.generation === old.generation &&
@@ -81,24 +83,25 @@ export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
       uuid(p.invocation) &&
       p.localTaskStatus === 'pending' &&
       p.attempts === 0 &&
-      p.nativePathsAbsent === true &&
+      (withdrawn || p.nativePathsAbsent === true) &&
       p.physical === 'released' &&
-      exact(p.brokerCounts, brokerKeys) &&
-      Object.values(p.brokerCounts).every((x) => x === 0) &&
-      same(p.unitBefore, {
-        LoadState: 'loaded',
-        ActiveState: 'inactive',
-        SubState: 'dead',
-        MainPID: '0',
-        ControlGroup: '',
-      }) &&
-      same(p.unitAfter, {
-        LoadState: 'not-found',
-        ActiveState: 'inactive',
-        SubState: 'dead',
-        MainPID: '0',
-        ControlGroup: '',
-      }) &&
+      (withdrawn ||
+        (exact(p.brokerCounts, brokerKeys) &&
+          Object.values(p.brokerCounts).every((x) => x === 0) &&
+          same(p.unitBefore, {
+            LoadState: 'loaded',
+            ActiveState: 'inactive',
+            SubState: 'dead',
+            MainPID: '0',
+            ControlGroup: '',
+          }) &&
+          same(p.unitAfter, {
+            LoadState: 'not-found',
+            ActiveState: 'inactive',
+            SubState: 'dead',
+            MainPID: '0',
+            ControlGroup: '',
+          }))) &&
       pos(p.controlStateVersion) &&
       pos(p.controlEpoch) &&
       pos(p.verifiedAt) &&
@@ -137,7 +140,7 @@ export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
       exact(released, receiptKeys) &&
       exact(readback, receiptKeys) &&
       reg.schema === 1 &&
-      reg.state === 'registered' &&
+      (withdrawn ? ['registered', 'ready'].includes(reg.state) : reg.state === 'registered') &&
       released.state === 'released' &&
       readback.state === 'released' &&
       readback.replayed === true &&
@@ -175,6 +178,46 @@ export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
       hex(closure.closureProofSha256) &&
       hex(closure.canonicalClosureReceiptSha256),
   );
+  if (withdrawn) {
+    const w = p.withdrawal,
+      t = p.retirement;
+    check(
+      exact(w, 'schema,id,scopeHash,released,withdrawn,boot,managerInvocation,pid,journalSequence,currentBoot') &&
+        w.schema === 1 &&
+        w.id === p.id &&
+        w.scopeHash === p.scopeHash &&
+        w.released === true &&
+        w.withdrawn === true &&
+        w.managerInvocation === null &&
+        w.pid === null &&
+        typeof w.boot === 'string' &&
+        w.boot.length > 0 &&
+        typeof w.currentBoot === 'string' &&
+        w.currentBoot.length > 0 &&
+        pos(w.journalSequence) &&
+        exact(
+          t,
+          'schema,id,scopeHash,queueId,claimIdentity,invocation,generation,attempt,devId,executorId,kind,completionId,canonicalClosureSha256,rootReleaseSha256,physical,verifiedAt',
+        ) &&
+        t.schema === 1 &&
+        t.id === p.id &&
+        t.scopeHash === p.scopeHash &&
+        t.queueId === p.queueId &&
+        t.claimIdentity === p.claimIdentity &&
+        t.invocation === p.invocation &&
+        t.generation === p.generation &&
+        t.attempt === p.attempt &&
+        t.devId === p.devId &&
+        t.executorId === p.executorId &&
+        t.kind === 'never-admitted' &&
+        t.completionId === q.invocation &&
+        t.physical === 'released' &&
+        t.canonicalClosureSha256 === closure.canonicalClosureReceiptSha256 &&
+        t.rootReleaseSha256 === hash(canonicalEngineeringJson(w)) &&
+        pos(t.verifiedAt) &&
+        t.verifiedAt <= p.verifiedAt,
+    );
+  }
   const pub = Buffer.from(closure.controllerSpkiDerBase64, 'base64');
   check(
     pub.toString('base64') === closure.controllerSpkiDerBase64 &&
@@ -198,7 +241,7 @@ export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
 export function registrationClosureMarker(evidence) {
   const r = evidence.finalEnvelope.record;
   return {
-    kind: 'registered-never-native-released-v1',
+    kind: r.kind,
     admissionId: r.id,
     claimIdentity: r.readback.claimIdentity,
     invocation: r.readback.invocation,

@@ -1,3 +1,4 @@
+import { ENGINEERING_PROFILE, validEngineeringLaunchAuthorization } from './src/common/index.mjs';
 // Fixed canary adapter. No automatic import, scheduler registration or credentials.
 import { randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync } from 'node:fs';
@@ -36,7 +37,12 @@ function validScope(s) {
 }
 function input(spec, scope, now) {
   if (
-    !keys(spec, 'executorId,launch,profileId,queuedRev,startReceipt') ||
+    !keys(
+      spec,
+      scope.profileId === ENGINEERING_PROFILE && Object.hasOwn(spec ?? {}, 'launchAuthorization')
+        ? 'executorId,launch,launchAuthorization,profileId,queuedRev,startReceipt'
+        : 'executorId,launch,profileId,queuedRev,startReceipt',
+    ) ||
     spec.executorId !== scope.executorId ||
     spec.profileId !== scope.profileId ||
     !positive(spec.queuedRev)
@@ -57,7 +63,9 @@ function input(spec, scope, now) {
     }) ||
     !positive(a.expiresAt) ||
     a.expiresAt <= now ||
-    a.expiresAt - now > 120_000 ||
+    (spec.launchAuthorization
+      ? !validEngineeringLaunchAuthorization(spec.launchAuthorization, a.expiresAt, now)
+      : a.expiresAt - now > 120_000) ||
     !xmatch(launch.boot, UUID) ||
     !xmatch(launch.invocation, HEX32) ||
     !xmatch(launch.cgroup, CGROUP) ||
@@ -87,6 +95,7 @@ function input(spec, scope, now) {
     cgroup: launch.cgroup,
     pid: launch.pid,
     receipt: Object.fromEntries(START.split(',').map((k) => [k, startReceipt[k]])),
+    ...(spec.launchAuthorization && { launchAuthorization: spec.launchAuthorization }),
   };
 }
 
@@ -126,7 +135,13 @@ function effectBinding(d, scope) {
 function effectState(e, binding, checker, wanted, registeredAt, now) {
   if (e == null) return 'pending';
   if (
-    !keys(e, EFFECT) ||
+    !keys(
+      e,
+      binding.profileId === ENGINEERING_PROFILE && Object.hasOwn(e, 'completionId')
+        ? 'binding,checkerId,checks,completionId,delivery,fence,kind,recordedAt,reportId,schema'
+        : EFFECT,
+    ) ||
+    (e.completionId !== undefined && !xmatch(e.completionId, UUID)) ||
     e.schema !== 1 ||
     e.checkerId !== checker ||
     e.kind !== wanted ||
@@ -302,7 +317,7 @@ export function openReconciliationController({
       else if (now() >= row.deadline) held.run('proof-timeout');
       else if (state !== 'pending') {
         // Seal the independently observed fence exactly once; no tracker refresh/re-fence path.
-        save.run(JSON.stringify(terminalIntent(d.receipt, e.fence)), state);
+        save.run(JSON.stringify(terminalIntent(d.receipt, e.fence, e.completionId)), state);
       }
     }
     return get();

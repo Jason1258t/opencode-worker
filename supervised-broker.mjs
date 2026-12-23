@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 import * as fs from 'node:fs';
-import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  validateEngineeringScope,
+  validEngineeringLaunchAuthorization,
+  readRootMigrationFile,
+  canonicalEngineeringJson,
+  verifyPoolMembership,
+  validateDynamicLaneReceipts,
+} from './src/common/index.mjs';
 import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
 
 import { join, dirname } from 'node:path';
@@ -157,7 +165,7 @@ export function verifyBrokerEnvelope(e, id, value, now = Date.now(), expectedBoo
     typeof value.nonce !== 'string' ||
     !uuid.test(value.nonce) ||
     !['stage', 'withdraw', 'reserve', 'release', 'start', 'inspect', 'stop', 'journal', 'mode'].includes(value.op) ||
-    !(value.op === 'mode' ? ['normal', 'hold'].includes(value.mode) : value.mode === null) ||
+    !(value.op === 'mode' ? ['normal', 'hold', 'initial-normal'].includes(value.mode) : value.mode === null) ||
     !Number.isSafeInteger(value.expiresAt) ||
     value.expiresAt <= now ||
     value.expiresAt - now > 15000 ||
@@ -622,6 +630,165 @@ export function readSupervisedReleaseObservation(id) {
     db.close();
   }
 }
+// Enrolled without a physical reservation is not a released reservation.
+// The only durable local fence is the authenticated broker withdrawal
+// tombstone; a history containing stage/reserve/dispatch cannot use this path.
+export function neverReservedSnapshot(db, e, id, currentBoot, { withdrawn = false, requireHold = true } = {}) {
+  const saved = db.prepare('select * from broker_dispatch where id=?').get(id);
+  const grant = db
+    .prepare('select * from broker_grant where owner=? or claim=? or invocation=?')
+    .all(id, e.request.claimIdentity, e.request.invocation);
+  const mode = db.prepare('select value from broker_mode where id=?').get(id)?.value;
+  const journal = db.prepare('select seq,state from broker_journal where id=? order by seq').all(id);
+  const withdrawals = journal.filter((r) => r.state === 'withdrawn');
+  if (
+    e.admission.id !== id ||
+    e.request.profileId !== ENGINEERING_PROFILE ||
+    taskAuthorityKeys(e).length !== 2 ||
+    !uuid.test(currentBoot) ||
+    db.prepare('select scopeHash from broker_profile where id=?').get(id)?.scopeHash !== dispatchScopeHash(e) ||
+    journal.filter((r) => r.state === 'mode-initial-normal').length > 1 ||
+    !['hold', 'normal'].includes(mode) ||
+    (requireHold && mode !== 'hold') ||
+    db.prepare('select 1 from broker_lane where id=? or runner=?').get(id, e.runnerUid) ||
+    journal.some(
+      (r) =>
+        !['mode-hold', 'mode-normal', 'mode-initial-normal', 'withdrawn'].includes(r.state) ||
+        !Number.isSafeInteger(r.seq) ||
+        r.seq < 1,
+    )
+  )
+    fail();
+  if (!withdrawn) {
+    if (saved || grant.length || withdrawals.length) fail();
+    return { schema: 1, id, scopeHash: dispatchScopeHash(e), neverReserved: true, boot: currentBoot };
+  }
+  if (
+    saved?.id !== id ||
+    saved.state !== 'withdrawn' ||
+    saved.scope !== JSON.stringify(e) ||
+    !uuid.test(saved.boot ?? '') ||
+    saved.manager !== null ||
+    saved.pid !== null ||
+    saved.stop_ack !== 0 ||
+    grant.length !== 1 ||
+    grant[0].owner !== id ||
+    grant[0].claim !== e.request.claimIdentity ||
+    grant[0].invocation !== e.request.invocation ||
+    withdrawals.length !== 1
+  )
+    fail();
+  return {
+    schema: 1,
+    id,
+    scopeHash: dispatchScopeHash(e),
+    released: true,
+    withdrawn: true,
+    boot: saved.boot,
+    managerInvocation: null,
+    pid: null,
+    journalSequence: withdrawals[0].seq,
+    currentBoot,
+  };
+}
+function noStartIntent(root, e) {
+  const roles = parse(readFile(join(root, 'launch-roles.json'), 0o444));
+  const admission = join(root, 'admission');
+  const st = fs.lstatSync(admission);
+  if (
+    !roles ||
+    roles.scopeHash !== dispatchScopeHash(e) ||
+    !st.isDirectory() ||
+    !st.uid ||
+    st.uid !== roles.admissionUid ||
+    st.gid !== roles.controlGid ||
+    (st.mode & 0o7777) !== 0o750 ||
+    fs.lstatSync(join(admission, 'start-intent.json'), { throwIfNoEntry: false })
+  )
+    fail();
+}
+function verifyNeverStartedNative(root, e, id, unit) {
+  const state = manager(unit);
+  pinned(state, e, unit);
+  if (
+    state.ActiveState !== 'inactive' ||
+    state.SubState !== 'dead' ||
+    state.InvocationID !== '' ||
+    state.MainPID !== '0' ||
+    state.ExecMainPID !== '0' ||
+    state.ControlGroup !== '' ||
+    !noUnitJob(unit) ||
+    populated('/system.slice/' + unit)
+  )
+    fail();
+  noStartIntent(root, e);
+  assertRunnerAbsent(e.runnerUid);
+  noStartIntent(root, e);
+  return state;
+}
+function readNeverReservedNative(id, withdrawn) {
+  if (process.platform !== 'linux' || process.getuid() !== 0) fail();
+  const initial = loadDispatchEnrollment(id),
+    { root, enrollment: e } = initial;
+  const path = join(base, 'supervisor.db'),
+    unit = 'ocw-supervised-' + id + '.service';
+  const custody = () => {
+    const s = fs.lstatSync(path);
+    if (!s.isFile() || s.uid !== 0 || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600) fail();
+    return s;
+  };
+  const before = custody(),
+    db = new DatabaseSync(path, { readOnly: true }),
+    currentBoot = boot();
+  const inspect = () => neverReservedSnapshot(db, e, id, currentBoot, { withdrawn });
+  const native = (frame) => {
+    if (withdrawn) {
+      if (
+        !isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), {
+          schema: 1,
+          scopeHash: frame.scopeHash,
+          boot: frame.boot,
+          managerInvocation: null,
+        })
+      )
+        fail();
+    } else if (fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })) fail();
+    return verifyNeverStartedNative(root, e, id, unit);
+  };
+  try {
+    db.exec('BEGIN');
+    const first = inspect(),
+      physical = native(first);
+    if (
+      !isDeepStrictEqual(physical, native(first)) ||
+      !isDeepStrictEqual(first, inspect()) ||
+      !isDeepStrictEqual(initial, loadDispatchEnrollment(id)) ||
+      boot() !== currentBoot
+    )
+      fail();
+    db.exec('COMMIT');
+    db.exec('BEGIN');
+    const after = custody();
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      !isDeepStrictEqual(first, inspect()) ||
+      !isDeepStrictEqual(physical, native(first))
+    )
+      fail();
+    db.exec('COMMIT');
+    return first;
+  } finally {
+    db.close();
+  }
+}
+export function readNeverReservedObservation(id) {
+  return readNeverReservedNative(id, false);
+}
+export function readWithdrawnReservation(id) {
+  return readNeverReservedNative(id, true);
+}
+
 // Retirement is a read-only observation after canonical release. A
 // released ledger row alone is insufficient: preserve the exact scope/grant,
 // inspect the old pinned unit and ensure no runner, lane or pending job.
@@ -711,6 +878,80 @@ export function readReleasedReservation(id) {
   } finally {
     db.close();
   }
+}
+
+/** A new dynamic profile starts held. Only its never-used initial default
+ * may transition to normal, atomically with the own one-shot journal entry.
+ * An explicit operator hold, withdrawal, prior dispatch, or unknown history
+ * is not a request to resume by selection. */
+export function initializeDynamicBrokerMode(db, id, e, verifyReady) {
+  if (
+    typeof verifyReady !== 'function' ||
+    verifyReady() !== true ||
+    e.admission.id !== id ||
+    e.request.profileId !== ENGINEERING_PROFILE ||
+    e.admission.expiresAt <= Date.now()
+  )
+    fail();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const mode = db.prepare('select value from broker_mode where id=?').get(id)?.value,
+      journal = db
+        .prepare('select state from broker_journal where id=? order by seq')
+        .all(id)
+        .map((x) => x.state);
+    if (
+      db.prepare('select 1 from broker_dispatch where id=?').get(id) ||
+      db.prepare('select 1 from broker_lane where id=? or runner=?').get(id, e.runnerUid) ||
+      db
+        .prepare('select 1 from broker_grant where owner=? or claim=? or invocation=?')
+        .get(id, e.request.claimIdentity, e.request.invocation)
+    )
+      fail();
+    if (mode === 'normal' && isDeepStrictEqual(journal, ['mode-initial-normal'])) {
+      if (verifyReady() !== true || e.admission.expiresAt <= Date.now()) fail();
+      db.exec('COMMIT');
+      return { mode: 'normal', initial: true, replayed: true };
+    }
+    if (
+      mode !== 'hold' ||
+      journal.length ||
+      verifyReady() !== true ||
+      e.admission.expiresAt <= Date.now() ||
+      db.prepare("update broker_mode set value='normal' where id=? and value='hold'").run(id).changes !== 1
+    )
+      fail();
+    db.prepare('insert into broker_journal(id,state) values(?,?)').run(id, 'mode-initial-normal');
+    db.exec('COMMIT');
+    return { mode: 'normal', initial: true, replayed: false };
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function dynamicBrokerReady(root, e) {
+  const sha = (x) => createHash('sha256').update(x).digest('hex');
+  const read = (path, limit = 1048576) => JSON.parse(readRootMigrationFile(path, limit));
+  const membership = verifyPoolMembership(
+    read(join(base, 'pool.json'), 65536),
+    createPublicKey(readRootMigrationFile('/etc/ocw-supervised/pool-signing.pub', 8192)),
+  );
+  const slot = membership.record.slots.find((s) => s.id === e.admission.id);
+  if (!slot || slot.scopeHash !== dispatchScopeHash(e) || slot.executorId !== e.request.executorId) return false;
+  const candidate = read(join(root, 'candidate.json'));
+  const ready = validateDynamicLaneReceipts({
+    registration: read(join(root, 'provisioner-registration.json'), 16384),
+    ready: read(join(root, 'provisioner-ready.json'), 16384),
+    e,
+    slot,
+  });
+  return (
+    isDeepStrictEqual(candidate.admission, e.admission) &&
+    isDeepStrictEqual(candidate.request, e.request) &&
+    sha(canonicalEngineeringJson(candidate)) === ready.candidateSha256 &&
+    sha(readRootMigrationFile(join(root, 'ordinaryEngineering.json'), 65536)) === slot.profileSha256
+  );
 }
 
 export function openSupervisedBroker(id) {
@@ -806,8 +1047,24 @@ export function openSupervisedBroker(id) {
   };
   function permit(name, managerInvocation, boundBoot, purpose) {
     const value = parse(readFile(join(dir, name), 0o444));
+    const engineering = purpose === 'consume' && e.request.profileId === ENGINEERING_PROFILE;
+    const launchAuthorization = engineering ? value?.launchAuthorization : undefined;
     if (
-      !exact(value, ['schema', 'scopeHash', 'boot', 'managerInvocation', 'receiptSha256', 'source', 'purpose']) ||
+      !exact(value, [
+        'schema',
+        'scopeHash',
+        'boot',
+        'managerInvocation',
+        'receiptSha256',
+        'source',
+        'purpose',
+        ...(launchAuthorization ? ['launchAuthorization'] : []),
+      ]) ||
+      (engineering &&
+        (launchAuthorization
+          ? !validEngineeringLaunchAuthorization(launchAuthorization, e.admission.expiresAt) ||
+            launchAuthorization.receiptSha256 !== value.receiptSha256
+          : e.admission.expiresAt - Date.now() > 120000)) ||
       value.schema !== 1 ||
       value.scopeHash !== createHash('sha256').update(scope).digest('hex') ||
       value.boot !== boundBoot ||
@@ -817,6 +1074,7 @@ export function openSupervisedBroker(id) {
       value.purpose !== purpose
     )
       fail();
+    return launchAuthorization;
   }
   const inspect = () => {
     revalidate();
@@ -942,7 +1200,10 @@ export function openSupervisedBroker(id) {
       )
         fail();
       if (request.op === 'mode') {
-        if (!exact(request, ['op', 'request', 'mode']) || !['normal', 'hold'].includes(request.mode)) fail();
+        if (!exact(request, ['op', 'request', 'mode']) || !['normal', 'hold', 'initial-normal'].includes(request.mode))
+          fail();
+        if (request.mode === 'initial-normal')
+          return initializeDynamicBrokerMode(db, id, e, () => dynamicBrokerReady(root, e));
         db.prepare('UPDATE broker_mode SET value=? WHERE id=?').run(request.mode, id);
         log('mode-' + request.mode);
         return { mode: request.mode };
@@ -1183,6 +1444,21 @@ export function openSupervisedBroker(id) {
             if (db.prepare('delete from broker_lane where runner=? and id=?').run(e.runnerUid, id).changes !== 1)
               fail();
           } else {
+            if (e.request.profileId === ENGINEERING_PROFILE) {
+              // No physical reservation was made. Check the actual absence
+              // under the same root transaction before writing the permanent
+              // authenticated withdrawal, without fabricating a reserved row.
+              const currentBoot = boot();
+              const first = neverReservedSnapshot(db, e, id, currentBoot, { requireHold: false });
+              const physical = verifyNeverStartedNative(root, e, id, unit);
+              if (
+                !isDeepStrictEqual(first, neverReservedSnapshot(db, e, id, currentBoot, { requireHold: false })) ||
+                !isDeepStrictEqual(physical, verifyNeverStartedNative(root, e, id, unit)) ||
+                boot() !== currentBoot
+              )
+                fail();
+              revalidate();
+            }
             db.prepare('INSERT INTO broker_grant VALUES (?,?,?)').run(
               e.request.claimIdentity,
               e.request.invocation,
@@ -1276,7 +1552,7 @@ export function openSupervisedBroker(id) {
       )
         fail();
       assertRunnerAbsent(e.runnerUid);
-      permit('dispatch-permit.json', null, known.boot, 'consume');
+      const launchAuthorization = permit('dispatch-permit.json', null, known.boot, 'consume');
       const s = manager(unit);
       pinned(s, e, unit);
       if (
@@ -1287,6 +1563,8 @@ export function openSupervisedBroker(id) {
       )
         fail();
       tx(() => {
+        if (!isDeepStrictEqual(launchAuthorization, permit('dispatch-permit.json', null, known.boot, 'consume')))
+          fail();
         if (
           db.prepare('SELECT value FROM broker_mode WHERE id=?').get(id).value !== 'normal' ||
           fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }) ||
@@ -1304,6 +1582,8 @@ export function openSupervisedBroker(id) {
         log('dispatch-unknown');
       });
       // Неопределённый ответ навсегда оставляет tombstone. Повторный start только читает inspect.
+      if (launchAuthorization && !validEngineeringLaunchAuthorization(launchAuthorization, e.admission.expiresAt))
+        return { state: 'dispatch-unknown' };
       execFileSync('/usr/bin/systemctl', ['start', '--no-block', unit], {
         timeout: 5000,
         maxBuffer: 1024,
@@ -1356,7 +1636,13 @@ export function openSupervisedBroker(id) {
         ...witnessEnrollment
       } = e;
       try {
-        writeOnce(root, 'enrollment.json', { ...witnessEnrollment, managerInvocation: live.InvocationID });
+        if (launchAuthorization && !validEngineeringLaunchAuthorization(launchAuthorization, e.admission.expiresAt))
+          return { state: 'dispatch-unknown' };
+        writeOnce(root, 'enrollment.json', {
+          ...witnessEnrollment,
+          managerInvocation: live.InvocationID,
+          ...(launchAuthorization && { launchAuthorization }),
+        });
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
         return { state: 'dispatch-unknown' };

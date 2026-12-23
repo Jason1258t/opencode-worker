@@ -125,7 +125,22 @@ async function scan(spec) {
   }
   // Read only exact retirement identities; do not walk unknown archived rows.
   if (parsed.allowSuccessors === true) {
-    const retirements = [...retirementCandidates(), ...registeredRetirementCandidates()];
+    const registered = registeredRetirementCandidates();
+    const retirements = [
+      ...retirementCandidates().filter(
+        (r) =>
+          !registered.some(
+            (s) =>
+              s.withdrawn &&
+              s.id === r.id &&
+              s.queueId === r.queueId &&
+              s.devId === r.devId &&
+              s.generation === r.generation &&
+              s.attempt === r.attempt,
+          ),
+      ),
+      ...registered,
+    ];
     const seeds = [...gate.seed.filter((s) => s.origin === 'new-origin'), ...records.map((r) => r.seed)];
     for (const old of seeds) {
       if (

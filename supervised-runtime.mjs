@@ -4,6 +4,7 @@ import {
   validateEngineeringEffect,
   readEngineeringRoute,
   readEngineeringRecoveryManifest,
+  validEngineeringLaunchAuthorization,
   verifyPoolMembership,
   verifyPoolTransition,
   validateDynamicLaneReceipts,
@@ -192,6 +193,7 @@ function terminalPreparation({ id, pins, e, root, protocol, intent, key, checker
       !Number.isSafeInteger(effect.reportId) ||
       effect.reportId <= 0 ||
       effect.fence !== sealed.fence ||
+      (effect.completionId !== undefined && effect.completionId !== sealed.completionId) ||
       (!success && terminal?.phase !== 'definitive-process-failure')
     )
       deny();
@@ -491,6 +493,13 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
     if (!engineering) return true;
     if (dynamic && !dynamic.modelPolicyFresh()) return false;
     try {
+      if (
+        dynamic &&
+        (lstatSync(join(root, 'readiness-renewal-hold.json'), { throwIfNoEntry: false }) ||
+          readRegistrationFile(join(root, 'engineering-ready.json'), 0, 8192).data.record.validUntil - Date.now() <
+            10000)
+      )
+        return false;
       readEngineeringRoute({
         root,
         scopeHash,
@@ -744,9 +753,13 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
         start,
         fence,
         reportId: request.reportId,
-        completionId: randomUUID(),
+        completionId: engineering && request.completionId !== undefined ? request.completionId : randomUUID(),
       };
       if (
+        (engineering &&
+          request.completionId !== undefined &&
+          (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(request.completionId) ||
+            binding.completionId !== request.completionId)) ||
         !same(binding, {
           principal: pins.pairScope[1],
           start,
@@ -846,6 +859,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
       const policy = checkBoundedExecutorAdmission({ ...input, now: Date.now() });
       if (!policy.ok || !same(policy, readRegistrationFile(join(root, 'gate-policy.json'), 0, 4096).data)) deny();
       if (!(await gateReady(id)) || !active()) deny();
+      if (dynamic) await api.initialNormal(() => active() && !intent.read() && engineeringReady());
       await api.submit(input);
     },
     async recoverPending(tasks) {
@@ -888,8 +902,44 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
       ) {
         return stop(task);
       }
+      const lifecycleHold = join(root, 'operator', 'lifecycle-hold.json');
+      if (engineering && exists(lifecycleHold)) {
+        if (controller.committedReceipt()) return settle(task);
+        const held = readRegistrationFile(lifecycleHold, 0, 8192).data;
+        if (
+          held.schema !== 1 ||
+          held.id !== id ||
+          held.scopeHash !== scopeHash ||
+          held.claimIdentity !== r.claimIdentity ||
+          held.invocation !== r.invocation ||
+          typeof held.reason !== 'string'
+        )
+          deny();
+        const reasons = {
+          'objective-semantic-check-failed-or-unverified':
+            'Объективная проверка не пройдена или не подтверждена; выпуск остановлен',
+          'native-process-failure-needs-no-effect-recovery':
+            'Процесс завершился со сбоем; требуется независимая сверка отсутствия эффекта',
+          'git-effect-unknown-or-unverified': 'Эффект Git не подтверждён; повторная отправка запрещена',
+          'native-artifact-invalid-or-unverified': 'Результат модели не подтверждён; выпуск остановлен',
+          'objective-auto-approval-policy-not-enrolled': 'Требуется подтверждённая объективная политика приёмки',
+          'consumed-admission-expired-before-dispatch': 'Допуск истёк до физического запуска; требуется сверка',
+          'consumed-short-launch-authorization-expired': 'Короткий допуск физического запуска истёк; требуется сверка',
+        };
+        worker.error = reasons[held.reason] ?? 'Инженерная приёмка удержана до независимой сверки';
+        return;
+      }
       if (row.phase === 'consumed') {
         if (!active() || !permit('dispatch')) return;
+        if (engineering) {
+          const p = readRegistrationFile(join(root, 'supervisor', 'dispatch-permit.json'), 0, 16384).data;
+          if (
+            p.launchAuthorization
+              ? !validEngineeringLaunchAuthorization(p.launchAuthorization, e.admission.expiresAt)
+              : e.admission.expiresAt - Date.now() > 120000
+          )
+            return;
+        }
         await api.dispatch();
       }
       if (intent.read().phase === 'dispatch-intent' && !exists(join(root, 'activation/registered.json'))) {
@@ -1194,7 +1244,7 @@ export async function openSupervisedRuntime(worker, filename, { candidatePolicyF
         }),
         ...work.map(({ lane, task }) => lane.submit(task)),
       ]);
-      if (results.some((r) => r.status === 'rejected')) worker.error = 'Очередь supervisor удержана до сверки';
+      if (results.some((r) => r.status === 'rejected')) worker.error ??= 'Очередь supervisor удержана до сверки';
       if (poolHold) worker.error = poolHold;
     },
     reconcile: (task) => find(task).reconcile(task),

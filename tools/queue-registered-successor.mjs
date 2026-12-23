@@ -28,11 +28,14 @@ export function registeredRetirementCandidates() {
       const envelope = decode(readOwned(join(ABORT, name), 0o400, 1024 * 1024)),
         r = envelope?.record;
       check(
-        r?.schema === 1 && r.kind === 'registered-never-native-released-v1' && name === r.id + '.released.signed.json',
+        r?.schema === 1 &&
+          ['registered-never-native-released-v1', 'registered-native-withdrawn-released-v1'].includes(r.kind) &&
+          name === r.id + '.released.signed.json',
       );
       return {
         schema: 1,
         registeredOnly: true,
+        withdrawn: r.kind === 'registered-native-withdrawn-released-v1',
         id: r.id,
         kind: 'never-admitted',
         queueId: r.readback.queueId,
@@ -93,6 +96,33 @@ function verifyNoNativeNow(id, claim, invocation, poolKey) {
   const pool = verifyPoolMembership(rootJSON(join(ROOT, 'pool.json')), createPublicKey(poolKey));
   check(!pool.record.slots.some((s) => s.id === id));
 }
+async function verifyWithdrawnNow(p, r, poolKey) {
+  const { readWithdrawnReservation, loadDispatchEnrollment, dispatchScopeHash } =
+    await import('../supervised-broker.mjs');
+  check(typeof readWithdrawnReservation === 'function');
+  const { root, enrollment } = loadDispatchEnrollment(p.id);
+  check(dispatchScopeHash(enrollment) === p.scopeHash && same(enrollment.request, r.candidate.request));
+  const physical = readWithdrawnReservation(p.id);
+  check(same({ ...physical, currentBoot: p.withdrawal.currentBoot }, p.withdrawal));
+  const retirement = decode(readOwned(join(ROOT, 'pool-retirements', p.id + '.json'), 0o444, 16384));
+  check(same(retirement, p.retirement));
+  const permit = decode(readOwned(join(root, 'supervisor', 'release-permit.json'), 0o444, 16384));
+  const authority = decode(readOwned(join(root, 'authority', 'verified-closure-receipt.json'), 0o600, 32768));
+  check(
+    permit.schema === 1 &&
+      permit.scopeHash === p.scopeHash &&
+      permit.source === 'taskservice-authority' &&
+      permit.purpose === 'never-reserved-withdrawal' &&
+      permit.receiptSha256 === r.canonicalClosure.canonicalClosureReceiptSha256 &&
+      permit.managerInvocation === null &&
+      permit.boot === physical.boot &&
+      authority.scopeHash === p.scopeHash &&
+      authority.boot === permit.boot &&
+      same(authority.receipt, r.canonicalClosure),
+  );
+  const pool = verifyPoolMembership(rootJSON(join(ROOT, 'pool.json')), createPublicKey(poolKey));
+  check(!pool.record.slots.some((s) => s.id === p.id));
+}
 export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin, refPrefix }) {
   check(
     process.platform === 'linux' &&
@@ -116,7 +146,7 @@ export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin
   ).publicKey;
   const evidence = {
     schema: 1,
-    kind: 'registered-never-native-v1',
+    kind: descriptor.withdrawn ? 'registered-native-withdrawn-v1' : 'registered-never-native-v1',
     priorTaskSha256: seed.taskSha256,
     finalEnvelope,
     physicalBytesBase64: physicalBytes.toString('base64'),
@@ -157,7 +187,8 @@ export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin
       same(profile.pins.request, r.candidate.request) &&
       profile.pins.stateVersion === p.controlStateVersion,
   );
-  verifyNoNativeNow(id, p.claimIdentity, p.invocation, poolPublicKey);
+  if (descriptor.withdrawn) await verifyWithdrawnNow(p, r, poolPublicKey);
+  else verifyNoNativeNow(id, p.claimIdentity, p.invocation, poolPublicKey);
   const cfg = rootJSON('/etc/ocw/engineering-provisioner.json'),
     key = readOwned('/etc/ocw/provisioner/registration-key', 0o400, 8192);
   check(cfg.source.url === origin && createPublicKey(key).equals(createPublicKey(registrationPublicKey)));
@@ -175,6 +206,7 @@ export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin
   });
   const readback = await client.read(r.candidate, r.registration.profileSha256);
   check(same(readback, r.readback));
-  verifyNoNativeNow(id, p.claimIdentity, p.invocation, poolPublicKey);
+  if (descriptor.withdrawn) await verifyWithdrawnNow(p, r, poolPublicKey);
+  else verifyNoNativeNow(id, p.claimIdentity, p.invocation, poolPublicKey);
   return { seedSha256: originDigest(JSON.stringify(seed)), registrationOnly: evidence };
 }

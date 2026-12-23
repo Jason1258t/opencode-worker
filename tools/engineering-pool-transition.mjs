@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
 import {
   readReleasedReservation,
+  readWithdrawnReservation,
   loadDispatchEnrollment,
   dispatchScopeHash,
   writeOnce,
@@ -19,6 +20,8 @@ import { readOwned } from '../supervised-authority-transport.mjs';
 import { validateVerifiedClosureReceipt } from '../supervised-release-permit.mjs';
 import { readDynamicSlotScope } from '../supervised-runtime.mjs';
 import { currentCandidatePolicy } from '../src/app/dynamic-pool-policy.mjs';
+import { verifyRegistrationReceipt } from '../src/app/engineering-registration.mjs';
+import { validateSupervisedDocuments } from '../ordinary-fixed-unit.mjs';
 import {
   rootMigrationDirectory,
   readRootMigrationFile,
@@ -29,6 +32,8 @@ import {
   verifyPoolMembership,
   verifyPoolTransition,
   dynamicPoolValue,
+  engineeringOrdinaryScopeDigest,
+  validateCandidateOrdinaryProfile,
 } from '../src/common/index.mjs';
 
 const base = '/var/lib/ocw-supervised',
@@ -49,10 +54,12 @@ function keys() {
 }
 function rootRetirement(scope) {
   const { root, enrollment: e } = loadDispatchEnrollment(scope);
-  const actual = readReleasedReservation(scope);
   const proof = JSON.parse(readOwned(join(root, 'authority/verified-closure-receipt.json'), 0o600, 65536));
   const receipt = validateVerifiedClosureReceipt(proof.receipt, e, proof.receipt.kind, proof.receipt.completionId);
   const permit = readRegistrationFile(join(root, 'supervisor/release-permit.json'), 0, 65536).data;
+  const withdrawn = permit.purpose === 'never-reserved-withdrawal';
+  if (withdrawn && receipt.kind !== 'never-admitted') deny();
+  const actual = withdrawn ? readWithdrawnReservation(scope) : readReleasedReservation(scope);
   if (
     proof.schema !== 1 ||
     proof.scopeHash !== actual.scopeHash ||
@@ -64,7 +71,11 @@ function rootRetirement(scope) {
       managerInvocation: actual.managerInvocation,
       receiptSha256: receipt.canonicalClosureReceiptSha256,
       source: 'taskservice-authority',
-      purpose: actual.managerInvocation === null ? 'unused-revocation' : 'terminal-or-revocation',
+      purpose: withdrawn
+        ? 'never-reserved-withdrawal'
+        : actual.managerInvocation === null
+          ? 'unused-revocation'
+          : 'terminal-or-revocation',
     })
   )
     deny();
@@ -231,6 +242,7 @@ export function publishProtectedPool(configFile, ids) {
       .map(rootRetirement);
     const slots = ids
       .map((scope) => {
+        if (!prior.ids.includes(scope) && fs.existsSync(join(receiptDir, scope + '.json'))) deny();
         const { root, enrollment: e } = loadDispatchEnrollment(scope);
         if (e.controllerUid !== st.uid) deny();
         const slot = {
@@ -289,6 +301,82 @@ export function publishProtectedPool(configFile, ids) {
     }
   }
 }
+// Proof-only retirement of a registered native scope not yet admitted into
+// membership. Match the root candidate, registration, native documents and
+// exclusive local incarnation; never add/remove a slot in this branch.
+function registeredNeverReserved(db, config, scope, uid) {
+  const { root, enrollment: e } = loadDispatchEnrollment(scope);
+  if (
+    e.controllerUid !== uid ||
+    e.taskServiceOrigin !== config.ordinaryTaskService.url ||
+    e.request.profileId !== 'bounded-engineering-v1' ||
+    !config.projects[e.request.project]
+  )
+    deny();
+  const candidate = readRegistrationFile(join(root, 'candidate.json'), 0, 1048576).data;
+  const reg = readRegistrationFile(join(root, 'provisioner-registration.json'), 0, 16384).data;
+  const profile = readRegistrationFile(join(root, 'ordinaryEngineering.json'), 0, 65536).data;
+  const spec = readRegistrationFile(join(root, 'documents.json'), 0, 65536).data;
+  if (
+    !candidate ||
+    !['registered', 'ready'].includes(verifyRegistrationReceipt(reg, candidate, reg.profileSha256).state) ||
+    !same(candidate.admission, e.admission) ||
+    !same(candidate.request, e.request) ||
+    !same(candidate.profile, profile) ||
+    candidate.input.taskRef !== e.ref ||
+    candidate.input.queueId !== e.request.queueId ||
+    candidate.input.devId !== e.devId ||
+    candidate.input.generation !== e.request.generation ||
+    candidate.input.attempt !== e.request.attempt ||
+    candidate.input.expectedRev !== e.request.expectedRev ||
+    candidate.input.project !== e.request.project ||
+    candidate.input.executorId !== e.request.executorId ||
+    candidate.input.expiresAt !== e.admission.expiresAt ||
+    spec.scopeHash !== dispatchScopeHash(e) ||
+    !same(
+      profile.files,
+      spec.documents.files.map((f) => f.path),
+    ) ||
+    engineeringOrdinaryScopeDigest(e.request.project, validateCandidateOrdinaryProfile(profile, candidate.input)) !==
+      spec.scopeDigest
+  )
+    deny();
+  validateSupervisedDocuments(spec, e);
+  const localRows = db
+    .prepare(
+      "select id,project,dev_id,status,data from tasks where id=? or (project=? and dev_id=? and status in ('pending','blocked','running'))",
+    )
+    .all(e.request.queueId, e.request.project, e.devId);
+  if (localRows.length > 1) deny();
+  const row = localRows[0];
+  if (row) {
+    const t = JSON.parse(row.data);
+    if (
+      row.id !== e.request.queueId ||
+      row.project !== e.request.project ||
+      row.dev_id !== e.devId ||
+      row.status !== 'pending' ||
+      t.id !== e.request.queueId ||
+      t.project !== e.request.project ||
+      t.devId !== e.devId ||
+      t.queueGeneration !== e.request.generation ||
+      t.status !== 'pending' ||
+      !Array.isArray(t.attempts) ||
+      t.attempts.length !== 0
+    )
+      deny();
+  }
+  if (
+    db.prepare("select 1 from sqlite_master where type='table' and name='supervised_intent'").get() &&
+    db
+      .prepare('select 1 from supervised_intent where id=? or claim=? or invocation=? or (queue=? and generation=?)')
+      .get(scope, e.request.claimIdentity, e.request.invocation, e.request.queueId, e.request.generation)
+  )
+    deny();
+  const permit = readRegistrationFile(join(root, 'supervisor/release-permit.json'), 0, 65536).data;
+  if (permit.purpose !== 'never-reserved-withdrawal') deny();
+  return { local: row ?? null, withdrawal: readWithdrawnReservation(scope) };
+}
 export function collectPoolRetirement(configFile, scope) {
   if (
     process.platform !== 'linux' ||
@@ -305,18 +393,33 @@ export function collectPoolRetirement(configFile, scope) {
     st = fs.lstatSync(dbPath);
   if (!st.isFile() || st.uid === 0 || st.nlink !== 1 || (st.mode & 0o077) !== 0) deny();
   const db = new DatabaseSync(dbPath, { readOnly: true });
+  const lock = join(base, 'pool-transition.lock');
+  let fd;
   try {
+    fd = fs.openSync(lock, 'wx', 0o600);
     const { publicKey } = keys(),
       before = snapshot(db),
       prior = parsePoolMarker(before.previous);
-    if (currentFile(publicKey) !== before.previous || !prior.ids.includes(scope) || before.localRunning.includes(scope))
-      deny();
+    if (currentFile(publicKey) !== before.previous || before.localRunning.includes(scope)) deny();
+    const enrolled = loadDispatchEnrollment(scope);
+    const permit = readRegistrationFile(join(enrolled.root, 'supervisor/release-permit.json'), 0, 65536).data;
+    const proofOnly = permit.purpose === 'never-reserved-withdrawal';
+    if (!prior.ids.includes(scope) && !proofOnly) deny();
+    // A pending signed transition must not publish the same never-reserved
+    // scope while we establish proof-only retirement.
+    if (proofOnly && archived(prior.version + 1, publicKey)?.record.slots.some((s) => s.id === scope)) deny();
+    const local = proofOnly ? registeredNeverReserved(db, config, scope, st.uid) : null;
     rootDirectory(receiptDir);
     const proof = rootRetirement(scope);
-    if (!same(before, snapshot(db))) deny();
+    if (!same(before, snapshot(db)) || (proofOnly && !same(local, registeredNeverReserved(db, config, scope, st.uid))))
+      deny();
     return { ...proof, receipt: readRegistrationFile(join(receiptDir, scope + '.json'), 0, 65536).data };
   } finally {
     db.close();
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+      fs.unlinkSync(lock);
+    }
   }
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

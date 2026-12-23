@@ -37,6 +37,9 @@ import {
   stageEngineeringNativeRoles,
   promoteEngineeringNative,
   activateEngineeringNative,
+  renewEngineeringNativeReadiness,
+  stopVerifiedRetiredRunner,
+  retiredLifecycleQuiescent,
 } from './engineering-native-layout.mjs';
 import { engineeringRegistrationClient, verifyRegistrationReceipt } from './engineering-registration.mjs';
 import { readOrdinaryBrief } from '../../ordinary-tracker-admission.mjs';
@@ -473,12 +476,8 @@ async function stopRetiredActors(pool) {
       if (r.code !== 0 || r.timedOut) deny();
       return r.stdout.trim();
     };
-    const runner = 'ocw-supervised-' + id + '.service';
-    if (
-      (await systemctl(['show', '--value', '-p', 'LoadState', runner])) !== 'not-found' &&
-      (await systemctl(['show', '--value', '-p', 'ActiveState', runner])) !== 'inactive'
-    )
-      deny();
+    if (!(await retiredLifecycleQuiescent(id, systemctl))) return false;
+    await stopVerifiedRetiredRunner(receipt, systemctl);
     for (const role of [
       'gate',
       'engineering-attest',
@@ -559,6 +558,50 @@ export async function provisionEngineeringCandidate() {
     if (candidate.admission.expiresAt <= Date.now()) continue;
     if (lstatSync(join(root, id, 'provisioner-ready.json'), { throwIfNoEntry: false })) {
       if (!pool.ids.includes(id) && (await publishReady(candidate, pool, c, migration))) return candidate;
+      if (pool.ids.includes(id)) {
+        const ready = readConfig(join(root, id, 'engineering-ready.json'), 8192);
+        // Running tasks are intentionally not renewed: their independent
+        // delivery/reconciliation uses historical signed route evidence.
+        if (ready.record.validUntil <= Date.now()) {
+          const plan = readConfig(join(root, 'native-plans', id + '.json'), 2 * 1024 * 1024);
+          if (!same(plan.candidate, candidate)) deny();
+          const guard = async () => {
+            const current = await readLocal(c, migration),
+              currentPool = poolState(current),
+              rows = await tracker.queued();
+            const t = current.tasks.find((t) => t.id === candidate.request.queueId);
+            const row = rows.find((r) => r.id === candidate.input.devId);
+            return (
+              !current.paused &&
+              current.controlVersion === plan.publicScope.scope.stateVersion &&
+              currentPool.applied &&
+              currentPool.marker === pool.marker &&
+              Array.isArray(current.intentIds) &&
+              !current.intentIds.includes(id) &&
+              t?.status === 'pending' &&
+              t.attempts.length === 0 &&
+              !current.pausedExecutors.includes(candidate.request.executorId) &&
+              !!row &&
+              migration.observe(rows, current.tasks) &&
+              migration.allows(t, row)
+            );
+          };
+          try {
+            if (
+              (await guard()) &&
+              (await renewEngineeringNativeReadiness({
+                candidate,
+                profileSha256: readConfig(join(root, id, 'provisioner-ready.json'), 16384).profileSha256,
+                client: registeredClient(c),
+                guard,
+              }))
+            )
+              return candidate;
+          } catch {
+            /* preserved old/partial proof is held; never recreate a scope */
+          }
+        }
+      }
       continue;
     }
     if (lstatSync(join(root, 'native-plans', id + '.json'), { throwIfNoEntry: false })) {

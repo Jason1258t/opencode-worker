@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { engineeringDestination } from '../src/common/index.mjs';
 import {
   validateDispatchEnrollment,
   verifyBrokerEnvelope,
@@ -15,6 +16,7 @@ import {
   supervisedServiceHooks,
   assertFencedDispatches,
   assertStableProcessScan,
+  neverReservedSnapshot,
 } from '../supervised-broker.mjs';
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const id = 'a'.repeat(32);
@@ -259,4 +261,120 @@ test('проверка PID требует полного стабильного 
     );
     assert.equal(calls, 2);
   }
+});
+
+test('enrolled but never reserved can be identified only before or after actual withdrawal tombstone', () => {
+  const destinationRef = engineeringDestination({ ...enrollment.request, devId: enrollment.devId });
+  const e = {
+    ...enrollment,
+    taskServiceOrigin: 'https://task.example',
+    taskServiceStateVersion: 1,
+    request: {
+      ...enrollment.request,
+      profileId: 'bounded-engineering-v1',
+      branch: destinationRef.slice('refs/heads/'.length),
+      engineeringScope: {
+        sourceCommit: 'a'.repeat(40),
+        repository: 'example/repo',
+        destinationRef,
+        scopeSha256: 'c'.repeat(64),
+      },
+    },
+  };
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE broker_dispatch(id TEXT PRIMARY KEY,scope TEXT,boot TEXT,state TEXT,manager TEXT,pid TEXT,stop_ack INTEGER);
+      CREATE TABLE broker_grant(claim TEXT PRIMARY KEY,invocation TEXT UNIQUE,owner TEXT UNIQUE);
+      CREATE TABLE broker_lane(runner INTEGER PRIMARY KEY,id TEXT);
+      CREATE TABLE broker_mode(id TEXT PRIMARY KEY,value TEXT);
+      CREATE TABLE broker_profile(id TEXT PRIMARY KEY,scopeHash TEXT);
+      CREATE TABLE broker_journal(seq INTEGER PRIMARY KEY,id TEXT,state TEXT);`);
+    db.prepare('insert into broker_profile values(?,?)').run(id, dispatchScopeHash(e));
+    db.prepare('insert into broker_mode values(?,?)').run(id, 'hold');
+    assert.deepEqual(neverReservedSnapshot(db, e, id, expectedBoot), {
+      schema: 1,
+      id,
+      scopeHash: dispatchScopeHash(e),
+      neverReserved: true,
+      boot: expectedBoot,
+    });
+    assert.throws(() => neverReservedSnapshot(db, e, id, expectedBoot, { withdrawn: true }));
+    db.prepare('insert into broker_grant values(?,?,?)').run(e.request.claimIdentity, e.request.invocation, id);
+    assert.throws(() => neverReservedSnapshot(db, e, id, expectedBoot));
+    db.prepare('insert into broker_dispatch values(?,?,?,?,?,?,?)').run(
+      id,
+      JSON.stringify(e),
+      expectedBoot,
+      'withdrawn',
+      null,
+      null,
+      0,
+    );
+    db.prepare('insert into broker_journal values(?,?,?)').run(1, id, 'mode-normal');
+    db.prepare('insert into broker_journal values(?,?,?)').run(2, id, 'mode-hold');
+    db.prepare('insert into broker_journal values(?,?,?)').run(3, id, 'withdrawn');
+    assert.deepEqual(neverReservedSnapshot(db, e, id, expectedBoot, { withdrawn: true }), {
+      schema: 1,
+      id,
+      scopeHash: dispatchScopeHash(e),
+      released: true,
+      withdrawn: true,
+      boot: expectedBoot,
+      managerInvocation: null,
+      pid: null,
+      journalSequence: 3,
+      currentBoot: expectedBoot,
+    });
+    const reboot = randomUUID();
+    assert.equal(neverReservedSnapshot(db, e, id, reboot, { withdrawn: true }).currentBoot, reboot);
+    assert.throws(() => neverReservedSnapshot(db, e, id, expectedBoot));
+    db.prepare('insert into broker_lane values(?,?)').run(e.runnerUid, id);
+    assert.throws(() => neverReservedSnapshot(db, e, id, expectedBoot, { withdrawn: true }));
+    db.exec('delete from broker_lane');
+    for (const bad of ['staged', 'reserved', 'released', 'dispatch-unknown']) {
+      db.prepare('insert into broker_journal values(?,?,?)').run(4, id, bad);
+      assert.throws(() => neverReservedSnapshot(db, e, id, expectedBoot, { withdrawn: true }));
+      db.exec('delete from broker_journal where seq=4');
+    }
+    db.exec("update broker_mode set value='normal'");
+    assert.throws(() => neverReservedSnapshot(db, e, id, expectedBoot, { withdrawn: true }));
+  } finally {
+    db.close();
+  }
+});
+
+test('actual SQLite default hold is normalized once; explicit hold and prior native actions are never overridden', async () => {
+  const { initializeDynamicBrokerMode } = await import('../supervised-broker.mjs');
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:'),
+    id = 'a'.repeat(32);
+  db.exec(`create table broker_mode(id text primary key,value text);
+    create table broker_journal(seq integer primary key,id text,state text);
+    create table broker_dispatch(id text primary key);
+    create table broker_lane(runner integer,id text);
+    create table broker_grant(owner text,claim text,invocation text);`);
+  const e = {
+    admission: { id, expiresAt: Date.now() + 60000 },
+    request: { profileId: 'bounded-engineering-v1', claimIdentity: 'claim', invocation: 'invocation' },
+    runnerUid: 42,
+  };
+  db.prepare("insert into broker_mode values(?,'hold')").run(id);
+  assert.throws(() => initializeDynamicBrokerMode(db, id, e, () => false));
+  assert.deepEqual(
+    initializeDynamicBrokerMode(db, id, e, () => true),
+    { mode: 'normal', initial: true, replayed: false },
+  );
+  assert.deepEqual(
+    initializeDynamicBrokerMode(db, id, e, () => true),
+    { mode: 'normal', initial: true, replayed: true },
+  );
+  assert.equal(db.prepare('select count(*) n from broker_journal').get().n, 1);
+  db.prepare("update broker_mode set value='hold' where id=?").run(id);
+  db.prepare("insert into broker_journal(id,state) values(?,'mode-hold')").run(id);
+  assert.throws(() => initializeDynamicBrokerMode(db, id, e, () => true));
+  assert.equal(db.prepare('select value from broker_mode where id=?').get(id).value, 'hold');
+  db.prepare('delete from broker_journal').run();
+  db.prepare('insert into broker_dispatch values(?)').run(id);
+  assert.throws(() => initializeDynamicBrokerMode(db, id, e, () => true));
+  db.close();
 });

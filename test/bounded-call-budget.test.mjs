@@ -117,3 +117,36 @@ for (const executorId of ['main', 'freellmapi'])
     assert.deepEqual(await fs.readFile(path.join(dir, 'bounded-model-session.json')), markerBefore);
     assert.equal(hits, 12);
   });
+
+test('deferred gate clock starts exactly once after verified dispatch; old expired ledgers cannot be rearmed', () => {
+  const db = new DatabaseSync(':memory:');
+  let now = 1000;
+  const opts = { deferUntilVerifiedDispatch: true };
+  let budget = boundedCallBudget(db, 'synthetic/docs', () => now, opts);
+  assert.equal(budget.deadline, 0);
+  assert.equal(budget.ready(1000000), true);
+  now = 200000; // setup exceeded the entire original 140s clock
+  assert.equal(budget.ready(1000000), true);
+  assert.throws(() => budget.admit(body('synthetic/docs')), { statusCode: 504 });
+  assert.equal(db.prepare('select calls from bounded_call_budget').get().calls, 0);
+  assert.equal(budget.armVerifiedDispatch(1000000), 340000);
+  assert.equal(JSON.parse(budget.admit(body('synthetic/docs'))).max_tokens, 1250);
+  now += 20000;
+  budget = boundedCallBudget(db, 'synthetic/docs', () => now, opts);
+  assert.equal(budget.armVerifiedDispatch(1000000), 340000);
+  now = 340000;
+  assert.throws(() => budget.armVerifiedDispatch(1000000), { statusCode: 504 });
+  assert.equal(budget.deadline, 340000);
+  db.close();
+  const old = new DatabaseSync(':memory:');
+  now = 1000;
+  boundedCallBudget(old, 'synthetic/docs', () => now);
+  now = 200000;
+  const recovered = boundedCallBudget(old, 'synthetic/docs', () => now, opts);
+  assert.equal(recovered.deadline, 141000);
+  assert.equal(recovered.ready(1000000), false);
+  assert.throws(() => recovered.armVerifiedDispatch(1000000), { statusCode: 504 });
+  old.prepare('update bounded_call_budget set expires_at=0').run();
+  assert.throws(() => boundedCallBudget(old, 'synthetic/docs', () => now, opts));
+  old.close();
+});

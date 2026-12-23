@@ -525,3 +525,24 @@ test('process success waits for independent effect across restart', async (t) =>
   await f.controller.tick();
   assert.equal(f.calls.length, 1);
 });
+
+test('engineering long admission requires independent short physical launch authorization', async (t) => {
+  const engineeringScope = { ...scope, profileId: 'bounded-engineering-v1', checkerId: 'code-effect' };
+  const f = await fixture(t, { options: { scope: engineeringScope } });
+  const expiresAt = now0 + 15 * 60_000;
+  const spec = {
+    ...f.spec,
+    profileId: engineeringScope.profileId,
+    launch: { ...f.spec.launch, admission: { ...f.spec.launch.admission, expiresAt } },
+  };
+  assert.throws(() => f.controller.recordAdmission(spec), /trusted live launch/);
+  const authorization = { issuedAt: now0, validUntil: now0 + 120_000, receiptSha256: 'c'.repeat(64) };
+  for (const bad of [
+    { ...authorization, validUntil: now0 + 120_001 },
+    { ...authorization, issuedAt: now0 + 1 },
+    { ...authorization, validUntil: now0 },
+    { ...authorization, receiptSha256: 'bad' },
+  ])
+    assert.throws(() => f.controller.recordAdmission({ ...spec, launchAuthorization: bad }), /trusted live launch/);
+  assert.equal(f.controller.recordAdmission({ ...spec, launchAuthorization: authorization }).state, 'admitted');
+});

@@ -6,7 +6,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { boundedCallBudget } from './bounded-call-budget.mjs';
+import { boundedCallBudget, boundedCallLimits, boundedCallBudgetEncoding } from './bounded-call-budget.mjs';
 import { boundedUnitExecutionConfig } from './bounded-model-profile.mjs';
 import { quotaJournal } from './quota-journal.mjs';
 import { createQuotaRelay } from './quota-opencode.mjs';
@@ -93,7 +93,7 @@ export function enrollModelGate(db, options, route) {
     if (db.prepare("select 1 from sqlite_master where type='table'").get()) deny();
     db.exec('CREATE TABLE model_gate(id INTEGER PRIMARY KEY CHECK(id=1),identity TEXT NOT NULL,route TEXT)');
     db.prepare('INSERT INTO model_gate VALUES(1,?,?)').run(identity, binding);
-    boundedCallBudget(db, model);
+    boundedCallBudget(db, model, Date.now, { deferUntilVerifiedDispatch: true });
     quotaJournal(db);
     db.exec('COMMIT');
   } catch (error) {
@@ -114,8 +114,9 @@ export function modelGateRelay(options) {
   if (!db.prepare('select 1 from bounded_call_budget where id=1').get()) deny();
   const pinned = db.prepare('select identity from model_gate where id=1').get();
   if (pinned?.identity !== identity) deny();
-  const budget = boundedCallBudget(db, model);
-  budget.deadline = Math.min(budget.deadline, policy.expiresAt);
+  const budget = boundedCallBudget(db, model, Date.now, { deferUntilVerifiedDispatch: true });
+  const absoluteDeadline = () => Math.min(policy.expiresAt, sybil ? policy.providerRoute.freeUntil : Infinity);
+  const currentDeadline = () => Math.min(budget.deadline || absoluteDeadline(), absoluteDeadline());
   const baseURL = free
     ? 'http://127.0.0.1:3001/v1'
     : sybil
@@ -123,12 +124,14 @@ export function modelGateRelay(options) {
       : 'https://integrate.api.nvidia.com/v1';
   const target = new URL(openAICompatibleEndpoints(baseURL, { allowLoopback: free }).chat);
   const gate = {
+    // Bound body read while the per-attempt model clock is still unarmed.
+    preflightDeadline: () => Math.min(currentDeadline(), Date.now() + boundedCallLimits.durationMs),
     authorization: 'Bearer ' + credential,
+    beforeDispatch() {
+      if (budget.deadline <= 0 || Date.now() >= currentDeadline() || verifyLive(scopeHash) !== true) deny();
+      if (sybil) accountGate.reserve(scopeHash, policy.providerRoute.freeUntil);
+    },
     ...(sybil && {
-      beforeDispatch() {
-        if (Date.now() >= budget.deadline || verifyLive(scopeHash) !== true) deny();
-        accountGate.reserve(scopeHash, policy.providerRoute.freeUntil);
-      },
       response(r) {
         if (r.statusCode === 429) accountGate.throttle(scopeHash, r.headers['retry-after']);
       },
@@ -142,7 +145,7 @@ export function modelGateRelay(options) {
       );
     },
     allow(bytes) {
-      if (Date.now() >= budget.deadline || verifyLive(scopeHash) !== true) return false;
+      if (Date.now() >= currentDeadline() || verifyLive(scopeHash) !== true) return false;
       let body;
       try {
         body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -177,11 +180,11 @@ export function modelGateRelay(options) {
         )
       )
         return false;
-      if (!free) return budget.deadline;
+      if (!free) return budget.armVerifiedDispatch(absoluteDeadline());
       try {
         const route = verifyRoute(scopeHash);
         return db.prepare('select route from model_gate where id=1').get()?.route === routeBinding(route, model)
-          ? Math.min(budget.deadline, route.expiresAt)
+          ? budget.armVerifiedDispatch(Math.min(absoluteDeadline(), route.expiresAt))
           : false;
       } catch {
         return false;
@@ -271,8 +274,20 @@ export async function publishModelGate(id, { runnerGid, ...options }) {
     };
     close.assertReady = () => {
       validateDirectory();
-      const saved = db.prepare('select calls,expires_at from bounded_call_budget where id=1').get();
-      if (!saved || saved.calls !== 0 || Math.min(saved.expires_at, options.policy.expiresAt) <= Date.now()) deny();
+      const saved = db
+        .prepare('select calls,output_reserved,expires_at,limits_json from bounded_call_budget where id=1')
+        .get();
+      if (
+        !saved ||
+        saved.calls !== 0 ||
+        saved.output_reserved !== 0 ||
+        options.policy.expiresAt <= Date.now() ||
+        !Number.isSafeInteger(saved.expires_at) ||
+        saved.expires_at < 0 ||
+        (saved.expires_at === 0 && saved.limits_json !== boundedCallBudgetEncoding(true)) ||
+        (saved.expires_at !== 0 && saved.expires_at <= Date.now())
+      )
+        deny();
       if (
         options.policy.budgetBasis === 'owner-sybil-free' &&
         options.accountGate.ready(scopeHash, options.policy.providerRoute.freeUntil) !== true

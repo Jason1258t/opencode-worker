@@ -1,5 +1,5 @@
 /* eslint no-shadow: "error" */
-import { createHash, createPublicKey, randomBytes, X509Certificate } from 'node:crypto';
+import { createHash, createPublicKey, randomBytes, X509Certificate, verify } from 'node:crypto';
 import {
   mkdirSync,
   writeFileSync,
@@ -12,6 +12,7 @@ import {
   chmodSync,
   lstatSync,
   renameSync,
+  unlinkSync,
   readdirSync,
   constants,
 } from 'node:fs';
@@ -23,12 +24,15 @@ import {
   rootMigrationDirectory,
   readRootMigrationFile,
   readEngineeringRoute,
+  readEngineeringManifest,
+  verifyEngineeringRouteManifest,
+  canonicalEngineeringJson,
 } from '../common/index.mjs';
 import { run } from '../../process.mjs';
 import { verifyRegistrationReceipt } from './engineering-registration.mjs';
 import { gateReady } from '../../supervised-gate-ready.mjs';
 import { ordinaryScopeDigest } from '../../ordinary-execution.mjs';
-import { validateDispatchEnrollment, dispatchScopeHash } from '../../supervised-broker.mjs';
+import { validateDispatchEnrollment, dispatchScopeHash, readReleasedReservation } from '../../supervised-broker.mjs';
 import { validateSupervisedDocuments } from '../../ordinary-fixed-unit.mjs';
 import { supervisedUnits } from '../../supervised-units.mjs';
 import { checkBoundedExecutorAdmission } from '../../bounded-executor-admission.mjs';
@@ -873,6 +877,218 @@ export async function awaitEngineeringGateReady(
   deny();
 }
 
+/** A successfully drained retained Type=exec unit can remain active/exited.
+ * Only the exact independently released native reservation may be normalized
+ * after pool retirement: the broker verifier checks pinned unit, empty cgroup,
+ * absent runner UID, no Unit.Job and immutable release identity. */
+// A retired scope's Root coordinator may be finishing its independent release
+// tick. Never stop that coordinator, or recycle its native role IDs before it exits.
+export async function retiredLifecycleQuiescent(id, systemctl = manager) {
+  if (!/^[a-f0-9]{32}$/.test(id)) deny();
+  const unit = 'ocw-engineering-lifecycle@' + id + '.service';
+  const show = (name) => systemctl(['show', '--value', '-p', name, unit]);
+  const loaded = await show('LoadState');
+  if (loaded === 'not-found') return true; // legacy scope, no instantiated coordinator
+  if (loaded !== 'loaded') return false;
+  if (!['inactive', 'failed'].includes(await show('ActiveState'))) return false;
+  return (await show('MainPID')) === '0' && (await show('ControlGroup')) === '';
+}
+
+export async function stopVerifiedRetiredRunner(receipt, systemctl = manager, readReleased = readReleasedReservation) {
+  if (!receipt || !/^[a-f0-9]{32}$/.test(receipt.id) || receipt.physical !== 'released') deny();
+  const id = receipt.id,
+    unit = 'ocw-supervised-' + id + '.service',
+    show = (property) => systemctl(['show', '--value', '-p', property, unit]);
+  if ((await show('LoadState')) === 'not-found' || (await show('ActiveState')) === 'inactive') return;
+  const active = await show('ActiveState'),
+    sub = await show('SubState');
+  if (!((active === 'active' && sub === 'exited') || (active === 'failed' && sub === 'failed'))) deny();
+  const proof = readReleased(id);
+  if (
+    proof.id !== id ||
+    proof.scopeHash !== receipt.scopeHash ||
+    proof.released !== true ||
+    hash(canonicalEngineeringJson(proof)) !== receipt.rootReleaseSha256
+  )
+    deny();
+  await systemctl(['stop', unit]);
+  if ((await show('ActiveState')) === 'failed') {
+    if ((await show('MainPID')) !== '0' || (await show('ControlGroup')) !== '') deny();
+    await systemctl(['reset-failed', unit]);
+  }
+  if ((await show('ActiveState')) !== 'inactive' || !same(proof, readReleased(id))) deny();
+}
+
+export const engineeringNativeActivationOrder = Object.freeze({
+  prerequisite: Object.freeze(['broker', 'observer', 'witness', 'pair', 'engineering-semantic', 'gate']),
+  afterReadiness: Object.freeze(['engineering-attest', 'admission']),
+});
+
+async function startNativeActor(id, role) {
+  if (
+    ![...engineeringNativeActivationOrder.prerequisite, ...engineeringNativeActivationOrder.afterReadiness].includes(
+      role,
+    )
+  )
+    deny();
+  const unit = 'ocw-' + role + '-' + id + '.service';
+  if ((await manager(['show', '--value', '-p', 'ActiveState', unit])) !== 'active') await manager(['start', unit]);
+  if ((await manager(['show', '--value', '-p', 'ActiveState', unit])) !== 'active') deny();
+}
+function actorSocket(root, name, uid, gid) {
+  const d = lstatSync(join(root, name.directory));
+  if (!d.isDirectory() || d.uid !== uid || d.gid !== gid || (d.mode & 0o7777) !== 0o750) deny();
+  const st = lstatSync(join(root, name.directory, name.socket));
+  if (!st.isSocket() || st.uid !== uid || st.gid !== gid || st.nlink !== 1 || (st.mode & 0o7777) !== 0o660) deny();
+  return true;
+}
+async function startReadyActors(id, root, roles, manifest, expiresAt) {
+  for (const role of engineeringNativeActivationOrder.afterReadiness) await startNativeActor(id, role);
+  for (const [directory, socket, uid, gid] of [
+    ['engineering-attest', 'attest.sock', roles.effectUid, manifest.semanticGid],
+    ['admission', 'launch.sock', roles.admissionUid, roles.controlGid],
+  ]) {
+    await awaitEngineeringGateReady(id, expiresAt, { check: () => actorSocket(root, { directory, socket }, uid, gid) });
+  }
+  for (const role of engineeringNativeActivationOrder.afterReadiness)
+    if ((await manager(['show', '--value', '-p', 'ActiveState', 'ocw-' + role + '-' + id + '.service'])) !== 'active')
+      deny();
+}
+
+/** The local readiness proof may only be renewed for the same unstarted
+ * native scope. The previous signed proof and server CAS receipt are immutable.
+ * Root's guard independently rechecks exact pending queue, no local intent,
+ * and current applied pool/control version before each publication. */
+export async function renewEngineeringNativeReadiness({ candidate, profileSha256, client, guard }) {
+  if (process.platform !== 'linux' || process.getuid() !== 0 || typeof guard !== 'function') deny();
+  const id = candidate.admission.id,
+    root = join('/var/lib/ocw-supervised', id),
+    stage = join(staging, id);
+  if (!/^[a-f0-9]{32}$/.test(id) || candidate.admission.expiresAt <= Date.now()) deny();
+  rootMigrationDirectory(root);
+  rootMigrationDirectory(stage);
+  const e = rootJson(join(root, 'dispatch-enrollment.json')),
+    spec = rootJson(join(root, 'documents.json')),
+    roles = rootJson(join(root, 'launch-roles.json')),
+    pins = rootJson(join(root, 'execution-pins.json')),
+    fullRoles = { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid };
+  const manifest = readEngineeringManifest({ root, scopeHash: spec.scopeHash, e, roles: fullRoles, pins });
+  const reader = join(root, 'engineering-ready.json'),
+    writer = join(root, 'engineering-writer-ready.json'),
+    oldReader = readRootMigrationFile(reader, 8192),
+    oldWriter = readRootMigrationFile(writer, 8192);
+  const old = JSON.parse(oldReader),
+    prior = verifyRegistrationReceipt(await client.read(candidate, profileSha256), candidate, profileSha256);
+  if (!same(candidate.request, e.request) || !same(candidate.admission, e.admission) || prior.state !== 'ready') deny();
+  verifyEngineeringRouteManifest({
+    ...manifest,
+    ready: old,
+    scopeHash: spec.scopeHash,
+    e,
+    roles: fullRoles,
+    pins,
+    fresh: false,
+  });
+  if (old.record.validUntil > Date.now()) return false;
+  const writerRecord = (bytes, fresh) => {
+    const value = JSON.parse(bytes),
+      record = value.record,
+      signature = Buffer.from(value.signature ?? '', 'base64'),
+      key = createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pins.pairScope[15], 'base64') });
+    if (
+      !same(Object.keys(value).sort(), ['record', 'signature']) ||
+      !same(Object.keys(record).sort(), ['issuedAt', 'manifestSha256', 'protocol', 'scopeHash']) ||
+      record.protocol !== 'ocw-engineering-writer-ready-v1' ||
+      record.scopeHash !== spec.scopeHash ||
+      record.manifestSha256 !== manifest.manifestSha256 ||
+      !Number.isSafeInteger(record.issuedAt) ||
+      record.issuedAt > Date.now() ||
+      (fresh && Date.now() - record.issuedAt >= 60000) ||
+      signature.length !== 64 ||
+      signature.toString('base64') !== value.signature ||
+      !verify(null, Buffer.from(JSON.stringify(record)), key, signature)
+    )
+      deny();
+    return record;
+  };
+  const previousWriter = writerRecord(oldWriter, false);
+  if (!(await guard()) || !(await gateReady(id))) deny();
+  const history = join(stage, 'readiness-renewals');
+  if (!lstatSync(history, { throwIfNoEntry: false })) dir(history);
+  rootMigrationDirectory(history);
+  const previous = readdirSync(history);
+  const latest = previous.toSorted().at(-1);
+  if (
+    latest &&
+    (!lstatSync(join(history, latest, 'receipt.json'), { throwIfNoEntry: false }) ||
+      rootJson(join(history, latest, 'receipt.json')).newReader !== hash(oldReader))
+  )
+    deny();
+  if (
+    previous.length >= 2 ||
+    previous.some(
+      (n) => !/^renew-[0-9]+$/.test(n) || !lstatSync(join(history, n, 'receipt.json'), { throwIfNoEntry: false }),
+    )
+  )
+    deny();
+  const attempt = dir(join(history, 'renew-' + Date.now()));
+  const hold = join(root, 'readiness-renewal-hold.json');
+  const holdRecord = { id, scopeHash: spec.scopeHash, previousReadySha256: hash(oldReader) };
+  put(hold, holdRecord);
+  syncDir(root);
+  put(join(attempt, 'writer.before.json'), oldWriter, 0, 0, 0o400);
+  put(join(attempt, 'reader.before.json'), oldReader, 0, 0, 0o400);
+  put(join(attempt, 'intent.json'), {
+    id,
+    scopeHash: spec.scopeHash,
+    controlVersion: e.taskServiceStateVersion,
+    oldWriter: hash(oldWriter),
+    oldReader: hash(oldReader),
+  });
+  syncDir(attempt);
+  syncDir(history);
+  const replace = (target, before, after) => {
+    if ((lstatSync(target).mode & 0o7777) !== 0o444 || !readRootMigrationFile(target, 8192).equals(before)) deny();
+    const temporary = target + '.renew-' + randomBytes(8).toString('hex');
+    put(temporary, after);
+    renameSync(temporary, target);
+    syncDir(root);
+  };
+  const writerTimeout = engineeringNativeStartTimeout('ready-writer', e.admission.expiresAt);
+  await manager(['start', 'ocw-engineering-ready-writer-' + id + '.service'], writerTimeout);
+  const newWriter = readRootMigrationFile(join('/run/ocw-supervised', id, 'engineering-ready-writer.json'), 8192);
+  if (writerRecord(newWriter, true).issuedAt <= previousWriter.issuedAt || !(await guard())) deny();
+  put(join(attempt, 'writer.after.json'), newWriter, 0, 0, 0o400);
+  replace(writer, oldWriter, newWriter);
+  const readerTimeout = engineeringNativeStartTimeout('ready', e.admission.expiresAt);
+  await manager(['start', 'ocw-engineering-ready-' + id + '.service'], readerTimeout);
+  const newReader = readRootMigrationFile(join('/run/ocw-supervised', id, 'engineering-ready.json'), 8192),
+    ready = JSON.parse(newReader);
+  verifyEngineeringRouteManifest({ ...manifest, ready, scopeHash: spec.scopeHash, e, roles: fullRoles, pins });
+  if (ready.record.issuedAt <= old.record.issuedAt || !(await guard())) deny();
+  put(join(attempt, 'reader.after.json'), newReader, 0, 0, 0o400);
+  put(join(attempt, 'receipt.json'), {
+    id,
+    scopeHash: spec.scopeHash,
+    controlVersion: e.taskServiceStateVersion,
+    oldWriter: hash(oldWriter),
+    oldReader: hash(oldReader),
+    newWriter: hash(newWriter),
+    newReader: hash(newReader),
+    validUntil: ready.record.validUntil,
+    readOnly: true,
+  });
+  syncDir(attempt);
+  replace(reader, oldReader, newReader);
+  // Actors already serving the old binding revalidate the fresh file; an
+  // inactive actor may be started only after verified local route readiness.
+  await startReadyActors(id, root, roles, manifest.manifest, e.admission.expiresAt);
+  if (!same(rootJson(hold), holdRecord)) deny();
+  unlinkSync(hold);
+  syncDir(root);
+  return true;
+}
+
 /** Prepare infrastructure only, not the runner. The existing model gate
  * verifies the physical runner separately, so a ready gate never authorizes
  * an inference. CAS ready is recorded only after the actual route witness. */
@@ -911,24 +1127,6 @@ export async function activateEngineeringNative({ candidate, profileSha256, clie
   }
   const runner = 'ocw-supervised-' + id + '.service';
   if (hash(await fingerprintOf(runner, id, e.unitSha256)) !== e.unitCommandSha256) deny();
-  const start = async (role) => {
-    const unit = 'ocw-' + role + '-' + id + '.service';
-    if (
-      ![
-        'broker',
-        'observer',
-        'witness',
-        'pair',
-        'admission',
-        'engineering-semantic',
-        'engineering-attest',
-        'gate',
-      ].includes(role)
-    )
-      deny();
-    if ((await manager(['show', '--value', '-p', 'ActiveState', unit])) !== 'active') await manager(['start', unit]);
-    if ((await manager(['show', '--value', '-p', 'ActiveState', unit])) !== 'active') deny();
-  };
   const enrollmentIntent = join(stage, 'model-enroll-intent.json'),
     enrollmentReceipt = join(stage, 'model-enroll-receipt.json');
   if (!lstatSync(enrollmentReceipt, { throwIfNoEntry: false })) {
@@ -950,17 +1148,7 @@ export async function activateEngineeringNative({ candidate, profileSha256, clie
     })
   )
     deny();
-  for (const role of [
-    'broker',
-    'observer',
-    'witness',
-    'pair',
-    'admission',
-    'engineering-semantic',
-    'engineering-attest',
-    'gate',
-  ])
-    await start(role);
+  for (const role of engineeringNativeActivationOrder.prerequisite) await startNativeActor(id, role);
   await awaitEngineeringGateReady(id, candidate.admission.expiresAt);
   const file = join(root, 'engineering-ready.json'),
     writer = join(root, 'engineering-writer-ready.json');
@@ -999,6 +1187,7 @@ export async function activateEngineeringNative({ candidate, profileSha256, clie
     hash(await fingerprintOf(runner, id, e.unitSha256)) !== e.unitCommandSha256
   )
     deny();
+  await startReadyActors(id, root, roles, manifest, candidate.admission.expiresAt);
   if (candidate.admission.expiresAt <= Date.now()) deny();
   const ready = await client.activate(candidate, profileSha256, hash(readRootMigrationFile(file, 8192)));
   if (verifyRegistrationReceipt(ready, candidate, profileSha256).state !== 'ready') deny();

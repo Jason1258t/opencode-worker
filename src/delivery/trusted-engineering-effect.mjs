@@ -142,7 +142,7 @@ function ticket(context, artifact, prepared, approval, now = Date.now(), histori
       pos(issuedAt) &&
       pos(validUntil) &&
       validUntil > issuedAt &&
-      validUntil - issuedAt <= 10000 &&
+      validUntil - issuedAt <= 90000 &&
       (historical || (issuedAt <= now && now < validUntil)),
   );
   const p = context.pairScope;

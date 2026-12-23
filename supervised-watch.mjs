@@ -23,7 +23,13 @@ async function watch(id) {
   const witness = new SupervisedProcessWitness(id);
   const service = await serveSupervisedLiveWitness(id);
   try {
-    while (!cancelled() && Date.now() < e.admission.expiresAt + 60000) {
+    const authorization = witness.enrollment.launchAuthorization;
+    // Observational deadline only: it never authorizes inference, and the
+    // fixed runner/gate still enforce their own physical runtime and free cap.
+    const deadline = authorization
+      ? Math.min(authorization.validUntil + 180000, e.admission.expiresAt + 180000)
+      : e.admission.expiresAt + 60000;
+    while (!cancelled() && Date.now() < deadline) {
       if (exists(join(root, 'witness/launch.json'))) {
         const result = witness.terminal();
         if (['process-exited-success', 'definitive-process-failure'].includes(result.phase)) return;

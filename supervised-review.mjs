@@ -141,7 +141,12 @@ export function checkCounter(p, expected, decision, now = Date.now()) {
     issuedAt > now ||
     !Number.isSafeInteger(validUntil) ||
     validUntil <= now ||
-    validUntil - issuedAt > (binding.protocol === 'ordinary-remainder-v1' ? 45000 : 10000) ||
+    validUntil - issuedAt >
+      (binding.protocol === 'ordinary-remainder-v1'
+        ? 45000
+        : binding.protocol === 'ordinary-engineering-check-v1'
+          ? 90000
+          : 10000) ||
     !verify(null, counterData(p, scope), keyAt(p, 14), Buffer.from(operatorSignature, 'base64'))
   )
     deny();
@@ -289,7 +294,7 @@ async function engineeringReview({ action, id, ctx, pins, roles, read, inspect }
   if (action === 'approve') {
     if (uid !== roles.operatorUid) deny();
     const issuedAt = Date.now(),
-      ticket = { ...scope, issuedAt, validUntil: issuedAt + 10000 };
+      ticket = { ...scope, issuedAt, validUntil: issuedAt + 90000 };
     return {
       scope: ticket,
       operatorSignature: sign(null, counterData(p, ticket), pairSigningKey(pins, 14)).toString('base64'),
@@ -312,7 +317,14 @@ async function engineeringReview({ action, id, ctx, pins, roles, read, inspect }
     deny();
   checkCounter(p, scope, approval, check.scope.issuedAt);
   const fence = read('operator/fence');
-  if (fence.scopeHash !== scopeHash || fence.reportId !== scope.reportId) deny();
+  if (
+    fence.scopeHash !== scopeHash ||
+    fence.reportId !== scope.reportId ||
+    (decision.completionId !== undefined &&
+      (fence.completionId !== decision.completionId ||
+        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(decision.completionId)))
+  )
+    deny();
   if (action === 'effect') {
     if (uid !== 0) deny();
     const observed = readSupervisedReleaseObservation(id);
@@ -348,6 +360,7 @@ async function engineeringReview({ action, id, ctx, pins, roles, read, inspect }
         recordedAt: Date.now(),
         reportId: scope.reportId,
         fence: fence.fence,
+        ...(decision.completionId !== undefined && { completionId: decision.completionId }),
       },
       binding,
       'code-effect',
@@ -367,6 +380,7 @@ async function engineeringReview({ action, id, ctx, pins, roles, read, inspect }
   )
     deny();
   const binding = read('activation/completion', e.controllerUid);
+  if (decision.completionId !== undefined && binding.completionId !== decision.completionId) deny();
   terminalIntent(scope.receipt, fence.fence, binding.completionId);
   if (
     !same(binding, {

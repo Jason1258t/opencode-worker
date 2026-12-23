@@ -59,7 +59,8 @@ for (const free of [false, true])
     enrollModelGate(db, options, route);
     assert.throws(() => enrollModelGate(db, options, route));
     assert.throws(() => modelGateRelay({ ...options, db, scopeHash: 'c'.repeat(64) }));
-    const deadline = db.prepare('select expires_at from bounded_call_budget').get().expires_at;
+    let deadline = db.prepare('select expires_at from bounded_call_budget').get().expires_at;
+    assert.equal(deadline, 0);
     const report = () =>
       gateReport(db, options.scopeHash, { executorId, queueId: 'fixture', generation: 1, attempt: 1 });
     assert.equal(report().events.length, 0);
@@ -100,6 +101,7 @@ for (const free of [false, true])
               socketPath,
               path: '/v1/chat/completions',
               method: 'POST',
+              agent: false,
               headers: {
                 authorization: 'Bearer ' + token,
                 'content-type': 'application/json',
@@ -128,12 +130,18 @@ for (const free of [false, true])
           assert.equal(await send(), 403);
           route.keyRecord = 'fixture';
         }
+        assert.equal(db.prepare('select expires_at from bounded_call_budget').get().expires_at, deadline);
         for (let i = 0; i < 6; i++) assert.equal(await send(), round === 0 && i === 0 ? 429 : 200);
         if (round) assert.equal(await send(), 429);
       } finally {
         await relay.close();
       }
-      assert.equal(db.prepare('select expires_at from bounded_call_budget').get().expires_at, deadline);
+      const armed = db.prepare('select expires_at from bounded_call_budget').get().expires_at;
+      if (round === 0) {
+        assert.ok(armed > Date.now());
+        deadline = armed;
+      }
+      assert.equal(armed, deadline);
       assert.equal(db.prepare('select count(*) n from physical_call_observations').get().n, received.length);
       assert.equal(db.prepare('select count(*) n from quota_http_calls where status=429').get().n, 1);
       const snapshot = report();

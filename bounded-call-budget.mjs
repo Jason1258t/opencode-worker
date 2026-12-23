@@ -7,32 +7,88 @@ export const boundedCallLimits = Object.freeze({
   durationMs: 140000,
 });
 
-export function boundedCallBudget(db, model, now = Date.now) {
+export const boundedCallBudgetEncoding = (deferred = false) =>
+  JSON.stringify(deferred ? { ...boundedCallLimits, clock: 'verified-dispatch-v1' } : boundedCallLimits);
+
+export function boundedCallBudget(db, model, now = Date.now, { deferUntilVerifiedDispatch = false } = {}) {
+  if (typeof deferUntilVerifiedDispatch !== 'boolean') throw Error('Неверный режим бюджета');
   if (typeof model !== 'string' || !model || model.length > 128) throw Error('Неверная модель бюджета');
   db.exec(`CREATE TABLE IF NOT EXISTS bounded_call_budget(
     id INTEGER PRIMARY KEY CHECK(id=1), model TEXT NOT NULL, limits_json TEXT NOT NULL,
     expires_at INTEGER NOT NULL, calls INTEGER NOT NULL, output_reserved INTEGER NOT NULL,
     local_refusals INTEGER NOT NULL, last_refusal TEXT)`);
-  const limits = JSON.stringify(boundedCallLimits);
+  const limits = boundedCallBudgetEncoding(deferUntilVerifiedDispatch);
   db.prepare(`INSERT OR IGNORE INTO bounded_call_budget VALUES(1,?,?,?,0,0,0,NULL)`).run(
     model,
     limits,
-    now() + boundedCallLimits.durationMs,
+    deferUntilVerifiedDispatch ? 0 : now() + boundedCallLimits.durationMs,
   );
   const state = () => db.prepare('SELECT * FROM bounded_call_budget WHERE id=1').get();
   const saved = state();
-  if (saved.model !== model || saved.limits_json !== limits || !Number.isSafeInteger(saved.expires_at))
+  if (
+    saved.model !== model ||
+    (saved.limits_json !== limits &&
+      !(deferUntilVerifiedDispatch && saved.limits_json === boundedCallBudgetEncoding() && saved.expires_at > 0)) ||
+    !Number.isSafeInteger(saved.expires_at) ||
+    saved.expires_at < 0 ||
+    (saved.expires_at === 0 && (!deferUntilVerifiedDispatch || saved.limits_json !== boundedCallBudgetEncoding(true)))
+  )
     throw Error('Бюджет попытки не совпал');
+  const canArm = saved.limits_json === boundedCallBudgetEncoding(true);
   function reject(reason, statusCode) {
     db.prepare('UPDATE bounded_call_budget SET local_refusals=local_refusals+1,last_refusal=? WHERE id=1').run(reason);
     throw Object.assign(Error('Локальный бюджет попытки удержан'), { boundedRejection: true, statusCode });
   }
   return {
-    deadline: saved.expires_at,
+    get deadline() {
+      return state().expires_at;
+    },
+    ready(absoluteDeadline) {
+      const row = state();
+      return (
+        Number.isSafeInteger(absoluteDeadline) &&
+        absoluteDeadline > now() &&
+        row.calls === 0 &&
+        row.output_reserved === 0 &&
+        (row.expires_at === 0 ? canArm : row.expires_at > now())
+      );
+    },
+    // Root-protected model gate invokes this only after live runner registration
+    // and request validation. Zero is an explicitly new unarmed ledger, never an
+    // expired existing ledger. CAS preserves the first arm across crashes/retries.
+    armVerifiedDispatch(absoluteDeadline) {
+      if (!deferUntilVerifiedDispatch || !Number.isSafeInteger(absoluteDeadline) || absoluteDeadline <= now())
+        reject('deadline', 504);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = state();
+        if (row.expires_at === 0) {
+          if (!canArm || row.calls !== 0 || row.output_reserved !== 0) throw Error('Бюджет попытки не совпал');
+          const start = now(),
+            deadline = Math.min(start + boundedCallLimits.durationMs, absoluteDeadline);
+          if (
+            deadline <= start ||
+            db
+              .prepare(
+                'UPDATE bounded_call_budget SET expires_at=? WHERE id=1 AND expires_at=0 AND calls=0 AND output_reserved=0',
+              )
+              .run(deadline).changes !== 1
+          )
+            throw Error('Бюджет попытки удержан');
+        }
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      const deadline = Math.min(state().expires_at, absoluteDeadline);
+      if (deadline <= now()) reject('deadline', 504);
+      return deadline;
+    },
     responseBytes: boundedCallLimits.responseBytes,
     requestBytes: boundedCallLimits.requestBytes,
     refuse: reject,
-    admit(bytes, deadline = saved.expires_at) {
+    admit(bytes, deadline = state().expires_at) {
       if (!Buffer.isBuffer(bytes) || bytes.length > boundedCallLimits.requestBytes) reject('request-bytes', 413);
       let body;
       try {

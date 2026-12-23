@@ -5,7 +5,12 @@ import { isDeepStrictEqual } from 'node:util';
 
 // Только для изолированного контроллера #1048. У runner нет доступа к контроллеру и источнику свидетельств.
 // readTrustedLaunch читает защищённую запись живого запуска под отдельной учётной записью.
-export async function registerTaskServiceAdmission({ controller, taskService, readTrustedLaunch }) {
+export async function registerTaskServiceAdmission({
+  controller,
+  taskService,
+  readTrustedLaunch,
+  readLaunchAuthorization,
+}) {
   const before = structuredClone(await readTrustedLaunch());
   if (!before?.launch || !before?.request) throw Error('Нет доверенной записи запуска');
   const { ref, devId, launch, request } = before;
@@ -41,7 +46,16 @@ export async function registerTaskServiceAdmission({ controller, taskService, re
   )
     throw Error('Свидетельство запуска изменилось');
   // Сам контроллер вновь сверяет неизменяемую область, срок, идентификаторы systemd и номер попытки.
-  return controller.recordAdmission({ launch, startReceipt: expected, queuedRev: expectedRev, executorId, profileId });
+  const launchAuthorization =
+    profileId === ENGINEERING_PROFILE && readLaunchAuthorization ? await readLaunchAuthorization(before) : undefined;
+  return controller.recordAdmission({
+    launch,
+    startReceipt: expected,
+    queuedRev: expectedRev,
+    executorId,
+    profileId,
+    ...(launchAuthorization && { launchAuthorization }),
+  });
 }
 
 // Контроллер получает только операции сверки. Маршрутов запуска или повторного захвата здесь нет.

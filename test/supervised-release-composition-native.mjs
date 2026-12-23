@@ -11,6 +11,8 @@ import assert from 'node:assert/strict';
 import { openSupervisedBroker, brokerSigningBytes, dispatchScopeHash } from '../supervised-broker.mjs';
 import { prepareDispatchPermit, validateAuthorityClientConfig } from '../supervised-dispatch-permit.mjs';
 import { prepareReleasePermit } from '../supervised-release-permit.mjs';
+import { enrollModelGate, modelGateRelay } from '../supervised-model-gate.mjs';
+import { currentRunner, gateReport } from '../supervised-gate-service.mjs';
 import { reservationSnapshot } from '../supervised-reservation-observer.mjs';
 if (
   process.platform !== 'linux' ||
@@ -55,6 +57,10 @@ const capture = (name, value) => fs.writeFileSync(join(evidence, name + '.json')
 let child,
   liveService,
   relay,
+  modelRelay,
+  modelDb,
+  modelUpstream,
+  restoreModelTransport,
   namespaceCreated = false,
   sourceCreated = false,
   unitCreated = false,
@@ -282,9 +288,31 @@ try {
     relay.once('error', reject);
     relay.listen(0, '127.0.0.1', resolve);
   });
+  const fixtureExecutor = ready.request.executorId;
+  assert.ok(['main', 'freellmapi'].includes(fixtureExecutor));
+  const fixtureProvider = fixtureExecutor === 'main' ? 'nvidia' : 'freellmapi';
+  const fixtureModel = fixtureExecutor === 'main' ? 'fixture/lifecycle-model' : 'auto:ocw-groq';
+  const fixtureInference = 'fixture-local-inference-' + randomBytes(16).toString('hex');
+  const modelProofDir = join(source, 'model-proof');
+  fs.mkdirSync(modelProofDir, { mode: 0o700 });
+  const runnerGid = Number(run('/usr/bin/id', ['-g', users[1]]));
+  fs.chownSync(modelProofDir, uids[1], runnerGid);
+  const modelRunner =
+    closureKind === 'terminal'
+      ? `
+    while(!fs.existsSync(${JSON.stringify(source + '/model-go')})){if(Date.now()>end)process.exit(3);await new Promise(r=>setTimeout(r,25));}
+    const result=await new Promise((resolve,reject)=>{
+      const req=http.request({socketPath:${JSON.stringify(source + '/model.sock')},path:'/v1/chat/completions',method:'POST',agent:false,headers:{authorization:'Bearer '+${JSON.stringify(fixtureInference)},'content-type':'application/json'}},async(res)=>{
+        const body=Buffer.concat(await Array.fromAsync(res)).toString();resolve({status:res.statusCode,body});
+      });req.on('error',reject);req.end(JSON.stringify({model:${JSON.stringify(fixtureModel)},messages:[{role:'user',content:'synthetic native fixture'}],max_tokens:256,stream:false}));
+    });
+    if(result.status!==200||!result.body.includes('fixture-model-ok'))process.exit(4);
+    fs.writeFileSync(${JSON.stringify(join(modelProofDir, 'result.json'))},JSON.stringify({status:result.status,synthetic:true}),{flag:'wx',mode:0o600});
+  `
+      : '';
   fs.writeFileSync(
     source + '/barrier.mjs',
-    `import fs from 'node:fs';\nconst end=Date.now()+45000;\nwhile(!fs.existsSync(${JSON.stringify(source + '/main-release')})){if(Date.now()>end)process.exit(2);await new Promise(r=>setTimeout(r,25));}\n`,
+    `import fs from 'node:fs';import http from 'node:http';\nconst end=Date.now()+45000;\n${modelRunner}\nwhile(!fs.existsSync(${JSON.stringify(source + '/main-release')})){if(Date.now()>end)process.exit(2);await new Promise(r=>setTimeout(r,25));}\n`,
     { mode: 0o444, flag: 'wx' },
   );
   const unitText = `[Service]\nType=exec\nRemainAfterExit=yes\nUser=${uids[1]}\nDynamicUser=no\nRestart=no\nExecStart=${process.execPath} ${source}/barrier.mjs\nNoNewPrivileges=yes\nPrivateNetwork=yes\nKillMode=control-group\nRuntimeMaxSec=55\n`;
@@ -416,6 +444,119 @@ try {
       assert.equal(stopped.state, 'cancelled-reserved-held');
       assert.equal(stopped.neverDispatched, true);
     } else {
+      // The physical unit is network-isolated and only reaches the synthetic
+      // fixture over its exact local model socket. The real relay still checks
+      // independent observed manager/PID/UID/cgroup identity before arming.
+      let liveRegistration = null,
+        upstreamHits = 0;
+      const modelDescriptor = {
+        executorId: fixtureExecutor,
+        profileId: 'bounded-docs-review-v1',
+        model: fixtureProvider + '/' + fixtureModel,
+        transport: 'opencode',
+      };
+      const modelPolicy = {
+        ...modelDescriptor,
+        scopeDigest: 'b'.repeat(64),
+        ok: true,
+        reserveTokens: 15000,
+        budgetBasis: fixtureProvider === 'nvidia' ? 'owner-unlimited' : 'owner-task-budget',
+        expiresAt: e.admission.expiresAt,
+      };
+      const route = {
+        profile: fixtureModel,
+        provider: 'groq',
+        model: 'fixture-model',
+        keyRecord: 'fixture',
+        freeOnly: true,
+        fallback: false,
+        retries: 0,
+        expiresAt: e.admission.expiresAt,
+      };
+      const modelOptions = {
+        scopeHash: dispatchScopeHash(e),
+        descriptor: modelDescriptor,
+        policy: modelPolicy,
+        credential: 'synthetic-upstream-credential-only',
+        sessionHash: createHash('sha256').update(fixtureInference).digest('hex'),
+        verifyRoute: () => route,
+        verifyLive: () => {
+          if (!liveRegistration) return false;
+          const state = Object.fromEntries(
+            run('/usr/bin/systemctl', [
+              'show',
+              '--no-pager',
+              '-p',
+              'ControlGroup,ActiveState,SubState,InvocationID,MainPID,User',
+              unit,
+            ])
+              .split('\n')
+              .map((l) => l.split('=')),
+          );
+          try {
+            return currentRunner(
+              id,
+              e,
+              liveRegistration,
+              state,
+              fs.readFileSync('/proc/' + liveRegistration.pid + '/status', 'utf8'),
+              fs.readFileSync('/proc/' + liveRegistration.pid + '/cgroup', 'utf8'),
+            );
+          } catch {
+            return false;
+          }
+        },
+      };
+      modelDb = new DatabaseSync(join(source, 'model-calls.db'));
+      enrollModelGate(modelDb, modelOptions, fixtureProvider === 'nvidia' ? null : route);
+      assert.equal(modelDb.prepare('select expires_at from bounded_call_budget').get().expires_at, 0);
+      modelUpstream = http.createServer(async (req, res) => {
+        const value = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+        assert.equal(value.model, fixtureModel);
+        assert.equal(value.max_tokens, 256);
+        assert.equal(req.headers.authorization, 'Bearer synthetic-upstream-credential-only');
+        upstreamHits++;
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            choices: [{ message: { content: 'fixture-model-ok' }, finish_reason: 'stop' }],
+            usage: { total_tokens: 5 },
+          }),
+        );
+      });
+      await new Promise((resolve, reject) => {
+        modelUpstream.once('error', reject);
+        modelUpstream.listen(0, '127.0.0.1', resolve);
+      });
+      const transport = fixtureProvider === 'nvidia' ? https : http,
+        originalRequest = transport.request,
+        localRequest = http.request;
+      transport.request = function (url, options, callback) {
+        const address = url instanceof URL ? url : null;
+        const expected =
+          fixtureProvider === 'nvidia'
+            ? 'https://integrate.api.nvidia.com/v1/chat/completions'
+            : 'http://127.0.0.1:3001/v1/chat/completions';
+        if (address?.href === expected)
+          return localRequest.call(
+            http,
+            'http://127.0.0.1:' + modelUpstream.address().port,
+            { ...options, agent: false },
+            callback,
+          );
+        return originalRequest.apply(this, arguments);
+      };
+      restoreModelTransport = () => {
+        transport.request = originalRequest;
+        restoreModelTransport = null;
+      };
+      modelRelay = modelGateRelay({ ...modelOptions, db: modelDb });
+      await new Promise((resolve, reject) => {
+        modelRelay.server.once('error', reject);
+        modelRelay.server.listen(join(source, 'model.sock'), resolve);
+      });
+      fs.chownSync(join(source, 'model.sock'), 0, runnerGid);
+      fs.chmodSync(join(source, 'model.sock'), 0o660);
+      capture('physical-model-budget-unarmed', { fixtureOnly: true, expiresAt: 0, actualCalls: 0 });
       const prepared = await prepareDispatchPermit(id);
       capture('actual-consume-permit', prepared);
       assert.equal(prepared.state, 'prepared');
@@ -478,6 +619,49 @@ try {
       const fresh = as(users[0], [source + '/supervised-live-witness.mjs', 'read', id]);
       capture('independent-live-launch', fresh);
       assert.equal(fresh.launch.invocation, managerInvocation);
+      liveRegistration = { invocation: managerInvocation, pid: String(fresh.launch.pid ?? dispatched.pid) };
+      // If the witness representation does not expose a pid, use the exact
+      // signed broker dispatch record, then independently compare systemd.
+      if (!/^[1-9][0-9]*$/.test(liveRegistration.pid)) {
+        const d = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+        try {
+          liveRegistration.pid = String(d.prepare('select pid from broker_dispatch where id=?').get(id).pid);
+        } finally {
+          d.close();
+        }
+      }
+      assert.equal(modelOptions.verifyLive(), true);
+      fs.writeFileSync(source + '/model-go', 'fixture', { mode: 0o444, flag: 'wx' });
+      for (let n = 0; n < 200 && !fs.existsSync(join(modelProofDir, 'result.json')); n++)
+        await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(JSON.parse(fs.readFileSync(join(modelProofDir, 'result.json'), 'utf8')), {
+        status: 200,
+        synthetic: true,
+      });
+      const modelReport = gateReport(modelDb, dispatchScopeHash(e), {
+        executorId: fixtureExecutor,
+        queueId: request.queueId,
+        attempt: request.attempt,
+        generation: request.generation,
+      });
+      assert.equal(upstreamHits, 1);
+      assert.equal(modelReport.events.length, 1);
+      assert.equal(modelReport.budget.calls, 1);
+      assert.ok(modelReport.budget.expires_at > Date.now());
+      assert.ok(modelReport.budget.expires_at <= e.admission.expiresAt);
+      capture('one-physical-model-call', {
+        fixtureOnly: true,
+        actualLiveVerification: true,
+        upstreamHits,
+        report: modelReport,
+      });
+      await modelRelay.close();
+      modelRelay = null;
+      modelDb.close();
+      modelDb = null;
+      restoreModelTransport();
+      await new Promise((resolve) => modelUpstream.close(resolve));
+      modelUpstream = null;
       fs.writeFileSync(source + '/main-release', 'fixture', { mode: 0o444, flag: 'wx' });
       let kernel;
       for (let n = 0; n < 100; n++) {
@@ -666,10 +850,17 @@ try {
     actualTaskServiceHTTP: true,
     fixtureExclusionNotProductionLock: true,
     scope:
-      'actual closure producer→TLS raw-byte relay→actual OCW→actual Pack; signed root release; fixture effect/attestation/exclusion; consume-before-local-reserve; no model/installed runtime acceptance',
+      'actual closure producer→TLS raw-byte relay→actual OCW→actual Pack; signed root release; terminal scenario real physical runner→verified local model gate→synthetic upstream; fixture effect/attestation/exclusion; no production provider or installed runtime acceptance',
     closureKind,
   });
 } finally {
+  if (modelRelay) await modelRelay.close().catch(() => {});
+  if (modelDb) modelDb.close();
+  if (restoreModelTransport) restoreModelTransport();
+  if (modelUpstream) {
+    modelUpstream.closeAllConnections();
+    await new Promise((resolve) => modelUpstream.close(resolve));
+  }
   if (liveService && liveService.exitCode === null && liveService.signalCode === null) {
     liveService.kill('SIGTERM');
     try {
