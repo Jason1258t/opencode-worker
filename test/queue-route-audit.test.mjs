@@ -160,7 +160,7 @@ test('wrong project, unknown/unassigned, stale/future generation, changed order,
     4: 'hold-canonical-generation-stale',
     5: 'hold-order-mismatch',
     6: 'hold-canonical-denied',
-    7: 'hold-generation-unknown',
+    7: 'hold-malformed-local-record',
     8: 'hold-canonical-not-queued',
   });
   assert.equal(r.report.queued.at(-1).verdict, 'hold-no-local-match');
@@ -308,7 +308,8 @@ test('symlink, hardlink, same file alias, sidecar or tampered identity refused w
   f.finish([]);
   r = f.audit();
   assert.equal(r.status, 2);
-  assert.match(r.stderr, /invalid-or-duplicate-local-identity/);
+  assert.equal(r.report.diagnostics[0].reason, 'identity-mismatch-dev-id');
+  assert.deepEqual(r.report.conflicts, [1, 2]);
 });
 
 test('unexplained pending error and orphan attempt evidence cannot become migratable', (t) => {
@@ -332,5 +333,67 @@ test('unexplained pending error and orphan attempt evidence cannot become migrat
   f.finish([makeRow(1, 'repo-a', 1, 10, 0)]);
   r = f.audit();
   assert.equal(r.status, 2);
-  assert.match(r.stderr, /orphan-task-evidence/);
+  assert.equal(r.report.diagnostics[0].reason, 'orphan-task-evidence');
+});
+
+test('legacy malformed cancelled row is diagnosed, valid unrelated pending remains eligible, same dev held', (t) => {
+  const f = fixture(t);
+  f.alter(f.source, (s) => {
+    const old = s.add('repo-a', taskText(1), 10, 1);
+    s.update(old.id, { status: 'cancelled' });
+    s.db
+      .prepare('UPDATE tasks SET created=0, queue_at=NULL, data=? WHERE id=?')
+      .run(JSON.stringify({ id: old.id, devId: 1, status: 'cancelled', text: taskText(1) }), old.id);
+    s.add('repo-a', taskText(1), 20, 2);
+    s.add('repo-b', taskText(2), 30, 2);
+  });
+  f.finish([makeRow(1, 'repo-a', 2, 20, 0), makeRow(2, 'repo-b', 2, 30, 1)]);
+  const r = f.audit();
+  assert.equal(r.status, 0, r.stderr);
+  const old = r.report.inventory.find((x) => x.status === 'cancelled');
+  assert.equal(old.verdict, 'hold-malformed-local-record');
+  assert.deepEqual(old.validationFailures, [
+    'json-project',
+    'sql-created-at',
+    'json-created-at',
+    'sql-queue-at',
+    'json-generation',
+    'json-attempts',
+  ]);
+  assert.equal(
+    r.report.inventory.find((x) => x.devId === 1 && x.status === 'pending').verdict,
+    'hold-malformed-related-record',
+  );
+  assert.equal(r.report.queued[0].queueId, null);
+  assert.equal(r.report.queued[1].verdict, 'safe-never-started');
+  assert.equal(r.stdout, f.audit().stdout);
+});
+
+test('invalid SQL dev identity is redacted global hold; corrupt JSON with known SQL identity is a scoped hold', (t) => {
+  const f = fixture(t);
+  f.alter(f.source, (s) => {
+    const bad = s.add('repo-a', taskText(1), 10, 1);
+    s.update(bad.id, { status: 'cancelled' });
+    s.db.prepare('UPDATE tasks SET data=? WHERE id=?').run('SECRET-TASK-TEXT corrupt JSON', bad.id);
+    s.add('repo-b', taskText(2), 20, 1);
+  });
+  const queued = [makeRow(2, 'repo-b', 1, 20, 0)];
+  f.finish(queued);
+  let r = f.audit();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.report.queued[0].verdict, 'safe-never-started');
+  f.alter(f.source, (s) => {
+    s.db.prepare("UPDATE tasks SET id=?, dev_id=? WHERE status='cancelled'").run('SECRET-TASK-TEXT malformed id', 0);
+  });
+  f.finish(queued);
+  r = f.audit();
+  assert.equal(r.status, 2, r.stderr);
+  const malformed = r.report.inventory.find((x) => x.status === 'cancelled');
+  assert.equal(malformed.queueId, null);
+  assert.match(malformed.invalidQueueIdSha256, /^[a-f0-9]{64}$/);
+  assert.equal(malformed.devId, null);
+  assert.match(malformed.invalidDevIdSha256, /^[a-f0-9]{64}$/);
+  assert.equal(r.report.diagnostics[0].reason, 'unknown-local-dev-id');
+  assert.equal(r.report.inventory.find((x) => x.devId === 2).verdict, 'hold-global-collision');
+  assert.equal(r.report.queued[0].queueId, null);
 });
