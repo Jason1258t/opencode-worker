@@ -1,0 +1,3 @@
+import './architecture-fixture-cycle-a.mjs';
+
+export const cycleB = true;

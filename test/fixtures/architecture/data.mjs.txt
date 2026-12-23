@@ -1,0 +1,9 @@
+import { value } from './target.js';
+
+export { value as reexported } from './target.js';
+
+export async function loadTarget() {
+  return import('./target.js');
+}
+
+export const direct = value;
