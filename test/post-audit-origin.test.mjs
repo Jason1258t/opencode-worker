@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, readFileSync, readdirSync, lstatSync, symlinkSync } from 'node:fs';
+import {
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+  unlinkSync,
+  mkdirSync,
+  existsSync,
+  readdirSync,
+  lstatSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { engineeringMigrationGate } from '../src/common/engineering-migration.mjs';
@@ -10,11 +21,20 @@ import {
   validateOriginRecord,
   validateOriginPublishStaging,
   validateSuccessorPolicy,
+  validateOriginPolicyEpochs,
+  readOriginPolicyEpochs,
+  readPostAuditOrigins,
+  nextPolicyActivation,
+  policyEpochFilename,
+  policyActivationFilename,
+  originFilename,
+  successorEpochFilename,
   originDigest,
 } from '../src/common/post-audit-origin.mjs';
 import { Store } from '../store.mjs';
 import { Worker } from '../worker.mjs';
 import { publishOrigin } from '../tools/origin-publish.mjs';
+import { withOriginPolicyLock } from '../tools/origin-policy-io.mjs';
 
 const H = 'a'.repeat(64),
   sourceMarker = JSON.stringify(['https://fixture.invalid', ['repo-a', 'repo-b'], 'tfc:pack/pack:', 'engineering-v1']);
@@ -85,12 +105,12 @@ const policy = {
   trackerSiteUrl: 'https://fixture.invalid/dev',
 };
 const parsed = validateOriginPolicy(policy, gate, digest);
-function signed(id = 101) {
+function signed(id = 101, p = policy, key = privateKey, project = 'repo-a', timeShift = 0) {
   const clean = {
     apiVersion: 'task-service/v1',
     id: 'tfc:pack/pack:' + id,
     _externalDevId: id,
-    project: 'repo-a',
+    project,
     workerMayTake: true,
     claimId: null,
     claimHolder: null,
@@ -98,31 +118,38 @@ function signed(id = 101) {
     claimExpiresAt: null,
     doneAt: null,
     result: null,
-    createdAt: 1100,
+    createdAt: 1100 + timeShift,
     title: 'fresh',
     body: 'body',
     kind: 'feature',
     area: null,
   };
   const open = { ...clean, state: 'open', executor: null, rev: 1, queueGeneration: 0, queuedAt: null };
-  const queued = { ...clean, state: 'queued', executor: 'OCWorker', rev: 2, queueGeneration: 1, queuedAt: 1200 };
+  const queued = {
+    ...clean,
+    state: 'queued',
+    executor: 'OCWorker',
+    rev: 2,
+    queueGeneration: 1,
+    queuedAt: 1200 + timeShift,
+  };
   const proof = {
     schema: 1,
     kind: 'task-service-direct-new-origin-v1',
     origin: 'https://fixture.invalid',
-    openObservedAt: 1150,
-    queuedObservedAt: 1250,
+    openObservedAt: 1150 + timeShift,
+    queuedObservedAt: 1250 + timeShift,
     open,
     queued,
   };
   const proofSha256 = originDigest(JSON.stringify(proof));
   const task = {
     id: randomUUID(),
-    project: 'repo-a',
+    project,
     devId: id,
     text: `Dev-задача #${id} «fresh» — dev_get id=${id} — https://fixture.invalid/dev?task=${id}`,
     status: 'pending',
-    createdAt: 1100,
+    createdAt: 1100 + timeShift,
     attempts: [],
     queueGeneration: 1,
     trackerKind: 'feature',
@@ -135,28 +162,36 @@ function signed(id = 101) {
     devId: id,
     project: task.project,
     generation: 1,
-    queuedAt: 1200,
+    queuedAt: 1200 + timeShift,
     rowSha256: originDigest(
-      JSON.stringify([task.id, task.project, task.devId, task.status, task.createdAt, JSON.stringify(task), 1200]),
+      JSON.stringify([
+        task.id,
+        task.project,
+        task.devId,
+        task.status,
+        task.createdAt,
+        JSON.stringify(task),
+        1200 + timeShift,
+      ]),
     ),
     taskSha256: originDigest(JSON.stringify(task)),
     origin: 'post-audit-new-origin',
     proofSha256,
-    createdAt: 1100,
+    createdAt: 1100 + timeShift,
     rev: 2,
   };
   const payload = {
     schema: 1,
     kind: 'post-audit-origin-v1',
     gateSha256: digest,
-    policySha256: originDigest(JSON.stringify(policy)),
-    issuedAt: 1251,
-    releaseUntil: 2251,
+    policySha256: originDigest(JSON.stringify(p)),
+    issuedAt: 1251 + timeShift,
+    releaseUntil: 1251 + timeShift + p.grantMs,
     proof,
     seed,
     task,
   };
-  return { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), privateKey).toString('base64url') };
+  return { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), key).toString('base64url') };
 }
 const row = (p) => ({ ...p.proof.queued, id: p.seed.devId, status: 'queued' });
 test('post-cut unsigned, historical, expired, wrong rev/model data and repeat attempt all hold', () => {
@@ -443,6 +478,238 @@ test('audited successor needs exact retired predecessor, next canonical generati
     assert.deepEqual(store.list(), [closed, p.task]);
   } finally {
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('append-only project epochs preserve earlier grants across expansion, signer rotation and rollback', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'origin-epochs-'));
+  const ops = { readRootMigrationFile: (path) => readFileSync(path), rootMigrationDirectory: () => {} }; // isolated file fixture; native root custody tested by root reader.
+  const write = (name, value) => writeFileSync(join(dir, name), JSON.stringify(value));
+  try {
+    const original = signed(),
+      baseDigest = originDigest(JSON.stringify(policy));
+    const { privateKey: key2, publicKey: pub2 } = generateKeyPairSync('ed25519');
+    const expanded = {
+      ...policy,
+      projects: ['repo-a', 'repo-b'],
+      publicKey: pub2.export({ format: 'pem', type: 'spki' }),
+    };
+    const digest2 = originDigest(JSON.stringify(expanded));
+    write('policy.json', policy);
+    write(originFilename(original.payload.proof.queued.id), original);
+    write(policyEpochFilename(digest2), expanded);
+    const staged = readOriginPolicyEpochs(dir, gate, digest, ops);
+    assert.equal(staged.activeDigest, baseDigest);
+    assert.deepEqual(readPostAuditOrigins(dir, gate, digest, ops), [original.payload]);
+    const newGrant = signed(102, expanded, key2, 'repo-b', 300);
+    const newPath = originFilename(newGrant.payload.proof.queued.id);
+    write(newPath, newGrant);
+    assert.throws(() => readPostAuditOrigins(dir, gate, digest, ops)); // staging is not activation
+    const expand = nextPolicyActivation(staged, digest2, 'expand', digest, 1300);
+    write(policyActivationFilename(expand.revision), expand);
+    let history = readOriginPolicyEpochs(dir, gate, digest, ops);
+    assert.equal(history.revision, 1);
+    assert.equal(history.activeDigest, digest2);
+    assert.deepEqual(
+      new Set(readPostAuditOrigins(dir, gate, digest, ops).map((p) => p.seed.devId)),
+      new Set([101, 102]),
+    );
+    assert.throws(() => validateOriginRecord(original, gate, digest, history.active)); // old key not replaced
+    const premature = signed(105, expanded, key2, 'repo-b', 100); // seen before repo-b approval
+    const prematurePath = originFilename(premature.payload.proof.queued.id);
+    write(prematurePath, premature);
+    assert.throws(() => readPostAuditOrigins(dir, gate, digest, ops));
+    unlinkSync(join(dir, prematurePath));
+    const prior = original.payload.seed,
+      claim = randomUUID(),
+      invocation = randomUUID(),
+      id = prior.devId,
+      scopeHash = 'b'.repeat(64);
+    const retirement = {
+      schema: 1,
+      id: 'a'.repeat(32),
+      scopeHash,
+      queueId: prior.queueId,
+      claimIdentity: claim,
+      invocation,
+      generation: 1,
+      attempt: 1,
+      devId: id,
+      executorId: 'main',
+      kind: 'never-admitted',
+      completionId: invocation,
+      canonicalClosureSha256: H,
+      rootReleaseSha256: H,
+      physical: 'released',
+      verifiedAt: 1410,
+    };
+    const receipt = {
+      schema: 1,
+      protocol: 'task-authority/v1',
+      kind: retirement.kind,
+      taskRef: 'tfc:pack/pack:' + id,
+      taskId: id,
+      completionId: invocation,
+      canonicalClosureReceiptSha256: H,
+      stateVersion: 1,
+      controllerSpkiSha256: H,
+      closureProofSha256: H,
+      verifiedRequest: {
+        queueId: prior.queueId,
+        generation: 1,
+        attempt: 1,
+        project: prior.project,
+        expectedRev: prior.rev,
+        profileId: 'bounded-engineering-v1',
+        claimIdentity: claim,
+        invocation,
+        executorId: 'main',
+      },
+    };
+    const physical = {
+      schema: 1,
+      id: retirement.id,
+      scopeHash,
+      released: true,
+      boot: 'boot',
+      managerInvocation: null,
+      pid: null,
+      currentBoot: 'boot',
+      journalSequence: 1,
+    };
+    const proof = {
+      ...original.payload.proof,
+      kind: 'task-service-direct-successor-v1',
+      openObservedAt: 1450,
+      queuedObservedAt: 1550,
+      open: { ...original.payload.proof.open, workerMayTake: false, rev: 3, queueGeneration: 1 },
+      queued: { ...original.payload.proof.queued, rev: 4, queueGeneration: 2, queuedAt: 1500 },
+      predecessor: { seedSha256: originDigest(JSON.stringify(prior)), retirement, receipt, physical },
+    };
+    const proofHash = originDigest(JSON.stringify(proof));
+    const task = {
+      ...original.payload.task,
+      id: randomUUID(),
+      queueGeneration: 2,
+      migrationOrigin: { kind: 'post-audit-successor', proofSha256: proofHash },
+    };
+    const seed = {
+      ...prior,
+      queueId: task.id,
+      generation: 2,
+      queuedAt: 1500,
+      rev: 4,
+      origin: 'post-audit-successor',
+      proofSha256: proofHash,
+      rowSha256: originDigest(
+        JSON.stringify([task.id, task.project, task.devId, task.status, task.createdAt, JSON.stringify(task), 1500]),
+      ),
+      taskSha256: originDigest(JSON.stringify(task)),
+    };
+    const successor = {
+      ...original.payload,
+      kind: 'post-audit-successor-v1',
+      proof,
+      task,
+      seed,
+      policySha256: digest2,
+      issuedAt: 1551,
+      releaseUntil: 2551,
+    };
+    const next = {
+      payload: successor,
+      signature: sign(null, Buffer.from(JSON.stringify(successor)), key2).toString('base64url'),
+    };
+    const nextPath = originFilename(proof.queued.id, 2);
+    write(nextPath, next);
+    assert.throws(() => readPostAuditOrigins(dir, gate, digest, ops)); // separate exact epoch successor opt-in
+    write(successorEpochFilename(digest2, baseDigest), {
+      schema: 1,
+      gateSha256: digest,
+      policySha256: digest2,
+      enabled: true,
+    });
+    assert.equal(readPostAuditOrigins(dir, gate, digest, ops).length, 3); // predecessor old signer, successor new signer
+
+    const rollback = nextPolicyActivation(history, baseDigest, 'rollback', digest, 1600);
+    write(policyActivationFilename(rollback.revision), rollback);
+    history = readOriginPolicyEpochs(dir, gate, digest, ops);
+    assert.equal(history.revision, 2);
+    assert.equal(history.activeDigest, baseDigest);
+    assert.deepEqual(
+      new Set(readPostAuditOrigins(dir, gate, digest, ops).map((p) => p.seed.devId)),
+      new Set([101, 102]),
+    );
+    const invalid = signed(103, expanded, key2, 'repo-b', 500); // issued after rollback: inactive epoch
+    const invalidPath = originFilename(invalid.payload.proof.queued.id);
+    write(invalidPath, invalid);
+    assert.throws(() => readPostAuditOrigins(dir, gate, digest, ops));
+    unlinkSync(join(dir, invalidPath));
+    const originalAgain = signed(104, policy, privateKey, 'repo-a', 600);
+    write(originFilename(originalAgain.payload.proof.queued.id), originalAgain);
+    assert.equal(readPostAuditOrigins(dir, gate, digest, ops).length, 4);
+    unlinkSync(join(dir, policyEpochFilename(digest2)));
+    assert.throws(() => readPostAuditOrigins(dir, gate, digest, ops)); // no rewrite or deletion of old policy
+    write(policyEpochFilename(digest2), expanded);
+    unlinkSync(join(dir, policyActivationFilename(1)));
+    assert.throws(() => readOriginPolicyEpochs(dir, gate, digest, ops)); // chain gap
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+test('policy activation CAS rejects stale chain, new shrink, unregistered project and unactivated rollback', () => {
+  const expanded = { ...policy, projects: ['repo-a', 'repo-b'] },
+    target = originDigest(JSON.stringify(expanded));
+  const shrink = { ...policy, projects: ['repo-b'] },
+    shrinkDigest = originDigest(JSON.stringify(shrink));
+  const args = {
+    basePolicy: policy,
+    epochs: [
+      { digest: target, policy: expanded },
+      { digest: shrinkDigest, policy: shrink },
+    ],
+  };
+  const base = validateOriginPolicyEpochs(args, gate, digest);
+  assert.throws(() => nextPolicyActivation(base, target, 'rollback', digest, 1300));
+  const e = nextPolicyActivation(base, target, 'expand', digest, 1300);
+  const expandedHistory = validateOriginPolicyEpochs({ ...args, activations: [e] }, gate, digest);
+  assert.throws(() => nextPolicyActivation(expandedHistory, shrinkDigest, 'expand', digest, 1400));
+  assert.throws(() => validateOriginPolicyEpochs({ ...args, activations: [e, e] }, gate, digest));
+  assert.throws(() =>
+    validateOriginPolicyEpochs({ ...args, activations: [{ ...e, previousActivationSha256: H }] }, gate, digest),
+  );
+  const unapproved = { ...policy, projects: ['unknown'] };
+  assert.throws(() =>
+    validateOriginPolicyEpochs(
+      { ...args, epochs: [{ digest: originDigest(JSON.stringify(unapproved)), policy: unapproved }] },
+      gate,
+      digest,
+    ),
+  );
+});
+
+test('issuer and policy transition lock serialize and preserve an ambiguous crash-left lock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'origin-epoch-lock-')),
+    spec = { observationDir: dir },
+    lock = join(dir, '.policy-lock');
+  try {
+    await withOriginPolicyLock(spec, async () => {
+      await assert.rejects(
+        withOriginPolicyLock(spec, async () => assert.fail('two issuers')),
+        { code: 'EEXIST' },
+      );
+      assert.equal(existsSync(lock), true);
+    });
+    assert.equal(existsSync(lock), false);
+    assert.equal(await withOriginPolicyLock(spec, async () => 42), 42);
+    mkdirSync(lock, { mode: 0o700 });
+    await assert.rejects(
+      withOriginPolicyLock(spec, async () => assert.fail('stale lock removed')),
+      { code: 'EEXIST' },
+    );
+    assert.equal(existsSync(lock), true);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

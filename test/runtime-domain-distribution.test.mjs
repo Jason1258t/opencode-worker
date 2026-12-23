@@ -27,12 +27,17 @@ test('staged installed runtime resolves protected domain imports; symlink destin
     'queue-origin-ledger.mjs',
     'origin-publish.mjs',
     'queue-successor-evidence.mjs',
+    'origin-policy-io.mjs',
+    'queue-origin-policy.mjs',
     'engineering-pool-transition.mjs',
   ])
     assert.deepEqual(await readFile(join(dir, 'tools', name)), await readFile(join(root, 'tools', name)));
   const tool = spawnSync(process.execPath, [join(dir, 'tools', 'queue-route-seed.mjs')], { encoding: 'utf8' });
   assert.equal(tool.status, 2, tool.stderr);
   assert.match(tool.stderr, /migration-held/);
+  const policy = spawnSync(process.execPath, [join(dir, 'tools', 'queue-origin-policy.mjs')], { encoding: 'utf8' });
+  assert.equal(policy.status, 1, policy.stderr);
+  assert.match(policy.stderr, /origin-policy-held/);
   const bad = join(dir, 'bad');
   await mkdir(bad);
   await symlink(join(dir, 'src'), join(bad, 'src'));

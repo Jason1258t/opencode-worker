@@ -1,38 +1,32 @@
 #!/usr/bin/env node
 // Run as a root-owned periodic oneshot with the pinned config. Read-only canonical
 // GETs; only root-private observation files and signed immutable ledger are written.
-import { createPrivateKey, createPublicKey, randomUUID, sign } from 'node:crypto';
+import { randomUUID, sign } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { publishOrigin } from './origin-publish.mjs';
 import { isDeepStrictEqual as same } from 'node:util';
 import { createTaskServiceQueueReader } from '../task-service-client.mjs';
 import { TrackerClient } from '../tracker-client.mjs';
 import { readAuditManifest } from './queue-route-audit.mjs';
 import { retirementCandidates, readSuccessorEvidence } from './queue-successor-evidence.mjs';
-import {
-  validateMigrationGate,
-  readRootMigrationFile,
-  rootMigrationDirectory,
-} from '../src/common/engineering-migration.mjs';
+import { readRootMigrationFile, rootMigrationDirectory } from '../src/common/engineering-migration.mjs';
 import {
   readPostAuditOrigins,
   originDigest,
   originFilename,
-  validateOriginPolicy,
   validateOriginProof,
   validateSuccessorProof,
-  readSuccessorPolicy,
   validateOriginRecord,
 } from '../src/common/post-audit-origin.mjs';
-const require = (ok) => {
-  if (!ok) throw Error('origin-policy-held');
-};
-const privateFile = (p) => {
-  const b = readRootMigrationFile(p);
-  require((lstatSync(p).mode & 0o077) === 0);
-  return b;
-};
+import {
+  requireOrigin as require,
+  privateOriginFile as privateFile,
+  publishOrigin as publish,
+  loadOriginSpec,
+  withOriginPolicyLock,
+  originContext,
+  activeOriginSigner,
+} from './origin-policy-io.mjs';
 function archived(report, id, queueId = null) {
   return (
     report.conflicts.includes(id) ||
@@ -50,27 +44,10 @@ function archived(report, id, queueId = null) {
   );
 }
 async function scan(spec) {
-  require(
-    process.getuid() === 0 &&
-      Object.keys(spec).sort().join(',') === 'auditPath,gatePath,gid,observationDir,readerTokenFile,signingKeyFile',
-  );
-  const bytes = readRootMigrationFile(spec.gatePath),
-    gate = JSON.parse(bytes),
-    digest = originDigest(bytes);
-  validateMigrationGate(gate, { stateDir: gate.stateDir, uid: gate.uid, sourceMarker: gate.sourceMarker });
-  const dir = spec.gatePath + '.origins';
-  rootMigrationDirectory(dir);
-  rootMigrationDirectory(spec.observationDir);
-  require((lstatSync(spec.observationDir).mode & 0o077) === 0 && Number.isSafeInteger(spec.gid) && spec.gid > 0);
-  const policy = JSON.parse(readRootMigrationFile(join(dir, 'policy.json'), 65536));
-  const parsed = readSuccessorPolicy(dir, validateOriginPolicy(policy, gate, digest), digest, readRootMigrationFile);
-  const key = createPrivateKey(privateFile(spec.signingKeyFile));
-  require(
-    key.asymmetricKeyType === 'ed25519' &&
-      createPublicKey(key)
-        .export({ format: 'der', type: 'spki' })
-        .equals(parsed.key.export({ format: 'der', type: 'spki' })),
-  );
+  const { gate, digest, dir, history } = originContext(spec);
+  const parsed = history.active,
+    policy = parsed.policy;
+  const key = activeOriginSigner(spec, history);
   const auditBytes = privateFile(spec.auditPath);
   require(originDigest(auditBytes) === gate.auditManifestSha256);
   const audit = readAuditManifest(spec.auditPath);
@@ -115,7 +92,7 @@ async function scan(spec) {
       if (lstatSync(path, { throwIfNoEntry: false })) continue;
       const open = await reader.get(entry.id);
       if (!cleanOpen(open) || excluded(open._externalDevId)) continue;
-      publishOrigin(path, { origin: parsed.origin, openObservedAt: Date.now(), open });
+      publish(path, { origin: parsed.origin, openObservedAt: Date.now(), open }, spec.observationDir);
       observations++;
     }
     if (page.length < 200 || page.at(-1)?.createdAt <= gate.createdAt) break;
@@ -184,7 +161,7 @@ async function scan(spec) {
             !['claimId', 'claimHolder', 'claimTtl', 'claimExpiresAt', 'doneAt', 'result'].every((k) => open[k] === null)
           )
             continue;
-          publishOrigin(path, { origin: parsed.origin, openObservedAt: Date.now(), open, predecessor });
+          publish(path, { origin: parsed.origin, openObservedAt: Date.now(), open, predecessor }, spec.observationDir);
           observations++;
         } catch {
           /* Unknown closure/physical state is a hold, not a fresh origin. */
@@ -286,7 +263,7 @@ async function scan(spec) {
     const record = { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), key).toString('base64url') };
     validateOriginRecord(record, gate, digest, parsed, [...gate.seed, ...records.map((r) => r.seed)]);
     // Exclusive root publication is the durable identity burn. Never overwrite.
-    publishOrigin(join(dir, filename), record, spec.gid);
+    publish(join(dir, filename), record, spec.observationDir, spec.gid);
     records.push(payload);
     issued++;
   }
@@ -294,7 +271,8 @@ async function scan(spec) {
 }
 try {
   require(process.argv.length === 3);
-  console.log(JSON.stringify(await scan(JSON.parse(privateFile(process.argv[2])))));
+  const spec = loadOriginSpec(process.argv[2]);
+  console.log(JSON.stringify(await withOriginPolicyLock(spec, () => scan(spec))));
 } catch {
   console.error(JSON.stringify({ ok: false, reason: 'origin-policy-held' }));
   process.exitCode = 1;

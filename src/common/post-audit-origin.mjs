@@ -286,10 +286,93 @@ export function validateSuccessorPolicy(value, parsed, digest) {
   );
   return { ...parsed, allowSuccessors: true };
 }
-export function readSuccessorPolicy(dir, parsed, digest, readRootMigrationFile) {
-  const path = join(dir, 'successor-policy.json');
-  if (!lstatSync(path, { throwIfNoEntry: false })) return parsed;
-  return validateSuccessorPolicy(JSON.parse(readRootMigrationFile(path, 65536)), parsed, digest);
+export const policyEpochFilename = (digest) => {
+  check(hash(digest));
+  return 'policy-' + digest + '.json';
+};
+export const policyActivationFilename = (revision) => {
+  check(pos(revision) && revision <= 99999999);
+  return 'activation-' + String(revision).padStart(8, '0') + '.json';
+};
+export const successorEpochFilename = (digest, baseDigest) =>
+  digest === baseDigest ? 'successor-policy.json' : 'successor-policy-' + digest + '.json';
+
+export function validateOriginPolicyEpochs(
+  { basePolicy, epochs = [], activations = [], successorOptIns = [] },
+  gate,
+  digest,
+) {
+  const first = validateOriginPolicy(basePolicy, gate, digest);
+  const baseDigest = originDigest(JSON.stringify(basePolicy));
+  const retained = new Map([[baseDigest, first]]);
+  for (const entry of epochs) {
+    check(
+      exact(entry, 'digest,policy') &&
+        hash(entry.digest) &&
+        !retained.has(entry.digest) &&
+        originDigest(JSON.stringify(entry.policy)) === entry.digest,
+    );
+    const parsed = validateOriginPolicy(entry.policy, gate, digest);
+    check(parsed.policy.trackerSiteUrl === basePolicy.trackerSiteUrl);
+    retained.set(entry.digest, parsed);
+  }
+  for (const entry of successorOptIns) {
+    check(exact(entry, 'digest,value') && retained.has(entry.digest) && !retained.get(entry.digest).allowSuccessors);
+    retained.set(entry.digest, validateSuccessorPolicy(entry.value, retained.get(entry.digest), digest));
+  }
+  let activeDigest = baseDigest,
+    revision = 0,
+    lastAt = gate.createdAt;
+  let activationSha256 = originDigest(
+    JSON.stringify({ schema: 1, kind: 'initial', gateSha256: digest, policySha256: baseDigest }),
+  );
+  const activated = new Map([[baseDigest, gate.createdAt]]);
+  const projectApprovedAt = new Map(basePolicy.projects.map((p) => [p, gate.createdAt]));
+  const intervals = [{ digest: baseDigest, from: gate.createdAt, to: null }];
+  for (const event of activations) {
+    check(
+      exact(
+        event,
+        'schema,kind,gateSha256,revision,previousActivationSha256,previousPolicySha256,policySha256,activatedAt',
+      ) &&
+        event.schema === 1 &&
+        event.gateSha256 === digest &&
+        event.revision === revision + 1 &&
+        event.previousActivationSha256 === activationSha256 &&
+        event.previousPolicySha256 === activeDigest &&
+        event.policySha256 !== activeDigest &&
+        retained.has(event.policySha256) &&
+        pos(event.activatedAt) &&
+        event.activatedAt >= lastAt,
+    );
+    const target = retained.get(event.policySha256).policy,
+      current = retained.get(activeDigest).policy;
+    if (event.kind === 'expand') {
+      check(!activated.has(event.policySha256) && current.projects.every((p) => target.projects.includes(p)));
+      activated.set(event.policySha256, event.activatedAt);
+      for (const p of target.projects) if (!projectApprovedAt.has(p)) projectApprovedAt.set(p, event.activatedAt);
+    } else if (event.kind === 'rollback') {
+      check(activated.has(event.policySha256));
+    } else check(false);
+    intervals.at(-1).to = event.activatedAt;
+    intervals.push({ digest: event.policySha256, from: event.activatedAt, to: null });
+    activeDigest = event.policySha256;
+    revision = event.revision;
+    lastAt = event.activatedAt;
+    activationSha256 = originDigest(JSON.stringify(event));
+  }
+  return {
+    baseDigest,
+    activeDigest,
+    revision,
+    activationSha256,
+    lastAt,
+    active: retained.get(activeDigest),
+    retained,
+    activated,
+    intervals,
+    projectApprovedAt,
+  };
 }
 // Root-private staging directory is the only non-record entry exempted.
 // The controller need not traverse it; a final record still requires nlink=1.
@@ -298,23 +381,88 @@ export function validateOriginPublishStaging(path) {
   check(st.isDirectory() && st.uid === 0 && (st.mode & 0o7777) === 0o700);
   return path;
 }
-export function readPostAuditOrigins(dir, gate, digest, { readRootMigrationFile, rootMigrationDirectory }) {
-  if (!lstatSync(dir, { throwIfNoEntry: false })) return [];
+export function readOriginPolicyEpochs(dir, gate, digest, { readRootMigrationFile, rootMigrationDirectory }) {
   rootMigrationDirectory(dir);
-  const parsed = readSuccessorPolicy(
-    dir,
-    validateOriginPolicy(JSON.parse(readRootMigrationFile(join(dir, 'policy.json'), 65536)), gate, digest),
-    digest,
-    readRootMigrationFile,
-  );
-  const files=readdirSync(dir).filter(n=>{if(n==='.publish'){validateOriginPublishStaging(join(dir,n));return false;}return !['policy.json','successor-policy.json'].includes(n);});
-  check(files.length < 10000 && files.every((n) => /^[a-f0-9]{64}\.json$/.test(n)));
-  const raw = files.map((name) => ({ name, record: JSON.parse(readRootMigrationFile(join(dir, name), 1024 * 1024)) }));
+  const read = (name) => JSON.parse(readRootMigrationFile(join(dir, name), 65536));
+  const files = readdirSync(dir);
+  check(files.length < 10000);
+  const basePolicy = read('policy.json'),
+    baseDigest = originDigest(JSON.stringify(basePolicy));
+  const epochs = [],
+    activations = [],
+    successorOptIns = [],
+    originFiles = [];
+  for (const file of files) {
+    if (file === 'policy.json') continue;
+    if (file === '.publish') {
+      validateOriginPublishStaging(join(dir, file));
+      continue;
+    }
+    const epoch = /^policy-([a-f0-9]{64})\.json$/.exec(file);
+    const activation = /^activation-([0-9]{8})\.json$/.exec(file);
+    const opt = /^successor-policy-([a-f0-9]{64})\.json$/.exec(file);
+    if (epoch) epochs.push({ digest: epoch[1], policy: read(file) });
+    else if (activation) {
+      const value = read(file);
+      check(policyActivationFilename(value.revision) === file);
+      activations.push(value);
+    } else if (file === 'successor-policy.json') successorOptIns.push({ digest: baseDigest, value: read(file) });
+    else if (opt) {
+      check(opt[1] !== baseDigest);
+      successorOptIns.push({ digest: opt[1], value: read(file) });
+    } else if (/^[a-f0-9]{64}\.json$/.test(file)) originFiles.push(file);
+    else check(false);
+  }
+  check(epochs.length <= 128 && activations.length <= 1024 && successorOptIns.length <= 129);
+  activations.sort((a, b) => a.revision - b.revision);
+  return {
+    ...validateOriginPolicyEpochs({ basePolicy, epochs, activations, successorOptIns }, gate, digest),
+    originFiles,
+  };
+}
+export function nextPolicyActivation(history, target, kind, gateDigest, now = Date.now()) {
+  const event = {
+    schema: 1,
+    kind,
+    gateSha256: gateDigest,
+    revision: history.revision + 1,
+    previousActivationSha256: history.activationSha256,
+    previousPolicySha256: history.activeDigest,
+    policySha256: target,
+    activatedAt: now,
+  };
+  check(target !== history.activeDigest && pos(now) && now >= history.lastAt && history.retained.has(target));
+  const active = history.active.policy,
+    policy = history.retained.get(target).policy;
+  if (kind === 'expand')
+    check(!history.activated.has(target) && active.projects.every((p) => policy.projects.includes(p)));
+  else if (kind === 'rollback') check(history.activated.has(target));
+  else check(false);
+  return event;
+}
+export function readPostAuditOrigins(dir, gate, digest, ops) {
+  if (!lstatSync(dir, { throwIfNoEntry: false })) return [];
+  const history = readOriginPolicyEpochs(dir, gate, digest, ops);
+  const raw = history.originFiles.map((name) => ({
+    name,
+    record: JSON.parse(ops.readRootMigrationFile(join(dir, name), 1024 * 1024)),
+  }));
   raw.sort((a, b) => (a.record?.payload?.seed?.generation ?? 0) - (b.record?.payload?.seed?.generation ?? 0));
   const records = [],
     priorSeeds = [...gate.seed];
   for (const { name, record } of raw) {
-    const p = validateOriginRecord(record, gate, digest, parsed, priorSeeds);
+    const policyDigest = record?.payload?.policySha256;
+    check(
+      history.activated.has(policyDigest) &&
+        history.intervals.some(
+          (i) =>
+            i.digest === policyDigest &&
+            record.payload.issuedAt >= i.from &&
+            (i.to === null || record.payload.issuedAt <= i.to),
+        ) &&
+        record.payload.proof?.openObservedAt >= history.projectApprovedAt.get(record.payload.seed?.project),
+    );
+    const p = validateOriginRecord(record, gate, digest, history.retained.get(policyDigest), priorSeeds);
     check(name === originFilename(p.proof.queued.id, p.seed.generation));
     records.push(p);
     priorSeeds.push(p.seed);

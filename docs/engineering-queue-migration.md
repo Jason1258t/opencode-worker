@@ -262,35 +262,68 @@ root retired claim/scope. No old record can be revived when a later signed
 generation exists. Unknown historical IDs and ambiguous old effects remain
 held. This source is not live proof of a release, tracker requeue or execution.
 
-### Future project expansion without rewriting the ledger (next source step)
+## Stage 2F: append-only origin project policy epochs
 
-The initial production pilot policy should contain only the explicitly approved
-project, e.g. `tfc-server`. The current reader intentionally rejects any added
-unrecognized policy files; **do not edit its policy.json or add files for new
-projects yet**. A policy epoch support change is required before expansion.
+This stage is independent of the initial pilot. Existing `policy.json` is epoch
+0 and **must not be edited**. Existing fresh and successor records remain signed
+against their original policy digest and public key. Do not create the new epoch
+files until this newer reader/issuer and all required tools are installed.
 
-- Retain the original `policy.json` as epoch 0 at its existing digest, with the
-  original public key and all grant/closure records untouched.
-- Add an immutable root-owned `policy-<sha256>.json` for each separately approved
-  superset of projects (all must remain exact registered projects from the
-  unchanged original gate). The canonical digest is SHA256 of
-  `JSON.stringify(parsedPolicy)`; the file name pins that digest. Keep prior
-  policy public keys, even when rotating a signer.
-- Maintain a root-owned active-policy pointer with previous/current policy
-  digests and monotonic epoch, updated by an exact compare-and-swap only after
-  checking the new policy and signer. It controls **issuance only**. Never
-  invalidate verifiable historical records or extend expired dispatch windows.
-- The reader indexes retained policies by digest and verifies every signed
-  record with the exact `policySha256` in its signed payload; the active pointer
-  is not a substitute for its original policy or signature. Successor opt-in
-  is independently scoped to the issuing epoch. A successor can link to an
-  older epoch's exact prior seed only after verifying its original record and
-  the same canonical closure/physical release proof.
-- On rollback, restore only the active issuance pointer with its CAS receipt;
-  keep all new policy files and grants. Unknown records, changed revisions or
-  missing epochs fail closed. Never regenerate UUIDs or replay historical IDs.
+The root-only `tools/queue-origin-policy.mjs` command implements a pointer as a
+contiguous immutable activation-event chain, not an overwriteable configuration.
+The latest event is the active issuance pointer. Each event binds the original
+gate digest, its previous event digest, previous/current policy digest, revision,
+operation and activation time. Its file is published exactly once; a gap or
+mismatched hash fails closed. New policies are retained as
+`policy-<sha256>.json` where SHA256 is over `JSON.stringify(parsedPolicy)`.
+A root-private signer mapping is stored alongside observations; the private
+key itself never enters the public ledger. The issuer and operator serialize
+through the same root-private exclusive lock.
 
-Do not attempt this rollout with only the present single-policy implementation.
-The next source task must provide tests for mixed old/new epoch signature
-validation, project expansion and denial, signer rotation, pointer CAS,
-rollback, missing prior epoch and historical successor across epochs.
+The original issuer spec remains unchanged. As root, with the **new** installed
+source, run:
+
+```sh
+node /opt/opencode-worker/tools/queue-origin-policy.mjs status <root-private-issuer-spec>
+node /opt/opencode-worker/tools/queue-origin-policy.mjs expand <spec> <root-private-new-policy.json> <root-private-ed25519-key.pem> <expected-pointer-revision> <expected-active-policy-sha256>
+node /opt/opencode-worker/tools/queue-origin-policy.mjs rollback <spec> <previously-activated-policy-sha256> <expected-pointer-revision> <expected-active-policy-sha256>
+node /opt/opencode-worker/tools/queue-origin-policy.mjs successors <spec> <expected-pointer-revision> <expected-active-policy-sha256>
+```
+
+Expansion requires the exact same gate/source and tracker page plus an explicit
+registered-project superset of the currently active project list. A new signer
+is allowed even if project coverage is unchanged. The new policy JSON uses the
+same exact Stage2D schema; prepare it and its private signer under verified
+root-only custody. Unactivated staged epochs are inert. The operator validates
+the new signer against the public key, publishes the immutable epoch and private
+mapping, rechecks previous pointer, then appends the single activation event.
+Retry only with a fresh status (a crash before pointer publication can reuse
+identical staged bytes). A crash-left empty `.policy-lock` is not auto-removed;
+root must independently verify there is no live issuer/policy process before
+removing that exact empty private lock directory.
+
+Rollback is another durable event selecting a previously activated retained
+epoch and its matching signer. It controls **issuance only**: past grants retain
+their original per-card expiry and exact admission constraints. Do not delete
+policies, public keys, events or grants. Retain old private signer keys securely
+if rollback issuance is required. Existing grants are validated with their
+original activated epoch and issuance time within that epoch's active interval,
+never against the current pointer. New project observations must be after the
+project's first approval. To stop already-issued grants, use the normal
+independent controller/supervisor holds, not pointer rollback.
+
+Successor opt-in is per epoch (epoch0 uses `successor-policy.json`; newer epochs
+use `successor-policy-<policy-sha256>.json`). It is not inherited automatically.
+A successor may link to an earlier epoch's verified retained seed only through
+the same independently verified closure/physical release and new canonical
+generation proof. Unknown historical IDs remain held.
+
+**Independent execution policy:** expanding origin policy does not authorize
+a candidate, gateway, model, route, repository path or side effect. Stage2B/C
+root project policy and gateway registry must independently add the new project,
+exact source ref, allowed write paths, checks, current gateway registry digest,
+verified network/model capabilities and finite free/budget policy. Their own
+versioned release/rollback and membership validation are required. Until those
+are approved, a newly signed origin may appear pending but no lane can run it.
+Origin epoch rollout never modifies the gateway registry or bypasses its exact
+candidate, physical reservation, canonical admission and execution guards.
