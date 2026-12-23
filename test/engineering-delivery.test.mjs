@@ -253,6 +253,9 @@ test('native systemd root:root 0440 credential is narrowly accepted only inside 
     groups: [1001],
   };
   assert.equal(nativeCredentialMount(input), true);
+  const ghMount = input.mountinfo.replace(' - tmpfs none ro,', ' shared:345 master:316 - tmpfs tmpfs rw,');
+  assert.equal(nativeCredentialMount({ ...input, mountinfo: ghMount }), true);
+  assert.equal(nativeCredentialMount({ ...input, mountinfo: ghMount.replace(' ro,', ' rw,') }), false);
   for (const changed of [
     { file: { ...file, mode: 0o640 } },
     { file: { ...file, gid: 1001 } },

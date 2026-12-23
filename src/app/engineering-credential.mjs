@@ -54,8 +54,12 @@ export function nativeCredentialMount({ base, directory, parent, file, fsType, m
     fields[dash + 1] === 'tmpfs' &&
     ['ro', 'nosuid', 'nodev', 'noexec', 'nosymfollow'].every((flag) => options.has(flag)) &&
     !options.has('rw') &&
-    superOptions.has('ro') &&
-    !superOptions.has('rw')
+    // Native systemd can expose the same protected tmpfs via a readonly
+    // bind mount over a writable superblock. The per-mount VFS ro above
+    // is mandatory; an underlying superblock may remain rw only in the
+    // observed native tmpfs bind layout (not a generic writable mount).
+    ((fields[dash + 2] === 'none' && superOptions.has('ro') && !superOptions.has('rw')) ||
+      (fields[dash + 2] === 'tmpfs' && superOptions.has('rw') && !superOptions.has('ro')))
   );
 }
 export function readEngineeringCredential(name, pathOnly = false) {
