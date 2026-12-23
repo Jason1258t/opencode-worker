@@ -30,6 +30,7 @@ export class Store {
   constructor(file, opts = {}) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
+    this.observeOnly = opts.observeOnly === true;
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project TEXT NOT NULL, dev_id INTEGER NOT NULL,
         status TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL, queue_at INTEGER);
@@ -557,7 +558,11 @@ export class Store {
    */
   list() {
     return this.db
-      .prepare('SELECT data FROM tasks ORDER BY COALESCE(queue_at, created), rowid')
+      .prepare(
+        this.observeOnly
+          ? 'SELECT data FROM tasks ORDER BY COALESCE(queue_at, created), CASE WHEN queue_at IS NOT NULL THEN dev_id END, rowid'
+          : 'SELECT data FROM tasks ORDER BY COALESCE(queue_at, created), rowid',
+      )
       .all()
       .map((r) => JSON.parse(r.data));
   }

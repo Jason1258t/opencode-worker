@@ -107,6 +107,7 @@ export function createControl(worker, workerId) {
       )
       .digest('hex');
     const reject = (error) => [id, 1, id, null, version(), error];
+    if (worker.config?.ordinaryTaskService?.observeOnly) return reject('observe_only');
     // Проверяем до выдачи сохранённого APPLIED. Для истории есть GetCommandResult.
     if (strict && !payload?.length) return reject('missing_epoch');
     if (payload?.length) {
@@ -164,6 +165,7 @@ export function createControl(worker, workerId) {
   function updatePause(action, id) {
     if (
       !strict ||
+      worker.config?.ordinaryTaskService?.observeOnly ||
       worker.stopping ||
       !['acquire', 'restore'].includes(action) ||
       typeof id !== 'string' ||

@@ -1,30 +1,88 @@
-import { createTaskServiceClient } from './task-service-client.mjs';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createTaskServiceClient, createTaskServiceQueueReader } from './task-service-client.mjs';
 
-// Ограниченный режим: одна очередь, один проект, только профили ordinaryFree.
-export function ordinaryTaskService(config, env) {
-  const source = config.ordinaryTaskService;
+const validProject = (project) => typeof project === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(project);
+
+export function ordinaryProjectNames(source) {
   if (
     !source ||
     typeof source !== 'object' ||
-    Object.keys(source).sort().join(',') !== 'project,refPrefix,url' ||
+    Array.isArray(source) ||
     !/^tfc:[\w.-]+\/[\w.-]+:$/.test(source.refPrefix) ||
-    env.TFC_PACK_TOKEN ||
-    env.TFC_PACK_URL
+    typeof source.url !== 'string'
   )
+    throw Error('Неверный источник ordinaryTaskService');
+  const keys = Object.keys(source).sort().join(',');
+  if (keys === 'project,refPrefix,url' && validProject(source.project)) return [source.project];
+  if (
+    keys === 'observeOnly,projects,refPrefix,url' &&
+    source.observeOnly === true &&
+    Array.isArray(source.projects) &&
+    source.projects.length > 1 &&
+    source.projects.length <= 100 &&
+    source.projects.every(validProject) &&
+    new Set(source.projects).size === source.projects.length
+  )
+    return [...source.projects].sort();
+  throw Error('Неверные проекты ordinaryTaskService');
+}
+
+// Retain the exact marker of the existing single-project queue. Expanding it
+// requires a different stateDir; never reinterpret an old admission or attempt.
+export function ordinarySourceMarker(source) {
+  if (!source) return undefined;
+  const projects = ordinaryProjectNames(source);
+  return JSON.stringify([
+    source.url,
+    source.project ?? projects,
+    source.refPrefix,
+    ...(source.observeOnly ? ['observe-only'] : []),
+  ]);
+}
+
+export function validateOrdinaryProjects(config) {
+  const source = config.ordinaryTaskService;
+  const projects = ordinaryProjectNames(source);
+  if (
+    (!source.project && !config.strictDirectPanel) ||
+    JSON.stringify(projects) !== JSON.stringify(Object.keys(config.projects).sort())
+  )
+    throw Error('Нужны WSS и точный реестр проектов TaskService');
+  if (source.project && !config.projects[source.project]?.ordinaryFree)
+    throw Error('Нужны WSS и единственный проект ordinaryFree');
+  return projects;
+}
+
+export function ordinaryTaskService(config, env) {
+  const source = config.ordinaryTaskService;
+  const projects = ordinaryProjectNames(source);
+  if (env.TFC_PACK_TOKEN || env.TFC_PACK_URL)
     throw Error('Нужен единственный источник ordinaryTaskService без ключей Pack');
-  const { project, refPrefix, url } = source;
-  const taskService = createTaskServiceClient({ url, token: env.OCW_TASK_TOKEN, project, instanceId: 'freellmapi' });
+  const { refPrefix, url } = source;
+  const taskService = source.project
+    ? createTaskServiceClient({ url, token: env.OCW_TASK_TOKEN, project: source.project, instanceId: 'freellmapi' })
+    : null;
+  const queueReader = taskService ?? createTaskServiceQueueReader({ url, token: env.OCW_TASK_TOKEN });
   const ref = (id) => {
     if (!Number.isSafeInteger(id) || id < 1) throw Error('Неверный номер задачи');
     return refPrefix + id;
   };
   function row(task) {
     if (ref(task._externalDevId) !== task.id) throw Error('Чужая задача TaskService');
+    if (!source.project && task.project !== null && !validProject(task.project))
+      throw Error('Неверный проект карточки TaskService');
     return {
       ...task,
       id: task._externalDevId,
       status: { open: 'todo', claimed: 'doing', 'in-progress': 'doing', finished: 'done' }[task.state] ?? task.state,
       assignee: task.executor,
+      ...(!source.project &&
+        projects.includes(task.project) &&
+        !task.blockedReason && {
+          blockedReason: 'Режим наблюдения: для запуска нужен отдельный допуск TaskService',
+        }),
     };
   }
   return {
@@ -33,33 +91,92 @@ export function ordinaryTaskService(config, env) {
     siteUrl: config.trackerSiteUrl,
     enabled: true,
     async queued() {
-      const tasks = await taskService.queued({ limit: 1000 });
+      const tasks = await queueReader.queued({ limit: 1000 });
       if (tasks.length >= 1000 || new Set(tasks.map((t) => t.id)).size !== tasks.length)
         throw Error('Не подтверждена полная очередь TaskService');
-      return tasks.map((t) => {
+      const rows = tasks.map((t) => {
         if (!Number.isSafeInteger(t.queueGeneration) || t.queueGeneration < 1 || t.workerMayTake !== true)
           throw Error('Нет допуска в очередь TaskService');
         return row(t);
       });
+      if (!source.project) {
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i],
+            prev = rows[i - 1];
+          if (
+            !Number.isSafeInteger(r.queuedAt) ||
+            r.queuedAt <= 0 ||
+            (prev && (prev.queuedAt > r.queuedAt || (prev.queuedAt === r.queuedAt && prev.id >= r.id)))
+          )
+            throw Error('Не подтверждён общий порядок очереди TaskService');
+        }
+      }
+      return rows;
     },
     async request(method, path) {
       const id = /^tasks\/(\d+)$/.exec(path)?.[1];
       if (method !== 'GET' || !id) throw Error('Операция недоступна для очереди ordinaryTaskService');
-      return { task: row(await taskService.get(ref(Number(id)))) };
+      return { task: row(await queueReader.get(ref(Number(id)))) };
     },
     async note(id, text) {
+      // The global reader must not infer the destination of a historical write
+      // from the latest task project. Supervised reconciliation owns delivery.
+      if (!taskService) throw Error('Для записи нужен точный профиль допуска TaskService');
       return taskService.note(await taskService.get(ref(id)), text);
     },
   };
 }
 
+// Before constructing Store, refuse any existing directory except one already
+// initialized by this exact observation configuration. Never touch old queue DBs.
+export function preflightOrdinaryObservation(config) {
+  const source = config.ordinaryTaskService;
+  if (!source?.observeOnly) return;
+  const dir = config.stateDir;
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  if (!info) return;
+  if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
+    throw Error('Для наблюдения нужен отдельный закрытый каталог');
+  const filename = join(dir, 'queue.db');
+  if (!existsSync(filename)) {
+    if (readdirSync(dir).length) throw Error('Для наблюдения нужен отдельный пустой каталог');
+    return;
+  }
+  const database = lstatSync(filename);
+  if (!database.isFile() || database.uid !== process.getuid() || database.nlink !== 1)
+    throw Error('База наблюдения не подтверждена');
+  const db = new DatabaseSync(filename, { readOnly: true });
+  try {
+    const get = (key) => db.prepare('select value from settings where key=?').get(key)?.value;
+    if (
+      get('ordinary-task-service') !== ordinarySourceMarker(source) ||
+      get('paused') !== 'true' ||
+      get('supervised-pool') !== undefined ||
+      db
+        .prepare('select data from tasks')
+        .all()
+        .some(({ data }) => {
+          const task = JSON.parse(data);
+          return task.status === 'running' || task.attempts.length;
+        })
+    )
+      throw Error('Для наблюдения требуется отдельный stateDir без попыток');
+  } finally {
+    db.close();
+  }
+}
+
 export function fenceOrdinarySource(store, source) {
   const name = 'ordinary-task-service';
   const marker = store.db.prepare('SELECT value FROM settings WHERE key=?').get(name);
-  const value = source && JSON.stringify([source.url, source.project, source.refPrefix]);
+  const value = ordinarySourceMarker(source);
   if (marker && marker.value !== value) throw Error('Для смены источника требуется отдельный stateDir');
+  if (source?.observeOnly && store.list().some((task) => task.status === 'running' || task.attempts.length))
+    throw Error('Каталог наблюдения содержит попытки; нужна ручная сверка');
+  if (source?.observeOnly && marker && !store.paused()) throw Error('Каталог наблюдения должен оставаться на паузе');
   if (!marker && source) {
     if (store.list().length) throw Error('ordinaryTaskService требует отдельный stateDir');
+    if (source.observeOnly) store.pause(true);
     store.db.prepare('INSERT INTO settings VALUES (?,?)').run(name, value);
   }
 }

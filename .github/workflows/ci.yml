@@ -52,6 +52,25 @@ jobs:
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
             -e OCW_INSTALL_FIXTURE=networkless-oci "$image" bash /src/test/install-tools-argv-linux.sh
 
+  task-service-observer-interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-server
+          ref: f42007f49f8bda62d85571fb09bf206a94f0abac
+          path: .task-service-test-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test test/ordinary-multiproject-interop.mjs
+        env:
+          OCW_API_DIR: ${{ github.workspace }}/.task-service-test-source/ocw-server
+
   daily-report-pack:
     runs-on: ubuntu-latest
     steps:
