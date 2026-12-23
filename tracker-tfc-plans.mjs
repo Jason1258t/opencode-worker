@@ -136,7 +136,9 @@ export class TfcPlansTracker extends TrackerClient {
   }
 
   async release(devId, note, { unlessQueuedAfter = 0 } = {}) {
-    const { task } = await this.request('GET', `tasks/${devId}`);
+    const { task } = await this.request('GET', `tasks/${devId}`).catch((error) => {
+      throw Object.assign(error, { delivery: 'not-sent' });
+    });
     const own =
       String(task.assignee ?? '')
         .trim()

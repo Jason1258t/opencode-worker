@@ -1848,50 +1848,115 @@ export class Worker {
    */
   trackOutcome(task, started, { dropped = false } = {}) {
     if (!this.tracker || task.status === 'completed' || task.attempts.at(-1)?.ordinaryAdmission) return;
-    this.store.update(task.id, { trackerOutcome: !started || dropped ? 'release' : 'note' });
+    this.store.update(task.id, {
+      trackerOutcome: !started || dropped ? 'release' : 'note',
+      trackerOutcomeId: randomUUID(),
+    });
+  }
+  /** Локальный исход и решение о возврате фиксируются вместе до сверки очереди. */
+  finishNetworkWait(task) {
+    this.store.update(task.id, {
+      status: 'failed',
+      finishedAt: Date.now(),
+      waitNetwork: false,
+      notBefore: 0,
+      ...(this.tracker &&
+        !task.attempts.at(-1)?.ordinaryAdmission && { trackerOutcome: 'release', trackerOutcomeId: randomUUID() }),
+    });
   }
   /** Отдельное уведомление: повтор шага, восстановление, диагностика — уходит в трекер один раз. */
   notice(task, text) {
-    this.store.update(task.id, { notice: text });
+    this.store.update(task.id, { notice: text, noticeId: randomUUID() });
   }
-  /** Доставить в трекер отложенные итоги (release/note) и уведомления; ошибка — повторим на следующем такте */
+  /** Неизвестный исход допускает только чтение, в том числе после аварийного выхода. */
   async flushTracker() {
     if (!this.tracker) return;
-    for (const t of this.store.list().filter((x) => x.trackerOutcome === 'release' || x.trackerOutcome === 'note')) {
-      const reason = t.error ?? 'причина не указана';
-      const attempts = t.attempts.length;
-      const text =
-        t.trackerOutcome === 'release'
+    for (const field of ['trackerOutcome', 'notice']) {
+      const key = field + 'Hold';
+      for (const task of this.store.list()) {
+        const pending = field === 'notice' ? !!task.notice : ['release', 'note'].includes(task.trackerOutcome);
+        if (!pending && !task[key]) continue;
+        try {
+          await this.flushTrackerItem(task, field, key);
+        } catch (e) {
+          this.error = `Доставка в трекер (#${task.devId}): ${e.message}`;
+          if (this.stopping || e.network) return;
+        }
+      }
+    }
+  }
+  async flushTrackerItem(task, field, key) {
+    const notice = field === 'notice';
+    const release = !notice && task.trackerOutcome === 'release';
+    const cleared = notice ? null : 'done';
+    const fingerprint = (t) =>
+      createHash('sha256')
+        .update(JSON.stringify([t.devId, t[field + 'Id'], t[field]]))
+        .digest('hex');
+    const digest = (text) => createHash('sha256').update(text.trim()).digest('hex');
+    let hold = task[key];
+    if (hold) {
+      const { task: remote, notes } = await this.tracker.request('GET', `tasks/${hold.devId}`);
+      if (
+        remote?.id !== hold.devId ||
+        !hold.author ||
+        !Array.isArray(notes) ||
+        !notes.some(
+          (n) =>
+            n?.task === hold.devId &&
+            n.kind === 'note' &&
+            n.author === hold.author &&
+            typeof n.text === 'string' &&
+            digest(n.text) === hold.hash,
+        )
+      )
+        throw new Error(`Нет подтверждения записи ${hold.id}, повтор запрещён`);
+    } else {
+      const reason = task.error ?? 'причина не указана';
+      const attempts = task.attempts.length;
+      const text = notice
+        ? task.notice
+        : release
           ? `Очередь воркера: ${attempts ? `попытка ${attempts} остановлена, задача возвращена в «Надо»` : 'запуск не состоялся, задача возвращена в «Надо»'} — ${reason}`
           : `Очередь воркера: попытка ${attempts} остановлена — ${reason}`;
-      try {
-        const state = await this.devState(t.devId);
-        if (!state?.status) {
-          this.error = `Статус трекера (#${t.devId}) не подтверждён; отчёт отложен`;
-          continue;
+      if (!notice) {
+        const state = await this.devState(task.devId);
+        if (!state?.status) throw new Error('Статус трекера не подтверждён, отчёт отложен');
+        if (['done', 'review'].includes(state.status)) {
+          this.store.compareTrackerDelivery(task, { [field]: cleared });
+          return;
         }
-        if (state.status === 'done' || state.status === 'review') {
-          this.store.update(t.id, { trackerOutcome: 'done' });
-          continue;
+      }
+      if (this.stopping) return;
+      const id = randomUUID();
+      const message = text.trim() + '\n\n[ocw:' + id + ']';
+      hold = {
+        id,
+        devId: task.devId,
+        author: this.tracker.agentName,
+        hash: digest(message),
+        pending: fingerprint(task),
+      };
+      if (!this.store.compareTrackerDelivery(task, { [key]: hold })) return;
+      if (release) {
+        try {
+          await this.tracker.release(task.devId, message, { unlessQueuedAfter: task.updatedAt ?? 0 });
+        } catch (error) {
+          // Только подтверждённая ошибка предварительного GET исключает мутацию.
+          if (error.delivery === 'not-sent') {
+            const latest = this.store.get(task.id);
+            if (latest[key]?.id === id) this.store.compareTrackerDelivery(latest, { [key]: null });
+          }
+          throw error;
         }
-        await (t.trackerOutcome === 'release'
-          ? this.tracker.release(t.devId, text, { unlessQueuedAfter: t.updatedAt ?? 0 })
-          : this.tracker.note(t.devId, text));
-        this.store.update(t.id, { trackerOutcome: 'done' });
-      } catch (e) {
-        this.error = `Отчёт трекеру (#${t.devId}): ${e.message}`;
-        return;
-      }
+      } else await this.tracker.note(task.devId, message);
     }
-    for (const t of this.store.list().filter((x) => x.notice)) {
-      try {
-        await this.tracker.note(t.devId, t.notice);
-        this.store.update(t.id, { notice: null });
-      } catch (e) {
-        this.error = `Уведомление трекеру (#${t.devId}): ${e.message}`;
-        return;
-      }
-    }
+    const current = this.store.get(task.id);
+    if (current[key]?.id !== hold.id) return;
+    this.store.compareTrackerDelivery(current, {
+      [key]: null,
+      ...(fingerprint(current) === hold.pending && { [field]: cleared }),
+    });
   }
   /**
    * Сверка с очередью трекера: он — источник правды (задача в queued ждёт воркер).
@@ -5513,6 +5578,7 @@ export class Worker {
             await this.trustedUnits.cleanup(row, attempt, this.executor).catch(() => false);
         }
       }
+      this.error = null;
       try {
         await this.flushTracker();
       } catch (e) {
@@ -5527,7 +5593,6 @@ export class Worker {
           if (Date.now() - this.recoverySince < this.config.settleMs) mode = 'pressure';
         } else this.recoverySince = 0;
         this.sample = { ...snapshot, mode, reason: memoryPolicy({ ...snapshot, mode }, this.config, 0).reason };
-        this.error = null;
         if (mode === 'normal') this.normalSince ||= Date.now();
         else this.normalSince = 0;
         if (mode === 'critical') this.criticalSince ||= Date.now();
@@ -5654,12 +5719,7 @@ export class Worker {
           const canResume = lastResult.resumeable === true && next.recovery?.sessionId === lastResult.sessionId;
           const canRetry = lastResult.retryable === true && next.retryCount < this.config.maxAttempts;
           if (!canResume && !canRetry) {
-            const released = this.store.update(next.id, {
-              status: 'pending',
-              waitNetwork: false,
-              notBefore: 0,
-            });
-            this.trackOutcome(released, this.agentStarted(lastAttempt), { dropped: true });
+            this.finishNetworkWait(next);
             return;
           }
         }
@@ -5805,12 +5865,7 @@ export class Worker {
           const canResume = lastResult.resumeable === true && next.task.recovery?.sessionId === lastResult.sessionId;
           const canRetry = lastResult.retryable === true && next.task.retryCount < this.config.maxAttempts;
           if (!canResume && !canRetry) {
-            const released = this.store.update(next.task.id, {
-              status: 'pending',
-              waitNetwork: false,
-              notBefore: 0,
-            });
-            this.trackOutcome(released, this.agentStarted(lastAttempt), { dropped: true });
+            this.finishNetworkWait(next.task);
             continue;
           }
         }

@@ -163,6 +163,7 @@ test('real serve SIGTERM drains hung HTTP/SSE tracker and preserves undelivered 
     const final = new Store(root + '/control/queue.db');
     try {
       assert.equal(final.get(task.id).notice, 'pending fixture notice');
+      assert.ok(final.get(task.id).noticeHold?.id);
       assert.equal(final.paused(), true);
       assert.equal(final.list().length, 1);
     } finally {
@@ -428,6 +429,133 @@ test('updater cancellation preserves ambiguous POST classification and sends onc
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const kind of ['notice', 'note', 'release']) {
+  test('Потерянный ответ после записи и рестарт процесса: ' + kind, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-restart-'));
+    const db = path.join(dir, 'queue.db');
+    const field = kind === 'notice' ? 'notice' : 'trackerOutcome';
+    const pending = kind === 'notice' ? 'Сообщение' : kind;
+    const initial = new Store(db);
+    const id = initial.add('fixture', 'Dev-задача #42').id;
+    if (kind === 'release') {
+      const worker = Object.create(Worker.prototype);
+      worker.store = initial;
+      worker.tracker = {};
+      worker.finishNetworkWait(initial.update(id, { status: 'blocked', waitNetwork: true, attempts: [{ number: 1 }] }));
+      assert.equal(initial.get(id).status, 'failed');
+    } else initial.update(id, { status: 'failed', [field]: pending });
+    initial.close();
+    const notes = [],
+      writes = [];
+    let visible = false,
+      status = 'doing';
+    const server = http.createServer(async (req, res) => {
+      if (req.method === 'GET') {
+        res.end(
+          JSON.stringify({
+            task: { id: 42, status, assignee: 'fixture' },
+            notes: visible ? notes : notes.map((n) => ({ ...n, text: n.text + '!' })),
+          }),
+        );
+        return;
+      }
+      let raw = '';
+      for await (const part of req) raw += part;
+      const body = JSON.parse(raw);
+      writes.push([req.method, req.url]);
+      if (body.status) status = body.status;
+      notes.push({ id: notes.length + 1, task: 42, kind: 'note', author: body.by, text: body.text ?? body.note });
+      res.destroy();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const run = async () => {
+      const child = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+ import {Worker} from '${new URL('../worker.mjs', import.meta.url)}';
+ import {Store} from '${new URL('../store.mjs', import.meta.url)}';
+ import {TfcPlansTracker} from '${new URL('../tracker-tfc-plans.mjs', import.meta.url)}';
+ const worker=Object.create(Worker.prototype);
+ worker.store=new Store(process.argv[1]);
+ worker.tracker=new TfcPlansTracker({url:'http://127.0.0.1:${server.address().port}',agentName:'fixture',token:'fixture',enabled:true});
+ await worker.flushTracker();
+ await worker.adoptTrackerQueue([]);
+ worker.store.close();
+ `,
+          db,
+        ],
+        { stdio: 'inherit', timeout: 10000 },
+      );
+      assert.deepEqual(await once(child, 'exit'), [0, null]);
+      const store = new Store(db);
+      try {
+        return store.get(id);
+      } finally {
+        store.close();
+      }
+    };
+    try {
+      assert.equal((await run())[field], pending);
+      assert.equal((await run())[field], pending);
+      const expected = kind === 'release' ? ['PATCH', '/dev/tasks/42'] : ['POST', '/dev/tasks/42/notes'];
+      assert.deepEqual(writes, [expected]);
+      visible = true;
+      assert.equal((await run())[field], kind === 'notice' ? null : 'done');
+      await run();
+      assert.deepEqual(writes, [expected]);
+      assert.equal(notes.length, 1);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('Отказ GET внутри release допускает повтор, новое уведомление не затирается подтверждением', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocw-hold-'));
+  const worker = Object.create(Worker.prototype);
+  const store = (worker.store = new Store(path.join(dir, 'queue.db')));
+  try {
+    const task = store.add('fixture', 'Dev-задача #42');
+    store.update(task.id, { trackerOutcome: 'release' });
+    const tracker = (worker.tracker = new TfcPlansTracker({
+      url: 'http://127.0.0.1',
+      agentName: 'fixture',
+      enabled: true,
+      token: 'fixture',
+    }));
+    let reads = 0,
+      writes = 0;
+    tracker.request = async (method) => {
+      if (method === 'GET') {
+        if (++reads === 2) throw Error('Нет ответа');
+        return { task: { id: 42, status: 'doing', assignee: 'fixture' } };
+      }
+      writes++;
+      if (method === 'POST') worker.notice(task, 'То же сообщение');
+      return { ok: true };
+    };
+    await worker.flushTracker();
+    assert.equal(writes, 0);
+    worker.notice(task, 'То же сообщение');
+    const before = store.get(task.id);
+    await worker.flushTracker();
+    assert.equal(writes, 2);
+    const after = store.get(task.id);
+    assert.equal(after.trackerOutcome, 'done');
+    assert.equal(after.notice, before.notice);
+    assert.notEqual(after.noticeId, before.noticeId);
+  } finally {
+    store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
