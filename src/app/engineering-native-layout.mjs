@@ -881,6 +881,19 @@ export async function awaitEngineeringGateReady(
  * Only the exact independently released native reservation may be normalized
  * after pool retirement: the broker verifier checks pinned unit, empty cgroup,
  * absent runner UID, no Unit.Job and immutable release identity. */
+// A retired scope's Root coordinator may be finishing its independent release
+// tick. Never stop that coordinator, or recycle its native role IDs before it exits.
+export async function retiredLifecycleQuiescent(id, systemctl = manager) {
+  if (!/^[a-f0-9]{32}$/.test(id)) deny();
+  const unit = 'ocw-engineering-lifecycle@' + id + '.service';
+  const show = (name) => systemctl(['show', '--value', '-p', name, unit]);
+  const loaded = await show('LoadState');
+  if (loaded === 'not-found') return true; // legacy scope, no instantiated coordinator
+  if (loaded !== 'loaded') return false;
+  if (!['inactive', 'failed'].includes(await show('ActiveState'))) return false;
+  return (await show('MainPID')) === '0' && (await show('ControlGroup')) === '';
+}
+
 export async function stopVerifiedRetiredRunner(receipt, systemctl = manager, readReleased = readReleasedReservation) {
   if (!receipt || !/^[a-f0-9]{32}$/.test(receipt.id) || receipt.physical !== 'released') deny();
   const id = receipt.id,

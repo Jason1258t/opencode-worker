@@ -629,3 +629,26 @@ test('retired retained unit is stopped only after exact independent released pro
   await assert.rejects(() => stopVerifiedRetiredRunner(receipt, ctl, () => ({ ...proof, scopeHash: 'c'.repeat(64) })));
   assert.equal(stops, 0);
 });
+
+test('retired dynamic scope cannot recycle roles while its lifecycle tick remains live', async () => {
+  const { retiredLifecycleQuiescent } = await import('../src/app/engineering-native-layout.mjs');
+  const id = 'a'.repeat(32);
+  const state = { LoadState: 'loaded', ActiveState: 'activating', MainPID: '99', ControlGroup: '/system.slice/old' };
+  const ctl = async (args) => {
+    assert.deepEqual(args.slice(0, 3), ['show', '--value', '-p']);
+    assert.equal(args[4], 'ocw-engineering-lifecycle@' + id + '.service');
+    return state[args[3]];
+  };
+  assert.equal(await retiredLifecycleQuiescent(id, ctl), false);
+  state.ActiveState = 'failed';
+  assert.equal(await retiredLifecycleQuiescent(id, ctl), false);
+  state.MainPID = '0';
+  assert.equal(await retiredLifecycleQuiescent(id, ctl), false);
+  state.ControlGroup = '';
+  assert.equal(await retiredLifecycleQuiescent(id, ctl), true);
+  state.ActiveState = 'inactive';
+  assert.equal(await retiredLifecycleQuiescent(id, ctl), true);
+  state.LoadState = 'not-found';
+  assert.equal(await retiredLifecycleQuiescent(id, ctl), true);
+  await assert.rejects(() => retiredLifecycleQuiescent('../other', ctl));
+});

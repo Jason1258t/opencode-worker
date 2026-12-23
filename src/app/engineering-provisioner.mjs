@@ -39,6 +39,7 @@ import {
   activateEngineeringNative,
   renewEngineeringNativeReadiness,
   stopVerifiedRetiredRunner,
+  retiredLifecycleQuiescent,
 } from './engineering-native-layout.mjs';
 import { engineeringRegistrationClient, verifyRegistrationReceipt } from './engineering-registration.mjs';
 import { readOrdinaryBrief } from '../../ordinary-tracker-admission.mjs';
@@ -475,6 +476,7 @@ async function stopRetiredActors(pool) {
       if (r.code !== 0 || r.timedOut) deny();
       return r.stdout.trim();
     };
+    if (!(await retiredLifecycleQuiescent(id, systemctl))) return false;
     await stopVerifiedRetiredRunner(receipt, systemctl);
     for (const role of [
       'gate',
