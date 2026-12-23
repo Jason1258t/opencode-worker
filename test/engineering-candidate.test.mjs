@@ -552,3 +552,10 @@ test('native activation waits only for an absent/listening gate and respects adm
   );
   assert.equal(calls, 2);
 });
+
+test('dynamic native admission pins the already-unpaused operator version, never a speculative increment', async () => {
+  const { engineeringNativeControlVersion } = await import('../src/app/engineering-provisioner.mjs');
+  assert.equal(engineeringNativeControlVersion({ paused: false, controlVersion: 6 }), 6);
+  assert.throws(() => engineeringNativeControlVersion({ paused: true, controlVersion: 6 }));
+  assert.throws(() => engineeringNativeControlVersion({ paused: false, controlVersion: null }));
+});

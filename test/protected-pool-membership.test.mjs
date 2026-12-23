@@ -70,7 +70,9 @@ test('membership CAS is durable and never rewrites local attempt history; failed
   const db = new DatabaseSync(':memory:');
   db.exec(`create table settings(key text primary key,value text);
     create table supervised_pool_membership(version integer primary key,digest text unique,previous_digest text,previous_value text,manifest text);
-    create table attempts(id text primary key,outcome text)`);
+    create table attempts(id text primary key,outcome text);
+    create table control_state(id integer primary key,version integer,epoch integer);
+    insert into control_state values(1,6,123)`);
   db.prepare("insert into settings values('supervised-pool',?)").run(legacy);
   db.prepare('insert into attempts values(?,?)').run(a, 'cancelled');
   const empty = signed(legacy, 1, [], [retire(a), retire(b)]),
@@ -83,6 +85,7 @@ test('membership CAS is durable and never rewrites local attempt history; failed
   assert.equal(db.prepare('select count(*) n from supervised_pool_membership').get().n, 0);
   commitPoolMembership(db, { previous: legacy, pool: next, transition: tx, localRunning: () => [] });
   assert.equal(db.prepare("select value from settings where key='supervised-pool'").get().value, next.value);
+  assert.equal(db.prepare('select version from control_state where id=1').get().version, 6);
   const added = pool(signed(next.value, 2, [slot(c, 'main')]));
   assert.throws(() =>
     commitPoolMembership(db, {
@@ -110,6 +113,7 @@ test('membership CAS is durable and never rewrites local attempt history; failed
     localRunning: () => [],
   });
   assert.equal(db.prepare('select count(*) n from supervised_pool_membership').get().n, 2);
+  assert.equal(db.prepare('select version from control_state where id=1').get().version, 6);
   assert.equal(
     db.prepare('select previous_value from supervised_pool_membership where version=1').get().previous_value,
     legacy,
