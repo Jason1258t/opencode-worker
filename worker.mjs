@@ -1174,7 +1174,7 @@ export class Worker {
   /** Подходящий провайдер ждущей задачи: null, если ни один провайдер не подходит. */
   waitingFit(task) {
     if (this.supervisedRuntime) return this.supervisedRuntime.waitingFit(task);
-    if (this.config.ordinaryTaskService?.observeOnly)
+    if (this.config?.ordinaryTaskService?.observeOnly)
       return {
         provider: null,
         model: null,
@@ -2033,10 +2033,10 @@ export class Worker {
         queued = await this.tracker.queued();
       } catch (e) {
         this.syncError = `Очередь трекера недоступна: ${e.message}`;
-        if (this.config.ordinaryTaskService?.observeOnly) this.observationQueueError = this.syncError;
+        if (this.config?.ordinaryTaskService?.observeOnly) this.observationQueueError = this.syncError;
         return;
       }
-      if (this.config.ordinaryTaskService?.observeOnly) {
+      if (this.config?.ordinaryTaskService?.observeOnly) {
         try {
           await this.adoptTrackerQueue(queued);
           this.observationQueueError = this.syncError;
@@ -2051,7 +2051,7 @@ export class Worker {
   async adoptTrackerQueue(queued) {
     queued = queued.filter((t) => t.workerMayTake !== false);
     const trackerRows = new Map(queued.map((t) => [t.id, t]));
-    if (this.config.ordinaryTaskService?.observeOnly) {
+    if (this.config?.ordinaryTaskService?.observeOnly) {
       // The newest canonical generation replaces only a never-started
       // local observation. It is not a tracker requeue or retry.
       const locals = this.store.list();
@@ -2499,7 +2499,7 @@ export class Worker {
    * (второй слот). Без аргумента — NVIDIA, как раньше.
    */
   async providerReady(name = SLOT_NVIDIA) {
-    if (this.config.ordinaryTaskService?.observeOnly) return false;
+    if (this.config?.ordinaryTaskService?.observeOnly) return false;
     if (name === SLOT_FREELLM) {
       if (!this.config.freellmapiEnabled) return false;
       return this.freellmapiReady();
@@ -3915,7 +3915,7 @@ export class Worker {
   }
 
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
-    if (this.config.ordinaryTaskService?.observeOnly) throw Error('Режим наблюдения не допускает запуск');
+    if (this.config?.ordinaryTaskService?.observeOnly) throw Error('Режим наблюдения не допускает запуск');
     if (this.supervisedRuntime) throw Error('Запуск доступен только через supervisor');
     const id = this.executorId(provider);
     const paused = () => this.store.paused() || this.executorPaused(id);
@@ -5669,7 +5669,7 @@ export class Worker {
   tick() {
     const isolatedCanary = isolatedCanaries.get(this);
     if (isolatedCanary) return this.serial(() => (this.stopping ? undefined : isolatedCanary.tick()));
-    if (this.config.ordinaryTaskService?.observeOnly) return this.serial(() => undefined);
+    if (this.config?.ordinaryTaskService?.observeOnly) return this.serial(() => undefined);
     this.pollApprovedAnalytics(); // Independent of queue pause/dispatch; never waits on the receiver.
     // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
     this._opencodeVersionCheck ??= this.checkOpencodeVersion()
