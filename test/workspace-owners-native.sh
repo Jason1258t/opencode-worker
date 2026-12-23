@@ -30,8 +30,18 @@ for version in 1.0 2.0; do
   printf '#include <stdio.h>\nint main(void){puts("fixture %s");return 0;}\n' "$version" | gcc -x c -static -no-pie -o "$RUNNER_TEMP/fixture" -
   sudo install -m 444 "$RUNNER_TEMP/fixture" "$base/repair/fixture-$version"
 done
+# Ubuntu ограничивает создание user namespace. Разрешение только отдельному
+# unit проверки в одноразовой VM, без изменения глобальных sysctl.
+sudo apparmor_parser -a <<'PROFILE'
+abi <abi/4.0>,
+profile ocw-fixture-probe flags=(unconfined) {
+  userns,
+}
+PROFILE
 run_owner() {
-  sudo systemd-run --quiet --wait --pipe --collect -p "User=fixture-$1" -p PrivateNetwork=yes \
+  local -a profile=()
+  if [[ "$1" == repair ]]; then profile=(-p AppArmorProfile=ocw-fixture-probe); fi
+  sudo systemd-run "${profile[@]}" --quiet --wait --pipe --collect -p "User=fixture-$1" -p PrivateNetwork=yes \
     -p NoNewPrivileges=yes -p TasksMax=32 -p CPUQuota=100% -p MemoryMax=512M -p RuntimeMaxSec=90 \
     "$base/node" "$base/test/workspace-owners-native.mjs" "$1" "$base/$1"
 }
