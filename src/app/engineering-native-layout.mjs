@@ -1,3 +1,4 @@
+/* eslint no-shadow: "error" */
 import { createHash, createPublicKey, randomBytes, X509Certificate } from 'node:crypto';
 import {
   mkdirSync,
@@ -299,7 +300,9 @@ export async function stageEngineeringNativeRoles({
   sybilAccount,
   candidate,
   registration,
+  validateOnly = false,
 }) {
+  if (typeof validateOnly !== 'boolean') deny();
   if (process.platform !== 'linux' || process.getuid() !== 0 || sealed?.sealed !== true) deny();
   rootMigrationDirectory(staging);
   const { id, dispatchEnrollment: e, documents: spec, unitInput: u, engineeringRoute: m } = sealed;
@@ -458,19 +461,22 @@ export async function stageEngineeringNativeRoles({
   )
     deny();
   for (const uid of [controller, runner, witness, gate, effect, admission, r.operatorUid, m.semanticUid]) {
-    const identity = await run('/usr/bin/getent', ['passwd', String(uid)], {
+    const passwd = await run('/usr/bin/getent', ['passwd', String(uid)], {
       env: { PATH: '/usr/bin:/bin' },
       timeout: 2000,
       allowFailure: true,
     });
-    const fields = identity.stdout.trim().split(':');
-    if (identity.code !== 0 || identity.timedOut || fields[2] !== String(uid) || fields[3] !== String(gid(uid))) deny();
+    const fields = passwd.stdout.trim().split(':');
+    if (passwd.code !== 0 || passwd.timedOut || fields[2] !== String(uid) || fields[3] !== String(gid(uid))) deny();
   }
+  // Root read-only validation must exercise the real native key and UID
+  // checks before any credential or role directory is created.
+  if (validateOnly) return { valid: true };
   const temp = dir(join(staging, '.' + id + '-' + randomBytes(8).toString('hex')));
   const state = dir(join(temp, 'state'), 0, 0, 0o755),
     etc = dir(join(temp, 'etc')),
     units = dir(join(temp, 'units')),
-    run = dir(join(temp, 'run'), 0, 0, 0o755);
+    runDir = dir(join(temp, 'run'), 0, 0, 0o755);
   for (const [name, value] of Object.entries({
     'dispatch-enrollment': e,
     documents: spec,
@@ -583,11 +589,11 @@ export async function stageEngineeringNativeRoles({
     return result.stdout.trim();
   };
   if ((await git(['--git-dir=' + mirror, 'rev-parse', 'refs/heads/main'])) !== spec.documents.sourceCommit) deny();
-  const owned = (path, uid, gid) => {
+  const owned = (path, uid, group) => {
     const st = lstatSync(path);
     if (st.isSymbolicLink() || (!st.isDirectory() && !st.isFile())) deny();
-    if (st.isDirectory()) for (const name of readdirSync(path)) owned(join(path, name), uid, gid);
-    chownSync(path, uid, gid);
+    if (st.isDirectory()) for (const name of readdirSync(path)) owned(join(path, name), uid, group);
+    chownSync(path, uid, group);
   };
   for (const [name, owner, group, remote] of [
     [
@@ -616,7 +622,7 @@ export async function stageEngineeringNativeRoles({
     mirrorsReady: true,
   };
   put(join(temp, 'staging-receipt.json'), receipt);
-  for (const path of [state, etc, units, run, temp]) syncDir(path);
+  for (const path of [state, etc, units, runDir, temp]) syncDir(path);
   renameSync(temp, final);
   syncDir(staging);
   return receipt;
