@@ -1,3 +1,9 @@
+import {
+  ENGINEERING_PROFILE,
+  engineeringDescriptor,
+  validateEngineeringEffect,
+  readEngineeringRoute,
+} from './src/common/index.mjs';
 import { stopReviewRoute } from './supervised-review.mjs';
 import { gateReady } from './supervised-gate-ready.mjs';
 import { join } from 'node:path';
@@ -71,7 +77,7 @@ export async function publishTerminalPair({
   return active();
 }
 
-export function terminalPacket({ binding, witness, pins, key, expectedInvocation, success }) {
+export function terminalPacket({ binding, witness, pins, key, expectedInvocation, success, engineering }) {
   const { payload, signature } = witness;
   if (
     !verify(
@@ -97,6 +103,23 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
     (success ? outcome !== 'success' : !['partial', 'failed'].includes(outcome))
   )
     deny();
+  if ((pins.pairScope.length === 19) !== Boolean(engineering)) deny();
+  if (engineering) {
+    const { request, devId, descriptor } = engineering;
+    if (!same(pins.pairScope[18], request.engineeringScope)) deny();
+    if (success) {
+      const effect = validateEngineeringEffect(request, devId, descriptor, record.artifact, record.effect);
+      if (
+        record.noIrreversibleEffect !== false ||
+        record.requiredDelivery !== 'verified' ||
+        record.acceptance !== 'verified' ||
+        !same(record.acceptedCheck?.effect, effect) ||
+        !same(record.acceptedCheck?.engineeringScope, request.engineeringScope) ||
+        record.acceptedCheck.protocol !== 'ordinary-engineering-check-v1'
+      )
+        deny();
+    } else if (record.noIrreversibleEffect !== true || record.effect !== undefined) deny();
+  }
   const text = JSON.stringify({
     protocol: 'ocw-ordinary-v1',
     source: 'controller',
@@ -110,7 +133,7 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
   };
 }
 
-function terminalPreparation({ id, pins, e, root, protocol, intent, key }) {
+function terminalPreparation({ id, pins, e, root, protocol, intent, key, checkerId }) {
   return async (sealed) => {
     if (await protocol.readReceipt(sealed)) return true;
     const proof = openSupervisedEvidence(id, checkerId);
@@ -138,7 +161,30 @@ function terminalPreparation({ id, pins, e, root, protocol, intent, key }) {
     const activation = join(root, 'activation');
     immutable(activation, 'completion.json', binding, e.controllerUid);
     const witness = readRegistrationFile(join(root, 'operator', 'witness.json'), 0, 32768).data;
-    const packet = terminalPacket({ binding, witness, pins, key, expectedInvocation: e.request.invocation, success });
+    const engineering =
+      e.request.profileId === ENGINEERING_PROFILE
+        ? {
+            request: e.request,
+            devId: e.devId,
+            descriptor: engineeringDescriptor({
+              taskRef: e.ref,
+              devId: e.devId,
+              request: e.request,
+              files: readRegistrationFile(join(root, 'documents.json'), 0, 65536).data.documents.files.map(
+                (f) => f.path,
+              ),
+            }),
+          }
+        : undefined;
+    const packet = terminalPacket({
+      binding,
+      witness,
+      pins,
+      key,
+      expectedInvocation: e.request.invocation,
+      success,
+      engineering,
+    });
     immutable(activation, 'signed-pair.json', packet, e.controllerUid);
     return publishTerminalPair({
       protocol,
@@ -187,17 +233,60 @@ async function openLane(worker, id, controllerToken) {
   const { root, enrollment: e } = loadDispatchEnrollment(id);
   const r = e.request,
     scopeHash = dispatchScopeHash(e);
-  const { refPrefix, project, url } = worker.config.ordinaryTaskService;
+  const source = worker.config.ordinaryTaskService;
+  const { refPrefix, url } = source;
+  const project = source.engineering ? r.project : source.project;
+  const engineering = r.profileId === ENGINEERING_PROFILE;
+  const laneChecker = engineering ? 'code-effect' : checkerId;
   if (
     process.getuid() !== e.controllerUid ||
     project !== r.project ||
+    !(source.engineering ? source.projects.includes(project) : source.project === project) ||
+    engineering !== (source.engineering === true) ||
     url !== e.taskServiceOrigin ||
     worker.tracker.ref(e.devId) !== e.ref
   )
     deny();
   const pins = readRegistrationFile(join(root, 'execution-pins.json'), 0, 65536).data;
   const spec = readRegistrationFile(join(root, 'documents.json'), 0, 65536).data;
-  checkLaunchRoles(readRegistrationFile(join(root, 'launch-roles.json'), 0, 2048).data, { scopeHash, e, spec });
+  if (engineering) {
+    const descriptor = engineeringDescriptor({
+      taskRef: e.ref,
+      devId: e.devId,
+      request: r,
+      files: spec.documents.files.map((f) => f.path),
+    });
+    const profile = worker.config.projects[project]?.ordinaryEngineering;
+    if (
+      !profile ||
+      profile.repository !== descriptor.repository ||
+      profile.sourceCommit !== descriptor.sourceCommit ||
+      !same(profile.files, descriptor.files) ||
+      !same(pins.pairScope[18], r.engineeringScope) ||
+      pins.protocols?.engineeringEffect !== 'git-branch-created-v1'
+    )
+      deny();
+  }
+  const roles = checkLaunchRoles(readRegistrationFile(join(root, 'launch-roles.json'), 0, 2048).data, {
+    scopeHash,
+    e,
+    spec,
+  });
+  const engineeringReady = () => {
+    if (!engineering) return true;
+    try {
+      readEngineeringRoute({
+        root,
+        scopeHash,
+        e,
+        roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
+        pins,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const key = pairSigningKey(pins, 15);
   const db = worker.store.db;
   const intent = supervisedIntent(db, scopeHash, e);
@@ -209,12 +298,13 @@ async function openLane(worker, id, controllerToken) {
     executorId: r.executorId,
     profileId: r.profileId,
     admissionNote: r.note,
+    ...(engineering && { engineeringRequest: r }),
   });
   const scope = {
     admissionId: id,
     devId: e.devId,
     project,
-    checkerId,
+    checkerId: laneChecker,
     queueId: r.queueId,
     executorId: r.executorId,
     profileId: r.profileId,
@@ -238,9 +328,9 @@ async function openLane(worker, id, controllerToken) {
         return previous.state === 'unknown' ? protocol.revoke(receipt, r.invocation) : previous;
       },
     },
-    readWitness: (binding) => openSupervisedEvidence(id, checkerId).readWitness(binding),
-    readEffectReceipt: (binding) => openSupervisedEvidence(id, checkerId).readEffectReceipt(binding),
-    prepareDelivery: terminalPreparation({ id, pins, e, root, protocol, intent, key }),
+    readWitness: (binding) => openSupervisedEvidence(id, laneChecker).readWitness(binding),
+    readEffectReceipt: (binding) => openSupervisedEvidence(id, laneChecker).readEffectReceipt(binding),
+    prepareDelivery: terminalPreparation({ id, pins, e, root, protocol, intent, key, checkerId: laneChecker }),
   });
   const api = supervisedAdmission(id, { db, worker, controller, controllerToken, refPrefix });
   const signer = await api.serveSigner();
@@ -250,6 +340,10 @@ async function openLane(worker, id, controllerToken) {
     !worker.store.paused() &&
     !worker.executorPaused(r.executorId) &&
     worker.sample.mode === 'normal' &&
+    (!engineering ||
+      (!worker.syncError &&
+        Number.isSafeInteger(worker.engineeringQueueCheckedAt) &&
+        Date.now() - worker.engineeringQueueCheckedAt <= worker.config.queueOrderTtlMs)) &&
     worker.directChannel.control.version() === e.taskServiceStateVersion;
   function matches(task) {
     return (
@@ -324,9 +418,9 @@ async function openLane(worker, id, controllerToken) {
   }
   async function stop(task) {
     if (await withdraw(task)) return worker.store.get(task.id);
-
     const { physical, control } = await api.stop();
     if (controller.committedReceipt()) return settle(task);
+    if (engineering) return; // Physical cancellation/revocation is allowed. No false terminal until independent no-effect proof.
     let outcome = physical.state === 'released' ? await protocol.revoke(intent.receipt(), r.invocation, true) : control;
     if (outcome?.state === 'stop-pending') {
       if (
@@ -395,11 +489,17 @@ async function openLane(worker, id, controllerToken) {
     executorId: r.executorId,
     model: spec.descriptor.model,
     provider: spec.descriptor.model.split('/')[0],
+    engineeringReady,
     matches,
-    accepts: (task) => matches(task) && active() && !intent.read(),
+    accepts: (task) =>
+      matches(task) &&
+      active() &&
+      !intent.read() &&
+      (!engineering || worker.supervisedRuntime?.engineeringDeliveryReady?.(id)),
     async submit(task) {
       const { spec: current } = registrationContext(id);
       if (!same(spec, current) || !active() || !worker.boundedReviewHistoryClear(task)) deny();
+      if (engineering && !worker.supervisedRuntime?.engineeringDeliveryReady?.(id)) deny();
       const row = (await worker.tracker.request('GET', 'tasks/' + task.devId)).task;
       const { executorId, model, transport } = spec.descriptor;
       const input = {
@@ -516,8 +616,18 @@ export async function openSupervisedRuntime(worker, filename) {
     return lane;
   };
   return {
+    // Exact adapter binary and independent signed readiness are required.
+    // Scope enrollment or local candidate generation alone grants no launch.
+    engineeringDeliveryReady: (id) => lanes.find((l) => l.id === id)?.engineeringReady() === true,
     waitingFit(task) {
       const lane = lanes.find((item) => item.matches(task));
+      if (config.ordinaryTaskService.engineering && (!lane || !lane.engineeringReady()))
+        return {
+          provider: null,
+          model: null,
+          reason: 'Инженерный delivery checker не подтверждён',
+          eligibleExecutorIds: [],
+        };
       return {
         provider: lane?.provider ?? null,
         model: lane?.model ?? null,

@@ -1,5 +1,6 @@
 // Независимый наблюдатель процесса. Полномочий на запуск и подтверждение результата нет.
 import * as fs from 'node:fs';
+import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
 import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
 
 import { isDeepStrictEqual } from 'node:util';
@@ -154,6 +155,7 @@ export function loadSupervisedEnrollment(admissionId, expectedRole) {
       'branch',
       'invocation',
       ...requestNoteKeys(r),
+      ...(r.profileId === ENGINEERING_PROFILE ? ['engineeringScope'] : []),
     ]) ||
     !hex32.test(enrollment.managerInvocation) ||
     !uuid.test(r.queueId) ||
@@ -170,6 +172,7 @@ export function loadSupervisedEnrollment(admissionId, expectedRole) {
     !validSupervisedTaskRef(enrollment.ref)
   )
     throw Error('Rejected enrollment scope');
+  if (r.profileId === ENGINEERING_PROFILE) validateEngineeringScope(r, enrollment.devId);
   const uids = [enrollment.controllerUid, enrollment.runnerUid, enrollment.witnessUid];
   if (
     !uids.every((u) => Number.isSafeInteger(u) && u > 0) ||

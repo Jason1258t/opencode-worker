@@ -17,8 +17,8 @@ export function ordinaryProjectNames(source) {
   const keys = Object.keys(source).sort().join(',');
   if (keys === 'project,refPrefix,url' && validProject(source.project)) return [source.project];
   if (
-    keys === 'observeOnly,projects,refPrefix,url' &&
-    source.observeOnly === true &&
+    ((keys === 'observeOnly,projects,refPrefix,url' && source.observeOnly === true) ||
+      (keys === 'engineering,projects,refPrefix,url' && source.engineering === true)) &&
     Array.isArray(source.projects) &&
     source.projects.length > 1 &&
     source.projects.length <= 100 &&
@@ -38,7 +38,7 @@ export function ordinarySourceMarker(source) {
     source.url,
     source.project ?? projects,
     source.refPrefix,
-    ...(source.observeOnly ? ['observe-only'] : []),
+    ...(source.observeOnly ? ['observe-only'] : source.engineering ? ['engineering-v1'] : []),
   ]);
 }
 
@@ -52,6 +52,11 @@ export function validateOrdinaryProjects(config) {
     throw Error('Нужны WSS и точный реестр проектов TaskService');
   if (source.project && !config.projects[source.project]?.ordinaryFree)
     throw Error('Нужны WSS и единственный проект ordinaryFree');
+  if (
+    source.engineering &&
+    (!config.nvidiaUnlimitedAdmission || Object.values(config.projects).some((p) => p.ordinaryFree !== undefined))
+  )
+    throw Error('Нужны отдельные инженерные профили и NVIDIA');
   return projects;
 }
 
@@ -78,7 +83,7 @@ export function ordinaryTaskService(config, env) {
       id: task._externalDevId,
       status: { open: 'todo', claimed: 'doing', 'in-progress': 'doing', finished: 'done' }[task.state] ?? task.state,
       assignee: task.executor,
-      ...(!source.project &&
+      ...(source.observeOnly &&
         projects.includes(task.project) &&
         !task.blockedReason && {
           blockedReason: 'Режим наблюдения: для запуска нужен отдельный допуск TaskService',
@@ -87,6 +92,13 @@ export function ordinaryTaskService(config, env) {
   }
   return {
     taskService,
+    ...(source.engineering && {
+      projectClient(project, token, instanceId) {
+        if (!projects.includes(project) || !['main', 'freellmapi'].includes(instanceId))
+          throw Error('Не подтверждён проект TaskService');
+        return createTaskServiceClient({ url, token, project, instanceId });
+      },
+    }),
     ref,
     siteUrl: config.trackerSiteUrl,
     enabled: true,
@@ -131,7 +143,7 @@ export function ordinaryTaskService(config, env) {
 // initialized by this exact observation configuration. Never touch old queue DBs.
 export function preflightOrdinaryObservation(config) {
   const source = config.ordinaryTaskService;
-  if (!source?.observeOnly) return;
+  if (!source?.observeOnly && !source?.engineering) return;
   const dir = config.stateDir;
   const info = lstatSync(dir, { throwIfNoEntry: false });
   if (!info) return;
@@ -150,15 +162,16 @@ export function preflightOrdinaryObservation(config) {
     const get = (key) => db.prepare('select value from settings where key=?').get(key)?.value;
     if (
       get('ordinary-task-service') !== ordinarySourceMarker(source) ||
-      get('paused') !== 'true' ||
-      get('supervised-pool') !== undefined ||
-      db
-        .prepare('select data from tasks')
-        .all()
-        .some(({ data }) => {
-          const task = JSON.parse(data);
-          return task.status === 'running' || task.attempts.length;
-        })
+      (source.observeOnly &&
+        (get('paused') !== 'true' ||
+          get('supervised-pool') !== undefined ||
+          db
+            .prepare('select data from tasks')
+            .all()
+            .some(({ data }) => {
+              const task = JSON.parse(data);
+              return task.status === 'running' || task.attempts.length;
+            })))
     )
       throw Error('Для наблюдения требуется отдельный stateDir без попыток');
   } finally {
@@ -176,7 +189,7 @@ export function fenceOrdinarySource(store, source) {
   if (source?.observeOnly && marker && !store.paused()) throw Error('Каталог наблюдения должен оставаться на паузе');
   if (!marker && source) {
     if (store.list().length) throw Error('ordinaryTaskService требует отдельный stateDir');
-    if (source.observeOnly) store.pause(true);
+    if (source.observeOnly || source.engineering) store.pause(true);
     store.db.prepare('INSERT INTO settings VALUES (?,?)').run(name, value);
   }
 }

@@ -1,5 +1,6 @@
 import {
   isBoundedDocs,
+  isBoundedEngineering,
   ordinaryProfileAssessment,
   ordinaryScopeDigest,
   qualifiesBoundedDocs,
@@ -81,7 +82,8 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
   } catch {
     return reject('scope');
   }
-  if (!isBoundedDocs(profile)) return reject('scope');
+  const engineering = isBoundedEngineering(profile);
+  if (!isBoundedDocs(profile) && !engineering) return reject('scope');
   if (
     !positive(now) ||
     typeof task?.id !== 'string' ||
@@ -105,7 +107,9 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     row.status !== 'queued' ||
     row.blockedReason ||
     row.workerMayTake !== true ||
-    !qualifiesBoundedDocs(row)
+    (engineering
+      ? task.devId !== profile.devId || task.queueGeneration !== profile.generation || row.rev !== profile.expectedRev
+      : !qualifiesBoundedDocs(row))
   )
     return reject('task');
   if (
@@ -113,6 +117,7 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     !identifier(executor.id) ||
     !['main', 'freellmapi'].includes(executor.id) ||
     !modelId(executor.model) ||
+    (engineering && (!executor.model.startsWith('nvidia/') || executor.transport !== 'opencode')) ||
     !identifier(executor.transport) ||
     executor.enabled !== true ||
     executor.ready !== true ||

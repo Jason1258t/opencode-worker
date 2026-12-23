@@ -2,7 +2,7 @@
 
 This source and its Linux workflow exercise one fixed ordinary documentation
 candidate on a separate system UID. Neither the worker nor its installer
-configures or enables it. There is no operation to claim a card, change a
+configures or enables it. A disposable root-controlled runtime staged for this unit must include the root modules and the exact `src` domain modules using `bash copy-runtime-domains.sh <reviewed-source> <disposable-prefix>` (normally `/opt/ocw-bounded-docs`). Do not reuse a writable checkout or the flat top-level-only layout. There is no operation to claim a card, change a
 tracker status, accept/publish an artifact, grant permissions or send a report.
 
 - A separate owner prepares exactly one root-owned enrollment under

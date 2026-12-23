@@ -41,6 +41,11 @@ if (config.ordinaryTaskService !== undefined) {
   validateOrdinaryProjects(config);
   if (config.ordinaryTaskService.observeOnly && process.env.OCW_SUPERVISED_POOL_FILE !== undefined)
     throw Error('Режим наблюдения несовместим с пулом supervisor');
+  if (
+    config.ordinaryTaskService.engineering &&
+    process.env.OCW_SUPERVISED_POOL_FILE !== '/var/lib/ocw-supervised/pool.json'
+  )
+    throw Error('Для инженерного источника нужен точный защищённый supervisor');
   tracker = ordinaryTaskService(config, env);
 } else
   try {

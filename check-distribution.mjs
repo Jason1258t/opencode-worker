@@ -45,6 +45,16 @@ const REQUIRED = [
   'updater-client.mjs',
   'updater-install.sh',
   'tools.json',
+  'copy-runtime-domains.sh',
+  'src/common/index.mjs',
+  'src/common/engineering-scope.mjs',
+  'src/common/engineering-artifact.mjs',
+  'src/common/engineering-route.mjs',
+  'src/delivery/index.mjs',
+  'src/delivery/trusted-engineering-effect.mjs',
+  'src/delivery/trusted-engineering-git.mjs',
+  'src/app/engineering-delivery.mjs',
+  'src/app/engineering-test-runner.mjs',
 ];
 // Root-установщик запускается владельцем вручную, а не воркером; его обращения к системным
 // путям — часть штатной установки, поэтому из деструктивного скана он исключён (bash -n всё равно проверяется).

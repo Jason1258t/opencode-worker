@@ -36,13 +36,14 @@ export function planPool({ tasks, rows, config, ready, allowed, now, expiresAt }
         const row = rows.find((x) => x.id === task.devId);
         if (!row) return false;
         const project = config.projects[task.project];
-        if (!project?.ordinaryFree) return false;
+        const profile = project?.ordinaryEngineering ?? project?.ordinaryFree;
+        if (!profile) return false;
         const grant = {
           version: 1,
           executorId,
           model: executor.model,
           transport: executor.transport,
-          scopeDigest: ordinaryScopeDigest(task.project, project.ordinaryFree),
+          scopeDigest: ordinaryScopeDigest(task.project, profile),
           queueId: task.id,
           devId: task.devId,
           project: task.project,
@@ -74,7 +75,11 @@ async function inspect(file) {
     if (get('paused') !== 'true' || get('ordinary-task-service') !== ordinarySourceMarker(config.ordinaryTaskService))
       deny();
     const tasks = db
-      .prepare('select data from tasks order by coalesce(queue_at,created),rowid')
+      .prepare(
+        config.ordinaryTaskService.engineering
+          ? 'select data from tasks order by coalesce(queue_at,created),case when queue_at is not null then dev_id end,rowid'
+          : 'select data from tasks order by coalesce(queue_at,created),rowid',
+      )
       .all()
       .map((row) => JSON.parse(row.data));
     if (tasks.some((x) => x.status === 'running')) deny();

@@ -20,6 +20,14 @@ install -d -m 755 "$worker_code"
 WORKER_CLONE="$(mktemp -d /tmp/ocw-install-clone.XXXXXX)"
 git clone -q "$REPO_URL" "$WORKER_CLONE/repo"
 cp "$WORKER_CLONE/repo/"*.mjs "$worker_code/"
+if [[ -f "$WORKER_CLONE/repo/copy-runtime-domains.sh" ]]; then
+  bash "$WORKER_CLONE/repo/copy-runtime-domains.sh" "$WORKER_CLONE/repo" "$worker_code"
+  install -m 644 "$WORKER_CLONE/repo/copy-runtime-domains.sh" "$worker_code/"
+elif { [[ -d "$WORKER_CLONE/repo/src" ]] && [[ -n $(find "$WORKER_CLONE/repo/src" -type f -name '*.mjs' -print -quit) ]]; } ||
+    grep -qF './src/' "$WORKER_CLONE/repo/"*.mjs; then
+  echo 'Релиз зависит от runtime src без проверенного копирования' >&2
+  exit 78
+fi
 cp "$WORKER_CLONE/repo/update.sh" "$WORKER_CLONE/repo/setup-tools.sh" "$WORKER_CLONE/repo/self-update.sh" "$WORKER_CLONE/repo/updater-install.sh" "$worker_code/"
 chmod 755 "$worker_code/update.sh" "$worker_code/setup-tools.sh" "$worker_code/self-update.sh" "$worker_code/updater-install.sh"
 cp "$WORKER_CLONE/repo/README.md" "$worker_code/README.md"

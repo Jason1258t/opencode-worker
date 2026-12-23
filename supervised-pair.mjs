@@ -1,3 +1,4 @@
+import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
 import { createPrivateKey, createPublicKey, createHash, sign, verify, X509Certificate } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { createServer as httpsServer } from 'node:https';
@@ -129,10 +130,13 @@ function context(id, observer) {
       r.invocation,
       spec.documents.sourceCommit,
     ]) ||
-    p.pairScope.length !== 18 ||
+    p.pairScope.length !== (r.profileId === ENGINEERING_PROFILE ? 19 : 18) ||
+    (r.profileId === ENGINEERING_PROFILE &&
+      (!same(p.pairScope[18], validateEngineeringScope(r, e.devId)) ||
+        p.protocols?.engineeringEffect !== 'git-branch-created-v1')) ||
     !publicKey(p.pairScope[15]).equals(createPublicKey(e.supervisorControlPublicKey)) ||
     p.pairScope[12] !== null ||
-    p.pairScope.slice(14).some((x) => publicKey(x).asymmetricKeyType !== 'ed25519')
+    p.pairScope.slice(14, 18).some((x) => publicKey(x).asymmetricKeyType !== 'ed25519')
   )
     deny();
   const path = join(root, 'pair', 'sign.sock');

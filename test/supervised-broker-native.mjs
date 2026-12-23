@@ -1,4 +1,5 @@
 // Только изолированная GitHub-hosted машина; никаких моделей, Pack HTTP или рабочих задач.
+import { copyRuntimeDomains } from './native-runtime-copy.mjs';
 import * as fs from 'node:fs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
@@ -117,6 +118,7 @@ try {
     'protected-socket-publication.mjs',
   ])
     fs.copyFileSync(resolve(file), join(source, file));
+  copyRuntimeDomains(source);
   // Только disposable fixture: отдельные root-controlled barriers исключают гонку test timing.
   fs.writeFileSync(
     source + '/natural-main.mjs',

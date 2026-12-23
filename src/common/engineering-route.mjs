@@ -1,0 +1,193 @@
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { constants, openSync, fstatSync, readFileSync, closeSync, lstatSync, realpathSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { isDeepStrictEqual as same } from 'node:util';
+import { validateEngineeringScope, engineeringSourcePath } from './engineering-scope.mjs';
+const deny = () => {
+  throw Error('Не подтверждён инженерный delivery checker');
+};
+const exact = (v, k) => v && typeof v === 'object' && !Array.isArray(v) && same(Object.keys(v).sort(), [...k].sort());
+const hash = (v) => createHash('sha256').update(v).digest('hex');
+const hex = (v) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+const uid = (v) => Number.isSafeInteger(v) && v > 0;
+export const ENGINEERING_ADAPTER = '/opt/opencode-worker/src/app/engineering-delivery.mjs';
+export function validateEngineeringManifest({ manifest, scopeHash, e, roles, pins }) {
+  const s = validateEngineeringScope(e.request, e.devId);
+  if (
+    !exact(manifest, [
+      'schema',
+      'scopeHash',
+      'engineeringScope',
+      'requiredChecks',
+      'adapterSha256',
+      'semanticUid',
+      'semanticPublicKey',
+      'semanticGid',
+      'checks',
+      'testGid',
+      'workerRevision',
+    ]) ||
+    manifest.schema !== 1 ||
+    manifest.scopeHash !== scopeHash ||
+    !same(manifest.engineeringScope, s) ||
+    !hex(manifest.adapterSha256) ||
+    !Array.isArray(manifest.requiredChecks) ||
+    manifest.requiredChecks.length < 1 ||
+    manifest.requiredChecks.length > 16 ||
+    !manifest.requiredChecks.every(
+      (v, i) => typeof v === 'string' && /^[a-z][a-z0-9-]{0,60}$/.test(v) && (!i || manifest.requiredChecks[i - 1] < v),
+    ) ||
+    manifest.requiredChecks.every((v) => ['syntax', 'node-syntax-only', 'syntax-only'].includes(v)) ||
+    !uid(manifest.semanticUid) ||
+    !uid(manifest.semanticGid) ||
+    !uid(manifest.testGid) ||
+    manifest.testGid === manifest.semanticGid ||
+    !/^[a-f0-9]{40}$/.test(manifest.workerRevision ?? '') ||
+    [e.supervisorControlGid, e.witnessReadGid, roles.controlGid, roles.runnerGid].includes(manifest.semanticGid) ||
+    !Array.isArray(manifest.checks) ||
+    !same(
+      manifest.checks.map((x) => x?.id),
+      manifest.requiredChecks,
+    ) ||
+    !manifest.checks.every(
+      (c) =>
+        exact(c, ['id', 'tests', 'minTests', 'expectedNames']) &&
+        Array.isArray(c.tests) &&
+        c.tests.length >= 1 &&
+        c.tests.length <= 8 &&
+        c.tests.every((f, i) => engineeringSourcePath(f) && (!i || c.tests[i - 1] < f)) &&
+        uid(c.minTests) &&
+        c.minTests <= 1000 &&
+        Array.isArray(c.expectedNames) &&
+        c.expectedNames.length === c.minTests &&
+        c.expectedNames.every(
+          (v, i) =>
+            typeof v === 'string' &&
+            v.length >= 1 &&
+            v.length <= 120 &&
+            !/[\r\n\0]/.test(v) &&
+            (!i || c.expectedNames[i - 1] < v),
+        ),
+    ) ||
+    [
+      e.controllerUid,
+      e.runnerUid,
+      e.witnessUid,
+      roles.admissionUid,
+      roles.operatorUid,
+      roles.effectUid,
+      roles.gateUid,
+    ].includes(manifest.semanticUid) ||
+    !same(pins.pairScope[18], s)
+  )
+    deny();
+  const semanticKey = createPublicKey({
+    type: 'spki',
+    format: 'der',
+    key: Buffer.from(manifest.semanticPublicKey, 'base64'),
+  });
+  if (
+    semanticKey.asymmetricKeyType !== 'ed25519' ||
+    semanticKey.export({ type: 'spki', format: 'der' }).toString('base64') !== manifest.semanticPublicKey ||
+    pins.pairScope.slice(14, 18).includes(manifest.semanticPublicKey)
+  )
+    deny();
+  return manifest;
+}
+export function verifyEngineeringRouteManifest({
+  manifest,
+  ready,
+  manifestSha256,
+  scopeHash,
+  e,
+  roles,
+  pins,
+  now = Date.now(),
+  fresh = true,
+}) {
+  validateEngineeringManifest({ manifest, scopeHash, e, roles, pins });
+  if (!exact(ready, ['record', 'signature'])) deny();
+  const r = ready.record;
+  if (
+    !exact(r, ['schema', 'protocol', 'scopeHash', 'manifestSha256', 'issuedAt', 'validUntil', 'checks']) ||
+    r.schema !== 1 ||
+    r.protocol !== 'ocw-engineering-route-ready-v1' ||
+    r.scopeHash !== scopeHash ||
+    r.manifestSha256 !== manifestSha256 ||
+    !hex(manifestSha256) ||
+    !uid(r.issuedAt) ||
+    !uid(r.validUntil) ||
+    r.validUntil <= r.issuedAt ||
+    r.validUntil - r.issuedAt > 60000 ||
+    r.validUntil > e.admission.expiresAt ||
+    r.issuedAt > now ||
+    (fresh && r.validUntil <= now) ||
+    !same(r.checks, ['reader', 'semantic', 'writer'])
+  )
+    deny();
+  const key = createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pins.pairScope[16], 'base64') });
+  const signature = Buffer.from(ready.signature, 'base64');
+  if (
+    signature.length !== 64 ||
+    signature.toString('base64') !== ready.signature ||
+    !verify(null, Buffer.from(JSON.stringify(r)), key, signature)
+  )
+    deny();
+  return manifest;
+}
+function rootFile(path, max, mode) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const s = fstatSync(fd);
+    if (
+      !s.isFile() ||
+      s.uid !== 0 ||
+      s.nlink !== 1 ||
+      s.size < 1 ||
+      s.size > max ||
+      (mode !== undefined ? (s.mode & 0o7777) !== mode : (s.mode & 0o7022) !== 0)
+    )
+      deny();
+    const bytes = readFileSync(fd);
+    if (bytes.length !== s.size) deny();
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+// A manifest alone is insufficient: the statically named real production
+// adapter must exist, be protected and match its hash, and the independent
+// effect authority must attest writer/reader/semantic readiness.
+export function readEngineeringManifest({ root, scopeHash, e, roles, pins }) {
+  const bytes = rootFile(join(root, 'engineering-route.json'), 16384, 0o444);
+  const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  const program = realpathSync(ENGINEERING_ADAPTER);
+  for (let dir = dirname(program); ; dir = dirname(dir)) {
+    const s = lstatSync(dir);
+    if (!s.isDirectory() || s.uid !== 0 || s.mode & 0o022) deny();
+    if (dir === '/') break;
+  }
+  if (
+    hash(rootFile(program, 1024 * 1024)) !== manifest.adapterSha256 ||
+    rootFile('/opt/opencode-worker/REVISION', 128).toString('utf8').trim() !== manifest.workerRevision
+  )
+    deny();
+  validateEngineeringManifest({ manifest, scopeHash, e, roles, pins });
+  return { manifest, manifestSha256: hash(bytes) };
+}
+export function readEngineeringRoute({ root, scopeHash, e, roles, pins, fresh = true }) {
+  const { manifest, manifestSha256 } = readEngineeringManifest({ root, scopeHash, e, roles, pins });
+  const ready = JSON.parse(
+    new TextDecoder('utf-8', { fatal: true }).decode(rootFile(join(root, 'engineering-ready.json'), 8192, 0o444)),
+  );
+  return verifyEngineeringRouteManifest({
+    manifest,
+    ready,
+    manifestSha256,
+    scopeHash,
+    e,
+    roles,
+    pins,
+    fresh,
+  });
+}

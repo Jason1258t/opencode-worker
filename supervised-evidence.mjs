@@ -97,7 +97,9 @@ export function validateSupervisedEffect(effect, binding, checkerId, now = Date.
     !(
       (effect.kind === 'accepted' &&
         effect.checks === 'passed' &&
-        ['verified', 'not-required'].includes(effect.delivery) &&
+        (binding.profileId === 'bounded-engineering-v1'
+          ? checkerId === 'code-effect' && effect.delivery === 'verified'
+          : ['verified', 'not-required'].includes(effect.delivery)) &&
         positive(effect.reportId)) ||
       (effect.kind === 'releasable' &&
         effect.checks === 'not-run' &&

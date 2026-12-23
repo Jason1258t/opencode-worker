@@ -1,17 +1,28 @@
 import { monitorCall, observedText } from './quota-monitor.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
+import { ENGINEERING_PROFILE, validEngineeringFiles } from './src/common/index.mjs';
 import { projectProfile } from './project-profiles.mjs';
 
 export const LOCAL_CODE_PROFILE = 'ordinary-local-code-v1';
 export const BOUNDED_DOCS_PROFILE = 'bounded-docs-review-v1';
 export const PUBLIC_DOCS_AREA = 'public-docs-review';
+export const isBoundedEngineering = (profile) => profile?.profile === ENGINEERING_PROFILE;
 export const isBoundedDocs = (profile) => profile?.profile === BOUNDED_DOCS_PROFILE;
 export function qualifiesBoundedDocs(row) {
   return row?.kind === 'docs' && row.area === PUBLIC_DOCS_AREA;
 }
 export function ordinaryProfileAssessment(profile, existing) {
   if (!profile) return existing;
+  if (isBoundedEngineering(profile))
+    return {
+      ...existing,
+      tier: 'B',
+      requiresS: false,
+      noCloseWatch: true,
+      budget: { tokens: [2000, 15000], timeMs: [60000, 300000] },
+      reason: 'Ограниченная инженерная правка: только утверждённые публичные исходники.',
+    };
   if (!isBoundedDocs(profile)) return { ...existing, noCloseWatch: true };
   return {
     ...existing,
@@ -70,6 +81,34 @@ export function ordinarySourcePath(value) {
 }
 
 export function validatedOrdinaryProfile(name, project, config) {
+  const engineering = project?.ordinaryEngineering;
+  if (engineering !== undefined) {
+    const p = engineering;
+    if (
+      !config.ordinaryTaskService?.engineering ||
+      project.ordinaryFree !== undefined ||
+      !config.strictDirectPanel ||
+      !config.nvidiaUnlimitedAdmission ||
+      !p ||
+      typeof p !== 'object' ||
+      Object.keys(p).sort().join(',') !==
+        'dataPolicy,devId,expectedRev,files,generation,profile,repository,requiredTools,route,sourceCommit' ||
+      p.profile !== ENGINEERING_PROFILE ||
+      p.route !== null ||
+      p.dataPolicy !== 'public-source-and-card' ||
+      !['devId', 'generation', 'expectedRev'].every((k) => Number.isSafeInteger(p[k]) && p[k] > 0) ||
+      !/^[a-f0-9]{40}$/.test(p.sourceCommit ?? '') ||
+      !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(p.repository ?? '') ||
+      p.repository.includes('..') ||
+      p.repository.endsWith('.git') ||
+      !validEngineeringFiles(p.files) ||
+      !Array.isArray(p.requiredTools) ||
+      p.requiredTools.join(',') !== 'read,edit' ||
+      config.agentName?.toLowerCase() !== 'ocworker'
+    )
+      throw Error(`Проект ${name}: несовместимый engineering scope`);
+    return p;
+  }
   const p = project?.ordinaryFree;
   if (p === undefined) return null;
   const docs = isBoundedDocs(p);
@@ -129,6 +168,9 @@ export function ordinaryScopeDigest(project, profile) {
         profile.requiredTools,
         profile.files,
         profile.expectedFile ?? null,
+        ...(isBoundedEngineering(profile)
+          ? [profile.repository, profile.devId, profile.generation, profile.expectedRev]
+          : []),
       ]),
     )
     .digest('hex');
@@ -139,6 +181,7 @@ export function ordinaryContract({ config, project, task, attempt, slot, key }) 
   const proof = attempt.ordinaryAdmission;
   if (
     !profile ||
+    isBoundedEngineering(profile) ||
     !proof ||
     slot !== 'freellmapi' ||
     attempt.pilot ||
@@ -169,6 +212,7 @@ export function ordinaryContract({ config, project, task, attempt, slot, key }) 
 export function ordinaryCandidate(profile, task, assignment, legacyPilot) {
   return Boolean(
     profile &&
+    !isBoundedEngineering(profile) &&
     (!isBoundedDocs(profile) || qualifiesBoundedDocs({ kind: task.trackerKind, area: task.trackerArea })) &&
     !legacyPilot &&
     !assignment.requiresPilot &&

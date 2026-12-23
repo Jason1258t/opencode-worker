@@ -140,7 +140,9 @@ function effectState(e, binding, checker, wanted, registeredAt, now) {
   if (
     wanted === 'accepted' &&
     e.checks === 'passed' &&
-    ['verified', 'not-required'].includes(e.delivery) &&
+    (binding.profileId === 'bounded-engineering-v1'
+      ? checker === 'code-effect' && e.delivery === 'verified'
+      : ['verified', 'not-required'].includes(e.delivery)) &&
     positive(e.reportId)
   )
     return 'review';

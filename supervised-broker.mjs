@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import * as fs from 'node:fs';
+import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
 import { taskAuthorityKeys, requestNoteKeys } from './supervised-task-authority-config.mjs';
 
 import { join, dirname } from 'node:path';
@@ -86,6 +87,7 @@ export function validateDispatchEnrollment(e, id) {
       'branch',
       'invocation',
       ...requestNoteKeys(r),
+      ...(r.profileId === ENGINEERING_PROFILE ? ['engineeringScope'] : []),
     ]) ||
     ![r.queueId, r.claimIdentity, r.invocation].every((v) => typeof v === 'string' && uuid.test(v)) ||
     !Number.isSafeInteger(r.expectedRev) ||
@@ -106,6 +108,7 @@ export function validateDispatchEnrollment(e, id) {
     typeof e.supervisorControlPublicKey !== 'string'
   )
     fail();
+  if (r.profileId === ENGINEERING_PROFILE) validateEngineeringScope(r, e.devId);
   const u = [e.controllerUid, e.runnerUid, e.witnessUid];
   if (
     !u.every((v) => Number.isSafeInteger(v) && v > 0) ||
