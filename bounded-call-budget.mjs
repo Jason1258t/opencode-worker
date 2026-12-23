@@ -7,6 +7,9 @@ export const boundedCallLimits = Object.freeze({
   durationMs: 140000,
 });
 
+export const boundedCallBudgetEncoding = (deferred = false) =>
+  JSON.stringify(deferred ? { ...boundedCallLimits, clock: 'verified-dispatch-v1' } : boundedCallLimits);
+
 export function boundedCallBudget(db, model, now = Date.now, { deferUntilVerifiedDispatch = false } = {}) {
   if (typeof deferUntilVerifiedDispatch !== 'boolean') throw Error('Неверный режим бюджета');
   if (typeof model !== 'string' || !model || model.length > 128) throw Error('Неверная модель бюджета');
@@ -14,7 +17,7 @@ export function boundedCallBudget(db, model, now = Date.now, { deferUntilVerifie
     id INTEGER PRIMARY KEY CHECK(id=1), model TEXT NOT NULL, limits_json TEXT NOT NULL,
     expires_at INTEGER NOT NULL, calls INTEGER NOT NULL, output_reserved INTEGER NOT NULL,
     local_refusals INTEGER NOT NULL, last_refusal TEXT)`);
-  const limits = JSON.stringify(boundedCallLimits);
+  const limits = boundedCallBudgetEncoding(deferUntilVerifiedDispatch);
   db.prepare(`INSERT OR IGNORE INTO bounded_call_budget VALUES(1,?,?,?,0,0,0,NULL)`).run(
     model,
     limits,
@@ -24,12 +27,14 @@ export function boundedCallBudget(db, model, now = Date.now, { deferUntilVerifie
   const saved = state();
   if (
     saved.model !== model ||
-    saved.limits_json !== limits ||
+    (saved.limits_json !== limits &&
+      !(deferUntilVerifiedDispatch && saved.limits_json === boundedCallBudgetEncoding() && saved.expires_at > 0)) ||
     !Number.isSafeInteger(saved.expires_at) ||
     saved.expires_at < 0 ||
-    (saved.expires_at === 0 && !deferUntilVerifiedDispatch)
+    (saved.expires_at === 0 && (!deferUntilVerifiedDispatch || saved.limits_json !== boundedCallBudgetEncoding(true)))
   )
     throw Error('Бюджет попытки не совпал');
+  const canArm = saved.limits_json === boundedCallBudgetEncoding(true);
   function reject(reason, statusCode) {
     db.prepare('UPDATE bounded_call_budget SET local_refusals=local_refusals+1,last_refusal=? WHERE id=1').run(reason);
     throw Object.assign(Error('Локальный бюджет попытки удержан'), { boundedRejection: true, statusCode });
@@ -45,7 +50,7 @@ export function boundedCallBudget(db, model, now = Date.now, { deferUntilVerifie
         absoluteDeadline > now() &&
         row.calls === 0 &&
         row.output_reserved === 0 &&
-        (row.expires_at === 0 ? deferUntilVerifiedDispatch : row.expires_at > now())
+        (row.expires_at === 0 ? canArm : row.expires_at > now())
       );
     },
     // Root-protected model gate invokes this only after live runner registration
@@ -58,7 +63,7 @@ export function boundedCallBudget(db, model, now = Date.now, { deferUntilVerifie
       try {
         const row = state();
         if (row.expires_at === 0) {
-          if (row.calls !== 0 || row.output_reserved !== 0) throw Error('Бюджет попытки не совпал');
+          if (!canArm || row.calls !== 0 || row.output_reserved !== 0) throw Error('Бюджет попытки не совпал');
           const start = now(),
             deadline = Math.min(start + boundedCallLimits.durationMs, absoluteDeadline);
           if (

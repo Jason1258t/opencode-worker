@@ -6,7 +6,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { boundedCallBudget, boundedCallLimits } from './bounded-call-budget.mjs';
+import { boundedCallBudget, boundedCallLimits, boundedCallBudgetEncoding } from './bounded-call-budget.mjs';
 import { boundedUnitExecutionConfig } from './bounded-model-profile.mjs';
 import { quotaJournal } from './quota-journal.mjs';
 import { createQuotaRelay } from './quota-opencode.mjs';
@@ -274,7 +274,9 @@ export async function publishModelGate(id, { runnerGid, ...options }) {
     };
     close.assertReady = () => {
       validateDirectory();
-      const saved = db.prepare('select calls,output_reserved,expires_at from bounded_call_budget where id=1').get();
+      const saved = db
+        .prepare('select calls,output_reserved,expires_at,limits_json from bounded_call_budget where id=1')
+        .get();
       if (
         !saved ||
         saved.calls !== 0 ||
@@ -282,6 +284,7 @@ export async function publishModelGate(id, { runnerGid, ...options }) {
         options.policy.expiresAt <= Date.now() ||
         !Number.isSafeInteger(saved.expires_at) ||
         saved.expires_at < 0 ||
+        (saved.expires_at === 0 && saved.limits_json !== boundedCallBudgetEncoding(true)) ||
         (saved.expires_at !== 0 && saved.expires_at <= Date.now())
       )
         deny();

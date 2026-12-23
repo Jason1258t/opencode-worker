@@ -146,5 +146,7 @@ test('deferred gate clock starts exactly once after verified dispatch; old expir
   assert.equal(recovered.deadline, 141000);
   assert.equal(recovered.ready(1000000), false);
   assert.throws(() => recovered.armVerifiedDispatch(1000000), { statusCode: 504 });
+  old.prepare('update bounded_call_budget set expires_at=0').run();
+  assert.throws(() => boundedCallBudget(old, 'synthetic/docs', () => now, opts));
   old.close();
 });
