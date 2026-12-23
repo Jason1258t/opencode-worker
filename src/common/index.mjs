@@ -3,3 +3,5 @@ export * from './engineering-artifact.mjs';
 export * from './engineering-route.mjs';
 export * from './engineering-migration.mjs';
 export * from './sybil-budget.mjs';
+
+export * from './pool-membership.mjs';

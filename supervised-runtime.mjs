@@ -4,6 +4,16 @@ import {
   validateEngineeringEffect,
   readEngineeringRoute,
   readEngineeringRecoveryManifest,
+  verifyPoolMembership,
+  verifyPoolTransition,
+  validateDynamicLaneReceipts,
+  dynamicPoolValue,
+  parsePoolMarker,
+  poolSha256,
+  readRootMigrationFile,
+  canonicalEngineeringJson,
+  validateCandidateOrdinaryProfile,
+  engineeringOrdinaryScopeDigest,
 } from './src/common/index.mjs';
 import { stopReviewRoute } from './supervised-review.mjs';
 import { gateReady } from './supervised-gate-ready.mjs';
@@ -263,10 +273,150 @@ export function selectSupervisedWork(tasks, lanes) {
   return selected;
 }
 
-async function openLane(worker, id, controllerToken) {
+// Root protected manifest adds a scope, not a second scheduler or an
+// authorization by itself. Each member still needs its independently enrolled
+// native roles, exact server registration and live signed readiness.
+export function readDynamicSlotScope(slot, config, candidatePolicyFresh) {
+  const { root, enrollment: e } = loadDispatchEnrollment(slot.id),
+    scopeHash = dispatchScopeHash(e);
+  if (
+    scopeHash !== slot.scopeHash ||
+    e.request.executorId !== slot.executorId ||
+    e.request.profileId !== ENGINEERING_PROFILE ||
+    !config.projects[e.request.project]
+  )
+    deny();
+  const profileFile = join(root, 'ordinaryEngineering.json');
+  const profile = readRegistrationFile(profileFile, 0, 65536);
+  if (profile.hash !== slot.profileSha256) deny();
+  const receipt = validateDynamicLaneReceipts({
+    registration: readRegistrationFile(join(root, 'provisioner-registration.json'), 0, 65536).data,
+    ready: readRegistrationFile(join(root, 'provisioner-ready.json'), 0, 65536).data,
+    e,
+    slot,
+  });
+  const candidate = readRegistrationFile(join(root, 'candidate.json'), 0, 1048576).data;
+  const spec = readRegistrationFile(join(root, 'documents.json'), 0, 65536).data;
+  const i = candidate.input;
+  if (
+    candidate.schema !== 1 ||
+    !same(candidate.admission, e.admission) ||
+    !same(candidate.request, e.request) ||
+    !same(candidate.profile, profile.data) ||
+    poolSha256(canonicalEngineeringJson(candidate)) !== receipt.candidateSha256 ||
+    i.taskRef !== e.ref ||
+    i.devId !== e.devId ||
+    i.queueId !== e.request.queueId ||
+    i.project !== e.request.project ||
+    i.generation !== e.request.generation ||
+    i.attempt !== e.request.attempt ||
+    i.expectedRev !== e.request.expectedRev ||
+    i.executorId !== slot.executorId ||
+    i.model !== spec.descriptor.model ||
+    i.expiresAt !== e.admission.expiresAt ||
+    !same(i.providerRoute, e.request.engineeringScope?.providerRoute) ||
+    spec.descriptor.transport !== 'opencode'
+  )
+    deny();
+  const laneProject = { ...config.projects[e.request.project], ordinaryEngineering: profile.data };
+  // This private config view applies only to the exact candidate; the
+  // global scheduler/model fallback map is never modified.
+  const laneConfig = {
+    ...config,
+    ...(i.providerRoute
+      ? {
+          sybilFreeAdmission: {
+            model: i.providerRoute.model,
+            transport: i.providerRoute.transport,
+            freeUntil: i.providerRoute.freeUntil,
+          },
+        }
+      : { nvidiaUnlimitedAdmission: { model: i.model, transport: spec.descriptor.transport } }),
+  };
+  const p = validateCandidateOrdinaryProfile(profile.data, i);
+  const descriptor = engineeringDescriptor({
+    taskRef: e.ref,
+    devId: e.devId,
+    request: e.request,
+    files: spec.documents.files.map((f) => f.path),
+  });
+  if (
+    p.devId !== e.devId ||
+    p.generation !== e.request.generation ||
+    p.expectedRev !== e.request.expectedRev ||
+    p.repository !== descriptor.repository ||
+    p.sourceCommit !== descriptor.sourceCommit ||
+    !same(p.files, descriptor.files) ||
+    !same(p.providerRoute, descriptor.providerRoute) ||
+    spec.scopeDigest !== engineeringOrdinaryScopeDigest(e.request.project, p) ||
+    spec.scopeHash !== scopeHash
+  )
+    deny();
+  const modelPolicyFresh = () => typeof candidatePolicyFresh === 'function' && candidatePolicyFresh(i) === true;
+  return { e, scopeHash, profile: p, laneProject, laneConfig, modelPolicyFresh };
+}
+function protectedPoolKey() {
+  const filename = '/etc/ocw-supervised/pool-signing.pub';
+  if ((lstatSync(filename).mode & 0o7777) !== 0o444) deny();
+  return createPublicKey(readRootMigrationFile(filename, 8192));
+}
+const poolHistoryDir = '/var/lib/ocw-supervised/pool-membership-history';
+function archivedPool(version) {
+  const path = join(poolHistoryDir, String(version) + '.json');
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return null;
+  if ((st.mode & 0o7777) !== 0o444) deny();
+  return dynamicPoolValue(verifyPoolMembership(JSON.parse(readRootMigrationFile(path, 32768)), protectedPoolKey()));
+}
+function readPool(filename) {
+  const { data } = readRegistrationFile(filename, 0, 32768);
+  if (Array.isArray(data)) {
+    if (
+      data.length !== 2 ||
+      new Set(data).size !== 2 ||
+      data.some((x) => typeof x !== 'string' || !/^[a-f0-9]{32}$/.test(x))
+    )
+      deny();
+    if (archivedPool(1)) deny(); // A pending signed transition is not permission to keep dispatching legacy.
+    return { legacy: true, ids: data, value: JSON.stringify(data) };
+  }
+  const envelope = verifyPoolMembership(data, protectedPoolKey()),
+    value = dynamicPoolValue(envelope);
+  if (archivedPool(envelope.record.version) !== value || archivedPool(envelope.record.version + 1)) deny();
+  return { legacy: false, envelope, ids: envelope.record.slots.map((s) => s.id), value };
+}
+function readPoolRetirement(id) {
+  const { data, hash } = readRegistrationFile('/var/lib/ocw-supervised/pool-retirements/' + id + '.json', 0, 65536);
+  const { enrollment: e } = loadDispatchEnrollment(id);
+  if (
+    data.schema !== 1 ||
+    data.id !== id ||
+    data.scopeHash !== dispatchScopeHash(e) ||
+    data.queueId !== e.request.queueId ||
+    data.claimIdentity !== e.request.claimIdentity ||
+    data.invocation !== e.request.invocation ||
+    data.generation !== e.request.generation ||
+    data.attempt !== e.request.attempt ||
+    data.devId !== e.devId ||
+    data.executorId !== e.request.executorId ||
+    !['terminal', 'stopped', 'unused', 'never-admitted'].includes(data.kind) ||
+    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(data.completionId ?? '') ||
+    (['unused', 'never-admitted'].includes(data.kind) && data.completionId !== e.request.invocation) ||
+    !/^[a-f0-9]{64}$/.test(data.canonicalClosureSha256 ?? '') ||
+    !/^[a-f0-9]{64}$/.test(data.rootReleaseSha256 ?? '') ||
+    data.physical !== 'released' ||
+    !Number.isSafeInteger(data.verifiedAt) ||
+    data.verifiedAt < 1 ||
+    data.verifiedAt > Date.now()
+  )
+    deny();
+  return { id, scopeHash: data.scopeHash, sha256: hash };
+}
+async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh) {
   const { root, enrollment: e } = loadDispatchEnrollment(id);
   const r = e.request,
     scopeHash = dispatchScopeHash(e);
+  const dynamic = slot ? readDynamicSlotScope(slot, worker.config, candidatePolicyFresh) : null;
   const source = worker.config.ordinaryTaskService;
   const { refPrefix, url } = source;
   const project = source.engineering ? r.project : source.project;
@@ -290,7 +440,7 @@ async function openLane(worker, id, controllerToken) {
       request: r,
       files: spec.documents.files.map((f) => f.path),
     });
-    const profile = worker.config.projects[project]?.ordinaryEngineering;
+    const profile = dynamic?.profile ?? worker.config.projects[project]?.ordinaryEngineering;
     if (
       !profile ||
       profile.repository !== descriptor.repository ||
@@ -307,8 +457,31 @@ async function openLane(worker, id, controllerToken) {
     e,
     spec,
   });
+  let custody = null;
+  if (dynamic) {
+    // Membership can reload in-place only when the systemd controller already
+    // has the exact independently provisioned slot groups. No privilege change
+    // or partial fallback on a new scope.
+    const groups = process.getgroups();
+    const pair = lstatSync(join(root, 'pair')),
+      ready = lstatSync(join(root, 'gate-status'));
+    const manifest = readRegistrationFile(join(root, 'engineering-route.json'), 0, 65536).data;
+    const controllerGroups = [e.supervisorControlGid, e.witnessReadGid, roles.controlGid, pair.gid, ready.gid];
+    const privateGroups = [...controllerGroups, spec.documents.runnerGid, manifest.semanticGid, manifest.testGid];
+    const dedicatedUids = [e.runnerUid, spec.gateUid, manifest.semanticUid];
+    const sharedUids = [e.controllerUid, e.witnessUid, roles.admissionUid, roles.operatorUid, roles.effectUid];
+    if (
+      !controllerGroups.every((g) => groups.includes(g)) ||
+      new Set(privateGroups).size !== privateGroups.length ||
+      new Set(dedicatedUids).size !== dedicatedUids.length ||
+      dedicatedUids.some((u) => sharedUids.includes(u))
+    )
+      deny();
+    custody = { privateGroups, dedicatedUids, sharedUids };
+  }
   const engineeringReady = () => {
     if (!engineering) return true;
+    if (dynamic && !dynamic.modelPolicyFresh()) return false;
     try {
       readEngineeringRoute({
         root,
@@ -372,6 +545,7 @@ async function openLane(worker, id, controllerToken) {
   const permit = (purpose) => exists(join(root, 'supervisor', purpose + '-permit.json'));
   const active = () =>
     !worker.stopping &&
+    worker.supervisedRuntime?.membershipReady(id) === true &&
     !worker.store.paused() &&
     !worker.executorPaused(r.executorId) &&
     worker.sample.mode === 'normal' &&
@@ -615,6 +789,8 @@ async function openLane(worker, id, controllerToken) {
   return {
     id,
     e,
+    dynamic: !!dynamic,
+    custody,
     executorId: r.executorId,
     model: spec.descriptor.model,
     provider: spec.descriptor.model.split('/')[0],
@@ -640,8 +816,8 @@ async function openLane(worker, id, controllerToken) {
       if (engineering && worker.engineeringMigration?.allows(task, row) !== true) deny();
       const { executorId, model, transport } = spec.descriptor;
       const input = {
-        config: worker.config,
-        project: worker.config.projects[project],
+        config: dynamic?.laneConfig ?? worker.config,
+        project: dynamic?.laneProject ?? worker.config.projects[project],
         task,
         row,
         executor: { id: executorId, model, transport, enabled: true, ready: true, busy: false },
@@ -730,7 +906,7 @@ async function openLane(worker, id, controllerToken) {
   };
 }
 
-export async function openSupervisedRuntime(worker, filename) {
+export async function openSupervisedRuntime(worker, filename, { candidatePolicyFresh, poolLedger } = {}) {
   const { store, config } = worker;
   const marker = store.db.prepare("select value from settings where key='supervised-pool'").get();
   if (filename === undefined) {
@@ -746,27 +922,208 @@ export async function openSupervisedRuntime(worker, filename) {
     !process.env.CREDENTIALS_DIRECTORY
   )
     deny();
-  const { data: ids } = readRegistrationFile(filename, 0, 1024);
-  if (
-    !Array.isArray(ids) ||
-    ids.length !== 2 ||
-    new Set(ids).size !== 2 ||
-    ids.some((x) => typeof x !== 'string' || !/^[a-f0-9]{32}$/.test(x))
-  )
-    deny();
   const controllerToken = readFileSync(join(process.env.CREDENTIALS_DIRECTORY, 'controller-token'), 'utf8').trim();
   if (!/^ocw_[A-Za-z0-9_-]{43}$/.test(controllerToken)) deny();
-  const value = JSON.stringify(ids);
-  if (marker && marker.value !== value) deny();
-  const lanes = [];
-  try {
-    for (const id of ids) lanes.push(await openLane(worker, id, controllerToken));
-    for (const field of ['runnerUid', 'devId']) if (lanes[0].e[field] === lanes[1].e[field]) deny();
-    if (lanes[0].executorId === lanes[1].executorId) deny();
-    if (!marker) store.db.prepare("insert into settings values('supervised-pool',?)").run(value);
-  } catch (error) {
+  if (
+    !poolLedger ||
+    typeof poolLedger.marker !== 'function' ||
+    typeof poolLedger.history !== 'function' ||
+    typeof poolLedger.commit !== 'function'
+  )
+    deny();
+  const ledger = poolLedger;
+  const markerValue = () => ledger.marker();
+  let lanes = [],
+    poolHold = null,
+    dynamic = false,
+    loadedValue = null;
+  const history = () => ledger.history();
+  function priorState(value) {
+    const p = parsePoolMarker(value),
+      records = history();
+    if (value !== undefined && p.version > 0) {
+      const current = verifyPoolMembership(JSON.parse(value), protectedPoolKey());
+      if (
+        records.length !== p.version ||
+        records.at(-1)?.version !== p.version ||
+        records.at(-1)?.digest !== poolSha256(value) ||
+        records.at(-1)?.manifest !== value
+      )
+        deny();
+      let priorDigest, priorManifest;
+      for (const [index, row] of records.entries()) {
+        const signed = verifyPoolMembership(JSON.parse(row.manifest), protectedPoolKey());
+        if (
+          row.version !== index + 1 ||
+          signed.record.version !== row.version ||
+          poolSha256(row.manifest) !== row.digest ||
+          archivedPool(row.version) !== row.manifest ||
+          signed.record.previousSha256 !== row.previous_digest ||
+          poolSha256(row.previous_value ?? '') !== row.previous_digest ||
+          (index > 0 && (signed.record.previousSha256 !== priorDigest || row.previous_value !== priorManifest))
+        )
+          deny();
+        priorDigest = row.digest;
+        priorManifest = row.manifest;
+      }
+      return { ...p, envelope: current, records };
+    }
+    if (records.length) deny(); // A marker rollback cannot revive a retired scope.
+    return { ...p, records };
+  }
+  function validateLanes(next) {
+    if (
+      next.length > 2 ||
+      new Set(next.map((l) => l.e.runnerUid)).size !== next.length ||
+      new Set(next.map((l) => l.e.devId)).size !== next.length ||
+      new Set(next.map((l) => l.executorId)).size !== next.length
+    )
+      deny();
+    if (next.some((l) => l.dynamic)) {
+      if (next.some((l) => !l.custody)) deny();
+      const groups = next.flatMap((l) => l.custody.privateGroups),
+        dedicated = next.flatMap((l) => l.custody.dedicatedUids),
+        shared = next.flatMap((l) => l.custody.sharedUids);
+      if (
+        new Set(groups).size !== groups.length ||
+        new Set(dedicated).size !== dedicated.length ||
+        dedicated.some((u) => shared.includes(u))
+      )
+        deny();
+    }
+  }
+  const stageLanes = async (ids, slots) => {
+    const staged = [];
+    try {
+      const next = [];
+      for (const id of ids) {
+        const old = lanes.find((l) => l.id === id);
+        if (old) {
+          // A legacy member must be separately opened from a protected profile
+          // when converting to the versioned format; no implicit relabel.
+          if (slots?.find((s) => s.id === id) && !old.dynamic) deny();
+          next.push(old);
+        } else {
+          const lane = await openLane(
+            worker,
+            id,
+            controllerToken,
+            slots?.find((s) => s.id === id),
+            candidatePolicyFresh,
+          );
+          staged.push(lane);
+          next.push(lane);
+        }
+      }
+      validateLanes(next);
+      return { staged, next };
+    } catch (error) {
+      for (const lane of staged) lane.close();
+      throw error;
+    }
+  };
+  function localRunning() {
+    return store
+      .list()
+      .filter((t) => t.status === 'running')
+      .map((t) => t.attempts.at(-1)?.supervisedId);
+  }
+  async function establish(pool, previous) {
+    const prior = priorState(previous);
+    let transition = null;
+    if (pool.legacy) {
+      if (prior.version || (previous !== undefined && pool.value !== previous)) deny();
+    } else {
+      if (!config.ordinaryTaskService.engineering) deny();
+      if (pool.value !== previous) {
+        const retiredEver = prior.records.flatMap((row) => JSON.parse(row.manifest).record.retired.map((s) => s.id));
+        transition = verifyPoolTransition({
+          previous,
+          next: pool.envelope,
+          retiredEver,
+          scopeOf: (id) => dispatchScopeHash(loadDispatchEnrollment(id).enrollment),
+          readRetirement: readPoolRetirement,
+          localRunning: localRunning(),
+        });
+      }
+    }
+    const slots = pool.legacy ? undefined : pool.envelope.record.slots;
+    const { staged, next } = await stageLanes(pool.ids, slots);
+    try {
+      // No new lane may be activated by an incomplete root publish. Re-read
+      // the exact signed manifest after all native enrollments opened.
+      if (readPool(filename).value !== pool.value || localRunning().some((id) => !pool.ids.includes(id))) deny();
+      if (pool.value !== previous) ledger.commit({ previous, pool, transition, localRunning });
+    } catch (error) {
+      for (const lane of staged) lane.close();
+      throw error;
+    }
+    const removed = lanes.filter((l) => !next.includes(l));
+    lanes = next;
+    dynamic = !pool.legacy;
+    for (const lane of removed) lane.close();
+    loadedValue = pool.value;
+    poolHold = null;
+  }
+  // Recover the durable membership for reconciliation ONLY if a newer
+  // publication is invalid/incomplete. Never dispatch against a stale manifest.
+  async function recoverPrior(previous) {
+    if (lanes.length || previous === undefined) return;
+    const prior = priorState(previous);
+    const recovered = [];
+    for (const id of prior.ids) {
+      try {
+        recovered.push(
+          await openLane(
+            worker,
+            id,
+            controllerToken,
+            prior.slots.find((s) => s.id === id),
+            candidatePolicyFresh,
+          ),
+        );
+      } catch {
+        /* one bad scope cannot erase another reconciler */
+      }
+    }
+    try {
+      validateLanes(recovered);
+    } catch (error) {
+      for (const lane of recovered) lane.close();
+      throw error;
+    }
+    lanes = recovered;
+    dynamic = prior.version > 0;
+  }
+  async function reload() {
+    const previous = markerValue();
+    try {
+      const pool = readPool(filename);
+      if (
+        !poolHold &&
+        loadedValue === pool.value &&
+        pool.value === previous &&
+        lanes.length === pool.ids.length &&
+        same(
+          lanes.map((l) => l.id),
+          pool.ids,
+        )
+      )
+        return;
+      await establish(pool, previous);
+    } catch {
+      poolHold = 'Защищённый состав исполнителей удержан до сверки';
+      try {
+        await recoverPrior(previous);
+      } catch {
+        /* status remains readable; no dispatch */
+      }
+    }
+  }
+  await reload();
+  if (poolHold && !config.ordinaryTaskService.engineering) {
     for (const lane of lanes) lane.close();
-    throw error;
+    deny();
   }
   const find = (task) => {
     const lane = lanes.find((l) => l.id === task.attempts.at(-1)?.supervisedId && l.matches(task));
@@ -776,8 +1133,10 @@ export async function openSupervisedRuntime(worker, filename) {
   return {
     // Exact adapter binary and independent signed readiness are required.
     // Scope enrollment or local candidate generation alone grants no launch.
-    engineeringDeliveryReady: (id) => lanes.find((l) => l.id === id)?.engineeringReady() === true,
+    membershipReady: (id) => !poolHold && lanes.some((l) => l.id === id),
+    engineeringDeliveryReady: (id) => !poolHold && lanes.find((l) => l.id === id)?.engineeringReady() === true,
     waitingFit(task) {
+      if (poolHold) return { provider: null, model: null, reason: poolHold, eligibleExecutorIds: [] };
       const lane = lanes.find((item) => item.matches(task));
       if (config.ordinaryTaskService.engineering && worker.engineeringMigration?.allows(task) !== true)
         return {
@@ -800,21 +1159,35 @@ export async function openSupervisedRuntime(worker, filename) {
         eligibleExecutorIds: lane ? [lane.executorId] : [],
       };
     },
-    has: (id) => lanes.some((l) => l.executorId === id),
+    // Fixed executor identities stay visible in status even when a dynamic
+    // slot is empty/held. Empty membership is never route readiness.
+    has: (id) => (dynamic || poolHold ? ['main', 'freellmapi'].includes(id) : lanes.some((l) => l.executorId === id)),
     provider: (id) => lanes.find((l) => l.executorId === id)?.provider,
     async tick() {
+      await reload();
       const tasks = store.list();
       const active = tasks.filter((t) => t.status === 'running');
       const work =
-        worker.sample.mode === 'normal' && worker.normalSince && Date.now() - worker.normalSince >= config.settleMs
+        !poolHold &&
+        worker.sample.mode === 'normal' &&
+        worker.normalSince &&
+        Date.now() - worker.normalSince >= config.settleMs
           ? selectSupervisedWork(tasks, lanes)
           : [];
       const results = await Promise.allSettled([
         ...lanes.map((lane) => lane.recoverPending(tasks)),
-        ...active.map(async (task) => find(task).reconcile(task)),
+        ...active.map(async (task) => {
+          const lane = lanes.find((l) => l.id === task.attempts.at(-1)?.supervisedId && l.matches(task));
+          if (!lane) {
+            if (!poolHold) deny();
+            return;
+          }
+          return lane.reconcile(task);
+        }),
         ...work.map(({ lane, task }) => lane.submit(task)),
       ]);
-      if (results.some((r) => r.status === 'rejected')) deny();
+      if (results.some((r) => r.status === 'rejected')) worker.error = 'Очередь supervisor удержана до сверки';
+      if (poolHold) worker.error = poolHold;
     },
     reconcile: (task) => find(task).reconcile(task),
     stop: (task) => find(task).stop(task),

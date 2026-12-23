@@ -622,6 +622,97 @@ export function readSupervisedReleaseObservation(id) {
     db.close();
   }
 }
+// Retirement is a read-only observation after canonical release. A
+// released ledger row alone is insufficient: preserve the exact scope/grant,
+// inspect the old pinned unit and ensure no runner, lane or pending job.
+export function readReleasedReservation(id) {
+  if (process.platform !== 'linux' || process.getuid() !== 0) fail();
+  const initial = loadDispatchEnrollment(id),
+    e = initial.enrollment;
+  const path = join(base, 'supervisor.db'),
+    unit = 'ocw-supervised-' + id + '.service';
+  const custody = () => {
+    const s = fs.lstatSync(path);
+    if (!s.isFile() || s.uid !== 0 || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600) fail();
+    return s;
+  };
+  const db = new DatabaseSync(path, { readOnly: true }),
+    before = custody(),
+    currentBoot = boot();
+  const inspect = () => {
+    const saved = db.prepare('select * from broker_dispatch where id=?').get(id);
+    const grant = db.prepare('select * from broker_grant where owner=?').get(id);
+    const journal = db
+      .prepare(
+        "select seq,state from broker_journal where id=? and state in ('released','released-unused') order by seq",
+      )
+      .all(id);
+    if (
+      saved?.state !== 'released' ||
+      saved.scope !== JSON.stringify(e) ||
+      !uuid.test(saved.boot ?? '') ||
+      db.prepare('select scopeHash from broker_profile where id=?').get(id)?.scopeHash !== dispatchScopeHash(e) ||
+      grant?.claim !== e.request.claimIdentity ||
+      grant.invocation !== e.request.invocation ||
+      db.prepare('select 1 from broker_lane where id=? or runner=?').get(id, e.runnerUid) ||
+      journal.length !== 1 ||
+      (saved.manager === null
+        ? saved.pid !== null || journal[0].state !== 'released-unused'
+        : !hex.test(saved.manager) || !/^[1-9][0-9]*$/.test(saved.pid ?? '') || journal[0].state !== 'released')
+    )
+      fail();
+    return { saved, grant, journal };
+  };
+  const native = () => {
+    const state = manager(unit);
+    pinned(state, e, unit);
+    if (
+      state.MainPID !== '0' ||
+      !['', '/system.slice/' + unit].includes(state.ControlGroup) ||
+      !(
+        (state.ActiveState === 'inactive' && state.SubState === 'dead') ||
+        (state.ActiveState === 'failed' && state.SubState === 'failed') ||
+        (state.ActiveState === 'active' && state.SubState === 'exited')
+      ) ||
+      !noUnitJob(unit) ||
+      populated('/system.slice/' + unit)
+    )
+      fail();
+    assertRunnerAbsent(e.runnerUid);
+    return state;
+  };
+  try {
+    db.exec('BEGIN');
+    const first = inspect(),
+      physical = native();
+    if (
+      !isDeepStrictEqual(physical, native()) ||
+      !isDeepStrictEqual(first, inspect()) ||
+      !isDeepStrictEqual(initial, loadDispatchEnrollment(id)) ||
+      boot() !== currentBoot
+    )
+      fail();
+    db.exec('COMMIT');
+    db.exec('BEGIN');
+    const after = custody();
+    if (before.dev !== after.dev || before.ino !== after.ino || !isDeepStrictEqual(first, inspect())) fail();
+    db.exec('COMMIT');
+    return {
+      schema: 1,
+      id,
+      scopeHash: dispatchScopeHash(e),
+      released: true,
+      boot: first.saved.boot,
+      managerInvocation: first.saved.manager,
+      pid: first.saved.pid,
+      journalSequence: first.journal[0].seq,
+      currentBoot,
+    };
+  } finally {
+    db.close();
+  }
+}
+
 export function openSupervisedBroker(id) {
   if (process.platform !== 'linux' || process.getuid() !== 0) fail();
   const initial = loadDispatchEnrollment(id);

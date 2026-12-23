@@ -59,3 +59,5 @@ export function readEngineeringQueueSnapshot({ stateDir, uid, sourceMarker, migr
     db.close();
   }
 }
+
+export * from './pool-membership.mjs';

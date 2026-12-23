@@ -206,10 +206,13 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, e
 }
 // Единственная системная служба на обе линии. Старый user unit останавливают до запуска.
 export function supervisedControllerUnit(lanes) {
-  if (!Array.isArray(lanes) || lanes.length !== 2) deny();
+  if (!Array.isArray(lanes) || lanes.length < 1 || lanes.length > 2) deny();
   const [a, b] = lanes;
   for (const lane of lanes) supervisedUnits(lane);
-  if (a.id === b.id || a.e.controllerUid !== b.e.controllerUid || a.e.runnerUid === b.e.runnerUid || a.port === b.port)
+  if (
+    b &&
+    (a.id === b.id || a.e.controllerUid !== b.e.controllerUid || a.e.runnerUid === b.e.runnerUid || a.port === b.port)
+  )
     deny();
   const groups = new Set(
     lanes.flatMap((x) => [x.e.supervisorControlGid, x.e.witnessReadGid, x.roles.controlGid, x.readyGid, x.pairGid]),
@@ -217,7 +220,7 @@ export function supervisedControllerUnit(lanes) {
   if (lanes.some((l) => l.engineeringManifest)) {
     if (
       lanes.some((l) => !l.engineeringManifest) ||
-      a.engineeringManifest.semanticUid === b.engineeringManifest.semanticUid
+      (b && a.engineeringManifest.semanticUid === b.engineeringManifest.semanticUid)
     )
       deny();
     const semanticGroups = lanes.flatMap((l) => [l.engineeringManifest.semanticGid, l.engineeringManifest.testGid]);

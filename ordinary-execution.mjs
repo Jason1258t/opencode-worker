@@ -1,7 +1,12 @@
 import { monitorCall, observedText } from './quota-monitor.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
-import { ENGINEERING_PROFILE, validEngineeringFiles, validSybilRoute } from './src/common/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  validEngineeringFiles,
+  validSybilRoute,
+  engineeringOrdinaryScopeDigest,
+} from './src/common/index.mjs';
 import { projectProfile } from './project-profiles.mjs';
 
 export const LOCAL_CODE_PROFILE = 'ordinary-local-code-v1';
@@ -166,6 +171,7 @@ export function ordinaryRouteFingerprint(route, key) {
 }
 
 export function ordinaryScopeDigest(project, profile) {
+  if (isBoundedEngineering(profile)) return engineeringOrdinaryScopeDigest(project, profile);
   return createHash('sha256')
     .update(
       JSON.stringify([
@@ -176,15 +182,6 @@ export function ordinaryScopeDigest(project, profile) {
         profile.requiredTools,
         profile.files,
         profile.expectedFile ?? null,
-        ...(isBoundedEngineering(profile)
-          ? [
-              profile.repository,
-              profile.devId,
-              profile.generation,
-              profile.expectedRev,
-              ...(profile.providerRoute ? [profile.providerRoute] : []),
-            ]
-          : []),
       ]),
     )
     .digest('hex');
