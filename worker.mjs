@@ -1894,6 +1894,7 @@ export class Worker {
    * (отмена владельцем после старта агента).
    */
   trackOutcome(task, started, { dropped = false } = {}) {
+    if (this.config.ordinaryTaskService && !task.attempts.length) return;
     if (!this.tracker || task.status === 'completed' || task.attempts.at(-1)?.ordinaryAdmission) return;
     this.store.update(task.id, {
       trackerOutcome: !started || dropped ? 'release' : 'note',
@@ -2131,7 +2132,8 @@ export class Worker {
         if (!t.project || !this.config.projects[t.project])
           this.store.update(created.id, { blockedReason: `Проект ${t.project || '(не задан)'} недоступен воркеру` });
         else if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
-        await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
+        if (!this.config.ordinaryTaskService)
+          await this.tracker.note(t.id, `Забрано в очередь воркера: запись ${created.id.slice(0, 8)}`);
       } catch (e) {
         this.syncError = `Очередь трекера (#${t.id}): ${e.message}`;
         return;
