@@ -182,22 +182,60 @@ function rootFile(path, max, mode) {
 // A manifest alone is insufficient: the statically named real production
 // adapter must exist, be protected and match its hash, and the independent
 // effect authority must attest writer/reader/semantic readiness.
-export function readEngineeringManifest({ root, scopeHash, e, roles, pins }) {
-  const bytes = rootFile(join(root, 'engineering-route.json'), 16384, 0o444);
-  const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+function protectedEngineeringRelease() {
   const program = realpathSync(ENGINEERING_ADAPTER);
   for (let dir = dirname(program); ; dir = dirname(dir)) {
     const s = lstatSync(dir);
     if (!s.isDirectory() || s.uid !== 0 || s.mode & 0o022) deny();
     if (dir === '/') break;
   }
+  const workerRevision = rootFile('/opt/opencode-worker/REVISION', 128).toString('utf8').trim();
+  if (!/^[a-f0-9]{40}$/.test(workerRevision)) deny();
+  return { adapterSha256: hash(rootFile(program, 1024 * 1024)), workerRevision };
+}
+function recordedEngineeringManifest(root) {
+  const bytes = rootFile(join(root, 'engineering-route.json'), 16384, 0o444);
+  const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  return { manifest, manifestSha256: hash(bytes) };
+}
+export function readEngineeringManifest({ root, scopeHash, e, roles, pins }) {
+  const { manifest, manifestSha256 } = recordedEngineeringManifest(root);
+  const release = protectedEngineeringRelease();
+  if (release.adapterSha256 !== manifest.adapterSha256 || release.workerRevision !== manifest.workerRevision) deny();
+  validateEngineeringManifest({ manifest, scopeHash, e, roles, pins });
+  return { manifest, manifestSha256 };
+}
+export function engineeringRecoveryPin({ scopeHash, manifestSha256, release, recovery, rootCollector = false }) {
   if (
-    hash(rootFile(program, 1024 * 1024)) !== manifest.adapterSha256 ||
-    rootFile('/opt/opencode-worker/REVISION', 128).toString('utf8').trim() !== manifest.workerRevision
+    !hex(scopeHash) ||
+    !hex(manifestSha256) ||
+    !hex(release?.adapterSha256) ||
+    !/^[a-f0-9]{40}$/.test(release?.workerRevision ?? '') ||
+    !exact(release, ['adapterSha256', 'workerRevision'])
   )
     deny();
-  validateEngineeringManifest({ manifest, scopeHash, e, roles, pins });
-  return { manifest, manifestSha256: hash(bytes) };
+  const expected = { schema: 1, scopeHash, historicalManifestSha256: manifestSha256, ...release };
+  if (recovery === undefined ? !rootCollector : !same(recovery, expected)) deny();
+  return expected;
+}
+// This is NOT admission readiness. Only the root never-dispatched recovery
+// collector may pin a NEW installed program against an existing immutable,
+// independently signed historical route. The reader subsequently verifies
+// that exact recovery program, without repinning or reissuing launch grants.
+export function readEngineeringRecoveryManifest({ root, scopeHash, e, roles, pins, recovery }) {
+  const { manifest, manifestSha256 } = recordedEngineeringManifest(root);
+  const ready = JSON.parse(
+    new TextDecoder('utf-8', { fatal: true }).decode(rootFile(join(root, 'engineering-ready.json'), 8192, 0o444)),
+  );
+  verifyEngineeringRouteManifest({ manifest, ready, manifestSha256, scopeHash, e, roles, pins, fresh: false });
+  const expected = engineeringRecoveryPin({
+    scopeHash,
+    manifestSha256,
+    release: protectedEngineeringRelease(),
+    recovery,
+    rootCollector: process.getuid() === 0,
+  });
+  return { manifest, manifestSha256, recovery: expected };
 }
 export function readEngineeringRoute({ root, scopeHash, e, roles, pins, fresh = true }) {
   const { manifest, manifestSha256 } = readEngineeringManifest({ root, scopeHash, e, roles, pins });

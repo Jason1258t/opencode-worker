@@ -171,3 +171,28 @@ test('Отмена до consume привязана к исходному invocat
   assert.throws(() => validateVerifiedClosureReceipt({ ...unused, completionId }, e, 'unused', completionId));
   assert.throws(() => validateVerifiedClosureReceipt(unused, e, 'stopped', e.request.invocation));
 });
+
+test('never-admitted receipt is engineering-only and binds exact original invocation, not fabricated start', () => {
+  const engineering = { ...e, request: { ...e.request, profileId: 'bounded-engineering-v1' } };
+  const proof = {
+    ...receipt,
+    kind: 'never-admitted',
+    verifiedRequest: engineering.request,
+    completionId: e.request.invocation,
+  };
+  assert.deepEqual(validateVerifiedClosureReceipt(proof, engineering, 'never-admitted', e.request.invocation), proof);
+  assert.throws(() =>
+    validateVerifiedClosureReceipt({ ...proof, completionId }, engineering, 'never-admitted', completionId),
+  );
+  assert.throws(() =>
+    validateVerifiedClosureReceipt({ ...proof, verifiedRequest: e.request }, e, 'never-admitted', e.request.invocation),
+  );
+  assert.throws(() =>
+    validateVerifiedClosureReceipt(
+      { ...proof, verifiedRequest: { ...engineering.request, claimIdentity: randomUUID() } },
+      engineering,
+      'never-admitted',
+      e.request.invocation,
+    ),
+  );
+});

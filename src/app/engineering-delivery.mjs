@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
 import { registrationArchive, readRegistrationFile } from '../../supervised-registration.mjs';
 import { checkLaunchRoles } from '../../supervised-launcher.mjs';
+import { engineeringStopRemainder, checkCounter, envelope } from '../../supervised-review.mjs';
 import { pairSigningKey } from '../../supervised-pair.mjs';
 import { brokerCommand } from '../../supervised-broker-cli.mjs';
 import { readSupervisedReleaseObservation } from '../../supervised-broker.mjs';
@@ -19,10 +20,12 @@ import {
   engineeringDescriptor,
   engineeringArtifactHash,
   readEngineeringManifest,
+  readEngineeringRecoveryManifest,
   readEngineeringRoute,
 } from '../common/index.mjs';
 import {
   createTrustedEngineeringGit,
+  assertEngineeringBranchAbsent,
   prepareTrustedEngineering,
   executeTrustedEngineering,
   attestTrustedEngineeringEffect,
@@ -53,7 +56,7 @@ async function exec(command, args, { maxBuffer = 1024 * 1024, ...options } = {})
 }
 const credentialPath = (name) => readEngineeringCredential(name, true);
 const readCredential = (name) => readEngineeringCredential(name);
-function context(id) {
+function context(id, recovering = false) {
   const ctx = registrationArchive(id),
     { root, e, spec, scopeHash } = ctx;
   if (e.request.profileId !== ENGINEERING_PROFILE) deny();
@@ -67,7 +70,11 @@ function context(id) {
     request: e.request,
     files: spec.documents.files.map((f) => f.path),
   });
-  const { manifest, manifestSha256 } = readEngineeringManifest({ root, scopeHash, e, roles: fullRoles, pins });
+  const candidate = recovering ? read('operator/stop-artifact') : undefined;
+  if (recovering && !candidate.recovery) deny();
+  const { manifest, manifestSha256 } = recovering
+    ? readEngineeringRecoveryManifest({ root, scopeHash, e, roles: fullRoles, pins, recovery: candidate.recovery })
+    : readEngineeringManifest({ root, scopeHash, e, roles: fullRoles, pins });
   if (manifest.checks.some((c) => c.tests.some((f) => descriptor.files.includes(f)))) deny();
   return { ...ctx, read, pins, roles: fullRoles, manifest, manifestSha256, descriptor };
 }
@@ -601,11 +608,70 @@ async function semanticServer(ctx) {
   });
 }
 async function main(action, id) {
-  const ctx = context(id),
+  const ctx = context(id, action === 'no-effect'),
     { root, e, roles, pins, manifestSha256 } = ctx,
     uid = process.getuid();
   const readiness = () => readEngineeringRoute({ root, scopeHash: ctx.scopeHash, e, roles, pins, fresh: false });
   if (action === 'serve-semantic') return semanticServer(ctx);
+  if (action === 'no-effect') {
+    // Separate effect-authority identity, read-only canonical Git route. No
+    // writer credential or write API is present in this unit. The trusted
+    // root collector verified physical absence and absence of writer intent.
+    if (uid !== roles.effectUid) deny();
+    const candidate = ctx.read('operator/stop-artifact');
+    const readMarker = () => readRegistrationFile(join(root, 'cancelled'), 0, 4096).data;
+    const expectedMarker = { schema: 1, scopeHash: ctx.scopeHash, boot: candidate.boot, managerInvocation: null };
+    const boot = () => fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    if (candidate.scopeHash !== ctx.scopeHash || !same(readMarker(), expectedMarker) || boot() !== candidate.boot)
+      deny();
+    const expected = engineeringStopRemainder({
+      e,
+      p: pins.pairScope,
+      candidate,
+      decision: ctx.read('operator/stop-decision'),
+      fence: ctx.read('operator/stop-fence'),
+      binding: readRegistrationFile(join(root, 'activation/stop-completion.json'), e.controllerUid, 8192).data,
+    });
+    const approval = ctx.read('operator/stop-approval');
+    const reader = (await route(ctx, true)).adapter;
+    await assertEngineeringBranchAbsent(reader, ctx.descriptor);
+    if (
+      !same(readMarker(), expectedMarker) ||
+      !same(ctx.read('operator/stop-artifact'), candidate) ||
+      boot() !== candidate.boot
+    )
+      deny();
+    readEngineeringRecoveryManifest({
+      root,
+      scopeHash: ctx.scopeHash,
+      e,
+      roles,
+      pins,
+      recovery: candidate.recovery,
+    });
+    const { issuedAt, validUntil, outcome, remainder, invocation, binding } = checkCounter(
+      pins.pairScope,
+      expected,
+      approval,
+    );
+    return envelope(
+      {
+        binding,
+        invocation,
+        issuedAt,
+        validUntil,
+        outcome,
+        noIrreversibleEffect: true,
+        safeRemainder: true,
+        requiredDelivery: 'none-pending',
+        acceptance: 'incomplete',
+        artifact: candidate.artifact,
+        remainder,
+        remainderSignature: approval.operatorSignature,
+      },
+      pairSigningKey(pins, 16),
+    );
+  }
   if (action === 'ready-writer') {
     if (uid !== e.controllerUid || !(await verifySource(ctx, false))) deny();
     const issuedAt = Date.now();

@@ -4,7 +4,12 @@ import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { engineeringDestination, verifyEngineeringRouteManifest, ENGINEERING_PROFILE } from '../src/common/index.mjs';
+import {
+  engineeringDestination,
+  verifyEngineeringRouteManifest,
+  engineeringRecoveryPin,
+  ENGINEERING_PROFILE,
+} from '../src/common/index.mjs';
 import { runEngineeringChecks } from '../src/app/engineering-test-runner.mjs';
 import { supervisedUnits } from '../supervised-units.mjs';
 const hash = (v) => createHash('sha256').update(v).digest('hex');
@@ -115,6 +120,10 @@ test('independent exact route readiness binds adapter revision, manifest, semant
   assert.match(units['ocw-engineering-attest-' + id + '.service'], /User=1006/);
   assert.doesNotMatch(units['ocw-engineering-attest-' + id + '.service'], /controller-token|engineering-writer/);
   assert.match(units['ocw-engineering-execute-' + id + '.service'], /User=1001/);
+  const recoveryUnit = units['ocw-engineering-no-effect-' + id + '.service'];
+  assert.match(recoveryUnit, /User=1006/);
+  assert.match(recoveryUnit, /engineering-attest\/pair-key/);
+  assert.doesNotMatch(recoveryUnit, /controller-token|engineering-writer|engineering-git-deploy-key/);
   assert.throws(() => supervisedUnits({ ...unitInput, engineeringManifest: undefined }));
   const repository = 'Jason1258t/tfc-server';
   const gitAccess = {
@@ -133,7 +142,7 @@ test('independent exact route readiness binds adapter revision, manifest, semant
   });
   assert.match(sshUnits['ocw-engineering-execute-' + id + '.service'], /engineering-git-deploy-key/);
   assert.match(sshUnits['ocw-engineering-execute-' + id + '.service'], /engineering-git-known-hosts/);
-  for (const name of ['attest', 'ready'])
+  for (const name of ['attest', 'ready', 'no-effect'])
     assert.doesNotMatch(sshUnits['ocw-engineering-' + name + '-' + id + '.service'], /engineering-git-/);
   assert.doesNotMatch(sshUnits['ocw-supervised-' + id + '.service'], /engineering-git-/);
   assert.doesNotMatch(sshUnits['ocw-engineering-semantic-' + id + '.service'], /engineering-git-/);
@@ -275,4 +284,21 @@ test('native systemd root:root 0440 credential is narrowly accepted only inside 
   ]) {
     assert.equal(nativeCredentialMount({ ...input, ...changed }), false);
   }
+});
+
+test('retained engineering recovery pin never re-enables an old admission and only accepts root-pinned current release', () => {
+  const metadata = {
+    scopeHash: 'a'.repeat(64),
+    manifestSha256: 'b'.repeat(64),
+    release: { adapterSha256: 'c'.repeat(64), workerRevision: 'd'.repeat(40) },
+  };
+  assert.throws(() => engineeringRecoveryPin(metadata));
+  const recovery = engineeringRecoveryPin({ ...metadata, rootCollector: true });
+  assert.deepEqual(engineeringRecoveryPin({ ...metadata, recovery }), recovery);
+  assert.throws(() =>
+    engineeringRecoveryPin({ ...metadata, release: { ...metadata.release, workerRevision: 'e'.repeat(40) }, recovery }),
+  );
+  assert.throws(() =>
+    engineeringRecoveryPin({ ...metadata, recovery: { ...recovery, historicalManifestSha256: 'e'.repeat(64) } }),
+  );
 });

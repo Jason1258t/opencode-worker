@@ -5,9 +5,10 @@ import {
   readEngineeringCandidate,
   validateEngineeringEffect,
   readEngineeringRoute,
+  readEngineeringRecoveryManifest,
 } from './src/common/index.mjs';
 import { createHash, createPublicKey, sign, verify } from 'node:crypto';
-import { constants, openSync, fstatSync, readSync, closeSync, lstatSync } from 'node:fs';
+import { constants, openSync, fstatSync, readSync, closeSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -149,6 +150,93 @@ export function checkCounter(p, expected, decision, now = Date.now()) {
 export function envelope(record, key, source = 'witness') {
   const payload = json({ protocol: 'ocw-ordinary-v1', source, record });
   return { payload, signature: sign(null, Buffer.from(payload), key).toString('base64') };
+}
+
+// Only the physical never-dispatched route is supported here. The broker
+// proves the cancellation marker, inactive exact unit, no PID/cgroup/job and
+// unchanged root ledger on both sides of observation. No arbitrary failed
+// engineering candidate is eligible for this shortcut.
+export function neverDispatchedArtifact(observation, scopeHash, sourceCommit) {
+  if (
+    observation.scopeHash !== scopeHash ||
+    observation.purpose !== 'unused-revocation' ||
+    observation.managerInvocation !== null ||
+    observation.saved?.state !== 'reserved' ||
+    observation.saved.manager !== null ||
+    observation.saved.pid !== null ||
+    observation.saved.stop_ack !== 0
+  )
+    deny();
+  return {
+    action: 'collect-stop',
+    scopeHash,
+    invocation: null,
+    boot: observation.boot,
+    pid: null,
+    artifact: { sourceCommit, changes: [] },
+  };
+}
+
+export function engineeringStopRemainder({ e, p, candidate, decision, fence, binding }) {
+  const r = e.request,
+    artifact = candidate.artifact;
+  const expectedStart = {
+    schema: 1,
+    state: 'current',
+    holder: 'ocworker',
+    devId: e.devId,
+    project: r.project,
+    queueId: r.queueId,
+    generation: r.generation,
+    attempt: r.attempt,
+    claimIdentity: r.claimIdentity,
+    committedRev: r.expectedRev + 1,
+  };
+  if (
+    r.profileId !== ENGINEERING_PROFILE ||
+    !same(p[18], r.engineeringScope) ||
+    !same(artifact, { sourceCommit: r.engineeringScope.sourceCommit, changes: [] }) ||
+    candidate.action !== 'collect-stop' ||
+    candidate.invocation !== null ||
+    candidate.pid !== null ||
+    decision.scopeHash !== candidate.scopeHash ||
+    decision.approvedDigest !== hash(bytes(artifact)) ||
+    decision.deliveryVerified !== true ||
+    decision.noIrreversibleEffect !== true ||
+    decision.safeRemainder !== true ||
+    fence.scopeHash !== candidate.scopeHash ||
+    fence.reportId !== decision.reportId ||
+    !Number.isSafeInteger(decision.reportId) ||
+    decision.reportId < 1 ||
+    !same(binding, {
+      principal: p[1],
+      start: expectedStart,
+      reportId: decision.reportId,
+      fence: fence.fence,
+      completionId: binding.completionId,
+    })
+  )
+    deny();
+  terminalIntent(expectedStart, fence.fence, binding.completionId);
+  return {
+    protocol: 'ordinary-remainder-v1',
+    engineeringScope: r.engineeringScope,
+    binding,
+    invocation: r.invocation,
+    commit: r.engineeringScope.sourceCommit,
+    artifact: hash(bytes(artifact)),
+    outcome: 'failed',
+    remainder: { num: 1, criterion: p[13], reason: 'local-validation-failed' },
+  };
+}
+
+function assertNoEngineeringIntent(root, e) {
+  for (const name of ['artifact', 'engineering-prepared', 'engineering-receipt', 'effect', 'approval', 'check']) {
+    if (lstatSync(join(root, 'operator', name + '.json'), { throwIfNoEntry: false })) deny();
+  }
+  const intents = join(root, 'engineering-writer', 'intents');
+  directory(intents, e.controllerUid, 0o700);
+  if (readdirSync(intents).length !== 0) deny();
 }
 
 // The actual writer/reader/checker is enrolled separately. This path does not
@@ -342,7 +430,7 @@ async function run(action, id) {
   )
     deny();
   if (['collect', 'collect-failure', 'collect-stop'].includes(action)) {
-    if (uid !== 0 || (engineering && action !== 'collect')) deny();
+    if (uid !== 0 || (engineering && action === 'collect-failure')) deny();
     const before = readSupervisedReleaseObservation(id);
     const stopped = action === 'collect-stop';
     if (
@@ -351,6 +439,30 @@ async function run(action, id) {
       Boolean(lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })) !== stopped
     )
       deny();
+    if (engineering && stopped) {
+      if (stopReviewRoute(root) !== 'remainder') deny();
+      assertNoEngineeringIntent(root, e);
+      const { recovery } = readEngineeringRecoveryManifest({
+        root,
+        scopeHash,
+        e,
+        pins,
+        roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
+      });
+      const candidate = { ...neverDispatchedArtifact(before, scopeHash, descriptor.sourceCommit), recovery };
+      if (!same(before, readSupervisedReleaseObservation(id))) deny();
+      assertNoEngineeringIntent(root, e);
+      readEngineeringRecoveryManifest({
+        root,
+        scopeHash,
+        e,
+        pins,
+        recovery,
+        roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
+      });
+      writeOnce(dir, 'stop-artifact.json', candidate);
+      return { report: 'ordinary-review.json sha256 ' + hash(bytes(candidate.artifact)), artifact: candidate.artifact };
+    }
     const artifact =
       action === 'collect' ? await inspect() : { sourceCommit: spec.documents.sourceCommit, changes: [] };
     if (!same(before, readSupervisedReleaseObservation(id))) deny();
@@ -364,6 +476,33 @@ async function run(action, id) {
       artifact,
     });
     return { report: 'ordinary-review.json sha256 ' + hash(bytes(artifact)), artifact };
+  }
+  if (engineering && lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })) {
+    if (action !== 'approve' || uid !== roles.operatorUid || stopReviewRoute(root) !== 'remainder') deny();
+    const candidate = read('operator/stop-artifact');
+    if (candidate.scopeHash !== scopeHash || !candidate.recovery) deny();
+    readEngineeringRecoveryManifest({
+      root,
+      scopeHash,
+      e,
+      pins,
+      recovery: candidate.recovery,
+      roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
+    });
+    const expected = engineeringStopRemainder({
+      e,
+      p,
+      candidate,
+      decision: read('operator/stop-decision'),
+      fence: read('operator/stop-fence'),
+      binding: read('activation/stop-completion', e.controllerUid),
+    });
+    const issuedAt = Date.now(),
+      ticket = { ...expected, issuedAt, validUntil: issuedAt + 45000 };
+    return {
+      scope: ticket,
+      operatorSignature: sign(null, counterData(p, ticket), pairSigningKey(pins, 14)).toString('base64'),
+    };
   }
   if (engineering) return engineeringReview({ action, id, ctx, pins, roles, read, inspect });
   const cancelled = Boolean(lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }));

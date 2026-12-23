@@ -203,6 +203,7 @@ export function createOrdinaryTaskServiceReconciliation({
             'reconciliation-stop-evidence',
             'reconciliation-arm',
             'reconciliation-revoke',
+            ...(engineering ? ['reconciliation-no-start'] : []),
             'reconcile-attempt-ordered',
           ].includes(resource)
         : method === 'GET' &&
@@ -252,6 +253,38 @@ export function createOrdinaryTaskServiceReconciliation({
   }
   return {
     ...protocol,
+    async neverStart(devId, request) {
+      if (!engineering || !isDeepStrictEqual(request, engineeringRequest)) invalid();
+      validateEngineeringScope(request, devId);
+      try {
+        const cap = await send('GET', 'worker/reconciliation-capability');
+        if (cap.status !== 200 || cap.body?.reconciliation?.noStartFence !== 'never-admitted-v1')
+          return { state: 'unknown' };
+        const { claimIdentity, invocation } = request;
+        const response = await send('POST', 'tasks/' + devId + '/reconciliation-no-start', {
+          claimIdentity,
+          invocation,
+        });
+        const value = response.body;
+        if (
+          response.status !== 200 ||
+          !isDeepStrictEqual(value, {
+            state: 'never-admitted',
+            claimIdentity,
+            invocation,
+            recordedAt: value?.recordedAt,
+          }) ||
+          !Number.isSafeInteger(value.recordedAt) ||
+          value.recordedAt <= 0
+        )
+          return { state: 'unknown' };
+        return value;
+      } catch {
+        // The server fence is create-once and idempotent on this EXACT claim.
+        // A lost response must not be interpreted as a committed fence.
+        return { state: 'unknown' };
+      }
+    },
     async readStart(x) {
       try {
         const result = await controller.inspectStart(refPrefix + x.devId, x.devId, params(x, x.branch, x.invocation));

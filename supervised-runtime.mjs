@@ -3,6 +3,7 @@ import {
   engineeringDescriptor,
   validateEngineeringEffect,
   readEngineeringRoute,
+  readEngineeringRecoveryManifest,
 } from './src/common/index.mjs';
 import { stopReviewRoute } from './supervised-review.mjs';
 import { gateReady } from './supervised-gate-ready.mjs';
@@ -118,7 +119,20 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
         record.acceptedCheck.protocol !== 'ordinary-engineering-check-v1'
       )
         deny();
-    } else if (record.noIrreversibleEffect !== true || record.effect !== undefined) deny();
+    } else if (
+      record.noIrreversibleEffect !== true ||
+      record.effect !== undefined ||
+      record.safeRemainder !== true ||
+      record.requiredDelivery !== 'none-pending' ||
+      record.acceptance !== 'incomplete' ||
+      !same(record.artifact, { sourceCommit: request.engineeringScope.sourceCommit, changes: [] }) ||
+      !same(record.remainder, {
+        num: 1,
+        criterion: pins.pairScope[13],
+        reason: outcome === 'partial' ? 'handoff' : 'local-validation-failed',
+      })
+    )
+      deny();
   }
   const text = JSON.stringify({
     protocol: 'ocw-ordinary-v1',
@@ -131,6 +145,26 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
     witness,
     controller: { payload: text, signature: sign(null, Buffer.from(text), key).toString('base64') },
   };
+}
+
+// Protected root collection is the stop request in strict direct mode.
+// No ordinary panel/CLI status mutation or operator DB edit may manufacture
+// it. Root collection already made a native never-dispatched observation;
+// the broker repeats the stop fence before control revocation.
+export function engineeringStopRequested({ candidate, cancellation, e, scopeHash, currentBoot }) {
+  if (
+    e.request.profileId !== ENGINEERING_PROFILE ||
+    candidate.action !== 'collect-stop' ||
+    candidate.scopeHash !== scopeHash ||
+    candidate.invocation !== null ||
+    candidate.pid !== null ||
+    candidate.boot !== currentBoot ||
+    candidate.recovery?.scopeHash !== scopeHash ||
+    !same(candidate.artifact, { sourceCommit: e.request.engineeringScope.sourceCommit, changes: [] }) ||
+    !same(cancellation, { schema: 1, scopeHash, boot: currentBoot, managerInvocation: null })
+  )
+    deny();
+  return true;
 }
 
 function terminalPreparation({ id, pins, e, root, protocol, intent, key, checkerId }) {
@@ -420,8 +454,82 @@ async function openLane(worker, id, controllerToken) {
   async function stop(task) {
     if (await withdraw(task)) return worker.store.get(task.id);
     const { physical, control } = await api.stop();
+    if (engineering && control?.state === 'never-admitted') {
+      // Only a canonical no-start fence can release a reservation after an
+      // ambiguous start POST. Independent Root permit is mandatory.
+      if (
+        !same(control, {
+          state: 'never-admitted',
+          claimIdentity: r.claimIdentity,
+          invocation: r.invocation,
+          recordedAt: control.recordedAt,
+        }) ||
+        !Number.isSafeInteger(control.recordedAt) ||
+        control.recordedAt <= 0 ||
+        !permit('release')
+      )
+        return;
+      if (physical.state !== 'released') {
+        if (
+          physical.state !== 'cancelled-reserved-held' ||
+          physical.neverDispatched !== true ||
+          (await api.release()).state !== 'released'
+        )
+          deny();
+      }
+      const row = intent.read();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const latest = worker.store.get(task.id);
+        if (
+          !matches(latest) ||
+          latest.status !== 'running' ||
+          latest.attempts.at(-1)?.supervisedId !== id ||
+          row.phase !== 'start-intent' ||
+          row.receipt ||
+          row.stop !== 1
+        )
+          deny();
+        if (
+          db
+            .prepare(
+              "update supervised_intent set phase='never-admitted' where id=? and scope_hash=? and phase='start-intent' and stop=1 and receipt is null",
+            )
+            .run(id, scopeHash).changes !== 1
+        )
+          deny();
+        const at = Date.now();
+        worker.store.update(latest.id, {
+          status: 'cancelled',
+          finishedAt: at,
+          cancelRequested: false,
+          trackerQueueHold: true,
+          attempts: [
+            {
+              ...latest.attempts.at(-1),
+              finishedAt: at,
+              outcome: 'cancelled',
+              reason: 'canonical-never-admitted',
+              noStartReceipt: control,
+            },
+          ],
+        });
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      return;
+    }
     if (controller.committedReceipt()) return settle(task);
-    if (engineering) return; // Physical cancellation/revocation is allowed. No false terminal until independent no-effect proof.
+    // Engineering stop is deliberately limited to an unused physical
+    // reservation with separately countersigned no-effect evidence.
+    if (
+      engineering &&
+      physical.state !== 'released' &&
+      !(physical.state === 'cancelled-reserved-held' && physical.neverDispatched === true)
+    )
+      return;
     let outcome = physical.state === 'released' ? await protocol.revoke(intent.receipt(), r.invocation, true) : control;
     if (outcome?.state === 'stop-pending') {
       if (
@@ -431,6 +539,7 @@ async function openLane(worker, id, controllerToken) {
         return;
       const route = stopReviewRoute(root);
       const prior = route !== 'remainder';
+      if (engineering && prior) return;
       const ticket = join(root, 'operator', prior ? 'fence.json' : 'stop-fence.json');
       if (!exists(ticket)) return;
       const request = readRegistrationFile(ticket, 0, 4096).data;
@@ -472,7 +581,26 @@ async function openLane(worker, id, controllerToken) {
       const success =
         prior && readRegistrationFile(join(root, 'operator', 'effect.json'), 0, 8192).data.kind === 'accepted';
       if (route === 'checked' && !success) deny();
-      const packet = terminalPacket({ binding, witness, pins, key, expectedInvocation: r.invocation, success });
+      const packet = terminalPacket({
+        binding,
+        witness,
+        pins,
+        key,
+        expectedInvocation: r.invocation,
+        success,
+        ...(engineering && {
+          engineering: {
+            request: r,
+            devId: e.devId,
+            descriptor: engineeringDescriptor({
+              taskRef: e.ref,
+              devId: e.devId,
+              request: r,
+              files: spec.documents.files.map((f) => f.path),
+            }),
+          },
+        }),
+      });
       immutable(activation, 'signed-pair.json', packet, e.controllerUid);
       for (const source of ['controller', 'witness']) {
         outcome = await api.publishStopEvidence(packet.binding, source, packet[source]);
@@ -547,7 +675,28 @@ async function openLane(worker, id, controllerToken) {
       if (row.phase === 'reserve-intent' || row.phase === 'start-intent') {
         if (await withdraw(task)) return;
       }
+      let rootStop = false;
+      const stopArtifact = join(root, 'operator', 'stop-artifact.json');
+      if (engineering && exists(stopArtifact)) {
+        const candidate = readRegistrationFile(stopArtifact, 0, 32768).data;
+        rootStop = engineeringStopRequested({
+          candidate,
+          e,
+          scopeHash,
+          currentBoot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+          cancellation: readRegistrationFile(join(root, 'cancelled'), 0, 4096).data,
+        });
+        readEngineeringRecoveryManifest({
+          root,
+          scopeHash,
+          e,
+          pins,
+          recovery: candidate.recovery,
+          roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
+        });
+      }
       if (
+        rootStop ||
         row.stop ||
         task.cancelRequested ||
         controller.status().state === 'stopping' ||
