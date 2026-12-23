@@ -96,10 +96,10 @@ export function validateProvisionerConfig(c) {
     !Number.isSafeInteger(c.controllerGid) ||
     c.controllerGid <= 0 ||
     typeof c.stateDir !== 'string' ||
-    !c.stateDir.startsWith('/var/lib/ocworker/') ||
+    !(c.stateDir.startsWith('/var/lib/ocworker/') || c.stateDir.startsWith('/var/lib/ocw-migrations/')) ||
     realpathSync(c.stateDir) !== c.stateDir ||
     typeof c.migrationPath !== 'string' ||
-    !c.migrationPath.startsWith(root + '/') ||
+    !(c.migrationPath.startsWith(root + '/') || c.migrationPath.startsWith('/etc/ocw-migrations/')) ||
     c.source?.engineering !== true ||
     c.gitProxyRequired !== true
   )
@@ -846,7 +846,14 @@ export async function preflightEngineeringProvisioner() {
         'authority-token',
       ]) {
         const st = lstatSync(join(template, name));
-        if (!st.isFile() || st.uid !== 0 || st.nlink !== 1 || (st.mode & 0o077) !== 0 || st.size < 1) deny();
+        if (
+          !st.isFile() ||
+          st.uid !== 0 ||
+          st.nlink !== 1 ||
+          (st.mode & 0o077) !== 0 ||
+          (st.size < 1 && name !== 'proxy.env')
+        )
+          deny();
       }
       const evidence = readConfig(join(root, 'route-evidence', route.modelId + '.json'), 16384);
       routes.push({

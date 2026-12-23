@@ -21,7 +21,12 @@ test('staged installed runtime resolves protected domain imports; symlink destin
     ],
     { cwd: dir },
   );
-  for (const name of ['queue-route-audit.mjs', 'queue-route-seed.mjs', 'engineering-pool-transition.mjs'])
+  for (const name of [
+    'queue-route-audit.mjs',
+    'queue-route-seed.mjs',
+    'queue-origin-ledger.mjs',
+    'engineering-pool-transition.mjs',
+  ])
     assert.deepEqual(await readFile(join(dir, 'tools', name)), await readFile(join(root, 'tools', name)));
   const tool = spawnSync(process.execPath, [join(dir, 'tools', 'queue-route-seed.mjs')], { encoding: 'utf8' });
   assert.equal(tool.status, 2, tool.stderr);
