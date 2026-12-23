@@ -57,7 +57,8 @@ export function publish(dir, name, value, mode) {
 }
 export function queryAuthority(e, token, ca, kind = 'consumed', completionId) {
   return new Promise((resolve, reject) => {
-    if (!['consumed', 'stopped', 'terminal', 'unused'].includes(kind)) return reject(Error('Вид authority удержан'));
+    if (!['consumed', 'stopped', 'terminal', 'unused', 'never-admitted'].includes(kind))
+      return reject(Error('Вид authority удержан'));
     const body = Buffer.from(
       JSON.stringify(
         kind === 'consumed' ? { schema: 1, request: e.request } : { schema: 1, kind, request: e.request, completionId },

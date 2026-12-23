@@ -17,7 +17,14 @@ import { boundedUnitExecutionConfig, boundedOpenCodeEnvironment } from '../bound
 import { planPool } from '../supervised-plan.mjs';
 import { ordinaryContract } from '../ordinary-execution.mjs';
 import { terminalPacket } from '../supervised-runtime.mjs';
-import { reviewScope } from '../supervised-review.mjs';
+import {
+  reviewScope,
+  neverDispatchedArtifact,
+  engineeringStopRemainder,
+  counterData,
+  envelope,
+  checkCounter,
+} from '../supervised-review.mjs';
 import { ordinarySourceMarker, ordinaryProjectNames } from '../ordinary-task-service.mjs';
 const hash = (v) => createHash('sha256').update(v).digest('hex');
 function fixture(project = 'alpha', devId = 1, executorId = 'main') {
@@ -400,5 +407,134 @@ test('mixed NVIDIA / Sybil pool pins provider route to exact second task, no exp
   changed.engineeringScope.providerRoute.freeUntil--;
   assert.throws(() =>
     engineeringDescriptor({ taskRef: b.e.ref, devId: b.e.devId, request: changed, files: b.descriptor.files }),
+  );
+});
+
+test('engineering consumed never-dispatched stop binds exact empty artifact and two role signatures', () => {
+  const f = fixture();
+  const authority = generateKeyPairSync('ed25519'),
+    operator = generateKeyPairSync('ed25519'),
+    controller = generateKeyPairSync('ed25519');
+  const publicDer = (k) => k.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  const r = f.request,
+    e = f.e,
+    scopeHash = f.spec.scopeHash;
+  const p = [
+    'x',
+    'controller',
+    'operator',
+    e.devId,
+    r.project,
+    r.branch,
+    r.queueId,
+    r.generation,
+    r.attempt,
+    r.expectedRev,
+    r.invocation,
+    r.engineeringScope.sourceCommit,
+    null,
+    'criterion',
+    publicDer(operator),
+    publicDer(controller),
+    publicDer(authority),
+    '',
+    r.engineeringScope,
+  ];
+  const observation = {
+    scopeHash,
+    purpose: 'unused-revocation',
+    managerInvocation: null,
+    boot: randomUUID(),
+    saved: { state: 'reserved', manager: null, pid: null, stop_ack: 0 },
+  };
+  const candidate = neverDispatchedArtifact(observation, scopeHash, r.engineeringScope.sourceCommit);
+  assert.throws(() =>
+    neverDispatchedArtifact(
+      { ...observation, managerInvocation: 'b'.repeat(32) },
+      scopeHash,
+      r.engineeringScope.sourceCommit,
+    ),
+  );
+  const decision = {
+    scopeHash,
+    approvedDigest: hash(JSON.stringify(candidate.artifact)),
+    reportId: 1,
+    deliveryVerified: true,
+    noIrreversibleEffect: true,
+    safeRemainder: true,
+  };
+  const fence = { scopeHash, reportId: 1, fence: 'b'.repeat(64) };
+  const binding = {
+    principal: p[1],
+    start: {
+      schema: 1,
+      state: 'current',
+      holder: 'ocworker',
+      devId: e.devId,
+      project: r.project,
+      queueId: r.queueId,
+      generation: r.generation,
+      attempt: r.attempt,
+      claimIdentity: r.claimIdentity,
+      committedRev: r.expectedRev + 1,
+    },
+    reportId: 1,
+    fence: fence.fence,
+    completionId: randomUUID(),
+  };
+  const args = { e, p, candidate, decision, fence, binding };
+  const expected = engineeringStopRemainder(args);
+  assert.equal(expected.protocol, 'ordinary-remainder-v1');
+  assert.deepEqual(expected.engineeringScope, r.engineeringScope);
+  assert.throws(() =>
+    engineeringStopRemainder({
+      ...args,
+      candidate: { ...candidate, artifact: { ...candidate.artifact, changes: [{ file: 'public.mjs' }] } },
+    }),
+  );
+  assert.throws(() =>
+    engineeringStopRemainder({
+      ...args,
+      binding: { ...binding, start: { ...binding.start, claimIdentity: randomUUID() } },
+    }),
+  );
+  const issuedAt = Date.now(),
+    ticket = { ...expected, issuedAt, validUntil: issuedAt + 45000 };
+  const approval = {
+    scope: ticket,
+    operatorSignature: sign(null, counterData(p, ticket), operator.privateKey).toString('base64'),
+  };
+  checkCounter(p, expected, approval);
+  const record = {
+    binding,
+    invocation: r.invocation,
+    issuedAt,
+    validUntil: ticket.validUntil,
+    outcome: 'failed',
+    noIrreversibleEffect: true,
+    safeRemainder: true,
+    requiredDelivery: 'none-pending',
+    acceptance: 'incomplete',
+    artifact: candidate.artifact,
+    remainder: expected.remainder,
+    remainderSignature: approval.operatorSignature,
+  };
+  const params = {
+    binding,
+    pins: { pairScope: p },
+    key: controller.privateKey,
+    expectedInvocation: r.invocation,
+    success: false,
+    engineering: { request: r, devId: e.devId, descriptor: f.descriptor },
+  };
+  assert.ok(terminalPacket({ ...params, witness: envelope(record, authority.privateKey) }).controller.signature);
+  assert.throws(() =>
+    terminalPacket({ ...params, witness: envelope({ ...record, safeRemainder: false }, authority.privateKey) }),
+  );
+  assert.throws(() =>
+    terminalPacket({
+      ...params,
+      witness: envelope({ ...record, effect: { kind: 'git-branch-created-v1' } }, authority.privateKey),
+    }),
   );
 });

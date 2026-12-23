@@ -5,8 +5,11 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalEngineeringJson, engineeringDestination } from '../src/common/index.mjs';
-import { createTrustedEngineeringGit } from '../src/delivery/trusted-engineering-git.mjs';
+import { canonicalEngineeringJson, engineeringDestination, engineeringDescriptor } from '../src/common/index.mjs';
+import {
+  createTrustedEngineeringGit,
+  assertEngineeringBranchAbsent,
+} from '../src/delivery/trusted-engineering-git.mjs';
 import {
   attestTrustedEngineeringEffect,
   executeTrustedEngineering,
@@ -316,4 +319,21 @@ test('effect authority wrong or no independent readback cannot produce accepted 
   assert.equal(result.reason, 'independent-readback-unverified');
   assert.equal(txt(['rev-parse', f.destinationRef], f.remote), prepared.effect.resultCommit);
   assert.equal((await f.execute(prepared, approval)).reason, 'prior-intent');
+});
+
+test('never-dispatched reader proves exact remote branch absence twice and rejects real existing ref', async (t) => {
+  const f = setup(t, 'stop-absence', 50);
+  const descriptor = engineeringDescriptor({
+    taskRef: f.context.taskRef,
+    devId: f.context.devId,
+    request: f.context.request,
+    files: f.context.files,
+  });
+  assert.equal(await assertEngineeringBranchAbsent(f.reader, descriptor), true);
+  await assert.rejects(assertEngineeringBranchAbsent(f.writer, descriptor));
+  await assert.rejects(assertEngineeringBranchAbsent(f.reader, { ...descriptor, repository: 'fixture/foreign' }));
+  // Local bare remote only: prove existence cannot be renamed as no-effect.
+  txt(['update-ref', f.destinationRef, f.sourceCommit], f.remote);
+  await assert.rejects(assertEngineeringBranchAbsent(f.reader, descriptor));
+  assert.equal(txt(['rev-parse', f.destinationRef], f.remote), f.sourceCommit);
 });

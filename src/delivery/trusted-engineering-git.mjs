@@ -21,6 +21,25 @@ function privatePath(path) {
   const st = lstatSync(path);
   check(st.isDirectory() && st.uid === process.getuid() && (st.mode & 0o077) === 0);
 }
+// An absent exact destination is checked twice through the independently
+// pinned reader. This cannot be used with the writer adapter or establish
+// physical no-start by itself; that proof belongs to Root.
+export async function assertEngineeringBranchAbsent(readOnly, descriptor) {
+  check(
+    typeof readOnly?.inspectRepository === 'function' && !('createOnly' in readOnly) && !('stageCommit' in readOnly),
+  );
+  for (let i = 0; i < 2; i++) {
+    const current = await readOnly.inspectRepository(descriptor);
+    check(
+      current.repository === descriptor.repository &&
+        current.originRepository === descriptor.repository &&
+        current.destinationRef === descriptor.destinationRef &&
+        commit(current.baseCommit) &&
+        current.destinationTip === null,
+    );
+  }
+  return true;
+}
 export function createTrustedEngineeringGit({ route, runGit, readOnly = false }) {
   // route is loaded from root-owned canonical project registry, not request.
   const { repository, remote, checkout, scratch } = route;

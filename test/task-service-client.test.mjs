@@ -4,6 +4,7 @@ import {
   createOrdinaryTaskServiceReconciliation,
 } from '../task-service-reconciliation.mjs';
 import { terminalIntent } from '../terminal-reconciliation.mjs';
+import { engineeringDestination } from '../src/common/index.mjs';
 import { createHash } from 'node:crypto';
 import { ordinaryTaskService, fenceOrdinarySource } from '../ordinary-task-service.mjs';
 import { Store } from '../store.mjs';
@@ -395,4 +396,69 @@ test('invocation protocol отвергает неизвестные пары д�
   ])
     await assert.rejects(client.start(current, { ...params, executorId, profileId }));
   assert.equal(calls.length, 0);
+});
+
+test('engineering no-start requires explicit capability, exact bound identity and actual canonical response', async (t) => {
+  const request = {
+    queueId: randomUUID(),
+    generation: 3,
+    attempt: 1,
+    project,
+    expectedRev: 7,
+    claimIdentity: randomUUID(),
+    executorId: 'main',
+    profileId: 'bounded-engineering-v1',
+    invocation: randomUUID(),
+    note: 'approved',
+  };
+  const destinationRef = engineeringDestination({ ...request, devId: 1055 });
+  request.branch = destinationRef.slice(11);
+  request.engineeringScope = {
+    sourceCommit: 'a'.repeat(40),
+    repository: 'owner/demo',
+    destinationRef,
+    scopeSha256: 'b'.repeat(64),
+  };
+  const exact = {
+    state: 'never-admitted',
+    claimIdentity: request.claimIdentity,
+    invocation: request.invocation,
+    recordedAt: Date.now(),
+  };
+  let capability = false,
+    outcome = 'lost';
+  const { url, calls } = await fixture(t, (res, { url, body }) => {
+    if (url.endsWith('/reconciliation-capability'))
+      return res.end(
+        JSON.stringify({
+          reconciliation: { admittedLaunch: 'invocation-v1', ...(capability && { noStartFence: 'never-admitted-v1' }) },
+        }),
+      );
+    assert.equal(url, '/tasks/' + encodeURIComponent(current.id) + '/reconciliation-no-start');
+    assert.deepEqual(body, { claimIdentity: request.claimIdentity, invocation: request.invocation });
+    if (outcome === 'lost') return res.destroy();
+    res.end(JSON.stringify(outcome === 'wrong' ? { ...exact, invocation: randomUUID() } : exact));
+  });
+  const client = createOrdinaryTaskServiceReconciliation({
+    url,
+    token: 'controller',
+    project,
+    refPrefix: 'tfc:pack/pack:',
+    executorId: 'main',
+    profileId: request.profileId,
+    admissionNote: request.note,
+    engineeringRequest: request,
+  });
+  await assert.rejects(client.neverStart(1055, { ...request, claimIdentity: randomUUID() }));
+  await assert.rejects(client.neverStart(1056, request));
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await client.neverStart(1055, request), { state: 'unknown' });
+  assert.equal(calls.length, 1);
+  capability = true;
+  assert.deepEqual(await client.neverStart(1055, request), { state: 'unknown' });
+  outcome = 'wrong';
+  assert.deepEqual(await client.neverStart(1055, request), { state: 'unknown' });
+  outcome = 'verified';
+  assert.deepEqual(await client.neverStart(1055, request), exact);
+  assert.deepEqual(await client.neverStart(1055, request), exact);
 });

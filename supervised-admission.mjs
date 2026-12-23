@@ -327,6 +327,26 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
     async stop() {
       intent.stop();
       const physical = await command('stop');
+      const row = intent.read();
+      if (
+        engineering &&
+        row.phase === 'start-intent' &&
+        !row.receipt &&
+        ((physical.state === 'cancelled-reserved-held' && physical.neverDispatched === true) ||
+          (physical.state === 'released' && physical.managerInvocation === null))
+      ) {
+        let start = null;
+        try {
+          start = await inspection.inspectStart(e.ref, e.devId, r);
+        } catch {
+          /* exact server fence decides */
+        }
+        if (start?.startReceipt?.state === 'current') intent.recoverForStop(start);
+        else {
+          const control = await protocol.neverStart(e.devId, r);
+          return { physical, control };
+        }
+      }
       if (!['cancelled-reserved-held', 'drained-held', 'stop-acked'].includes(physical.state))
         return { state: 'held', physical };
       if (!intent.read().receipt && intent.read().phase === 'start-intent') {

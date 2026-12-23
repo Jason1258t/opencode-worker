@@ -118,7 +118,20 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
         record.acceptedCheck.protocol !== 'ordinary-engineering-check-v1'
       )
         deny();
-    } else if (record.noIrreversibleEffect !== true || record.effect !== undefined) deny();
+    } else if (
+      record.noIrreversibleEffect !== true ||
+      record.effect !== undefined ||
+      record.safeRemainder !== true ||
+      record.requiredDelivery !== 'none-pending' ||
+      record.acceptance !== 'incomplete' ||
+      !same(record.artifact, { sourceCommit: request.engineeringScope.sourceCommit, changes: [] }) ||
+      !same(record.remainder, {
+        num: 1,
+        criterion: pins.pairScope[13],
+        reason: outcome === 'partial' ? 'handoff' : 'local-validation-failed',
+      })
+    )
+      deny();
   }
   const text = JSON.stringify({
     protocol: 'ocw-ordinary-v1',
@@ -420,8 +433,82 @@ async function openLane(worker, id, controllerToken) {
   async function stop(task) {
     if (await withdraw(task)) return worker.store.get(task.id);
     const { physical, control } = await api.stop();
+    if (engineering && control?.state === 'never-admitted') {
+      // Only a canonical no-start fence can release a reservation after an
+      // ambiguous start POST. Independent Root permit is mandatory.
+      if (
+        !same(control, {
+          state: 'never-admitted',
+          claimIdentity: r.claimIdentity,
+          invocation: r.invocation,
+          recordedAt: control.recordedAt,
+        }) ||
+        !Number.isSafeInteger(control.recordedAt) ||
+        control.recordedAt <= 0 ||
+        !permit('release')
+      )
+        return;
+      if (physical.state !== 'released') {
+        if (
+          physical.state !== 'cancelled-reserved-held' ||
+          physical.neverDispatched !== true ||
+          (await api.release()).state !== 'released'
+        )
+          deny();
+      }
+      const row = intent.read();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const latest = worker.store.get(task.id);
+        if (
+          !matches(latest) ||
+          latest.status !== 'running' ||
+          latest.attempts.at(-1)?.supervisedId !== id ||
+          row.phase !== 'start-intent' ||
+          row.receipt ||
+          row.stop !== 1
+        )
+          deny();
+        if (
+          db
+            .prepare(
+              "update supervised_intent set phase='never-admitted' where id=? and scope_hash=? and phase='start-intent' and stop=1 and receipt is null",
+            )
+            .run(id, scopeHash).changes !== 1
+        )
+          deny();
+        const at = Date.now();
+        worker.store.update(latest.id, {
+          status: 'cancelled',
+          finishedAt: at,
+          cancelRequested: false,
+          trackerQueueHold: true,
+          attempts: [
+            {
+              ...latest.attempts.at(-1),
+              finishedAt: at,
+              outcome: 'cancelled',
+              reason: 'canonical-never-admitted',
+              noStartReceipt: control,
+            },
+          ],
+        });
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      return;
+    }
     if (controller.committedReceipt()) return settle(task);
-    if (engineering) return; // Physical cancellation/revocation is allowed. No false terminal until independent no-effect proof.
+    // Engineering stop is deliberately limited to an unused physical
+    // reservation with separately countersigned no-effect evidence.
+    if (
+      engineering &&
+      physical.state !== 'released' &&
+      !(physical.state === 'cancelled-reserved-held' && physical.neverDispatched === true)
+    )
+      return;
     let outcome = physical.state === 'released' ? await protocol.revoke(intent.receipt(), r.invocation, true) : control;
     if (outcome?.state === 'stop-pending') {
       if (
@@ -431,6 +518,7 @@ async function openLane(worker, id, controllerToken) {
         return;
       const route = stopReviewRoute(root);
       const prior = route !== 'remainder';
+      if (engineering && prior) return;
       const ticket = join(root, 'operator', prior ? 'fence.json' : 'stop-fence.json');
       if (!exists(ticket)) return;
       const request = readRegistrationFile(ticket, 0, 4096).data;
@@ -472,7 +560,26 @@ async function openLane(worker, id, controllerToken) {
       const success =
         prior && readRegistrationFile(join(root, 'operator', 'effect.json'), 0, 8192).data.kind === 'accepted';
       if (route === 'checked' && !success) deny();
-      const packet = terminalPacket({ binding, witness, pins, key, expectedInvocation: r.invocation, success });
+      const packet = terminalPacket({
+        binding,
+        witness,
+        pins,
+        key,
+        expectedInvocation: r.invocation,
+        success,
+        ...(engineering && {
+          engineering: {
+            request: r,
+            devId: e.devId,
+            descriptor: engineeringDescriptor({
+              taskRef: e.ref,
+              devId: e.devId,
+              request: r,
+              files: spec.documents.files.map((f) => f.path),
+            }),
+          },
+        }),
+      });
       immutable(activation, 'signed-pair.json', packet, e.controllerUid);
       for (const source of ['controller', 'witness']) {
         outcome = await api.publishStopEvidence(packet.binding, source, packet[source]);

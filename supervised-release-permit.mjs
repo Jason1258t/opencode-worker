@@ -34,10 +34,11 @@ export function validateVerifiedClosureReceipt(value, e, kind, completionId) {
     'canonicalClosureReceiptSha256',
   ];
   if (
-    !['stopped', 'terminal', 'unused'].includes(kind) ||
+    !['stopped', 'terminal', 'unused', 'never-admitted'].includes(kind) ||
     typeof completionId !== 'string' ||
     !uuid.test(completionId) ||
-    (kind === 'unused' && completionId !== e.request.invocation) ||
+    (['unused', 'never-admitted'].includes(kind) && completionId !== e.request.invocation) ||
+    (kind === 'never-admitted' && e.request.profileId !== 'bounded-engineering-v1') ||
     !value ||
     typeof value !== 'object' ||
     Array.isArray(value) ||
@@ -62,7 +63,7 @@ export async function prepareReleasePermit(id, kind, completionId) {
   if (
     process.platform !== 'linux' ||
     process.getuid() !== 0 ||
-    !['stopped', 'terminal', 'unused'].includes(kind) ||
+    !['stopped', 'terminal', 'unused', 'never-admitted'].includes(kind) ||
     typeof completionId !== 'string' ||
     !uuid.test(completionId)
   )
@@ -78,7 +79,12 @@ export async function prepareReleasePermit(id, kind, completionId) {
   const caPath = join(authority, 'ca.pem');
   const ca = fs.lstatSync(caPath, { throwIfNoEntry: false }) ? readOwned(caPath, 0o444, 65536) : undefined;
   const before = readSupervisedReleaseObservation(id);
-  if (before.purpose === 'unused-revocation' ? !['unused', 'stopped'].includes(kind) : kind === 'unused') fail();
+  if (
+    before.purpose === 'unused-revocation'
+      ? !['unused', 'stopped', 'never-admitted'].includes(kind)
+      : ['unused', 'never-admitted'].includes(kind)
+  )
+    fail();
   const receipt = validateVerifiedClosureReceipt(
     await queryAuthority(e, config.token, ca, kind, completionId),
     e,

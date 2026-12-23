@@ -172,6 +172,18 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, e
       paths: ['engineering-reader', 'engineering-attest'],
       secrets: [...readerCredentials, 'pair-key'],
     });
+    unit('engineering-no-effect', roles.effectUid, command('no-effect'), {
+      once: true,
+      net: true,
+      paths: ['engineering-reader'],
+      options: [
+        ...[...readerCredentials, 'pair-key'].map(
+          (name) => 'LoadCredential=' + name + ':/etc/ocw-supervised/' + id + '/engineering-attest/' + name,
+        ),
+        ...output('no-effect'),
+        'TimeoutStartSec=45',
+      ],
+    });
     unit('engineering-ready', roles.effectUid, command('ready'), {
       once: true,
       groups: [m.semanticGid],
