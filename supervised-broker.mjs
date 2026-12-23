@@ -622,6 +622,161 @@ export function readSupervisedReleaseObservation(id) {
     db.close();
   }
 }
+// Enrolled without a physical reservation is not a released reservation.
+// The only durable local fence is the authenticated broker withdrawal
+// tombstone; a history containing stage/reserve/dispatch cannot use this path.
+export function neverReservedSnapshot(db, e, id, currentBoot, { withdrawn = false, requireHold = true } = {}) {
+  const saved = db.prepare('select * from broker_dispatch where id=?').get(id);
+  const grant = db
+    .prepare('select * from broker_grant where owner=? or claim=? or invocation=?')
+    .all(id, e.request.claimIdentity, e.request.invocation);
+  const mode = db.prepare('select value from broker_mode where id=?').get(id)?.value;
+  const journal = db.prepare('select seq,state from broker_journal where id=? order by seq').all(id);
+  const withdrawals = journal.filter((r) => r.state === 'withdrawn');
+  if (
+    e.admission.id !== id ||
+    e.request.profileId !== ENGINEERING_PROFILE ||
+    taskAuthorityKeys(e).length !== 2 ||
+    !uuid.test(currentBoot) ||
+    db.prepare('select scopeHash from broker_profile where id=?').get(id)?.scopeHash !== dispatchScopeHash(e) ||
+    !['hold', 'normal'].includes(mode) ||
+    (requireHold && mode !== 'hold') ||
+    db.prepare('select 1 from broker_lane where id=? or runner=?').get(id, e.runnerUid) ||
+    journal.some(
+      (r) => !['mode-hold', 'mode-normal', 'withdrawn'].includes(r.state) || !Number.isSafeInteger(r.seq) || r.seq < 1,
+    )
+  )
+    fail();
+  if (!withdrawn) {
+    if (saved || grant.length || withdrawals.length) fail();
+    return { schema: 1, id, scopeHash: dispatchScopeHash(e), neverReserved: true, boot: currentBoot };
+  }
+  if (
+    saved?.id !== id ||
+    saved.state !== 'withdrawn' ||
+    saved.scope !== JSON.stringify(e) ||
+    !uuid.test(saved.boot ?? '') ||
+    saved.manager !== null ||
+    saved.pid !== null ||
+    saved.stop_ack !== 0 ||
+    grant.length !== 1 ||
+    grant[0].owner !== id ||
+    grant[0].claim !== e.request.claimIdentity ||
+    grant[0].invocation !== e.request.invocation ||
+    withdrawals.length !== 1
+  )
+    fail();
+  return {
+    schema: 1,
+    id,
+    scopeHash: dispatchScopeHash(e),
+    released: true,
+    withdrawn: true,
+    boot: saved.boot,
+    managerInvocation: null,
+    pid: null,
+    journalSequence: withdrawals[0].seq,
+    currentBoot,
+  };
+}
+function noStartIntent(root, e) {
+  const roles = parse(readFile(join(root, 'launch-roles.json'), 0o444));
+  const admission = join(root, 'admission');
+  const st = fs.lstatSync(admission);
+  if (
+    !roles ||
+    roles.scopeHash !== dispatchScopeHash(e) ||
+    !st.isDirectory() ||
+    !st.uid ||
+    st.uid !== roles.admissionUid ||
+    st.gid !== roles.controlGid ||
+    (st.mode & 0o7777) !== 0o750 ||
+    fs.lstatSync(join(admission, 'start-intent.json'), { throwIfNoEntry: false })
+  )
+    fail();
+}
+function verifyNeverStartedNative(root, e, id, unit) {
+  const state = manager(unit);
+  pinned(state, e, unit);
+  if (
+    state.ActiveState !== 'inactive' ||
+    state.SubState !== 'dead' ||
+    state.InvocationID !== '' ||
+    state.MainPID !== '0' ||
+    state.ExecMainPID !== '0' ||
+    state.ControlGroup !== '' ||
+    !noUnitJob(unit) ||
+    populated('/system.slice/' + unit)
+  )
+    fail();
+  noStartIntent(root, e);
+  assertRunnerAbsent(e.runnerUid);
+  noStartIntent(root, e);
+  return state;
+}
+function readNeverReservedNative(id, withdrawn) {
+  if (process.platform !== 'linux' || process.getuid() !== 0) fail();
+  const initial = loadDispatchEnrollment(id),
+    { root, enrollment: e } = initial;
+  const path = join(base, 'supervisor.db'),
+    unit = 'ocw-supervised-' + id + '.service';
+  const custody = () => {
+    const s = fs.lstatSync(path);
+    if (!s.isFile() || s.uid !== 0 || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600) fail();
+    return s;
+  };
+  const before = custody(),
+    db = new DatabaseSync(path, { readOnly: true }),
+    currentBoot = boot();
+  const inspect = () => neverReservedSnapshot(db, e, id, currentBoot, { withdrawn });
+  const native = (frame) => {
+    if (withdrawn) {
+      if (
+        !isDeepStrictEqual(parse(readFile(join(root, 'cancelled'), 0o444)), {
+          schema: 1,
+          scopeHash: frame.scopeHash,
+          boot: frame.boot,
+          managerInvocation: null,
+        })
+      )
+        fail();
+    } else if (fs.lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })) fail();
+    return verifyNeverStartedNative(root, e, id, unit);
+  };
+  try {
+    db.exec('BEGIN');
+    const first = inspect(),
+      physical = native(first);
+    if (
+      !isDeepStrictEqual(physical, native(first)) ||
+      !isDeepStrictEqual(first, inspect()) ||
+      !isDeepStrictEqual(initial, loadDispatchEnrollment(id)) ||
+      boot() !== currentBoot
+    )
+      fail();
+    db.exec('COMMIT');
+    db.exec('BEGIN');
+    const after = custody();
+    if (
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      !isDeepStrictEqual(first, inspect()) ||
+      !isDeepStrictEqual(physical, native(first))
+    )
+      fail();
+    db.exec('COMMIT');
+    return first;
+  } finally {
+    db.close();
+  }
+}
+export function readNeverReservedObservation(id) {
+  return readNeverReservedNative(id, false);
+}
+export function readWithdrawnReservation(id) {
+  return readNeverReservedNative(id, true);
+}
+
 // Retirement is a read-only observation after canonical release. A
 // released ledger row alone is insufficient: preserve the exact scope/grant,
 // inspect the old pinned unit and ensure no runner, lane or pending job.
@@ -1183,6 +1338,21 @@ export function openSupervisedBroker(id) {
             if (db.prepare('delete from broker_lane where runner=? and id=?').run(e.runnerUid, id).changes !== 1)
               fail();
           } else {
+            if (e.request.profileId === ENGINEERING_PROFILE) {
+              // No physical reservation was made. Check the actual absence
+              // under the same root transaction before writing the permanent
+              // authenticated withdrawal, without fabricating a reserved row.
+              const currentBoot = boot();
+              const first = neverReservedSnapshot(db, e, id, currentBoot, { requireHold: false });
+              const physical = verifyNeverStartedNative(root, e, id, unit);
+              if (
+                !isDeepStrictEqual(first, neverReservedSnapshot(db, e, id, currentBoot, { requireHold: false })) ||
+                !isDeepStrictEqual(physical, verifyNeverStartedNative(root, e, id, unit)) ||
+                boot() !== currentBoot
+              )
+                fail();
+              revalidate();
+            }
             db.prepare('INSERT INTO broker_grant VALUES (?,?,?)').run(
               e.request.claimIdentity,
               e.request.invocation,

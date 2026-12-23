@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { validateVerifiedClosureReceipt } from '../supervised-release-permit.mjs';
+import { validateVerifiedClosureReceipt, closurePurposeAllowsKind } from '../supervised-release-permit.mjs';
 import { dispatchScopeHash, releaseSnapshot } from '../supervised-broker.mjs';
 const key = generateKeyPairSync('ed25519').publicKey;
 const der = key.export({ format: 'der', type: 'spki' });
@@ -195,4 +195,13 @@ test('never-admitted receipt is engineering-only and binds exact original invoca
       e.request.invocation,
     ),
   );
+});
+
+test('never-reserved withdrawal purpose cannot authorize ordinary physical release or stopped completion', () => {
+  assert.equal(closurePurposeAllowsKind('never-reserved-withdrawal', 'never-admitted'), true);
+  for (const kind of ['stopped', 'terminal', 'unused', 'consumed'])
+    assert.equal(closurePurposeAllowsKind('never-reserved-withdrawal', kind), false);
+  assert.equal(closurePurposeAllowsKind('unknown', 'never-admitted'), false);
+  assert.equal(closurePurposeAllowsKind('unused-revocation', 'never-admitted'), true);
+  assert.equal(closurePurposeAllowsKind('terminal-or-revocation', 'never-admitted'), false);
 });

@@ -3,7 +3,12 @@ import * as fs from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { loadDispatchEnrollment, readSupervisedReleaseObservation } from './supervised-broker.mjs';
+import {
+  loadDispatchEnrollment,
+  readSupervisedReleaseObservation,
+  readNeverReservedObservation,
+  readWithdrawnReservation,
+} from './supervised-broker.mjs';
 import { validateVerifiedConsumeReceipt } from './supervised-dispatch-permit.mjs';
 import { taskAuthorityKeys } from './supervised-task-authority-config.mjs';
 import {
@@ -59,6 +64,12 @@ export function validateVerifiedClosureReceipt(value, e, kind, completionId) {
   );
   return structuredClone(value);
 }
+export function closurePurposeAllowsKind(purpose, kind) {
+  if (purpose === 'never-reserved-withdrawal') return kind === 'never-admitted';
+  if (purpose === 'unused-revocation') return ['unused', 'stopped', 'never-admitted'].includes(kind);
+  if (purpose === 'terminal-or-revocation') return ['terminal', 'stopped'].includes(kind);
+  return false;
+}
 export async function prepareReleasePermit(id, kind, completionId) {
   if (
     process.platform !== 'linux' ||
@@ -78,13 +89,19 @@ export async function prepareReleasePermit(id, kind, completionId) {
   const config = validateAuthorityClientConfig(decode(readOwned(join(authority, 'client.json'), 0o600, 8192)));
   const caPath = join(authority, 'ca.pem');
   const ca = fs.lstatSync(caPath, { throwIfNoEntry: false }) ? readOwned(caPath, 0o444, 65536) : undefined;
-  const before = readSupervisedReleaseObservation(id);
-  if (
-    before.purpose === 'unused-revocation'
-      ? !['unused', 'stopped', 'never-admitted'].includes(kind)
-      : ['unused', 'never-admitted'].includes(kind)
-  )
-    fail();
+  // The actual independently observed broker state selects a distinct
+  // permit purpose. A never-reserved withdrawal never pretends that a
+  // physical reservation was released.
+  let observe = () => readSupervisedReleaseObservation(id);
+  let before;
+  try {
+    before = observe();
+  } catch (error) {
+    if (kind !== 'never-admitted') throw error;
+    observe = () => ({ ...readWithdrawnReservation(id), purpose: 'never-reserved-withdrawal' });
+    before = observe();
+  }
+  if (!closurePurposeAllowsKind(before.purpose, kind)) fail();
   const receipt = validateVerifiedClosureReceipt(
     await queryAuthority(e, config.token, ca, kind, completionId),
     e,
@@ -99,11 +116,7 @@ export async function prepareReleasePermit(id, kind, completionId) {
     { schema: 1, scopeHash: before.scopeHash, boot: before.boot, receipt },
     0o600,
   );
-  if (
-    !isDeepStrictEqual(before, readSupervisedReleaseObservation(id)) ||
-    !isDeepStrictEqual(loadDispatchEnrollment(id), initial)
-  )
-    fail();
+  if (!isDeepStrictEqual(before, observe()) || !isDeepStrictEqual(loadDispatchEnrollment(id), initial)) fail();
   directory(authority, 0o700);
   directory(supervisor, 0o750, e.supervisorControlGid);
   const permit = {
@@ -127,8 +140,14 @@ export async function prepareReleasePermit(id, kind, completionId) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   try {
     const [op, id, kind, completionId, ...extra] = process.argv.slice(2);
-    if (op !== 'prepare' || extra.length) fail();
-    console.log(JSON.stringify(await prepareReleasePermit(id, kind, completionId)));
+    if (op === 'verify-never-reserved' && kind === undefined && completionId === undefined && !extra.length)
+      console.log(JSON.stringify(readNeverReservedObservation(id)));
+    else if (op === 'verify-withdrawn' && kind === undefined && completionId === undefined && !extra.length)
+      console.log(JSON.stringify(readWithdrawnReservation(id)));
+    else {
+      if (op !== 'prepare' || extra.length) fail();
+      console.log(JSON.stringify(await prepareReleasePermit(id, kind, completionId)));
+    }
   } catch {
     console.error('Подготовка release permit удержана');
     process.exitCode = 1;
