@@ -33,6 +33,14 @@ async function readJson(response) {
   return value;
 }
 
+// Точные протокольные сочетания; это не runtime или разрешение исполнения.
+export function isTaskServiceInvocationScope(executorId, profileId) {
+  return (
+    (executorId === 'freellmapi' && profileId === 'ordinary-local-code-v1') ||
+    (['main', 'freellmapi'].includes(executorId) && profileId === 'bounded-docs-review-v1')
+  );
+}
+
 export function createTaskServiceClient({ url, token, project, instanceId, timeoutMs = 10000 }) {
   const base = new URL(url);
   valid(
@@ -101,10 +109,7 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
     valid([executorId, profileId].every((v) => typeof v === 'string' && v.trim()));
     if (invocation !== undefined)
       valid(
-        typeof invocation === 'string' &&
-          uuid.test(invocation) &&
-          executorId === 'freellmapi' &&
-          profileId === 'ordinary-local-code-v1',
+        typeof invocation === 'string' && uuid.test(invocation) && isTaskServiceInvocationScope(executorId, profileId),
       );
     const body = {
       invocation,

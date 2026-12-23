@@ -158,3 +158,54 @@ test('Сводка не удваивает снимки и сохраняет с
     },
   ]);
 });
+
+test('Плоская сводка считает HTTP отказы, сеть, отмену и открытый вызов без дерева', async (t) => {
+  const { quotaJournal } = await import('../quota-journal.mjs');
+  const { monitorCall } = await import('../quota-monitor.mjs');
+  const { summarizeCalls } = await import('../quota-report.mjs');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const journal = quotaJournal(db, () => 5);
+  const start = () => monitorCall('freellmapi', 'explicit-model', 'opencode', 'live', journal);
+  const success = start();
+  success.dispatch();
+  success.headers({ status: 200, headers: { 'content-type': 'text/event-stream' } });
+  success.chunk(
+    Buffer.from(
+      'data: {"choices":[{"index":0,"delta":{"content":"SECRET"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"total_tokens":0}}\n\ndata: [DONE]\n\n',
+    ),
+  );
+  success.finish({ status: 200 });
+  const limited = start();
+  limited.headers({ status: 429 });
+  limited.finish({ status: 429, body: '{"error":{"message":"SECRET"}}' });
+  const timeout = start();
+  timeout.headers({ status: 503 });
+  timeout.failure({ code: 'ETIMEDOUT' });
+  start().failure({ code: 'ECONNRESET' });
+  const cancelled = start();
+  cancelled.dispatch();
+  cancelled.failure({ name: 'AbortError' });
+  start();
+  const error = start();
+  error.headers({ status: 200 });
+  error.finish({ status: 200, body: '{"error":{"message":"SECRET"}}' });
+  const report = summarizeCalls([db, db], 1, 10);
+  assert.equal(report.calls.length, 1);
+  const c = report.calls[0];
+  assert.equal(c.attempts, 7);
+  assert.equal(c.confirmedDispatches, 5);
+  assert.equal(c.refusals, 3);
+  assert.equal(c.throttled, 1);
+  assert.equal(c.transportFailures, 2);
+  assert.equal(c.cancelled, 1);
+  assert.equal(c.open, 1);
+  assert.equal(c.reportedTokens, 0);
+  assert.equal(c.unknownUsage, 6);
+  assert.deepEqual(c.httpStatuses, { 200: 2, 429: 1, 503: 1 });
+  assert.equal(c.durationMs.samples, 6);
+  assert.equal(c.ttftMs.samples, 1);
+  assert.equal(c.firstVisibleTextMs.samples, 1);
+  assert.ok(!JSON.stringify(report).includes('SECRET'));
+  assert.equal(report.remainingTokens, null);
+});

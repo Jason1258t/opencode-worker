@@ -20,6 +20,34 @@ export const OPENCODE_UPDATE_KIND = 'opencode-update';
 /** Статусы задания обновления: ждёт владельца → версия установлена (ждёт анализа). */
 export const OPENCODE_UPDATE_STATUSES = { queued: 'queued-owner', applied: 'applied' };
 
+// Проверяем исходный список до смены running: прерванные дубликаты тоже запрещают восстановление.
+function interruptedAudit(jobs, config, now) {
+  const id = config.weeklyWorkspaceAuditJobId;
+  if (!id) return null;
+  const matches = jobs.filter((job) => job.id === id);
+  if (matches.length !== 1) return null;
+  const [job] = matches;
+  if (
+    job.status !== 'running' ||
+    !Number.isSafeInteger(job.lastRunAt) ||
+    job.lastRunAt <= 0 ||
+    job.lastRunAt > now ||
+    !Number.isSafeInteger(job.runs) ||
+    job.runs < 1 ||
+    job.kind ||
+    !Array.isArray(job.args) ||
+    job.args.length !== 2 ||
+    job.args[1] !== '--json'
+  )
+    return null;
+  try {
+    checkWeeklyJob(job, jobs, config);
+    return job;
+  } catch {
+    return null;
+  }
+}
+
 export class Scheduler {
   constructor(config, listTasks) {
     this.listTasks = listTasks;
@@ -28,11 +56,21 @@ export class Scheduler {
     this.running = false;
     this.jobs = this.load();
     // Задания, оставшиеся в 'running' после падения службы, считаем прерванными.
+    const now = Date.now();
+    const audit = interruptedAudit(this.jobs, config, now);
     let dirty = false;
     for (const job of this.jobs) {
       if (job.status === 'running') {
         job.status = 'failed';
         job.lastError = 'прервано перезапуском службы воркера';
+        if (job === audit) {
+          // Не догоняем пропущенные проходы и не выдаём прошлый отчёт за результат прерванного.
+          const periods = Math.floor((now - job.lastRunAt) / job.everyMs) + 1;
+          job.runAt = job.lastRunAt + periods * job.everyMs;
+          job.status = 'scheduled';
+          job.updatedAt = now;
+          job.lastResult = { startedAt: job.lastRunAt, finishedAt: now, code: 1, error: job.lastError };
+        }
         dirty = true;
       }
     }

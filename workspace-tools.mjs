@@ -1,3 +1,4 @@
+import { publishWorkspaceReceipt } from './workspace-receipts.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -416,6 +417,30 @@ export function openWorkspaceTools(
       events: db.prepare('SELECT state,at_ms,reason FROM journal WHERE id=? ORDER BY seq').all(id),
     };
   }
+  function repairReceipt(id) {
+    return transaction(() => {
+      const row = job(id);
+      check(row && ['applied', 'failed', 'cancelled'].includes(row.state), 'terminal');
+      authenticate(row.proposal, row.signature);
+      const p = JSON.parse(row.proposal);
+      check(p.action === 'repair' && p.id === id && p.instance === instance && p.scope === scope, 'not-repair');
+      const last = db.prepare('SELECT state,at_ms FROM journal WHERE id=? ORDER BY seq DESC LIMIT 1').get(id);
+      check(last?.state === row.state && last.at_ms === row.changed, 'journal');
+      return {
+        source: 'repair-owner',
+        status: row.state,
+        observedAt: last.at_ms,
+        operationId: id,
+        tool: p.name,
+        sha256: p.sha256,
+      };
+    }, true);
+  }
+  function publishRepair(id) {
+    const receipt = repairReceipt(id);
+    publishWorkspaceReceipt('repair', receipt);
+    return receipt;
+  }
   function cancel(id) {
     transaction(() => {
       const row = job(id);
@@ -559,7 +584,18 @@ export function openWorkspaceTools(
     }
     return report(id);
   }
-  return { propose, submit, run, cancel, reconcile, report, resolve, close: () => db.close() };
+  return {
+    propose,
+    submit,
+    run,
+    cancel,
+    reconcile,
+    report,
+    resolve,
+    repairReceipt,
+    publishRepair,
+    close: () => db.close(),
+  };
 }
 
 // Локальный вход владельца. Закрытый ключ отсутствует в состоянии контроллера.
@@ -586,7 +622,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       fields(envelope, ['proposal', 'signature']);
       result = manager.submit(envelope.proposal, envelope.signature);
     } else {
-      check(['run', 'cancel', 'reconcile', 'report', 'resolve'].includes(command) && args.length === 1);
+      check(
+        ['run', 'cancel', 'reconcile', 'report', 'resolve', 'publishRepair'].includes(command) && args.length === 1,
+      );
       result = await manager[command](args[0]);
     }
     console.log(JSON.stringify(result));

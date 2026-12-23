@@ -1,0 +1,377 @@
+import { createHash, createPublicKey, sign, verify } from 'node:crypto';
+import { constants, openSync, fstatSync, readSync, closeSync, lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { isDeepStrictEqual as same } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { verifyPilotArtifact } from './pilot-workspace.mjs';
+import { readSupervisedReleaseObservation, writeOnce } from './supervised-broker.mjs';
+import { registrationArchive, readRegistrationFile } from './supervised-registration.mjs';
+import { checkLaunchRoles } from './supervised-launcher.mjs';
+import { pairSigningKey } from './supervised-pair.mjs';
+import { supervisedEffectBinding, validateSupervisedEffect } from './supervised-evidence.mjs';
+import { terminalIntent } from './terminal-reconciliation.mjs';
+
+const deny = () => {
+  throw Error('Проверка результата удержана');
+};
+const hash = (x) => createHash('sha256').update(x).digest('hex');
+const json = (x) => JSON.stringify(x);
+const bytes = (x) => Buffer.from(json(x));
+const keyAt = (p, i) => createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(p[i], 'base64') });
+function directory(path, uid, mode) {
+  const st = lstatSync(path);
+  if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o7777) !== mode) deny();
+}
+export function stopReviewRoute(root, present = (path) => Boolean(lstatSync(path, { throwIfNoEntry: false }))) {
+  if (present(join(root, 'activation/completion.json'))) return 'sealed';
+  if (present(join(root, 'operator/check.json'))) return 'checked';
+  return 'remainder';
+}
+export function reviewPrefix(cancelled, prior, action, read, checked = false) {
+  if (checked) {
+    if (!cancelled || prior || !['effect', 'witness'].includes(action)) deny();
+    return 'operator/';
+  }
+  if (prior) {
+    const original = read('activation/completion');
+    const stop = read('activation/stop-completion');
+    if (!cancelled || !same(original, stop) || !['approve', 'witness'].includes(action)) deny();
+  }
+  return cancelled && !prior ? 'operator/stop-' : 'operator/';
+}
+export async function inspectReview(work, d) {
+  directory(work, d.runnerUid, 0o700);
+  const artifact = await verifyPilotArtifact(
+    { workspace: join(work, 'review'), inputs: new Map(d.files.map((f) => [f.path, f.sha256])) },
+    'review.md',
+    { maxLines: 60 },
+  );
+  const fd = openSync(
+    join(work, 'ordinary-docs-review.md'),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const st = fstatSync(fd),
+      buf = Buffer.alloc(16385);
+    if (
+      !st.isFile() ||
+      st.uid !== d.runnerUid ||
+      st.nlink !== 1 ||
+      st.size !== artifact.bytes ||
+      readSync(fd, buf) !== artifact.bytes ||
+      hash(buf.subarray(0, st.size)) !== artifact.sha256
+    )
+      deny();
+    return { sourceCommit: d.sourceCommit, changes: [artifact] };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function reviewScope(p, request, artifact, reportId) {
+  const [, , , devId, project, branch, queueId, generation, attempt, baseRev, invocation, commit, pinned, criterion] =
+    p;
+  if (
+    !Number.isSafeInteger(reportId) ||
+    reportId <= 0 ||
+    !same(
+      [project, branch, queueId, generation, attempt, baseRev, invocation],
+      [
+        request.project,
+        request.branch,
+        request.queueId,
+        request.generation,
+        request.attempt,
+        request.expectedRev,
+        request.invocation,
+      ],
+    ) ||
+    artifact.sourceCommit !== commit ||
+    pinned !== null ||
+    !criterion ||
+    !Array.isArray(artifact.changes)
+  )
+    deny();
+  const receipt = {
+    schema: 1,
+    state: 'current',
+    holder: 'ocworker',
+    devId,
+    project,
+    queueId,
+    generation,
+    attempt,
+    claimIdentity: request.claimIdentity,
+    committedRev: baseRev + 1,
+  };
+  return {
+    protocol: 'ordinary-check-fixture-v1',
+    receipt,
+    invocation,
+    reportId,
+    commit,
+    artifact: hash(bytes(artifact)),
+    num: 1,
+    criterion,
+  };
+}
+export function counterData(p, scope) {
+  return bytes(['ordinary-operator-v1', p[2], p[1], p[5], scope]);
+}
+export function checkCounter(p, expected, decision, now = Date.now()) {
+  const { scope, operatorSignature } = decision;
+  const { issuedAt, validUntil, ...binding } = scope;
+  if (
+    !same(binding, expected) ||
+    !Number.isSafeInteger(issuedAt) ||
+    issuedAt > now ||
+    !Number.isSafeInteger(validUntil) ||
+    validUntil <= now ||
+    validUntil - issuedAt > (binding.protocol === 'ordinary-remainder-v1' ? 45000 : 10000) ||
+    !verify(null, counterData(p, scope), keyAt(p, 14), Buffer.from(operatorSignature, 'base64'))
+  )
+    deny();
+  return scope;
+}
+export function envelope(record, key, source = 'witness') {
+  const payload = json({ protocol: 'ocw-ordinary-v1', source, record });
+  return { payload, signature: sign(null, Buffer.from(payload), key).toString('base64') };
+}
+
+async function run(action, id) {
+  const ctx = registrationArchive(id);
+  const { root, e, spec, scopeHash } = ctx;
+  const read = (name, uid = 0) => readRegistrationFile(join(root, name + '.json'), uid, 65536).data;
+  const pins = read('execution-pins'),
+    p = pins.pairScope,
+    roles = checkLaunchRoles(read('launch-roles'), ctx);
+  const r = e.request,
+    uid = process.getuid(),
+    dir = join(root, 'operator');
+  directory(dir, 0, 0o755);
+  if (
+    p[3] !== e.devId ||
+    p[11] !== spec.documents.sourceCommit ||
+    !same(pins.request, r) ||
+    pins.roles.operator !== roles.operatorUid ||
+    pins.roles.effectAuthority !== roles.effectUid
+  )
+    deny();
+  if (['collect', 'collect-failure', 'collect-stop'].includes(action)) {
+    if (uid !== 0) deny();
+    const before = readSupervisedReleaseObservation(id);
+    const stopped = action === 'collect-stop';
+    if (
+      before.scopeHash !== scopeHash ||
+      (!stopped && before.purpose !== 'terminal-or-revocation') ||
+      Boolean(lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })) !== stopped
+    )
+      deny();
+    const artifact =
+      action === 'collect'
+        ? await inspectReview(join(root, 'runner'), spec.documents)
+        : { sourceCommit: spec.documents.sourceCommit, changes: [] };
+    if (!same(before, readSupervisedReleaseObservation(id))) deny();
+    if (stopped && stopReviewRoute(root) !== 'remainder') deny();
+    writeOnce(dir, stopped ? 'stop-artifact.json' : 'artifact.json', {
+      action,
+      scopeHash,
+      invocation: before.managerInvocation,
+      boot: before.boot,
+      pid: before.saved.pid,
+      artifact,
+    });
+    return { report: 'ordinary-review.json sha256 ' + hash(bytes(artifact)), artifact };
+  }
+  const cancelled = Boolean(lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }));
+  const route = cancelled ? stopReviewRoute(root) : null;
+  const prior = route === 'sealed',
+    checked = route === 'checked';
+  const prefix = reviewPrefix(cancelled, prior, action, (name) => read(name, e.controllerUid), checked);
+  const candidate = read(prefix + 'artifact'),
+    decision = read(prefix + 'decision');
+  const { artifact } = candidate;
+  const stopped = candidate.action === 'collect-stop';
+  const success = candidate.action === 'collect';
+  if (!success && !stopped && candidate.action !== 'collect-failure') deny();
+  const scope = reviewScope(p, r, artifact, decision.reportId);
+  if (
+    candidate.scopeHash !== scopeHash ||
+    decision.approvedDigest !== scope.artifact ||
+    decision.scopeHash !== scopeHash ||
+    decision.deliveryVerified !== true ||
+    decision.noIrreversibleEffect !== true ||
+    (success
+      ? artifact.changes.length !== 1 || artifact.changes[0].file !== 'review.md'
+      : !same(artifact.changes, []) || decision.safeRemainder !== true) ||
+    (route === 'remainder') !== stopped ||
+    (checked && !success) ||
+    (prior && success && action !== 'witness')
+  )
+    deny();
+  if (!success && action !== 'effect') {
+    const fence = read(prefix + 'fence');
+    if (fence.scopeHash !== scopeHash || fence.reportId !== scope.reportId) deny();
+    const binding = read(stopped ? 'activation/stop-completion' : 'activation/completion', e.controllerUid);
+    terminalIntent(scope.receipt, fence.fence, binding.completionId);
+    if (
+      !same(binding, {
+        principal: p[1],
+        start: scope.receipt,
+        reportId: scope.reportId,
+        fence: fence.fence,
+        completionId: binding.completionId,
+      })
+    )
+      deny();
+    const expected = {
+      protocol: 'ordinary-remainder-v1',
+      binding,
+      invocation: r.invocation,
+      commit: scope.commit,
+      artifact: scope.artifact,
+      outcome: 'failed',
+      remainder: { num: 1, criterion: scope.criterion, reason: 'local-validation-failed' },
+    };
+    if (action === 'approve' && uid === roles.operatorUid) {
+      const issuedAt = Date.now(),
+        ticket = { ...expected, issuedAt, validUntil: issuedAt + 45000 };
+      return {
+        scope: ticket,
+        operatorSignature: sign(null, counterData(p, ticket), pairSigningKey(pins, 14)).toString('base64'),
+      };
+    }
+    if (action !== 'witness' || uid !== roles.effectUid) deny();
+    const approval = read(prefix + 'approval');
+    const { issuedAt, validUntil, outcome, remainder, invocation } = checkCounter(p, expected, approval);
+    return envelope(
+      {
+        binding,
+        invocation,
+        issuedAt,
+        validUntil,
+        outcome,
+        noIrreversibleEffect: true,
+        safeRemainder: true,
+        requiredDelivery: 'none-pending',
+        acceptance: 'incomplete',
+        artifact,
+        remainder,
+        remainderSignature: approval.operatorSignature,
+      },
+      pairSigningKey(pins, 16),
+    );
+  }
+  if (success) {
+    if (action === 'approve') {
+      if (uid !== roles.operatorUid) deny();
+      const issuedAt = Date.now(),
+        ticket = { ...scope, issuedAt, validUntil: issuedAt + 10000 };
+      return {
+        scope: ticket,
+        operatorSignature: sign(null, counterData(p, ticket), pairSigningKey(pins, 14)).toString('base64'),
+      };
+    }
+    const approval = read(prefix + 'approval');
+    if (action === 'check') {
+      if (uid !== roles.effectUid) deny();
+      const ticket = checkCounter(p, scope, approval);
+      return {
+        scope: ticket,
+        operatorSignature: approval.operatorSignature,
+        signature: sign(null, bytes(ticket), pairSigningKey(pins, 16)).toString('base64'),
+      };
+    }
+    const check = read('operator/check');
+    if (
+      !same(check.scope, approval.scope) ||
+      check.operatorSignature !== approval.operatorSignature ||
+      !verify(null, bytes(check.scope), keyAt(p, 16), Buffer.from(check.signature, 'base64'))
+    )
+      deny();
+    checkCounter(p, scope, approval, check.scope.issuedAt);
+  }
+  const fence = read(prefix + 'fence');
+  if (fence.scopeHash !== scopeHash || fence.reportId !== scope.reportId) deny();
+  if (action === 'effect') {
+    if (uid !== 0 || stopped) deny();
+    const observed = readSupervisedReleaseObservation(id);
+    if (
+      observed.managerInvocation !== candidate.invocation ||
+      observed.saved.pid !== candidate.pid ||
+      observed.boot !== candidate.boot ||
+      (success && !same(artifact, await inspectReview(join(root, 'runner'), spec.documents)))
+    )
+      deny();
+    const enrollment = { ...e, managerInvocation: candidate.invocation };
+    const launch = {
+      ref: e.ref,
+      devId: e.devId,
+      request: r,
+      launch: {
+        admission: e.admission,
+        boot: candidate.boot,
+        invocation: candidate.invocation,
+        pid: candidate.pid,
+        cgroup: '/system.slice/ocw-supervised-' + id + '.service',
+      },
+    };
+    const binding = supervisedEffectBinding(enrollment, launch);
+    const effect = validateSupervisedEffect(
+      {
+        schema: 1,
+        binding,
+        checkerId: 'document-effect',
+        kind: success ? 'accepted' : 'releasable',
+        checks: success ? 'passed' : 'not-run',
+        delivery: success ? 'verified' : 'confirmed-no-effect',
+        recordedAt: Date.now(),
+        reportId: scope.reportId,
+        fence: fence.fence,
+      },
+      binding,
+      'document-effect',
+    );
+    if (!same(observed, readSupervisedReleaseObservation(id))) deny();
+    writeOnce(dir, 'effect.json', effect);
+    return { state: 'recorded' };
+  }
+  if (action !== 'witness' || uid !== roles.effectUid) deny();
+  const binding = read(checked ? 'activation/stop-completion' : 'activation/completion', e.controllerUid);
+  terminalIntent(scope.receipt, fence.fence, binding.completionId);
+  if (
+    !same(binding, {
+      principal: p[1],
+      start: scope.receipt,
+      reportId: scope.reportId,
+      fence: fence.fence,
+      completionId: binding.completionId,
+    })
+  )
+    deny();
+  const issuedAt = Date.now();
+  return envelope(
+    {
+      binding,
+      invocation: r.invocation,
+      issuedAt,
+      validUntil: issuedAt + 45000,
+      outcome: 'success',
+      noIrreversibleEffect: true,
+      acceptance: 'verified',
+      requiredDelivery: 'verified',
+      acceptedCheck: scope,
+      artifact,
+    },
+    pairSigningKey(pins, 16),
+  );
+}
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    if (process.argv.length !== 4) deny();
+    console.log(json(await run(process.argv[2], process.argv[3])));
+  } catch {
+    console.error('Результат не подтверждён');
+    process.exitCode = 78;
+  }
+}

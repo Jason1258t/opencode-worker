@@ -4,6 +4,9 @@ on:
     paths:
       [
         'ordinary-*.mjs',
+        'bounded-*.mjs',
+        'quota-opencode.mjs',
+        'test/pilot-cli-native-fixture.mjs',
         'deploy/ordinary-bounded-docs/**',
         'test/ordinary-fixed-*',
         '.github/workflows/ordinary-fixed-bounded-docs.yml',
@@ -12,6 +15,9 @@ on:
     paths:
       [
         'ordinary-*.mjs',
+        'bounded-*.mjs',
+        'quota-opencode.mjs',
+        'test/pilot-cli-native-fixture.mjs',
         'deploy/ordinary-bounded-docs/**',
         'test/ordinary-fixed-*',
         '.github/workflows/ordinary-fixed-bounded-docs.yml',
@@ -41,3 +47,11 @@ jobs:
           tar --extract --gzip --file "$archive" --directory "${RUNNER_TEMP}/ocw-opencode-linux" --no-same-owner opencode
       - name: Run independent systemd and model broker acceptance on disposable VM
         run: bash test/ordinary-fixed-unit-linux.sh "${RUNNER_TEMP}/ocw-opencode-linux/opencode" "$(command -v node)"
+
+      - name: Both bounded model factories with synthetic loopback responses
+        env:
+          OPENCODE_TEST_BIN: ${{ runner.temp }}/ocw-opencode-linux/opencode
+        run: |
+          for executor in main freellmapi; do
+            OCW_BOUNDED_EXECUTOR="$executor" node test/pilot-cli-native-fixture.mjs
+          done

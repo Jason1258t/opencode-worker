@@ -11,10 +11,64 @@ GET `/quota` и `trustedQuota` в `/status` показывают состоян�
 не меняются. `remainingTokens` — остаток **на момент наблюдения**, не свободный
 бюджет для reserve/CAS. Интеграция точного расхода/резервов остаётся в #1069.
 
+## NVIDIA: решение владельца без ограничения бюджета
+
+Для bounded admission защищённый конфиг может содержать
+`"nvidiaUnlimitedAdmission":{"model":"nvidia/approved-model","transport":"approved-main"}`.
+Это явное решение владельца для точной модели и транспорта main; по умолчанию отсутствует.
+Оно снимает только проверку остатка NVIDIA в `checkBoundedExecutorAdmission`,
+не выдаёт provider observation, remainingTokens или TTL. `/status` показывает решение
+отдельно от `trustedQuota`: unknown провайдера остаётся unknown.
+
+Scope, готовность исполнителя, назначение очереди, одноразовый grant и его срок сохраняются.
+Обе owner policies возвращают полный taskBudget и локальный reserve15000.
+У FreeLLMAPI отдельная политика бюджета задачи ниже. Решение не включает runtime, не расширяет инструменты,
+не заменяет durable reserve/intent/CAS и не разрешает модельные пробы или канарейку.
+Подключение одинакового bounded runtime и общая очередь принимаются отдельно по #1069.
+
+## FreeLLMAPI: допуск по бюджету задачи
+
+После решения владельца защищённый конфиг может содержать
+`"freellmapiTaskBudgetAdmission":{"transport":"approved-free","maxTaskTokens":15000}`.
+Pure gate принимает только точный freellmapi/model/transport и утверждённый bounded
+profile route. Бюджет должен покрывать верхнюю границу задачи, не только минимальную
+оценку: выдаётся reserveTokens15000 и taskBudget tokens15000/timeMs300000.
+Это локальное ограничение задачи, а не remaining провайдера; `/status` показывает
+политику отдельно. Unknown/expired provider observation не блокирует эту явно
+утверждённую политику. Без неё остаётся прежняя проверка известной квоты. Если политика задана, но budget/model/transport
+не совпал, known quota не обходит отказ. Это защищённое ограничение, не подсказка.
+
+Владелец маршрута гарантирует только разрешённые бесплатные upstream; платный fallback
+не допускается. Реальные 429/отказы учитываются, неизвестный расход остаётся unknown.
+Pure gate не исполняет лимит: production adapter обязан обеспечить бюджет задачи,
+долговечное намерение и single-use reserve/CAS/hold до запуска. Подготовка этой политики
+сама не включает runtime и не разрешает контрольные генерации.
+
+## Подготовка bounded-маршрутов FreeLLMAPI
+
+`boundedFreellmapiRoutes` — отдельный список до16 точных защищённых `auto:<profile>`
+маршрутов для bounded Markdown scope. Пустой по умолчанию. Например:
+`["auto:ocw-groq","auto:ocw-cloudflare","auto:ocw-ovh"]`.
+Это пример имён, не существующие автоматически созданные профили или принятые модели.
+Reserved aliases (`default`, `smart`, `fast` и другие общие стратегии), URL,
+wildcard и дубликаты запрещены. Старый `freellmapiModelAllowlist` и пилотный маршрут
+`auto:ocworker-free` сохраняют свой отдельный контракт.
+
+Владелец отдельно утверждает upstream/model/key-record/pool каждого gateway profile,
+выключенные auto-include и непредусмотренный fallback, модельные возможности и бюджет.
+Каталог и `supports_tools` дают кандидатов для подготовки; они не доказывают живые
+инструменты, free eligibility или оставшийся бюджет. Не расширяйте общий профиль ради
+проверки. Google остаётся исключённым до отдельного допуска #1130.
+Добавление имени в конфиг само не создаёт профиль, readiness, quota или запуск.
+Новые bounded-маршруты не участвуют в автоматических tool readiness probes:
+существующий cache их не активирует. До отдельно принятого bounded runtime #1069
+они удерживаются как not-ready без генераций. Остальные legacy маршруты этим не меняются.
+
 ## Источник и установка
 
 По умолчанию `trustedQuotaSources` отсутствует: оба слота `unknown`.
-Владелец отдельно утверждает установку collectors и конфигурацию (#1068).
+Владелец отдельно утверждает установку collectors, если источник нужен, и конфигурацию.
+Политики допуска и бесплатные маршруты принимаются по #1068.
 Пример формы защищённого config, без секретов:
 
 ```json
@@ -96,8 +150,9 @@ legacy pools. Тестовый reader подставляется только в
 Linux CI отдельно запускает root custody fixture с отказом записи другому UID;
 это временные файлы CI, не настройка рабочего сервера.
 
-Код канала поставляется по #1067. Установка реальных источников и доказательства
-их происхождения — #1068. Два реальных одинаково bounded executor, атомарные
+Код канала поставляется по #1067. Установка политик допуска и точных бесплатных маршрутов — #1068.
+Реальный collector устанавливается только при наличии полезного разрешённого источника;
+неизвестный остаток не подменяет owner policies и не блокирует их. Два реальных одинаково bounded executor, атомарные
 reserve/claim/hold и согласованная общая канарейка — #1069. Fresh ingestion сам
 не включает этот допуск и не объявляет эти этапы выполненными.
 
@@ -164,3 +219,51 @@ node quota-report.mjs "$from" "$to" "$controller" "$attempt"
 Время отбора — начало вызова. Незакрытые вызовы до окна идут в priorUnresolved.
 reportedTokens суммирует только полученные итоги, missingUsage показывает пропуски.
 Запись намерения не доказывает доставку. Сводка не вычисляет доступный остаток.
+
+### Physical stream observations
+
+When passive accounting is enabled, `physical_call_observations` joins the existing
+ledger by `physicalCallId = quota_http_calls.id`. It contains monotonic offsets
+from the local intent: request-finish dispatch, response headers, first bytes,
+first recognized model event, first generated token (reasoning or text), first
+visible text and upstream end. Request-finish proves the Node client boundary,
+not provider receipt. Fetch without that boundary leaves dispatch time unknown;
+response headers are recorded as separate evidence. Old ledger rows have no
+retrospective physical proof. EOF, protocol completion, capped/tool finish reasons,
+local delivery and reported/unknown usage are separate fields. Missing usage is
+never zero and these observations do not produce quota admission.
+
+Controller-owned retry loops supply a shared logical UUID and explicit ordinal.
+Ordinary OpenCode logicalRequestId/retryIndex remain null: the installed V2 hooks
+identify a session/model, but do not expose a request-specific retry identity.
+A sequential fixture alone cannot prove concurrent request ownership. No session,
+body, hash, timing proximity or caller-supplied header is used to infer it. Each physical call and refusal is counted independently; optional logical lineage
+is not required for acceptance. OpenCode itself does not need modification. These are
+diagnostic runner-side observations, not trusted quota or authenticated billing
+evidence. Gateway internal attempts still need independent correlation; they are
+not added as extra worker calls.
+
+The native loopback fixture accepts `OCW_SYNTHETIC_RETRY=1` to exercise a synthetic
+503 followed by a retry and a new tool-result turn. Run it with the installed
+OpenCode binary and optionally `OCW_GLOBAL_FIXTURE=1`; it must not contact a real
+model endpoint. This fixture does not consume the separately authorized #1070 smoke.
+
+The report's `calls` groups are flat per provider/model/transport/purpose and reported
+gateway route. They distinguish confirmed dispatches, HTTP statuses/refusals, 429,
+transport failures, cancellation, incomplete/open streams and known/unknown usage.
+Monotonic duration/TTFT/first-visible-text summaries include their sample counts;
+missing timing is not zero. Older ledgers without physical observations remain
+readable, with physical termination/timing unknown. Duplicate snapshots are not
+added, and conflicting observations for the same physical ID are rejected.
+
+The compatibility ordinary wrapper propagates the controller's passive-accounting
+flag into its reduced execution config. The separately enrolled fixed bounded-docs
+unit always records its own inference calls in its private runner directory. These
+runner-side databases remain untrusted input for privileged operators; accounting
+does not change admission, credentials, scope or publication permissions.
+
+For the owner task-budget path, `taskBudget.tokens` is the protected admission/planning allocation;
+it is not a measured input+output total or a provider remaining observation. The bounded transport
+separately enforces request/output/time caps. In particular, FreeLLMAPI worker→gateway exchanges
+and gateway→upstream attempts are different boundaries; internal gateway retries require separate
+existing attempt evidence. Unknown usage stays unknown and no second attempt is authorized by it.

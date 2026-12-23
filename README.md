@@ -3,6 +3,7 @@
 Независимый сервис для Ubuntu с systemd/cgroups v2 и Node 24+. Не использует код, очередь, runtime или каталоги
 Minecraft Stand. Управление и исполнение находятся в разных systemd units: перезапуск API не прерывает агента.
 Постоянные данные — SQLite, логи и артефакты на диске. npm-зависимостей у самого worker нет.
+Остановка контроллера и границы её проверки описаны в [controller shutdown](docs/controller-shutdown.md).
 
 Репозиторий воркера — отдельный проект [opencode-worker](https://github.com/Jason1258t/opencode-worker); этот файл —
 его README. Пути ниже — от корня репозитория воркера. Код воркера, проверки и выпуск ведутся только здесь; tfc-plans содержит интеграцию через API.
@@ -2047,3 +2048,13 @@ ocw artifact upload /exports/attempt.tar.gz --artifact-url https://ocw.example -
 При потере ответа или неверной квитанции запись могла состояться. Автоматического повтора POST
 нет. Оператор сверяет сохранённые вложения отдельно до решения о повторе. Ошибка чтения после
 записи также сохраняет неопределённость доставки, локальный файл не удаляется.
+
+Явно подключаемый [независимый наблюдатель процесса](docs/supervised-process-witness.md) проверяет один запуск Linux по защищённой конфигурации владельца. Подключение к планировщику, проверка результата работы и установка требуют отдельной приёмки.
+
+The explicit default-off [root supervisor broker](docs/supervised-broker.md) reserves one runner lane and dispatches only after an independently provisioned consume permit. It provides no production permit generator or automatic activation.
+
+The explicit default-off [root reservation observer](docs/supervised-reservation-observer.md) gives a separate UID a fresh read-only snapshot of mechanical root reservation facts. It grants no launch, exclusion lease or effect approval.
+
+The explicit root-only [dispatch permit preparation](docs/supervised-dispatch-permit.md) verifies a generic TaskService HTTPS consumed-receipt response and publishes one protected permit. It does not activate or start an executor.
+
+The separate manual [release permit preparation](docs/supervised-release-permit.md) combines canonical closed history with an exact root-held drained or cancelled-unused attempt. It prepares acknowledgement only; broker release remains an explicit signed operation.

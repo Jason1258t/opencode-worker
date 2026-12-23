@@ -1,4 +1,8 @@
-import { createTaskServiceReconciliation } from '../task-service-reconciliation.mjs';
+import {
+  createTaskServiceReconciliation,
+  createTaskServiceLauncher,
+  createOrdinaryTaskServiceReconciliation,
+} from '../task-service-reconciliation.mjs';
 import { terminalIntent } from '../terminal-reconciliation.mjs';
 import { createHash } from 'node:crypto';
 import { ordinaryTaskService, fenceOrdinarySource } from '../ordinary-task-service.mjs';
@@ -269,4 +273,126 @@ test('Контроллер использует только отдельный 
         (x.url === '/tasks/reconciliation-capability' || x.url.startsWith('/tasks/' + encodeURIComponent(ref) + '/')),
     ),
   );
+});
+
+for (const executorId of ['main', 'freellmapi']) {
+  test(`${executorId}: bounded invocation factory сохраняет точную policy note и порядок receipt→consume`, async (t) => {
+    const profileId = 'bounded-docs-review-v1';
+    const note = 'owner-task-budget=15000;timeMs=300000;free-only';
+    const params = {
+      queueId: randomUUID(),
+      generation: 3,
+      attempt: 1,
+      claimIdentity: randomUUID(),
+      expectedRev: 7,
+      executorId,
+      profileId,
+      branch: 'fixture/bounded',
+      invocation: randomUUID(),
+      note,
+    };
+    const receipt = {
+      schema: 1,
+      state: 'current',
+      holder: 'ocworker',
+      devId: 1055,
+      project,
+      queueId: params.queueId,
+      generation: 3,
+      attempt: 1,
+      claimIdentity: params.claimIdentity,
+      committedRev: 8,
+    };
+    let persisted = false;
+    const { url, calls } = await fixture(t, (res, { url, body }) => {
+      if (!body) return res.end(JSON.stringify(current));
+      assert.equal(body.executorId, executorId);
+      assert.equal(body.profileId, profileId);
+      assert.equal(body.note, note);
+      if (url.endsWith('/reconcile-launch')) assert.equal(persisted, true);
+      res.end(
+        JSON.stringify({
+          apiVersion,
+          task: {
+            id: 1055,
+            rev: 8,
+            status: 'doing',
+            assignee: 'ocworker',
+            project,
+            queueGeneration: 3,
+            branch: params.branch,
+          },
+          startReceipt: receipt,
+          ...(url.endsWith('/reconcile-launch') && {
+            launch: { invocation: params.invocation, claimIdentity: params.claimIdentity },
+          }),
+        }),
+      );
+    });
+    const options = { url, token: 'synthetic-controller', project, executorId, profileId, admissionNote: note };
+    const launch = createTaskServiceLauncher(options);
+    assert.deepEqual(await launch(current.id, 1055, { ...params, executorId: 'other' }, () => true), {
+      state: 'rejected',
+    });
+    assert.deepEqual(await launch(current.id, 1055, { ...params, note: 'other-policy' }, () => true), {
+      state: 'rejected',
+    });
+    assert.equal(calls.length, 0);
+    assert.deepEqual(
+      await launch(current.id, 1055, params, async (value) => {
+        assert.equal(Object.isFrozen(value), true);
+        assert.deepEqual(value, receipt);
+        persisted = true;
+        return true;
+      }),
+      { state: 'started', receipt },
+    );
+    assert.deepEqual(
+      calls.map((x) => x.url.split('/').at(-1)),
+      [encodeURIComponent(current.id), 'start', 'reconcile-launch'],
+    );
+    assert.deepEqual(calls[1].body, calls[2].body);
+    const held = createTaskServiceLauncher(options);
+    persisted = false;
+    assert.deepEqual(await held(current.id, 1055, params, () => false), { state: 'held' });
+    assert.equal(calls.filter((x) => x.url.endsWith('/reconcile-launch')).length, 1);
+    const reconcile = createOrdinaryTaskServiceReconciliation({ ...options, refPrefix: 'tfc:pack/pack:', launch });
+    assert.deepEqual(
+      await reconcile.startExclusive(
+        { ...params, devId: 1055, project, holder: 'ocworker', baseRev: 7, executorId: 'other' },
+        params.branch,
+        params.invocation,
+        () => true,
+      ),
+      { state: 'rejected' },
+    );
+    for (const bad of [
+      { executorId: 'other' },
+      { profileId: 'ordinary-local-code-v1', executorId: 'main' },
+      { admissionNote: undefined },
+      { admissionNote: ' ' },
+      { admissionNote: 'x'.repeat(1025) },
+    ])
+      assert.throws(() => createTaskServiceLauncher({ ...options, ...bad }));
+  });
+}
+
+test('invocation protocol отвергает неизвестные пары до HTTP', async (t) => {
+  const { client, calls } = await fixture(t, (res) => res.end('{}'));
+  const params = {
+    queueId: randomUUID(),
+    generation: 3,
+    attempt: 1,
+    claimIdentity: randomUUID(),
+    expectedRev: 7,
+    invocation: randomUUID(),
+  };
+  for (const [executorId, profileId] of [
+    ['main', 'ordinary-local-code-v1'],
+    ['other', 'bounded-docs-review-v1'],
+    ['main', 'unknown'],
+    ['freellmapi', 'unknown'],
+  ])
+    await assert.rejects(client.start(current, { ...params, executorId, profileId }));
+  assert.equal(calls.length, 0);
 });

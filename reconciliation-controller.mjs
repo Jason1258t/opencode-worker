@@ -99,7 +99,7 @@ function witnessState(w, d) {
     !fields(w, { boot: d.boot, invocation: d.invocation, cgroup: d.cgroup })
   )
     return 'mismatch';
-  if (w.phase === 'verified-synthetic-effect' && w.exit === 0) return 'accepted';
+  if (['verified-synthetic-effect', 'process-exited-success'].includes(w.phase) && w.exit === 0) return 'accepted';
   if (w.phase === 'definitive-process-failure' && Number.isSafeInteger(w.exit) && w.exit > 0 && w.exit <= 255)
     return 'releasable';
   return 'mismatch';
@@ -144,7 +144,12 @@ function effectState(e, binding, checker, wanted, registeredAt, now) {
     positive(e.reportId)
   )
     return 'review';
-  if (wanted === 'releasable' && e.checks === 'not-run' && e.delivery === 'confirmed-no-effect' && e.reportId === null)
+  if (
+    wanted === 'releasable' &&
+    e.checks === 'not-run' &&
+    e.delivery === 'confirmed-no-effect' &&
+    (e.reportId === null || (binding.profileId === 'bounded-docs-review-v1' && positive(e.reportId)))
+  )
     return 'todo';
   return 'mismatch';
 }
@@ -321,7 +326,7 @@ export function openReconciliationController({
     } catch {
       /* Leave a durable unconfirmed stop. An explicit retry is the same exact revoke. */
     }
-    if (control?.state === 'revoked') {
+    if (control?.state === 'revoked' || control?.state === 'stopped') {
       settleStop.run('held', 'ordered-revoked', null);
     } else if (control?.state === 'committed' && row.intent) {
       const intent = intentFor(row);
@@ -389,8 +394,26 @@ export function openReconciliationController({
 
   return {
     recordAdmission,
+    matchesActivation(record, receipt) {
+      const row = get();
+      if (!row) return false;
+      const d = proof(row);
+      return (
+        d.pid === record.pid &&
+        d.invocation === record.invocation &&
+        d.boot === record.boot &&
+        exact(d.receipt, receipt)
+      );
+    },
     tick,
     ...(orderedControl && { stop: () => stop() }),
+    committedReceipt() {
+      const row = get();
+      if (row?.state !== 'committed') return null;
+      const receipt = validateTerminalReconciliationReceipt(JSON.parse(row.outcome), intentFor(row));
+      if (!receipt || receipt.status !== row.expected) throw Error('Квитанция итога изменилась');
+      return receipt;
+    },
     status: () => summary(get()),
     close: () => db.close(),
   };

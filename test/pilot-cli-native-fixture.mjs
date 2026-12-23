@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
+import { boundedUnitExecutionConfig, boundedOpenCodeEnvironment } from '../bounded-model-profile.mjs';
 import { pilotOpenCodeEnvironment } from '../freellmapi.mjs';
 import { makePilotWorkspace } from '../pilot-workspace.mjs';
 import { git } from '../process.mjs';
@@ -12,7 +13,12 @@ import { startOpenCodeSession } from '../opencode-session.mjs';
 // Opt-in local integration test: OPENCODE_TEST_BIN=/absolute/path/opencode node test/pilot-cli-native-fixture.mjs
 const commandPath = process.env.OPENCODE_TEST_BIN;
 if (!commandPath || !path.isAbsolute(commandPath)) throw new Error('OPENCODE_TEST_BIN must be an absolute path');
-const selected = 'auto:ocworker-free';
+const boundedExecutor = process.env.OCW_BOUNDED_EXECUTOR;
+if (boundedExecutor !== undefined && !['main', 'freellmapi'].includes(boundedExecutor))
+  throw Error('Unknown fixture executor');
+const provider = boundedExecutor === 'main' ? 'nvidia' : 'freellmapi';
+const selected = provider === 'nvidia' ? 'synthetic/nvidia-docs' : 'auto:ocworker-free';
+const retryFixture = process.env.OCW_SYNTHETIC_RETRY === '1';
 const seen = [],
   projected = [];
 const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pilot-test-home-'));
@@ -54,6 +60,8 @@ const server = http.createServer(async (req, res) => {
     path: req.url,
     model: request.model,
     authentic: req.headers.authorization === 'Bearer synthetic-only-1234567',
+    lineageStripped:
+      req.headers['x-ocw-logical-request-id'] === undefined && req.headers['x-ocw-retry-index'] === undefined,
     toolOut,
     stream: request.stream,
     outputCap: request.max_tokens ?? request.max_completion_tokens,
@@ -61,10 +69,14 @@ const server = http.createServer(async (req, res) => {
     listedNames: (request.tools ?? []).map((t) => t.function?.name),
     echoedSecret: JSON.stringify(request).includes('SYNTHETIC_PUBLISH_SECRET_NOT_FOR_MODEL'),
   });
+  if (retryFixture && seen.length === 1)
+    return res
+      .writeHead(503, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ error: { message: 'Synthetic retry', type: 'server_error' } }));
   if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   const reply =
-    listedTool && !toolOut && seen.length === 1
+    listedTool && !toolOut && seen.length === (retryFixture ? 2 : 1)
       ? [
           [
             {
@@ -142,7 +154,18 @@ const server = http.createServer(async (req, res) => {
 await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
 let session;
 try {
-  const config = { model: 'freellmapi/' + selected, freellmapiUrl: `http://127.0.0.1:${server.address().port}` };
+  const bridge = `http://127.0.0.1:${server.address().port}`;
+  const config = boundedExecutor
+    ? boundedUnitExecutionConfig(
+        {
+          executorId: boundedExecutor,
+          profileId: 'bounded-docs-review-v1',
+          model: provider + '/' + selected,
+          transport: 'opencode',
+        },
+        bridge,
+      )
+    : { model: provider + '/' + selected, freellmapiUrl: bridge };
   await fs.writeFile(
     path.join(repo, 'opencode.json'),
     JSON.stringify({
@@ -183,10 +206,14 @@ try {
   link = path.join(work, 'external-link.md');
   for (const name of ['opencode.json', '.git', 'external-link.md'])
     await assert.rejects(fs.stat(path.join(work, name)), { code: 'ENOENT' });
-  const env = pilotOpenCodeEnvironment({ home, config, key: 'synthetic-only-1234567' });
+  const env = (boundedExecutor ? boundedOpenCodeEnvironment : pilotOpenCodeEnvironment)({
+    home,
+    config,
+    key: 'synthetic-only-1234567',
+  });
   if (process.env.OCW_GLOBAL_FIXTURE === '1') {
     const inline = JSON.parse(env.OPENCODE_CONFIG_CONTENT);
-    const { name, models, env: keys, options } = inline.provider.freellmapi;
+    const { name, models, env: keys, options } = inline.provider[provider];
     delete inline.provider;
     const directory = path.join(home, '.config', 'opencode');
     await fs.mkdir(directory, { recursive: true });
@@ -194,7 +221,7 @@ try {
       path.join(directory, 'opencode.json'),
       JSON.stringify({
         providers: {
-          freellmapi: {
+          [provider]: {
             name,
             models,
             env: keys,
@@ -211,7 +238,7 @@ try {
     command: commandPath,
     cwd: work,
     env,
-    quota: { config, provider: 'freellmapi', dir: scratch },
+    quota: { config, provider, dir: scratch },
     title: 'Synthetic pilot acceptance',
     emit: (e) => projected.push(e),
     onUsage: () => {},
@@ -249,8 +276,8 @@ try {
   if (code !== 0 || !stdout.join('').includes('PILOT_OK')) console.error({ code, seen, stdout, stderr });
   assert.equal(code, 0);
   assert.match(stdout.join(''), /PILOT_OK/);
-  assert.equal(seen.length, 2);
-  assert.ok(seen[0].listedTool && seen[1].toolOut);
+  assert.equal(seen.length, retryFixture ? 3 : 2);
+  assert.ok(seen[0].listedTool && seen.at(-1).toolOut);
   assert.ok(seen.every((e) => Number.isInteger(e.outputCap) && e.outputCap <= 1536));
   assert.deepEqual(fakeCalls, []);
   assert.ok(seen.every((e) => !e.echoedSecret && !e.listedNames.some((n) => /bash|ship|deploy|publish/.test(n))));
@@ -262,14 +289,30 @@ try {
   const ledger = (await fs.readdir(scratch)).find((name) => name.startsWith('quota-'));
   const db = new DatabaseSync(path.join(scratch, ledger, 'calls.db'), { readOnly: true });
   const calls = db.prepare('select status,model from quota_http_calls').all();
+  const physical = db.prepare('select * from physical_call_observations order by rowid').all();
   db.close();
+  assert.equal(physical.length, calls.length);
+  assert.equal(new Set(physical.map((r) => r.physicalCallId)).size, physical.length);
   assert.ok(
-    calls.length > 0 && calls.length === seen.length && calls.every((c) => c.status === 200 && c.model === selected),
+    physical.every((r) => r.dispatchMs !== null && r.endMs >= r.dispatchMs && r.deliveryOutcome === 'complete'),
+  );
+  assert.ok(seen.every((r) => r.lineageStripped));
+  assert.ok(
+    physical.every((r) => r.logicalRequestId === null && r.retryIndex === null && r.lineageSource === 'unknown'),
+  );
+  if (retryFixture) assert.equal(physical[0].protocolCompletion, 'error');
+  assert.equal(physical.at(-1).protocolCompletion, 'complete');
+  assert.ok(physical.at(-1).firstVisibleTextMs !== null);
+  assert.ok(
+    calls.length > 0 &&
+      calls.length === seen.length &&
+      calls.every((c, i) => c.status === (retryFixture && i === 0 ? 503 : 200) && c.model === selected),
   );
   assert.equal(session.terminalEvidence.root.outcome, 'succeeded');
   console.log(
     'PASS actual OpenCode: exact model stream + allowed read + denied Bash/MCP/outside read + no publish credentials',
     {
+      executor: boundedExecutor ?? 'legacy',
       requests: seen.length,
       root: session.terminalEvidence.root.outcome,
     },
