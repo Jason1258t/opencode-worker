@@ -17,7 +17,7 @@ test('staged installed runtime resolves protected domain imports; symlink destin
     [
       '--input-type=module',
       '-e',
-      "await import('./ordinary-fixed-unit.mjs');await import('./supervised-review.mjs');await import('./src/app/engineering-delivery.mjs');await import('./src/app/engineering-test-runner.mjs');",
+      "await import('./ordinary-fixed-unit.mjs');await import('./supervised-review.mjs');await import('./src/app/engineering-delivery.mjs');await import('./src/app/engineering-test-runner.mjs');await import('./supervised-model-gate.mjs');await import('./src/app/gateway-registry.mjs');",
     ],
     { cwd: dir },
   );
