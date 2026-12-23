@@ -230,3 +230,49 @@ test('existing scoped deploy keys opt into writer SSH, independent public HTTPS 
   await assert.rejects(() => verifyEngineeringDeployKey(keyPath, access.keyFingerprint, run));
   assert.equal(hash(GITHUB_ENGINEERING_HOST_LINE), access.knownHostsSha256);
 });
+
+test('native systemd root:root 0440 credential is narrowly accepted only inside exact readonly unit tmpfs', async () => {
+  const { nativeCredentialMount } = await import('../src/app/engineering-credential.mjs');
+  const unit = 'ocw-engineering-ready-writer-' + 'a'.repeat(32) + '.service',
+    base = '/run/credentials/' + unit;
+  const dir = (mode) => ({ isDirectory: () => true, uid: 0, gid: 0, mode });
+  const file = { isFile: () => true, uid: 0, gid: 0, mode: 0o440, nlink: 1 };
+  const input = {
+    base,
+    directory: dir(0o550),
+    parent: dir(0o755),
+    file,
+    fsType: 0x01021994,
+    mountinfo:
+      '45 21 0:44 / ' +
+      base +
+      ' ro,nosuid,nodev,noexec,relatime,nosymfollow - tmpfs none ro,size=1024k,nr_inodes=1024,mode=700,inode64,noswap\n',
+    cgroup: '0::/system.slice/' + unit + '\n',
+    uid: 1001,
+    gid: 1001,
+    groups: [1001],
+  };
+  assert.equal(nativeCredentialMount(input), true);
+  const ghMount = input.mountinfo.replace(' - tmpfs none ro,', ' shared:345 master:316 - tmpfs tmpfs rw,');
+  assert.equal(nativeCredentialMount({ ...input, mountinfo: ghMount }), true);
+  assert.equal(nativeCredentialMount({ ...input, mountinfo: ghMount.replace(' ro,', ' rw,') }), false);
+  for (const changed of [
+    { file: { ...file, mode: 0o640 } },
+    { file: { ...file, gid: 1001 } },
+    { file: { ...file, nlink: 2 } },
+    { directory: dir(0o750) },
+    { parent: dir(0o775) },
+    { fsType: 0x794c7630 },
+    { groups: [0, 1001] },
+    { uid: 1001, gid: 0 },
+    { cgroup: '0::/system.slice/other.service' },
+    { mountinfo: input.mountinfo.replace(' ro,', ' rw,') },
+    { mountinfo: input.mountinfo.replace('nosymfollow', 'symfollow') },
+    { mountinfo: input.mountinfo.replace(' - tmpfs', ' - ext4') },
+    { mountinfo: input.mountinfo.replace(base, base + '-other') },
+    { mountinfo: input.mountinfo.replace('none ro,', 'none rw,') },
+    { mountinfo: input.mountinfo + input.mountinfo },
+  ]) {
+    assert.equal(nativeCredentialMount({ ...input, ...changed }), false);
+  }
+});

@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import { run } from '../../process.mjs';
 import { engineeringGitAuth } from './engineering-git-auth.mjs';
+import { readEngineeringCredential } from './engineering-credential.mjs';
 import * as fs from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
@@ -50,22 +51,8 @@ async function exec(command, args, { maxBuffer = 1024 * 1024, ...options } = {})
   if (result.code !== 0 || result.timedOut || Buffer.byteLength(result.stdout) > maxBuffer) deny();
   return result;
 }
-function protectedCredential(name, pathOnly = false) {
-  const base = process.env.CREDENTIALS_DIRECTORY;
-  if (!base || !/^\/run\/credentials\/ocw-engineering-[a-z-]+-[a-f0-9]{32}\.service$/.test(base)) deny();
-  const path = join(base, name);
-  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || ![0, process.getuid()].includes(st.uid) || st.nlink !== 1 || st.size > 8192 || st.mode & 0o077)
-      deny();
-    return pathOnly ? path : fs.readFileSync(fd, 'utf8').trim();
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-const credentialPath = (name) => protectedCredential(name, true);
-const readCredential = (name) => protectedCredential(name);
+const credentialPath = (name) => readEngineeringCredential(name, true);
+const readCredential = (name) => readEngineeringCredential(name);
 function context(id) {
   const ctx = registrationArchive(id),
     { root, e, spec, scopeHash } = ctx;

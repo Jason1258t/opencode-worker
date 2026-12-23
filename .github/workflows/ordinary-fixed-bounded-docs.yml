@@ -40,6 +40,8 @@ jobs:
         with:
           node-version: 24
       - run: node --test test/ordinary-fixed-unit.test.mjs
+      - name: Native protected systemd credential layout (synthetic only)
+        run: sudo -n "$(command -v node)" test/engineering-credential-native.mjs
       - name: Fetch exact OpenCode build (artifact pinned by release digest)
         run: |
           set -euo pipefail
