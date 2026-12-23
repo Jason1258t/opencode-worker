@@ -386,8 +386,7 @@ export function assertRunnerAbsent(uid) {
       .readdirSync('/proc')
       .filter((v) => /^[1-9][0-9]*$/.test(v))
       .sort();
-  const before = pids();
-  for (const pid of before) {
+  return assertStableProcessScan(pids, (pid) => {
     const dir = join('/proc', pid);
     const status = () => {
       const text = fs.readFileSync(join(dir, 'status'), 'utf8');
@@ -409,8 +408,25 @@ export function assertRunnerAbsent(uid) {
       owners = status();
     if (owners.includes(uid)) fail();
     if (stamp() !== start || !isDeepStrictEqual(owners, status())) fail();
+  });
+}
+
+export function assertStableProcessScan(pids, inspect) {
+  // При смене списка процессов повторяем только чтение. Обнаруженный UID и ошибки доступа окончательны.
+  for (let pass = 0; pass < 4; pass++) {
+    const before = pids();
+    let vanished = false;
+    for (const pid of before) {
+      try {
+        inspect(pid);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        vanished = true;
+      }
+    }
+    if (!vanished && isDeepStrictEqual(before, pids())) return;
   }
-  if (!isDeepStrictEqual(before, pids())) fail();
+  fail();
 }
 
 export function assertFencedDispatches(db) {

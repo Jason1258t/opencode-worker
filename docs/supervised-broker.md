@@ -65,3 +65,5 @@ Once reserved, release still requires canonical closure. A stop after natural
 drain verifies the drained unit again and persists cancellation without restarting
 it. A sealed terminal pair and its acknowledgement survive restart. Any stop
 after sealing reuses the same completion ID, fence and signed bytes.
+
+Runner absence requires a complete stable process list. A vanished PID or unrelated list change permits up to four total read-only scans. Observed runner credentials, changed identity, unreadable records and persistent churn hold the lane. No dispatch or release command is retried.

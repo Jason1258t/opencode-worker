@@ -14,6 +14,7 @@ import {
   supervisedUnitBusPath,
   supervisedServiceHooks,
   assertFencedDispatches,
+  assertStableProcessScan,
 } from '../supervised-broker.mjs';
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const id = 'a'.repeat(32);
@@ -220,4 +221,42 @@ test('optional authority metadata is atomic and note freezes into new scope with
   assert.throws(() =>
     validateDispatchEnrollment({ ...configured, request: { ...configured.request, note: 'x'.repeat(2401) } }, id),
   );
+});
+
+test('проверка PID требует полного стабильного прохода и не скрывает опасный UID при смене списка', () => {
+  const snapshots = [['1'], ['1', '2'], ['1', '2'], ['1', '2']];
+  const seen = [];
+  assertStableProcessScan(
+    () => snapshots.shift(),
+    (pid) => seen.push(pid),
+  );
+  assert.deepEqual(seen, ['1', '1', '2']);
+  const gone = Object.assign(new Error('исчез'), { code: 'ENOENT' });
+  let passes = 0;
+  assert.throws(() =>
+    assertStableProcessScan(
+      () => ['1'],
+      () => {
+        passes++;
+        throw gone;
+      },
+    ),
+  );
+  assert.equal(passes, 4);
+  for (const problem of ['UID', 'EACCES']) {
+    let calls = 0;
+    assert.throws(
+      () =>
+        assertStableProcessScan(
+          () => ['1', '2'],
+          (pid) => {
+            calls++;
+            if (pid === '1') throw gone;
+            throw new Error(problem);
+          },
+        ),
+      new RegExp(problem),
+    );
+    assert.equal(calls, 2);
+  }
 });
