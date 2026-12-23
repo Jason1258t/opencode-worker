@@ -39,8 +39,18 @@ export function readEngineeringQueueSnapshot({ stateDir, uid, sourceMarker, migr
     if (!Number.isSafeInteger(controlVersion) || controlVersion < 1) deny();
     const after = lstatSync(file);
     if (before.dev !== after.dev || before.ino !== after.ino) deny();
+    const poolMarker = get('supervised-pool');
+    const hasMembership = db
+      .prepare("select 1 from sqlite_master where type='table' and name='supervised_pool_membership'")
+      .get();
+    const poolHistory = hasMembership
+      ? (db.prepare('select version,digest from supervised_pool_membership order by version desc limit 1').get() ??
+        null)
+      : null;
     return {
       tasks,
+      poolMarker,
+      poolHistory,
       controlVersion,
       paused: get('paused') === 'true',
       pausedExecutors: ['main', 'freellmapi'].filter((id) => get('executor-paused:' + id) === 'true'),

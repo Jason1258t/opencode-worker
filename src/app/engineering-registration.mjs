@@ -1,4 +1,6 @@
-import { createHash, createPrivateKey, sign } from 'node:crypto';
+import { createHash, createPrivateKey, sign, X509Certificate } from 'node:crypto';
+import { request as httpsRequest } from 'node:https';
+import { checkServerIdentity } from 'node:tls';
 import { canonicalEngineeringJson } from '../common/index.mjs';
 const deny = () => {
   throw Error('Protected provisioner registration held');
@@ -53,7 +55,8 @@ export function verifyRegistrationReceipt(value, candidate, profileSha256) {
 
 /** Dedicated operator/provisioner principal only. No runner or task credentials.
  * Lost write response is reconciled by exact read, never a new candidate. */
-export function engineeringRegistrationClient({ origin, token, privateKey, fetchImpl = fetch }) {
+export function engineeringRegistrationClient({ origin, token, privateKey, serverSpkiSha256, ca, fetchImpl }) {
+  if (fetchImpl === undefined && !hex(serverSpkiSha256)) deny();
   const target = new URL(origin),
     key = createPrivateKey(privateKey);
   if (
@@ -67,9 +70,46 @@ export function engineeringRegistrationClient({ origin, token, privateKey, fetch
     ...v,
     signature: sign(null, Buffer.from(canonicalEngineeringJson(v)), key).toString('base64'),
   });
+  const transport =
+    fetchImpl ??
+    ((url, init) =>
+      new Promise((resolve, reject) => {
+        const req = httpsRequest(
+          url,
+          {
+            method: 'POST',
+            agent: false,
+            signal: init.signal,
+            headers: init.headers,
+            ...(ca && { ca }),
+            rejectUnauthorized: true,
+            checkServerIdentity(host, cert) {
+              const normal = checkServerIdentity(host, cert);
+              if (normal) return normal;
+              try {
+                const pin = createHash('sha256')
+                  .update(new X509Certificate(cert.raw).publicKey.export({ type: 'spki', format: 'der' }))
+                  .digest('hex');
+                if (pin !== serverSpkiSha256) return Error('Provisioner TLS identity mismatch');
+              } catch {
+                return Error('Provisioner TLS identity mismatch');
+              }
+            },
+          },
+          (response) =>
+            resolve({
+              status: response.statusCode,
+              ok: response.statusCode >= 200 && response.statusCode < 300,
+              body: response,
+              cancel: () => response.destroy(),
+            }),
+        );
+        req.once('error', reject);
+        req.end(init.body);
+      }));
   async function call(op, body, missing = false) {
     try {
-      const response = await fetchImpl(origin + '/task-provisioner/v1/' + op, {
+      const response = await transport(origin + '/task-provisioner/v1/' + op, {
         method: 'POST',
         redirect: 'error',
         signal: AbortSignal.timeout(10000),
@@ -77,11 +117,13 @@ export function engineeringRegistrationClient({ origin, token, privateKey, fetch
         body: JSON.stringify(body),
       });
       if (response.status === 404 && missing) {
-        await response.body?.cancel();
+        if (response.cancel) response.cancel();
+        else await response.body?.cancel();
         return null;
       }
       if (!response.ok) {
-        await response.body?.cancel();
+        if (response.cancel) response.cancel();
+        else await response.body?.cancel();
         deny();
       }
       let size = 0;
@@ -151,6 +193,54 @@ export function engineeringRegistrationClient({ origin, token, privateKey, fetch
       } catch {
         const recovered = await read(candidate, profileSha256);
         if (!recovered) deny();
+        return recovered;
+      }
+    },
+    async release(candidate, profileSha256, retirement) {
+      const { admission, request, input } = candidate;
+      if (
+        !retirement ||
+        retirement.schema !== 1 ||
+        retirement.id !== admission.id ||
+        retirement.queueId !== request.queueId ||
+        retirement.claimIdentity !== request.claimIdentity ||
+        retirement.invocation !== request.invocation ||
+        retirement.generation !== request.generation ||
+        retirement.attempt !== request.attempt ||
+        retirement.devId !== input.devId ||
+        retirement.executorId !== request.executorId ||
+        retirement.physical !== 'released' ||
+        !['never-admitted', 'unused', 'stopped', 'terminal'].includes(retirement.kind) ||
+        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(retirement.completionId) ||
+        (['never-admitted', 'unused'].includes(retirement.kind) && retirement.completionId !== request.invocation) ||
+        !hex(retirement.canonicalClosureSha256) ||
+        !hex(retirement.rootReleaseSha256)
+      )
+        deny();
+      const prior = await read(candidate, profileSha256);
+      if (!prior) deny();
+      if (prior.state === 'released') return prior;
+      try {
+        const result = verifyRegistrationReceipt(
+          await call(
+            'release',
+            signed({
+              schema: 1,
+              admissionId: admission.id,
+              kind: retirement.kind,
+              completionId: retirement.completionId,
+              receiptSha256: retirement.canonicalClosureSha256,
+              physicalReleaseSha256: retirement.rootReleaseSha256,
+            }),
+          ),
+          candidate,
+          profileSha256,
+        );
+        if (result.state !== 'released') deny();
+        return result;
+      } catch {
+        const recovered = await read(candidate, profileSha256);
+        if (recovered?.state !== 'released') deny();
         return recovered;
       }
     },

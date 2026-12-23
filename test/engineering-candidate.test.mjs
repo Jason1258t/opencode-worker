@@ -280,6 +280,12 @@ test('signed provisioner CAS reuses exact receipt after lost registration respon
       receipt = { ...receipt, state: 'ready' };
       return new Response(JSON.stringify(receipt));
     }
+    if (url.endsWith('/release')) {
+      assert.equal(body.kind, 'never-admitted');
+      assert.equal(body.completionId, candidate.request.invocation);
+      receipt = { ...receipt, state: 'released' };
+      throw Error('reply lost');
+    }
     throw Error('unexpected path');
   };
   const client = engineeringRegistrationClient({
@@ -292,6 +298,26 @@ test('signed provisioner CAS reuses exact receipt after lost registration respon
   assert.equal((await client.register(candidate, profileSha256)).state, 'registered');
   assert.equal(writes, 1);
   assert.equal((await client.activate(candidate, profileSha256, 'e'.repeat(64))).state, 'ready');
+  const retirement = {
+    schema: 1,
+    id: candidate.admission.id,
+    scopeHash: 'b'.repeat(64),
+    queueId: candidate.request.queueId,
+    claimIdentity: candidate.request.claimIdentity,
+    invocation: candidate.request.invocation,
+    generation: candidate.request.generation,
+    attempt: candidate.request.attempt,
+    devId: candidate.input.devId,
+    executorId: candidate.request.executorId,
+    physical: 'released',
+    kind: 'never-admitted',
+    completionId: candidate.request.invocation,
+    canonicalClosureSha256: 'c'.repeat(64),
+    rootReleaseSha256: 'd'.repeat(64),
+  };
+  await assert.rejects(client.release(candidate, profileSha256, { ...retirement, physical: 'unknown' }));
+  assert.equal((await client.release(candidate, profileSha256, retirement)).state, 'released');
+  assert.equal((await client.release(candidate, profileSha256, retirement)).state, 'released');
 });
 
 test('automatic server stage reconciles pins and registered CAS using same native scope', async () => {
@@ -365,4 +391,114 @@ test('automatic server stage reconciles pins and registered CAS using same nativ
   assert.equal((await client.stage(candidate, native)).profile.profileSha256, profileSha256);
   assert.equal(writes, 1);
   await assert.rejects(client.stage(candidate, { ...native, rootScopeHash: 'c'.repeat(64) }));
+});
+
+test('private registration HTTPS verifies CA and actual SPKI before sending bearer', async (t) => {
+  const { engineeringRegistrationClient } = await import('../src/app/engineering-registration.mjs');
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { X509Certificate, createHash, generateKeyPairSync } = await import('node:crypto');
+  const { createServer } = await import('node:https');
+  const { once } = await import('node:events');
+  const dir = mkdtempSync(join(tmpdir(), 'ocw-registration-tls-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-keyout',
+      'key.pem',
+      '-out',
+      'cert.pem',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=private-registration',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1',
+    ],
+    { cwd: dir, stdio: 'ignore' },
+  );
+  const cert = readFileSync(join(dir, 'cert.pem')),
+    key = readFileSync(join(dir, 'key.pem'));
+  const serverSpkiSha256 = createHash('sha256')
+    .update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' }))
+    .digest('hex');
+  let requests = 0;
+  const server = createServer({ cert, key }, (req, res) => {
+    requests++;
+    assert.equal(req.headers['x-ocw-provisioner'], 'Bearer tfcv_' + 'a'.repeat(43));
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const data = fixture();
+  data.now = Date.now();
+  data.source.verifiedAt = data.now;
+  data.route.freeUntil = data.now + 600000;
+  data.evidence.verifiedAt = data.now;
+  data.evidence.freeUntil = data.route.freeUntil;
+  const candidate = mintEngineeringCandidate(engineeringCandidateInput(data));
+  const options = {
+    origin: 'https://127.0.0.1:' + server.address().port,
+    token: 'tfcv_' + 'a'.repeat(43),
+    privateKey: generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    ca: cert,
+    serverSpkiSha256,
+  };
+  await assert.rejects(
+    engineeringRegistrationClient({ ...options, serverSpkiSha256: '0'.repeat(64) }).read(candidate, 'f'.repeat(64)),
+  );
+  assert.equal(requests, 0);
+  assert.equal(await engineeringRegistrationClient(options).read(candidate, 'f'.repeat(64)), null);
+  assert.equal(requests, 1);
+});
+
+test('read-only local queue snapshot binds exact migration marker and controller history without altering rows', async (t) => {
+  const { readEngineeringQueueSnapshot } = await import('../src/storage/index.mjs');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdtempSync, rmSync, chmodSync, realpathSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  if (process.getuid() === 0) return t.skip('controller reader runs as nonroot');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ocw-read-queue-')));
+  chmodSync(dir, 0o700);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(join(dir, 'queue.db'));
+  db.exec(
+    'create table settings(key text,value text);create table tasks(id text,project text,dev_id integer,status text,data text,created integer,queue_at integer);create table control_state(id integer,version integer);create table supervised_pool_membership(version integer,digest text);',
+  );
+  for (const [k, v] of [
+    ['ordinary-task-service', 'source'],
+    ['engineering-migration-gate-v1', 'digest'],
+    ['supervised-pool', 'marker'],
+    ['paused', 'false'],
+  ])
+    db.prepare('insert into settings values(?,?)').run(k, v);
+  const x = fixture().task;
+  db.prepare('insert into tasks values(?,?,?,?,?,?,?)').run(
+    x.id,
+    x.project,
+    x.devId,
+    x.status,
+    JSON.stringify(x),
+    now,
+    now,
+  );
+  db.exec("insert into control_state values(1,1);insert into supervised_pool_membership values(1,'history')");
+  db.close();
+  const options = { stateDir: dir, uid: process.getuid(), sourceMarker: 'source', migrationDigest: 'digest' };
+  const snap = readEngineeringQueueSnapshot(options);
+  assert.equal(snap.tasks[0].id, x.id);
+  assert.equal(snap.poolMarker, 'marker');
+  assert.deepEqual({ ...snap.poolHistory }, { version: 1, digest: 'history' });
+  assert.throws(() => readEngineeringQueueSnapshot({ ...options, migrationDigest: 'wrong' }));
 });

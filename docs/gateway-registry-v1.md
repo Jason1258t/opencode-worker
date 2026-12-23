@@ -205,3 +205,75 @@ staged candidates until the Stage 2C/2D release receipt reader is integrated.
 Actual Linux root layout, D-Bus service and paired TLS handshake exercise is
 still mandatory; the tests here cover the code contracts and staged import
 composition, not a live deployment.
+
+The private registration endpoint uses a distinct root
+`registrationOrigin` (HTTPS, not the public task-service source origin),
+`registrationServerSpkiSha256`, and `registrationCaSha256` (null only for
+normal system CA roots, otherwise exact bytes of root
+`/etc/ocw/provisioner/registration-ca.pem`). The native HTTPS client
+performs ordinary CA/hostname validation and SPKI validation before sending the
+dedicated bearer, uses no redirects or public fallback. A real offline TLS
+fixture proves an incorrect pin prevents sending the bearer.
+
+The root retire/publish workflow uses the separate verified Stage 2C transition
+tool. For a terminal dynamic member, root obtains the independent retirement
+receipt before signed server release; unknown or expired scope is never treated
+as released. Then it publishes exact signed membership without that member,
+waits for the worker's applied marker and matching history digest, and only
+then stops the retired per-scope actors before reusing local ports/roles. The
+first legacy conversion is all-or-nothing and needs both old scopes verified
+retired. A ready new scope is published only into a free executor identity and
+only after the current signed pool is applied. Root retirement/release receipts
+are retained; the current provisioner never deletes them.
+
+### First controlled live acceptance (operator, after coordinated release)
+
+Do not run these commands against an old installed revision or while another
+native procedure owns the controller. First verify the merged Worker/server
+release hashes and dedicated private TLS route, install the protected root
+inputs once, and make the post-migration signed origin issuer ready. Do not
+reuse a historical queue ID or manually edit the worker queue DB. Create an
+ordinary fresh public project task in `Надо`, let the root issuer record its
+fresh canonical origin, then queue it through the ordinary panel. Prefer the
+verified free Sybil route in the approved project policy. For the first pilot,
+keep the timer disabled and select a narrow public project policy.
+
+After installing the matching unit files (reviewed, root-owned mode 0644):
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start ocw-engineering-provisioner-preflight.service
+sudo journalctl -u ocw-engineering-provisioner-preflight.service -n 10 --no-pager
+# Require migrationReady=true, a fresh actual free/tools route, correct
+# registry/policy pins, and the intended canonical queue incarnation.
+sudo systemctl start ocw-engineering-provisioner.service
+sudo journalctl -u ocw-engineering-provisioner.service -n 10 --no-pager
+```
+
+Check the exact stage/ready receipt and actual signed pool publication, controller
+applied marker and subsequent canonical task claim. The first legacy transition
+may consume one tick only to retire verified old scopes; repeat the same
+one-shot service, not a bespoke scope command. A stage/candidate receipt is not
+a model request: acceptance requires the actual runner, model stream, terminal
+canonical receipt and independent native release, then a second task without
+special per-task root commands. Only after this evidence enable the timer:
+
+```sh
+sudo systemctl enable --now ocw-engineering-provisioner.timer
+```
+
+Rollback/hold does not delete scope state or reset the pool marker. Disable the
+timer, stop new admission via the normal controller pause, retain all root
+candidate/registration/physical/canonical receipts, and let the existing broker
+reconcile active or unknown attempts. For a never-admitted expired candidate,
+use the independent no-start fence and physical no-effect recovery before
+dedicated server release. Do not simply remove the root outbox file or recreate
+an expired ID/generation. Until that separate nonmember recovery is automated,
+such a candidate is intentionally an operational hold rather than a silent
+duplicate launch.
+
+```sh
+sudo systemctl disable --now ocw-engineering-provisioner.timer
+# Use the ordinary authenticated controller pause; don't stop the runner blindly.
+sudo systemctl status ocw-engineering-provisioner.service --no-pager
+```
