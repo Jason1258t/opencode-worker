@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { loadDispatchEnrollment, dispatchScopeHash } from './supervised-broker.mjs';
+import { loadDispatchEnrollment, dispatchScopeHash, readSupervisedReleaseObservation } from './supervised-broker.mjs';
 import { publishProtectedSocket } from './protected-socket-publication.mjs';
 const protocol = 'ocw-root-reservation/v1';
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -28,7 +28,7 @@ export function validateReservationRequest(value, id) {
     value.id !== id ||
     typeof value.nonce !== 'string' ||
     !uuid.test(value.nonce) ||
-    value.op !== 'read-reservation'
+    !['read-reservation', 'read-release'].includes(value.op)
   )
     deny();
   return value;
@@ -54,6 +54,75 @@ export function validateReservationResponse(value, e, id, nonce, boot) {
   )
     deny();
   return structuredClone(value.frame);
+}
+// Release frame не содержит разрешения, подписи или утверждения о domain effect.
+export function validateReleaseResponse(value, e, id, nonce, boot) {
+  if (
+    e.admission.id !== id ||
+    typeof boot !== 'string' ||
+    !uuid.test(boot) ||
+    typeof nonce !== 'string' ||
+    !uuid.test(nonce)
+  )
+    deny();
+  if (
+    !exact(value, ['protocol', 'id', 'nonce', 'frame']) ||
+    value.protocol !== protocol ||
+    value.id !== id ||
+    value.nonce !== nonce
+  )
+    deny();
+  const f = value.frame;
+  if (
+    !exact(f, [
+      'scopeHash',
+      'boot',
+      'owner',
+      'runnerUid',
+      'binding',
+      'managerInvocation',
+      'pid',
+      'state',
+      'purpose',
+      'stopAck',
+    ]) ||
+    f.scopeHash !== dispatchScopeHash(e) ||
+    f.boot !== boot ||
+    f.owner !== id ||
+    f.runnerUid !== e.runnerUid ||
+    !isDeepStrictEqual(f.binding, e.request)
+  )
+    deny();
+  const unused =
+    f.state === 'reserved' &&
+    f.purpose === 'unused-revocation' &&
+    f.managerInvocation === null &&
+    f.pid === null &&
+    f.stopAck === 0;
+  const drained =
+    f.state === 'drained-held' &&
+    f.purpose === 'terminal-or-revocation' &&
+    typeof f.managerInvocation === 'string' &&
+    /^[a-f0-9]{32}$/.test(f.managerInvocation) &&
+    typeof f.pid === 'string' &&
+    /^[1-9][0-9]*$/.test(f.pid) &&
+    [0, 1].includes(f.stopAck);
+  if (!unused && !drained) deny();
+  return structuredClone(f);
+}
+function releaseFrame(e, id, observation) {
+  return {
+    scopeHash: observation.scopeHash,
+    boot: observation.boot,
+    owner: id,
+    runnerUid: e.runnerUid,
+    binding: structuredClone(e.request),
+    managerInvocation: observation.managerInvocation,
+    pid: observation.saved.pid,
+    state: observation.saved.state,
+    purpose: observation.purpose,
+    stopAck: observation.saved.stop_ack,
+  };
 }
 // Snapshot подтверждает только механические факты, не исключение до чужого COMMIT или эффект.
 export function reservationSnapshot(db, e, id, boot, now = Date.now()) {
@@ -110,10 +179,10 @@ function databaseCustody() {
   if (!s.isFile() || s.uid !== 0 || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600) deny();
   return s;
 }
-export function createSupervisedReservationReader(id) {
+function createReader(id, op) {
   const initial = loadDispatchEnrollment(id);
   if (process.getuid() !== initial.enrollment.witnessUid) deny();
-  return async function readReservation() {
+  return async function readObservation() {
     const before = endpoint(initial);
     const boot = currentBoot(),
       nonce = randomUUID();
@@ -135,7 +204,7 @@ export function createSupervisedReservationReader(id) {
         if (!settled) finish(true);
       });
       client.on('error', () => finish(true));
-      client.on('connect', () => client.write(JSON.stringify({ protocol, id, nonce, op: 'read-reservation' }) + '\n'));
+      client.on('connect', () => client.write(JSON.stringify({ protocol, id, nonce, op }) + '\n'));
       client.on('data', (chunk) => {
         size += chunk.length;
         if (size > 16384) return finish(true);
@@ -154,11 +223,23 @@ export function createSupervisedReservationReader(id) {
       before.dev !== after.dev ||
       before.ino !== after.ino ||
       currentBoot() !== boot ||
-      initial.enrollment.admission.expiresAt <= Date.now()
+      (op === 'read-reservation' && initial.enrollment.admission.expiresAt <= Date.now())
     )
       deny();
-    return validateReservationResponse(value, initial.enrollment, id, nonce, boot);
+    return (op === 'read-release' ? validateReleaseResponse : validateReservationResponse)(
+      value,
+      initial.enrollment,
+      id,
+      nonce,
+      boot,
+    );
   };
+}
+export function createSupervisedReservationReader(id) {
+  return createReader(id, 'read-reservation');
+}
+export function createSupervisedReleaseReader(id) {
+  return createReader(id, 'read-release');
 }
 export async function serveReservationObserver(id) {
   if (process.platform !== 'linux' || process.getuid() !== 0) deny();
@@ -192,24 +273,35 @@ export async function serveReservationObserver(id) {
       try {
         const request = validateReservationRequest(decode(bytes), id);
         endpoint(initial);
-        cancellation(initial.root);
+        if (request.op === 'read-reservation') cancellation(initial.root);
         const boot = currentBoot();
         const before = databaseCustody();
-        const db = new DatabaseSync('/var/lib/ocw-supervised/supervisor.db', { readOnly: true });
         let frame;
-        try {
-          frame = reservationSnapshot(db, initial.enrollment, id, boot);
-        } finally {
-          db.close();
+        if (request.op === 'read-release') {
+          frame = releaseFrame(initial.enrollment, id, readSupervisedReleaseObservation(id));
+          validateReleaseResponse(
+            { protocol, id, nonce: request.nonce, frame },
+            initial.enrollment,
+            id,
+            request.nonce,
+            boot,
+          );
+        } else {
+          const db = new DatabaseSync('/var/lib/ocw-supervised/supervisor.db', { readOnly: true });
+          try {
+            frame = reservationSnapshot(db, initial.enrollment, id, boot);
+          } finally {
+            db.close();
+          }
         }
         const after = databaseCustody();
         endpoint(initial);
-        cancellation(initial.root);
+        if (request.op === 'read-reservation') cancellation(initial.root);
         if (
           before.dev !== after.dev ||
           before.ino !== after.ino ||
           currentBoot() !== boot ||
-          initial.enrollment.admission.expiresAt <= Date.now()
+          (request.op === 'read-reservation' && initial.enrollment.admission.expiresAt <= Date.now())
         )
           deny();
         const response = JSON.stringify({ protocol, id, nonce: request.nonce, frame }) + '\n';
@@ -237,8 +329,13 @@ export async function serveReservationObserver(id) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   try {
     const [op, id, ...extra] = process.argv.slice(2);
-    if (extra.length || !['serve', 'read'].includes(op)) deny();
-    if (op === 'read') console.log(JSON.stringify(await createSupervisedReservationReader(id)()));
+    if (extra.length || !['serve', 'read', 'read-release'].includes(op)) deny();
+    if (op !== 'serve')
+      console.log(
+        JSON.stringify(
+          await (op === 'read-release' ? createSupervisedReleaseReader : createSupervisedReservationReader)(id)(),
+        ),
+      );
     else {
       const observer = await serveReservationObserver(id);
       for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => observer.close());

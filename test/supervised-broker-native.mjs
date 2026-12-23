@@ -32,7 +32,7 @@ const createdUsers = [],
   createdGroups = [];
 let namespaceCreated = false,
   sourceCreated = false;
-const ids = Array.from({ length: 7 }, () => randomBytes(16).toString('hex'));
+const ids = Array.from({ length: 8 }, () => randomBytes(16).toString('hex'));
 const source = '/opt/ocw-broker-source-' + tag;
 const evidence = resolve('native-broker-evidence');
 fs.mkdirSync(evidence, { recursive: true });
@@ -145,7 +145,7 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
       mode: 0o600,
     });
     fs.chownSync(root + '/controller/supervisor-key.pem', uids[0], controllerGid);
-    const runnerUid = id === ids[6] ? uids[4] : [ids[2], ids[3]].includes(id) ? uids[3] : uids[1];
+    const runnerUid = id === ids[6] ? uids[4] : [ids[2], ids[3], ids[7]].includes(id) ? uids[3] : uids[1];
     const unit = 'ocw-supervised-' + id + '.service';
     const path = '/run/systemd/system/' + unit;
     const text = `[Service]\nType=${id === ids[5] ? 'simple' : 'exec'}\nRemainAfterExit=${id === ids[4] ? 'no' : 'yes'}\nUser=${runnerUid}\nDynamicUser=no\nRestart=no\nExecStart=${id === ids[1] ? '/usr/bin/false' : id === ids[6] ? process.execPath + ' ' + source + '/natural-main.mjs' : '/usr/bin/sleep 30'}\nNoNewPrivileges=yes\nPrivateNetwork=yes\nKillMode=control-group\nRuntimeMaxSec=40\n`;
@@ -216,7 +216,10 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   for (let n = 0; n < 40 && !fs.existsSync(r.root + '/observer/reservation.sock'); n++)
     await new Promise((resolve) => setTimeout(resolve, 25));
   const observe = (user = users[2]) => as(user, [source + '/supervised-reservation-observer.mjs', 'read', ids[0]]);
+  const observeRelease = (id = ids[0], user = users[2]) =>
+    as(user, [source + '/supervised-reservation-observer.mjs', 'read-release', id]);
   assert.notEqual(capture('observer-before-reserve', observe()).status, 0);
+  assert.notEqual(capture('release-observer-before-reserve', observeRelease()).status, 0);
 
   assert.notEqual(call(ids[0], 'reserve').status, 0); // Исходный режим hold.
   ok('mode-normal', call(ids[0], 'mode', 'normal'));
@@ -417,6 +420,7 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
     observerChanges.close();
   }
   const observation = ok('observer-reserved', observe());
+  assert.notEqual(capture('release-observer-uncancelled-reservation-denied', observeRelease()).status, 0);
   assert.equal(observation.owner, ids[0]);
   assert.deepEqual(observation.binding, r.e.request);
   const observerAfter = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
@@ -430,7 +434,7 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   ok('observer-mode-normal', call(ids[0], 'mode', 'normal'));
   fs.writeFileSync(
     source + '/observer-raw.mjs',
-    `import net from 'node:net';const socket=net.createConnection(${JSON.stringify(r.root + '/observer/reservation.sock')});let data='';socket.setTimeout(3000,()=>process.exit(2));socket.on('error',()=>process.exit(3));socket.on('connect',()=>socket.write(JSON.stringify({protocol:'ocw-root-reservation/v1',id:process.argv[2],nonce:process.argv[3],op:'read-reservation'})+'\\n'));socket.on('data',d=>data+=d);socket.on('end',()=>console.log(data));`,
+    `import net from 'node:net';const socket=net.createConnection(${JSON.stringify(r.root + '/observer/reservation.sock')});let data='';socket.setTimeout(3000,()=>process.exit(2));socket.on('error',()=>process.exit(3));socket.on('connect',()=>socket.write(JSON.stringify({protocol:'ocw-root-reservation/v1',id:process.argv[2],nonce:process.argv[3],op:process.argv[4]??'read-reservation'})+'\\n'));socket.on('data',d=>data+=d);socket.on('end',()=>console.log(data));`,
     { mode: 0o644 },
   );
   const rawController = ok(
@@ -837,6 +841,32 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
     await new Promise((r) => setTimeout(r, 50));
   }
   assert.equal(drained.state, 'drained-held');
+  const countObserverNonces = () => {
+    const db = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+    try {
+      return db.prepare('SELECT count(*) n FROM broker_nonce').get().n;
+    } finally {
+      db.close();
+    }
+  };
+  const nonceBeforeReleaseRead = countObserverNonces();
+  const releaseFact = ok('release-observer-stopped-drain', observeRelease());
+  assert.equal(releaseFact.state, 'drained-held');
+  assert.equal(releaseFact.managerInvocation, manager);
+  assert.equal(releaseFact.pid, drained.pid);
+  assert.equal(releaseFact.stopAck, 1);
+  assert.equal(releaseFact.purpose, 'terminal-or-revocation');
+  assert.deepEqual(releaseFact.binding, r.e.request);
+  assert.equal(Object.keys(releaseFact).length, 10);
+  assert.deepEqual(ok('release-observer-repeat', observeRelease()), releaseFact);
+  const rawRelease = ok(
+    'release-observer-controller-raw-group-read',
+    as(users[0], [source + '/observer-raw.mjs', ids[0], randomUUID(), 'read-release']),
+  );
+  assert.deepEqual(rawRelease.frame, releaseFact);
+  assert.notEqual(capture('release-observer-controller-cli-role-denied', observeRelease(ids[0], users[0])).status, 0);
+  assert.notEqual(capture('release-observer-runner-denied', observeRelease(ids[0], users[1])).status, 0);
+  assert.equal(countObserverNonces(), nonceBeforeReleaseRead);
   // Только fixture: моделируем crash после физического stop, но до durable stop acknowledgement.
   await stopService(currentFirst);
   const recoveryDb = new DatabaseSync(base + '/supervisor.db');
@@ -861,6 +891,7 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   });
   currentFirst = await startServer(ids[0]);
   assert.equal(ok('missing-ack-reset-holds', call(ids[0], 'inspect')).state, 'held-identity');
+  assert.notEqual(capture('release-observer-missing-ack-denied', observeRelease()).status, 0);
   assert.notEqual(call(ids[0], 'stop').status, 0);
   await stopService(currentFirst);
   const restoreDb = new DatabaseSync(base + '/supervisor.db');
@@ -897,6 +928,7 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   await stopService(beforeReleaseRogue);
   assert.equal(ok('release', call(ids[0], 'release')).state, 'released');
   assert.notEqual(capture('observer-after-release', observe()).status, 0);
+  assert.notEqual(capture('release-observer-after-release-denied', observeRelease()).status, 0);
   assert.notEqual(capture('grant-alias-after-release', call(ids[3], 'reserve')).status, 0);
   aliasAbsent();
   assert.equal(fs.existsSync(r.root + '/cancelled'), true);
@@ -1015,6 +1047,63 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
     journalGrantLaneUnchanged: true,
     releaseDenied: true,
   });
+  // Отдельный disposable профиль: закрытая unused история остаётся читаемой после expiry и mode hold.
+  const unused = records[7];
+  unused.e.admission.expiresAt = Date.now() + 6000;
+  fs.writeFileSync(unused.root + '/dispatch-enrollment.json', JSON.stringify(unused.e));
+  await startServer(ids[7]);
+  ok('unused-observer-mode', call(ids[7], 'mode', 'normal'));
+  assert.equal(ok('unused-observer-reserve', call(ids[7], 'reserve')).state, 'reserved');
+  const unusedObserver = spawn(process.execPath, [source + '/supervised-reservation-observer.mjs', 'serve', ids[7]], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  services.push(unusedObserver);
+  unusedObserver.stdout.resume();
+  unusedObserver.stderr.resume();
+  for (let n = 0; n < 100 && !fs.existsSync(unused.root + '/observer/reservation.sock'); n++)
+    await new Promise((r) => setTimeout(r, 25));
+  assert.equal(fs.existsSync(unused.root + '/observer/reservation.sock'), true);
+  assert.notEqual(capture('unused-release-observer-before-cancel-denied', observeRelease(ids[7])).status, 0);
+  assert.equal(ok('unused-observer-root-cancellation', call(ids[7], 'stop')).state, 'cancelled-reserved-held');
+  ok('unused-observer-mode-hold', call(ids[7], 'mode', 'hold'));
+  const remaining = unused.e.admission.expiresAt - Date.now();
+  if (remaining >= 0) await new Promise((r) => setTimeout(r, remaining + 10));
+  const unusedNonces = countObserverNonces();
+  const unusedFact = ok('release-observer-expired-held-unused', observeRelease(ids[7]));
+  assert.equal(unusedFact.state, 'reserved');
+  assert.equal(unusedFact.purpose, 'unused-revocation');
+  assert.equal(unusedFact.managerInvocation, null);
+  assert.equal(unusedFact.pid, null);
+  assert.equal(unusedFact.stopAck, 0);
+  assert.deepEqual(unusedFact.binding, unused.e.request);
+  assert.equal(countObserverNonces(), unusedNonces);
+  assert.notEqual(
+    capture(
+      'reservation-observer-expired-cancelled-hold-denied',
+      as(users[2], [source + '/supervised-reservation-observer.mjs', 'read', ids[7]]),
+    ).status,
+    0,
+  );
+  fs.writeFileSync(
+    unused.root + '/supervisor/release-permit.json',
+    JSON.stringify({ ...permit, scopeHash: dispatchScopeHash(unused.e), purpose: 'unused-revocation' }),
+    { mode: 0o444 },
+  );
+  assert.equal(ok('unused-observer-fixture-release', call(ids[7], 'release')).state, 'released');
+  assert.notEqual(capture('unused-release-observer-after-release-denied', observeRelease(ids[7])).status, 0);
+  assert.equal(
+    run('/usr/bin/systemctl', ['show', '--value', '--property=ExecMainStartTimestampMonotonic', unused.unit]),
+    '0',
+  );
+  const unusedDb = new DatabaseSync(base + '/supervisor.db', { readOnly: true });
+  try {
+    assert.equal(
+      unusedDb.prepare("SELECT count(*) n FROM broker_journal WHERE id=? AND state='dispatch-unknown'").get(ids[7]).n,
+      0,
+    );
+  } finally {
+    unusedDb.close();
+  }
   const race = records[2];
   // Только fixture: удерживаем старый loaded unit ссылкой на постоянном D-Bus соединении.
   fs.writeFileSync(
