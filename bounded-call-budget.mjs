@@ -32,7 +32,7 @@ export function boundedCallBudget(db, model, now = Date.now) {
     responseBytes: boundedCallLimits.responseBytes,
     requestBytes: boundedCallLimits.requestBytes,
     refuse: reject,
-    admit(bytes) {
+    admit(bytes, deadline = saved.expires_at) {
       if (!Buffer.isBuffer(bytes) || bytes.length > boundedCallLimits.requestBytes) reject('request-bytes', 413);
       let body;
       try {
@@ -55,7 +55,7 @@ export function boundedCallBudget(db, model, now = Date.now) {
       let reason;
       try {
         const row = state();
-        if (now() >= row.expires_at) reason = 'deadline';
+        if (!Number.isSafeInteger(deadline) || now() >= Math.min(deadline, row.expires_at)) reason = 'deadline';
         else if (row.calls >= boundedCallLimits.calls || row.output_reserved + cap > boundedCallLimits.outputTokens)
           reason = 'call-budget';
         else

@@ -78,6 +78,35 @@ export async function openQuotaSession({ provider, dir, config }, env) {
   const budget =
     config.boundedModelBridge === undefined ? null : boundedCallBudget(db, config.model.slice(provider.length + 1));
   const prefix = '/' + randomBytes(24).toString('hex') + '/v1';
+  const { server, close } = createQuotaRelay({ target, provider, prefix, env, journal, budget });
+  server.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+  } catch (e) {
+    await close();
+    db.close();
+    throw e;
+  }
+  const url = 'http://127.0.0.1:' + server.address().port + prefix;
+  settings.provider ??= {};
+  const entry = (settings.provider[provider] ??= {});
+  entry.options = { ...entry.options, baseURL: url };
+  const child = { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(settings) };
+  for (const key of ['NO_PROXY', 'no_proxy'])
+    child[key] = [env[key] || env.NO_PROXY || env.no_proxy, '127.0.0.1'].filter(Boolean).join(',');
+  return {
+    env: child,
+    path,
+    async close() {
+      await close();
+      db.close();
+    },
+  };
+}
+
+// Один транспорт для локального наблюдения и доверенного выхода через model.sock.
+export function createQuotaRelay({ target, provider, prefix, env, journal, budget, gate }) {
+  const local = ['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname);
   const client = target.protocol === 'https:' ? https : http;
   const agent = new client.Agent({ keepAlive: true, maxSockets: 32, ...(!local && { proxyEnv: env }) });
   const active = new Set();
@@ -86,7 +115,9 @@ export async function openQuotaSession({ provider, dir, config }, env) {
       req.method !== 'POST' ||
       req.url !== prefix + '/chat/completions' ||
       req.headers.origin !== undefined ||
-      req.headers.host !== server.address()?.address + ':' + server.address()?.port ||
+      (gate
+        ? !gate.authenticated(req)
+        : req.headers.host !== server.address()?.address + ':' + server.address()?.port) ||
       !/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')
     ) {
       res.writeHead(403).end();
@@ -129,8 +160,18 @@ export async function openQuotaSession({ provider, dir, config }, env) {
         if (budget && bytes > budget.requestBytes) budget.refuse('request-bytes', 413);
         if (bytes > 1048576) break;
       }
+      let cutoff = budget?.deadline;
       if (budget) {
-        const body = budget.admit(Buffer.concat(chunks));
+        const input = Buffer.concat(chunks);
+        if (gate) {
+          cutoff = gate.allow(input);
+          if (!Number.isSafeInteger(cutoff)) budget.refuse('scope', 403);
+          for (const k of Object.keys(headers)) delete headers[k];
+          headers['content-type'] = 'application/json';
+          headers['accept-encoding'] = 'identity';
+          headers.authorization = gate.authorization;
+        }
+        const body = budget.admit(input, cutoff);
         chunks = [body];
         bytes = body.length;
         headers['content-length'] = String(body.length);
@@ -140,7 +181,14 @@ export async function openQuotaSession({ provider, dir, config }, env) {
       if (abort.signal.aborted) return;
       const call = monitorCall(provider, model, 'opencode', 'live', journal);
       if (budget && !call) throw Error('Нет журнала ограниченного вызова');
-      const upstream = client.request(target, { method: 'POST', agent, headers, signal: abort.signal });
+      let upstream;
+      try {
+        if (budget && Date.now() >= cutoff) budget.refuse('deadline', 504);
+        upstream = client.request(target, { method: 'POST', agent, headers, signal: abort.signal });
+      } catch (error) {
+        call?.failure(error);
+        throw error;
+      }
       upstream.once('finish', () => call?.dispatch());
       upstream.once('error', (error) => call?.failure(error));
       const received = once(upstream, 'response').then(([response]) => {
@@ -205,30 +253,13 @@ export async function openQuotaSession({ provider, dir, config }, env) {
     active.add(done);
   });
   server.maxConnections = 32;
-  server.listen(0, '127.0.0.1');
-  try {
-    await once(server, 'listening');
-  } catch (e) {
-    agent.destroy();
-    db.close();
-    throw e;
-  }
-  const url = 'http://127.0.0.1:' + server.address().port + prefix;
-  settings.provider ??= {};
-  const entry = (settings.provider[provider] ??= {});
-  entry.options = { ...entry.options, baseURL: url };
-  const child = { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(settings) };
-  for (const key of ['NO_PROXY', 'no_proxy'])
-    child[key] = [env[key] || env.NO_PROXY || env.no_proxy, '127.0.0.1'].filter(Boolean).join(',');
   return {
-    env: child,
-    path,
+    server,
     async close() {
       server.close();
       server.closeAllConnections();
       agent.destroy();
       await Promise.allSettled(active);
-      db.close();
     },
   };
 }

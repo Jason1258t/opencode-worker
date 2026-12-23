@@ -187,6 +187,7 @@ export function createOrdinaryTaskServiceReconciliation({
       method === 'POST'
         ? [
             'reconciliation-evidence',
+            'reconciliation-stop-evidence',
             'reconciliation-arm',
             'reconciliation-revoke',
             'reconcile-attempt-ordered',
