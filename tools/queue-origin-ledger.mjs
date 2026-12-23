@@ -17,6 +17,7 @@ import {
   originFilename,
   validateOriginProof,
   validateSuccessorProof,
+  successorOpenQueuedAt,
   validateOriginRecord,
 } from '../src/common/post-audit-origin.mjs';
 import {
@@ -174,7 +175,7 @@ async function scan(spec) {
             open.queueGeneration !== old.generation ||
             open.project !== old.project ||
             open.createdAt !== old.createdAt ||
-            open.queuedAt !== null ||
+            !successorOpenQueuedAt(old, matches[0].kind, open.queuedAt) ||
             open.rev < old.rev + (matches[0].kind === 'stopped' ? 2 : 1) ||
             !['claimId', 'claimHolder', 'claimTtl', 'claimExpiresAt', 'doneAt', 'result'].every((k) => open[k] === null)
           )

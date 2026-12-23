@@ -97,6 +97,12 @@ export function validateOriginProof(proof, gate, parsed) {
   return queued;
 }
 // A successor can extend only a previously signed, independently released identity.
+// Canonical stopped-return preserves the previous queue timestamp even though
+// the claim and executor are removed. Only the exact signed old queue time is
+// permissible; a new generation still requires a freshly witnessed enqueue.
+export function successorOpenQueuedAt(old, kind, queuedAt) {
+  return queuedAt === null || (kind === 'stopped' && pos(old?.queuedAt) && queuedAt === old.queuedAt);
+}
 export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
   check(
     parsed.allowSuccessors === true &&
@@ -196,7 +202,7 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
       open.state === 'open' &&
       open.executor === null &&
       open.queueGeneration === old.generation &&
-      open.queuedAt === null &&
+      successorOpenQueuedAt(old, p.retirement?.kind, open.queuedAt) &&
       pos(open.rev) &&
       open.rev >= minimumOpenRev &&
       queued.state === 'queued' &&
