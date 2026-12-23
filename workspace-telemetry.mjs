@@ -1,3 +1,4 @@
+import { readWorkspaceReceipt } from './workspace-receipts.mjs';
 // Только проекция сохранённых контроллером отчётов; никакого повторного аудита.
 const findings = new Set([
   'clear',
@@ -169,7 +170,7 @@ export function workspaceTelemetry({ tasks, result, job, jobId }) {
     post: bounded(post),
     consultation: bounded(consultation),
     weekly,
-    repair: { status: 'unpublished' },
-    archive: { status: 'unpublished' },
+    repair: readWorkspaceReceipt('repair', tasks),
+    archive: readWorkspaceReceipt('archive', tasks),
   };
 }

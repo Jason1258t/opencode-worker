@@ -1,3 +1,4 @@
+import { publishWorkspaceReceipt } from './workspace-receipts.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -267,6 +268,13 @@ export function createWorktreeQuarantine({ projects, store, vault, consumeGrant 
     );
     const { key, target, dir, tree, repo, source } = context(expected);
     const restore = action === 'restore';
+    const guardDelivery = () => {
+      if (!restore) {
+        const row = store.get(id);
+        check(!row.noticeHold && !row.trackerOutcomeHold);
+      }
+    };
+    guardDelivery();
     check(id === key.id && (restore ? archiveId === target.archiveId : archiveId === undefined));
     const approval = { action, grantId, plan: structuredClone(target), ...(restore ? { archiveId } : {}) };
     check((await consumeGrant(approval)) === true);
@@ -313,6 +321,7 @@ export function createWorktreeQuarantine({ projects, store, vault, consumeGrant 
             absent(to),
         );
         assertHeld();
+        guardDelivery();
         await git(repo, deadline, 'worktree', 'move', from, to);
         assertHeld();
         check(
@@ -324,12 +333,52 @@ export function createWorktreeQuarantine({ projects, store, vault, consumeGrant 
         );
         durable(path.dirname(from));
         durable(path.dirname(to));
-        durable(marker + '.done', JSON.stringify({ action, sha256 }));
+        durable(
+          marker + '.done',
+          JSON.stringify({ action, sha256, observedAt: Date.now(), operationId: digest(grantId) }),
+        );
         durable(dir);
         return { action, archiveId: target.archiveId, sha256 };
       },
       { timeoutMs: 0, exactMain: true },
     );
   }
-  return { plan, apply, status };
+  async function archiveReceipt(expected, action, operationId) {
+    check(
+      ['quarantine', 'restore'].includes(action) &&
+        typeof operationId === 'string' &&
+        /^[a-f0-9]{64}$/.test(operationId),
+    );
+    const { dir, target } = context(expected);
+    const current = await status(target);
+    check(current.state === (action === 'restore' ? 'original' : 'quarantined'));
+    const marker = path.join(dir, action + '-' + operationId + '.done');
+    const st = fs.lstatSync(marker);
+    check(st.isFile() && st.uid === process.getuid() && st.nlink === 1 && !(st.mode & 0o077) && st.size < 1024);
+    const done = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    check(
+      done.operationId === operationId &&
+        done.action === action &&
+        done.sha256 === current.sha256 &&
+        Number.isSafeInteger(done.observedAt),
+    );
+    return {
+      source: 'archive-owner',
+      status: action === 'restore' ? 'restored' : 'quarantined',
+      observedAt: done.observedAt,
+      operationId,
+      sha256: done.sha256,
+      archiveId: target.archiveId,
+      queueId: target.id,
+      queueGeneration: target.generation,
+      attemptNumber: target.number,
+      project: target.project,
+    };
+  }
+  async function publishArchive(expected, action, operationId) {
+    const receipt = await archiveReceipt(expected, action, operationId);
+    publishWorkspaceReceipt('archive', receipt);
+    return receipt;
+  }
+  return { plan, apply, status, archiveReceipt, publishArchive };
 }
