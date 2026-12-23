@@ -25,3 +25,5 @@ jobs:
           cp maintenance-broker/ocw-maintenance.socket "$d/"
           sed "s|/opt/ocw-maintenance/broker.py|$PWD/maintenance-broker/broker.py|" maintenance-broker/ocw-maintenance.service > "$d/ocw-maintenance.service"
           systemd-analyze verify "$d/ocw-maintenance.service" "$d/ocw-maintenance.socket"
+      - name: Native root broker proof with one disposable socket (GitHub-hosted only)
+        run: sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash maintenance-broker/native-ci.sh

@@ -20,12 +20,15 @@ class BrokerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.db = pathlib.Path(self.temp.name) / 'jobs.sqlite3'
         self.now = 1000
+        self.boot_now = 2000
+        self.boot_id = "fixture-boot"
+        self.build_id = "fixture-revision"
         self.policy_data = {'requesters': [1001, 1002, os.getuid()], 'enabled': [STATUS, INSTALL, START], 'auto': [STATUS]}
         self.calls = []
         self.start()
 
     def start(self):
-        self.b = broker.Broker(self.db, lambda: broker.validate_policy(self.policy_data), self.execute, lambda: self.now)
+        self.b = broker.Broker(self.db, lambda: broker.validate_policy(self.policy_data), self.execute, lambda: self.now, boot_clock=lambda: self.boot_now, boot_id=self.boot_id, build_id=self.build_id)
 
     def execute(self, op):
         self.calls.append(op.argv)
@@ -147,6 +150,48 @@ class BrokerTests(unittest.TestCase):
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
             s.connect(path); s.sendall(b'{"action":"catalog","uid":0}\n'); reply = json.loads(s.makefile('rb').readline())
         self.assertFalse(reply['ok'])
+
+    def test_expiry_cannot_be_extended_by_wall_clock_or_reboot(self):
+        row = self.request(); self.approve(row)
+        self.boot_now += broker.MAX_WAIT
+        self.now += 1
+        self.start()
+        self.assertFalse(self.b.run_one())
+        self.assertEqual(self.status(row)['state'], 'expired')
+        row = self.request(); self.approve(row)
+        self.boot_id = 'next-boot'
+        self.boot_now = 1
+        self.start()
+        self.assertFalse(self.b.run_one())
+        self.assertEqual(self.status(row)['state'], 'expired')
+        self.assertEqual(self.calls, [])
+
+    def test_approval_is_bound_to_exact_broker_revision(self):
+        a = self.request(); b = self.request(START)
+        self.approve(a)
+        self.build_id = 'new-revision'
+        self.start()
+        with self.assertRaises(broker.Denied): self.approve(b)
+        self.assertFalse(self.b.run_one())
+        self.assertEqual(self.status(a)['state'], 'revoked')
+        self.action('revoke',b,1001)
+        self.assertEqual(self.calls, [])
+
+    def test_absolute_request_deadline_and_one_frame(self):
+        class Drip:
+            now = 0
+            def settimeout(self, t): pass
+            def recv(self, n):
+                self.now += 1.1
+                return b'x'
+        drip = Drip()
+        with self.assertRaisesRegex(broker.Denied, 'deadline'):
+            broker.read_frame(drip, lambda: drip.now)
+        class Pair:
+            def settimeout(self, t): pass
+            def recv(self, n): return b'{}\n{}\n'
+        with self.assertRaisesRegex(broker.Denied,'one request frame'):
+            broker.read_frame(Pair())
 
     def test_catalog_is_fixed(self):
         for name, op in broker.OPS.items():

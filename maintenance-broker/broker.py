@@ -3,6 +3,7 @@
 import dataclasses
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ LOG = logging.getLogger('ocw-maintenance')
 POLICY = pathlib.Path('/etc/ocw-maintenance/policy.json')
 STATE = pathlib.Path('/var/lib/ocw-maintenance')
 MAX_REQUEST = 8192
+READ_DEADLINE = 3
 MAX_WAIT = 600
 MAX_ACTIVE = 16
 MAX_RECEIPTS = 10000
@@ -107,11 +109,14 @@ def validate_policy(policy):
 
 def clean_job(row):
     return {k: row[k] for k in ('id', 'uid', 'request_id', 'operation', 'state', 'created', 'expires',
-                                'approval', 'started', 'finished', 'exit_code', 'detail', 'resolution', 'resolved')}
+                                'approval', 'started', 'finished', 'exit_code', 'detail', 'resolution', 'resolved', 'binding')}
 
 class Broker:
-    def __init__(self, path, policy, execute=None, now=time.time):
+    def __init__(self, path, policy, execute=None, now=time.time, *, boot_clock=None, boot_id=None, build_id=None):
         self.path, self.policy, self.now = str(path), policy, now
+        self.boot_clock = boot_clock or (lambda: time.clock_gettime(time.CLOCK_BOOTTIME))
+        self.boot_id = boot_id or str(uuid.UUID(pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
+        self.build_id = build_id or hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
         self.execute = execute or execute_operation
         self.lock = threading.RLock()
         self.wake = threading.Event()
@@ -119,9 +124,16 @@ class Broker:
         with self.db() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS jobs (
               id TEXT PRIMARY KEY, uid INTEGER NOT NULL, request_id TEXT NOT NULL, operation TEXT NOT NULL, state TEXT NOT NULL,
-              created REAL NOT NULL, expires REAL NOT NULL, approval TEXT, started REAL, finished REAL,
+              created REAL NOT NULL, expires REAL NOT NULL, boot_id TEXT NOT NULL, boot_expires REAL NOT NULL,
+              binding TEXT NOT NULL, approval TEXT, started REAL, finished REAL,
               exit_code INTEGER, detail TEXT, resolution TEXT, resolved REAL, UNIQUE(uid,request_id))''')
             db.execute("UPDATE jobs SET state='unknown',finished=?,detail='interrupted; inspect before any new request' WHERE state='running'", (now(),))
+            self._expire(db, now())
+
+    def binding(self, operation):
+        op = OPS[operation]
+        content = json.dumps([self.build_id, operation, op.argv, op.timeout, op.read_only], separators=(',', ':'))
+        return hashlib.sha256(content.encode()).hexdigest()
 
     @contextmanager
     def db(self):
@@ -141,7 +153,8 @@ class Broker:
         return p
 
     def _expire(self, db, now):
-        db.execute("UPDATE jobs SET state='expired',finished=? WHERE state IN ('pending','approved') AND (expires<=? OR created>?)", (now, now, now))
+        db.execute("UPDATE jobs SET state='expired',finished=? WHERE state IN ('pending','approved') AND (expires<=? OR created>? OR boot_id<>? OR boot_expires<=?)",
+                   (now, now, now, self.boot_id, self.boot_clock()))
 
     def handle(self, uid, req):
         if not isinstance(req, dict) or type(req.get('action')) is not str:
@@ -187,8 +200,8 @@ class Broker:
                     raise Denied('operation already pending, running, or unresolved')
                 job = str(uuid.uuid4())
                 approval = 'policy' if op in p['auto'] else None
-                db.execute('INSERT INTO jobs(id,uid,request_id,operation,state,created,expires,approval) VALUES(?,?,?,?,?,?,?,?)',
-                           (job, uid, rid, op, 'approved' if approval else 'pending', now, now + MAX_WAIT, approval))
+                db.execute('INSERT INTO jobs(id,uid,request_id,operation,state,created,expires,boot_id,boot_expires,binding,approval) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                           (job, uid, rid, op, 'approved' if approval else 'pending', now, now + MAX_WAIT, self.boot_id, self.boot_clock() + MAX_WAIT, self.binding(op), approval))
                 row = db.execute('SELECT * FROM jobs WHERE id=?', (job,)).fetchone()
             LOG.info('requested receipt=%s uid=%s operation=%s approval=%s', job, uid, op, approval)
             self.wake.set()
@@ -214,6 +227,12 @@ class Broker:
                 self.active_policy(row['uid'], row['operation'])
                 if row['state'] != 'pending':
                     raise Denied('not pending')
+                if row['binding'] != self.binding(row['operation']):
+                    raise Denied('operation changed; submit a new request after expiry/revocation')
+                self._expire(db, self.now())
+                if db.execute('SELECT state FROM jobs WHERE id=?', (job,)).fetchone()[0] != 'pending':
+                    # No approval is written; transaction rolls back expiry, next dispatch/list expires it again.
+                    raise Denied('request expired')
                 db.execute("UPDATE jobs SET state='approved',approval='operator' WHERE id=?", (job,))
             elif action == 'resolve':
                 if (uid != 0 or type(req['uid']) is not int or req['uid'] != row['uid'] or
@@ -248,12 +267,17 @@ class Broker:
                         raise Denied('automatic approval removed')
                     if row['approval'] not in ('policy', 'operator'):
                         raise Denied('missing approval')
+                    if row['binding'] != self.binding(row['operation']):
+                        raise Denied('operation or broker revision changed')
                 except Denied:
                     db.execute("UPDATE jobs SET state='revoked',finished=?,detail='policy changed' WHERE id=?", (now, row['id']))
                     continue
                 if blocked and not OPS[row['operation']].read_only:
                     continue
-                db.execute("UPDATE jobs SET state='running',started=? WHERE id=?", (now, row['id']))
+                self._expire(db, self.now())
+                if db.execute('SELECT state FROM jobs WHERE id=?', (row['id'],)).fetchone()[0] != 'approved':
+                    continue
+                db.execute("UPDATE jobs SET state='running',started=? WHERE id=?", (self.now(), row['id']))
                 break
             else:
                 return False
@@ -316,14 +340,34 @@ def execute_operation(op):
     return 0, 'host operation completed and postcondition checked where applicable'
 
 
-class Handler(socketserver.StreamRequestHandler):
+def read_frame(sock, clock=time.monotonic):
+    """One fixed-size newline frame and an absolute receive budget, not per-byte timeout."""
+    deadline = clock() + READ_DEADLINE
+    raw = bytearray()
+    while True:
+        left = deadline - clock()
+        if left <= 0:
+            raise Denied('request deadline')
+        sock.settimeout(left)
+        chunk = sock.recv(MAX_REQUEST + 1 - len(raw))
+        if clock() >= deadline:
+            raise Denied('request deadline')
+        if not chunk:
+            raise Denied('incomplete request')
+        raw.extend(chunk)
+        if len(raw) > MAX_REQUEST:
+            raise Denied('oversize request')
+        if b'\n' in raw:
+            if not raw.endswith(b'\n') or raw.count(b'\n') != 1:
+                raise Denied('one request frame required')
+            return bytes(raw)
+
+
+class Handler(socketserver.BaseRequestHandler):
     def handle(self):
-        self.request.settimeout(3)
         _, uid, _ = struct.unpack('3i', self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         try:
-            raw = self.rfile.readline(MAX_REQUEST + 1)
-            if len(raw) > MAX_REQUEST or not raw.endswith(b'\n'):
-                raise Denied('oversize or incomplete request')
+            raw = read_frame(self.request)
             result = {'ok': True, 'result': self.server.broker.handle(uid, parse_json(raw))}
         except Denied as e:
             result = {'ok': False, 'error': str(e)}
@@ -333,7 +377,8 @@ class Handler(socketserver.StreamRequestHandler):
             LOG.exception('request failed')
             result = {'ok': False, 'error': 'maintenance unavailable'}
         try:
-            self.wfile.write(json.dumps(result, separators=(',', ':')).encode() + b'\n')
+            self.request.settimeout(3)
+            self.request.sendall(json.dumps(result, separators=(',', ':')).encode() + b'\n')
         except OSError:
             pass
 
