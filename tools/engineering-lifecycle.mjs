@@ -608,6 +608,8 @@ async function recoverUnlaunched(ctx, { post, token, policy }) {
   return { state: 'waiting-canonical-stopped' };
 }
 
+const protectedReviewProgram = '/opt/opencode-worker/supervised-review.mjs';
+
 async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
   const { root, e, r, slot, life } = ctx,
     operator = join(root, 'operator');
@@ -682,10 +684,10 @@ async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
       get: (area, name) => (area === 'operator' ? opRead(name) : rootRead(join(life, name))),
       put: (area, name, v) => (area === 'operator' ? opPut(name, v) : immutable(life, name, v)),
       hold: (reason) => hold(ctx, reason),
-      collect: () => command('/usr/bin/node', ['/opt/opencode-worker/supervised-review.mjs', 'collect', slot.id]),
+      collect: () => command('/usr/bin/node', [protectedReviewProgram, 'collect', slot.id]),
       unit: (role, output, timeout) => fixedUnit(ctx, role, output, timeout),
       readFence: () => publicRead(e, token, 'reconciliation-fence', { claimIdentity: r.claimIdentity }),
-      effect: () => command('/usr/bin/node', ['/opt/opencode-worker/supervised-review.mjs', 'effect', slot.id]),
+      effect: () => command('/usr/bin/node', [protectedReviewProgram, 'effect', slot.id]),
       completion: () => (exists(completion) ? readRegistrationFile(completion, e.controllerUid, 16384).data : null),
     },
   });

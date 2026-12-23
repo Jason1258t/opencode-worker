@@ -1,0 +1,22 @@
+name: Installed distribution checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  distribution-prefixes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Stage only and validate both actual release prefixes
+        run: |
+          d=$(mktemp -d)
+          trap 'sudo rm -rf -- "$d"' EXIT
+          sudo bash updater-install.sh --stage "$d/distribution"
+          node "$d/distribution/check-distribution.mjs" "$d/distribution" --install-prefix /opt/opencode-worker
+          node "$d/distribution/check-distribution.mjs" "$d/distribution" --install-prefix /opt/ocw-updater
