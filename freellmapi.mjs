@@ -203,7 +203,7 @@ function safeResponseText(body, key) {
 }
 
 /** Каталог провайдера: список идентификаторов. Ошибка с кодом — отдельно от пустого каталога. */
-export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
+export async function fetchCatalog({ url, key, timeoutMs = 20000, signal } = {}) {
   if (!url) {
     const failure = networkFailure({ operation: 'catalog', url: '', endpoint: '' });
     throw Object.assign(new Error('FreeLLMAPI: не задан URL каталога'), { code: 'unavailable', network: failure });
@@ -215,7 +215,7 @@ export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
   const started = Date.now();
   let response;
   try {
-    response = await providerFetch(catalogUrl, { headers, timeoutMs });
+    response = await providerFetch(catalogUrl, { headers, timeoutMs, signal });
   } catch (e) {
     const failure = networkFailure({
       operation: 'catalog',
@@ -256,7 +256,7 @@ export async function fetchCatalog({ url, key, timeoutMs = 20000 } = {}) {
 }
 
 /** Контрольный запрос: модель должна ответить. */
-export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {}) {
+export async function controlRequest({ url, key, model, timeoutMs = 120000, signal } = {}) {
   if (!key) return { ok: false, detail: 'нет ключа провайдера' };
   const base = url.endsWith('/') ? url.slice(0, -1) : url;
   const chatUrl = `${base}/v1/chat/completions`;
@@ -274,6 +274,7 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
         temperature: 0,
       }),
       timeoutMs,
+      signal,
     });
   } catch (e) {
     const failure = networkFailure({ operation: 'control', url: chatUrl, error: e, durationMs: Date.now() - started });
@@ -322,7 +323,7 @@ export async function controlRequest({ url, key, model, timeoutMs = 120000 } = {
  * Если эндпоинт недоступен или не отдаёт шлюзы — пустой массив (не выдумываем маршруты).
  * Каждый шлюз: { id, name, status, models[], quotaPoolId, limits: { rpm, tpm, contextLimit } }
  */
-export async function fetchGateways({ url, key, timeoutMs = 20000 } = {}) {
+export async function fetchGateways({ url, key, timeoutMs = 20000, signal } = {}) {
   if (!url) return [];
   const base = url.endsWith('/') ? url.slice(0, -1) : url;
   const gatewaysUrl = `${base}/v1/gateways`;
@@ -331,7 +332,7 @@ export async function fetchGateways({ url, key, timeoutMs = 20000 } = {}) {
   const started = Date.now();
   let response;
   try {
-    response = await providerFetch(gatewaysUrl, { headers, timeoutMs });
+    response = await providerFetch(gatewaysUrl, { headers, timeoutMs, signal });
   } catch {
     // Шлюзовый эндпоинт может отсутствовать у ранних версий FreeLLMAPI — не считаем это фатальным.
     return [];
@@ -370,11 +371,11 @@ export async function fetchGateways({ url, key, timeoutMs = 20000 } = {}) {
  * отдельным credential. GET без ключа авторизации. При любой ошибке — пустой массив.
  * Каждый провайдер: { id, label, status, available, models[], quotaPoolId, limits: { rpm, tpm, contextLimit } }.
  */
-export async function fetchProviders({ url, timeoutMs = 20000 } = {}) {
+export async function fetchProviders({ url, timeoutMs = 20000, signal } = {}) {
   if (!url) return [];
   let response;
   try {
-    response = await providerFetch(url, { timeoutMs });
+    response = await providerFetch(url, { timeoutMs, signal });
   } catch {
     return [];
   }
@@ -404,7 +405,7 @@ export async function fetchProviders({ url, timeoutMs = 20000 } = {}) {
  * Возвращает { models: [{ key, model, label, contextLimit, subprovider, gatewayId }],
  *   gateways: [{ id, label, available, reason, models, quotaPoolId, limits }] }.
  */
-export async function gatewayCatalog({ url, key, timeoutMs = 20000, providers } = {}) {
+export async function gatewayCatalog({ url, key, timeoutMs = 20000, signal, providers } = {}) {
   if (!url) {
     const failure = networkFailure({ operation: 'catalog', url: '', endpoint: '' });
     throw Object.assign(new Error('FreeLLMAPI: не задан URL каталога'), { code: 'unavailable', network: failure });
@@ -416,7 +417,7 @@ export async function gatewayCatalog({ url, key, timeoutMs = 20000, providers } 
   const started = Date.now();
   let response;
   try {
-    response = await providerFetch(catalogUrl, { headers, timeoutMs });
+    response = await providerFetch(catalogUrl, { headers, timeoutMs, signal });
   } catch (e) {
     const failure = networkFailure({
       operation: 'catalog',
@@ -455,7 +456,7 @@ export async function gatewayCatalog({ url, key, timeoutMs = 20000, providers } 
   let gateways = providers ?? [];
   if (!providers) {
     try {
-      gateways = await fetchGateways({ url, key, timeoutMs });
+      gateways = await fetchGateways({ url, key, timeoutMs, signal });
     } catch {
       gateways = [];
     }
@@ -500,10 +501,10 @@ export async function gatewayCatalog({ url, key, timeoutMs = 20000, providers } 
 }
 
 /** Готовность провайдера FreeLLMAPI: ключ есть и хотя бы один шлюз доступен (или каталог читается без шлюзов). */
-export async function providerReadiness({ url, key, timeoutMs = 20000 } = {}) {
+export async function providerReadiness({ url, key, timeoutMs = 20000, signal } = {}) {
   if (!key) return { ready: false, reason: 'нет ключа FreeLLMAPI (FREELLMAPI_API_KEY)' };
   try {
-    const ids = await fetchCatalog({ url, key, timeoutMs });
+    const ids = await fetchCatalog({ url, key, timeoutMs, signal });
     if (ids.length) return { ready: true, reason: `каталог доступен, ${ids.length} моделей` };
     return { ready: false, reason: 'каталог пуст' };
   } catch (e) {
@@ -512,12 +513,12 @@ export async function providerReadiness({ url, key, timeoutMs = 20000 } = {}) {
 }
 
 /** Квота FreeLLMAPI: общий лимит по шлюзам (quotaPoolId) или null, если API не позволяет читать. */
-export async function providerQuota({ url, key, timeoutMs = 20000 } = {}) {
+export async function providerQuota({ url, key, timeoutMs = 20000, signal } = {}) {
   if (!key) return null;
   // Eдиный ключ с доступом к GET /v1/usage воркеру выдавать нельзя (README «Второй слот FreeLLMAPI»).
   // Читаем квоту через шлюзы, если эндпоинт доступен.
   try {
-    const gateways = await fetchGateways({ url, key, timeoutMs });
+    const gateways = await fetchGateways({ url, key, timeoutMs, signal });
     const pools = new Map();
     for (const g of gateways) {
       if (g.quotaPoolId) {
@@ -534,10 +535,10 @@ export async function providerQuota({ url, key, timeoutMs = 20000 } = {}) {
 }
 
 /** Лимиты модели: по шлюзу модели, если известен; иначе null. */
-export async function providerLimits({ url, key, model, timeoutMs = 20000 } = {}) {
+export async function providerLimits({ url, key, model, timeoutMs = 20000, signal } = {}) {
   if (!key || !model) return null;
   try {
-    const { gateways } = await gatewayCatalog({ url, key, timeoutMs });
+    const { gateways } = await gatewayCatalog({ url, key, timeoutMs, signal });
     const modelId = catalogId(model);
     for (const g of gateways) {
       if (g.models.includes(modelId)) return g.limits ?? null;
@@ -671,49 +672,60 @@ async function readHead(socket, timeoutMs = 20000) {
 }
 
 /** Туннель до провайдера через HTTP CONNECT proxy: тот же путь, что и у дочерних процессов OpenCode. */
-async function connectThroughProxy(proxyUrl, host, port, timeoutMs = tunnelTimeoutMs) {
+async function connectThroughProxy(proxyUrl, host, port, timeoutMs = tunnelTimeoutMs, signal) {
   const proxy = new URL(proxyUrl);
+  signal?.throwIfAborted();
   const socket = net.connect({ host: proxy.hostname, port: Number(proxy.port || 80) });
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+  let secure;
+  const abort = () => {
+    socket.destroy(signal.reason);
+    secure?.destroy(signal.reason);
+  };
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('таймаут подключения к прокси'));
+      }, timeoutMs);
+      const done = (error) => {
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      socket.once('connect', () => done());
+      socket.once('error', done);
+    });
+    const lines = [`CONNECT ${host}:${port} HTTP/1.1`, `Host: ${host}:${port}`];
+    if (proxy.username) {
+      const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+      lines.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
+    }
+    socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+    const head = await readHead(socket, timeoutMs);
+    const status = /^HTTP\/1\.[01] (\d+)/.exec(head);
+    if (!status || status[1] !== '200') {
       socket.destroy();
-      reject(new Error('таймаут подключения к прокси'));
-    }, timeoutMs);
-    const done = (error) => {
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    socket.once('connect', () => done());
-    socket.once('error', done);
-  });
-  const lines = [`CONNECT ${host}:${port} HTTP/1.1`, `Host: ${host}:${port}`];
-  if (proxy.username) {
-    const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
-    lines.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
+      throw new Error(`прокси ${proxy.hostname}:${proxy.port || 80} ответил «${head.split('\r\n')[0] || 'пусто'}»`);
+    }
+    secure = tls.connect({ socket, servername: host });
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        secure.destroy();
+        reject(new Error('таймаут TLS-рукопожатия'));
+      }, timeoutMs);
+      const done = (error) => {
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      secure.once('secureConnect', () => done());
+      secure.once('error', done);
+    });
+    return secure;
+  } finally {
+    signal?.removeEventListener('abort', abort);
   }
-  socket.write(`${lines.join('\r\n')}\r\n\r\n`);
-  const head = await readHead(socket, timeoutMs);
-  const status = /^HTTP\/1\.[01] (\d+)/.exec(head);
-  if (!status || status[1] !== '200') {
-    socket.destroy();
-    throw new Error(`прокси ${proxy.hostname}:${proxy.port || 80} ответил «${head.split('\r\n')[0] || 'пусто'}»`);
-  }
-  const secure = tls.connect({ socket, servername: host });
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      secure.destroy();
-      reject(new Error('таймаут TLS-рукопожатия'));
-    }, timeoutMs);
-    const done = (error) => {
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    secure.once('secureConnect', () => done());
-    secure.once('error', done);
-  });
-  return secure;
 }
 
 /** Агент https, который открывает соединение через CONNECT proxy. Соединение переиспользуется. */
@@ -725,7 +737,7 @@ function proxyAgent(proxyUrl) {
   agent.createConnection = (options, callback) => {
     const host = options.host ?? options.hostname;
     const port = Number(options.port ?? 443);
-    connectThroughProxy(proxyUrl, host, port).then(
+    connectThroughProxy(proxyUrl, host, port, tunnelTimeoutMs, options.ocwShutdownSignal).then(
       (socket) => callback(null, socket),
       (error) => callback(error),
     );
@@ -737,7 +749,7 @@ function proxyAgent(proxyUrl) {
 /** Запрос к FreeLLMAPI: напрямую или через CONNECT proxy из worker.env.
  * Собственная реализация нужна потому, что переменные прокси читаются Node при старте процесса,
  * а очередь запускается без них намеренно. Поддерживает loopback (http://127.0.0.1:3001). */
-export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000 } = {}) {
+export async function providerFetch(url, { method = 'GET', headers = {}, body, timeoutMs = 20000, signal } = {}) {
   const logicalRequestId = telemetryUUID();
   const target = new URL(url);
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
@@ -753,7 +765,7 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
           headers,
           body,
           ...(observation && { redirect: 'manual' }),
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
         });
         observation?.headers(response);
         return { status: response.status, body: await observedText(response, observation), headers: response.headers };
@@ -765,16 +777,18 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
   // Прокси изредка не поднимает туннель с первого раза: одна попытка повтора без ответа провайдера.
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
+    signal?.throwIfAborted();
     try {
       return await meterExchange(
         'freellmapi',
         method,
         body,
         'proxy',
-        (observation) => proxyRequest({ observation, target, port, method, headers, body, timeoutMs }),
+        (observation) => proxyRequest({ observation, target, port, method, headers, body, timeoutMs, signal }),
         { logicalRequestId, retryIndex: attempt },
       );
     } catch (e) {
+      if (signal?.aborted) throw e;
       lastError = e;
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
@@ -783,7 +797,7 @@ export async function providerFetch(url, { method = 'GET', headers = {}, body, t
 }
 
 /** Один запрос через туннель прокси. */
-function proxyRequest({ observation, target, port, method, headers, body, timeoutMs }) {
+function proxyRequest({ observation, target, port, method, headers, body, timeoutMs, signal }) {
   const proxyUrl = process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY;
   return new Promise((resolve, reject) => {
     const request = https.request({
@@ -793,6 +807,8 @@ function proxyRequest({ observation, target, port, method, headers, body, timeou
       method,
       headers,
       agent: proxyAgent(proxyUrl),
+      ocwShutdownSignal: signal,
+      signal,
     });
     request.setTimeout(timeoutMs, () => request.destroy(new Error('таймаут запроса провайдера')));
     request.on('response', (res) => {

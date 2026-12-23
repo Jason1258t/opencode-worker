@@ -36,13 +36,20 @@ export function createApi(worker, scheduler = null) {
   const { config, store } = worker;
   // Планировщик нужен и worker'у: в нём ставятся задания обновления Open Code CLI.
   worker.attachScheduler(scheduler);
-  const server = http.createServer(async (req, res) => {
+  const readBody = async (req) => {
+    const value = await body(req);
+    if (worker.stopping) throw Object.assign(new Error('Контроллер останавливается'), { statusCode: 503 });
+    return value;
+  };
+  const pending = new Set();
+  const handle = async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     const reply = (code, value) => {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(value));
     };
+    if (worker.stopping) return reply(503, { error: 'Контроллер останавливается' });
     if (!authorised(req.headers.authorization, config.token)) return reply(401, { error: 'Нужен Bearer token' });
     // Браузерный доступ появится отдельным этапом вместе с интерфейсом сайта.
     if (req.headers.origin) return reply(403, { error: 'Запросы из браузера пока отключены' });
@@ -52,7 +59,7 @@ export function createApi(worker, scheduler = null) {
       if (req.method === 'PUT' && (req.url.startsWith('/queue/') || parts[0] === 'queue')) {
         const queueId = parseQueueAssignmentPath(req.url);
         if (!queueId) return reply(400, { error: 'Некорректная запись очереди' });
-        return reply(200, await worker.assignExecutor(queueId, parseQueueAssignment(await body(req))));
+        return reply(200, await worker.assignExecutor(queueId, parseQueueAssignment(await readBody(req))));
       }
       if (req.method === 'GET') {
         const screenshot =
@@ -160,7 +167,7 @@ export function createApi(worker, scheduler = null) {
         )
           return reply(403, { error: 'Команда недоступна в строгом режиме прямой панели' });
         if (url.pathname === '/run') {
-          const data = await body(req);
+          const data = await readBody(req);
           const args = data?.args ?? [];
           if (typeof data?.command !== 'string' || !data.command.trim())
             throw Object.assign(new Error('Нужна команда'), { statusCode: 400 });
@@ -198,7 +205,7 @@ export function createApi(worker, scheduler = null) {
         }
         if (url.pathname === '/schedule') {
           if (!scheduler) return reply(503, { error: 'Планировщик не настроен' });
-          const data = await body(req);
+          const data = await readBody(req);
           const args = data?.args ?? [];
           if (typeof data?.command !== 'string' || !data.command.trim())
             throw Object.assign(new Error('Нужна команда'), { statusCode: 400 });
@@ -221,7 +228,7 @@ export function createApi(worker, scheduler = null) {
           }
         }
         if (url.pathname === '/tasks') {
-          const data = await body(req);
+          const data = await readBody(req);
           if (!Object.hasOwn(config.projects, data.project ?? '')) throw new Error('Неизвестный project');
           // Задача очереди живёт в dev-трекере (статус queued): сначала помечаем её там, потом запись локально
           const devId = parseTaskText(data.text);
@@ -253,7 +260,7 @@ export function createApi(worker, scheduler = null) {
           return reply(200, await worker.runSpeedProbe(speedProbe[1] ?? 'main'));
         }
         if (url.pathname === '/quota/refresh' && !url.search) {
-          const data = await body(req);
+          const data = await readBody(req);
           if (
             !data ||
             typeof data !== 'object' ||
@@ -265,12 +272,17 @@ export function createApi(worker, scheduler = null) {
           return reply(200, worker.trustedQuota.refresh(data.sourceId));
         }
         if (['/admin/update', '/admin/self-update'].includes(url.pathname)) {
-          const data = validateUpdateRequest(await body(req));
-          const job = await updaterRequest('/jobs', { socketPath: config.updaterSocket, method: 'POST', body: data });
+          const data = validateUpdateRequest(await readBody(req));
+          const job = await updaterRequest('/jobs', {
+            socketPath: config.updaterSocket,
+            signal: worker.shutdownController?.signal,
+            method: 'POST',
+            body: data,
+          });
           return reply(202, job);
         }
         if (url.pathname === '/admin/opencode-update') {
-          const data = await body(req);
+          const data = await readBody(req);
           if (!data || typeof data !== 'object' || Array.isArray(data)) {
             throw Object.assign(new Error('Тело запроса должно быть JSON-объектом'), { statusCode: 400 });
           }
@@ -299,7 +311,7 @@ export function createApi(worker, scheduler = null) {
           if (!/^[0-9a-fA-F]{32}$/.test(jobId)) {
             return reply(400, { error: 'jobId должен быть хешем из 32-х шестнадцатеричных символов' });
           }
-          const data = await body(req);
+          const data = await readBody(req);
           if (!data || typeof data !== 'object' || Array.isArray(data)) {
             throw Object.assign(new Error('Тело запроса должно быть JSON-объектом'), { statusCode: 400 });
           }
@@ -330,7 +342,7 @@ export function createApi(worker, scheduler = null) {
           return reply(200, job);
         }
         if (parts[0] === 'tasks' && parts.length === 2 && parts[1] === 'next') {
-          const data = await body(req);
+          const data = await readBody(req);
           const currentDevId = data?.currentDevId;
           if (!currentDevId) throw new Error('Нужен currentDevId тела запроса');
           const next = await worker.queueNext(currentDevId);
@@ -340,7 +352,7 @@ export function createApi(worker, scheduler = null) {
         if (parts[0] === 'tasks' && parts.length === 3) {
           if (parts[2] === 'cancel') return reply(200, await worker.cancel(parts[1]));
           if (parts[2] === 'retry') {
-            const data = await body(req);
+            const data = await readBody(req);
             if (!data || typeof data !== 'object' || (data.resume !== undefined && typeof data.resume !== 'boolean'))
               throw new Error('resume должен быть boolean');
             if (data.force !== undefined && typeof data.force !== 'boolean')
@@ -351,7 +363,7 @@ export function createApi(worker, scheduler = null) {
             );
           }
           if (parts[2] === 'export') {
-            const data = await body(req);
+            const data = await readBody(req);
             const number = Number(data?.attempt ?? 0) || null;
             return reply(
               200,
@@ -359,7 +371,7 @@ export function createApi(worker, scheduler = null) {
             );
           }
           if (parts[2] === 'restore') {
-            const data = await body(req);
+            const data = await readBody(req);
             const number = Number(data?.attempt ?? 0) || null;
             return reply(200, await worker.restore(parts[1], number));
           }
@@ -369,7 +381,16 @@ export function createApi(worker, scheduler = null) {
     } catch (e) {
       reply(e.statusCode ?? 400, { error: e.message });
     }
+  };
+  const server = http.createServer((req, res) => {
+    const request = handle(req, res);
+    pending.add(request);
+    void request.finally(() => pending.delete(request)).catch(() => {});
   });
+  server.drainRequests = async () => {
+    server.closeAllConnections();
+    await Promise.allSettled(pending);
+  };
   server.requestTimeout = 15000;
   server.headersTimeout = 10000;
   server.timeout = 120000;

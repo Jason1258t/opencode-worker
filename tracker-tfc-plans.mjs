@@ -19,6 +19,7 @@ const IDLE_MS = 90_000;
 export class TfcPlansTracker extends TrackerClient {
   constructor({ url, token, agentName, siteUrl, privateRoute, enabled = false } = {}) {
     super({ enabled });
+    this.shutdownController = new AbortController();
     this.url = url.replace(/\/$/, '');
     this.token = token;
     this.privateRoute = privateRoute !== undefined;
@@ -39,15 +40,20 @@ export class TfcPlansTracker extends TrackerClient {
     );
   }
 
+  stop() {
+    this.shutdownController.abort(new Error('Контроллер останавливается'));
+  }
+
   async request(method, endpoint, body) {
     method = method.toUpperCase();
     const target = this.url + '/dev/' + endpoint;
     const started = Date.now();
-    const signal = AbortSignal.timeout(20000);
+    const signal = AbortSignal.any([AbortSignal.timeout(20000), this.shutdownController.signal]);
     let response;
     let out;
     try {
       const payload = body ? JSON.stringify({ ...body, by: this.agentName }) : undefined;
+      signal.throwIfAborted();
       response = await this.transport(target, {
         method,
         headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
@@ -130,7 +136,9 @@ export class TfcPlansTracker extends TrackerClient {
   }
 
   async release(devId, note, { unlessQueuedAfter = 0 } = {}) {
-    const { task } = await this.request('GET', `tasks/${devId}`);
+    const { task } = await this.request('GET', `tasks/${devId}`).catch((error) => {
+      throw Object.assign(error, { delivery: 'not-sent' });
+    });
     const own =
       String(task.assignee ?? '')
         .trim()

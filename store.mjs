@@ -624,6 +624,14 @@ export class Store {
       .run(task.project, task.status, JSON.stringify(task), id);
     return task;
   }
+  /** Не сдвигать updatedAt: по нему release отличает новую постановку. */
+  compareTrackerDelivery(task, fields) {
+    return (
+      this.db
+        .prepare('UPDATE tasks SET data=? WHERE id=? AND data=?')
+        .run(JSON.stringify({ ...task, ...fields }), task.id, JSON.stringify(task)).changes === 1
+    );
+  }
   queueAssignmentReceipt(queueId, request) {
     const row = this.db
       .prepare('SELECT request, receipt FROM queue_assignment_receipts WHERE queue_id=? AND request_id=?')

@@ -149,6 +149,7 @@ export class SessionChannel {
     this.finals = new Map();
     this.stopped = true;
     this.busy = false;
+    this.pending = new Set();
     this.lastError = null;
     this.lastErrorAt = 0;
   }
@@ -159,8 +160,13 @@ export class SessionChannel {
     for (const t of this.store.list())
       for (const a of t.attempts)
         if (a.outcome && !a.transcript) this.finals.set(key(t.id, a.number), { taskId: t.id, number: a.number });
-    void this.loop();
-    this.interval = setInterval(() => void this.tick(), this.tickMs);
+    this.track(this.loop());
+    this.interval = setInterval(() => this.track(this.tick()), this.tickMs);
+  }
+
+  track(promise) {
+    this.pending.add(promise);
+    void promise.finally(() => this.pending.delete(promise)).catch(() => {});
   }
 
   stop() {
@@ -169,6 +175,7 @@ export class SessionChannel {
     clearTimeout(this.timer);
     this.wake?.();
     clearInterval(this.interval);
+    return Promise.allSettled(this.pending);
   }
 
   /** Одна и та же ошибка печатается не чаще раза в минуту */
@@ -205,12 +212,13 @@ export class SessionChannel {
   }
 
   command(name, data) {
+    if (this.stopped) return;
     if (name === 'hello') {
       // Снимок подписок сервера; он мог перезапуститься и потерять кольца — хвосты начинаем заново
       this.tails.clear();
       this.watching = new Map((data.watch ?? []).map((devId) => [devId, null]));
       // Незакрытые запросы сервер повторяет при подключении
-      for (const r of data.requests ?? []) if (r.kind === 'log') void this.answerLog(r.id, r.devId);
+      for (const r of data.requests ?? []) if (r.kind === 'log') this.track(this.answerLog(r.id, r.devId));
       return;
     }
     if (name === 'watch') {
@@ -218,7 +226,7 @@ export class SessionChannel {
       else if (this.watching.has(data.devId)) this.watching.set(data.devId, Date.now() + this.unsubscribeMs);
       return;
     }
-    if (name === 'request' && data.kind === 'log') void this.answerLog(data.id, data.devId);
+    if (name === 'request' && data.kind === 'log') this.track(this.answerLog(data.id, data.devId));
   }
 
   /** Один такт: подержать хвосты смотрящих задач и залить итоги; такты не накладываются */
