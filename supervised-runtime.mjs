@@ -2,7 +2,7 @@ import { gateReady } from './supervised-gate-ready.mjs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { lstatSync, readFileSync } from 'node:fs';
-import { sign, verify, createPublicKey } from 'node:crypto';
+import { sign, verify, createPublicKey, randomUUID } from 'node:crypto';
 import { supervisedAdmission, supervisedIntent } from './supervised-admission.mjs';
 import { loadDispatchEnrollment, dispatchScopeHash, writeOnce } from './supervised-broker.mjs';
 import { readRegistrationFile, registrationContext } from './supervised-registration.mjs';
@@ -250,9 +250,74 @@ async function openLane(worker, id, controllerToken) {
     if (controller.committedReceipt()) return settle(task);
     let outcome = physical.state === 'released' ? await protocol.revoke(intent.receipt(), r.invocation, true) : control;
     if (outcome?.state === 'stop-pending') {
+      if (
+        !(physical.state === 'cancelled-reserved-held' && physical.neverDispatched === true) &&
+        !(physical.state === 'drained-held' && physical.drained === true)
+      )
+        return;
+      const ticket = join(root, 'operator', 'fence.json');
+      if (!exists(ticket)) return;
+      const request = readRegistrationFile(ticket, 0, 4096).data;
+      const start = intent.receipt(),
+        fence = await protocol.readFence(start);
+      if (
+        !fence ||
+        request.scopeHash !== scopeHash ||
+        request.fence !== fence ||
+        !Number.isSafeInteger(request.reportId) ||
+        request.reportId <= 0
+      )
+        deny();
+      const activation = join(root, 'activation'),
+        name = 'stop-completion.json';
+      const previous = exists(join(activation, name))
+        ? readRegistrationFile(join(activation, name), e.controllerUid, 8192).data
+        : null;
+      const binding = {
+        principal: pins.pairScope[1],
+        start,
+        fence,
+        reportId: request.reportId,
+        completionId: previous?.completionId ?? randomUUID(),
+      };
+      immutable(activation, name, binding, e.controllerUid);
       const path = join(root, 'operator', 'stop.json');
       if (!exists(path)) return;
-      const packet = readRegistrationFile(path, 0, 65536).data;
+      const witness = readRegistrationFile(path, 0, 32768).data;
+      if (
+        !verify(
+          null,
+          Buffer.from(witness.payload),
+          createPublicKey({ type: 'spki', format: 'der', key: Buffer.from(pins.pairScope[16], 'base64') }),
+          Buffer.from(witness.signature, 'base64'),
+        )
+      )
+        deny();
+      const message = JSON.parse(witness.payload);
+      const { issuedAt, validUntil, outcome: result, invocation } = message.record;
+      if (
+        message.source !== 'witness' ||
+        message.protocol !== 'ocw-ordinary-v1' ||
+        !same(binding, message.record.binding) ||
+        invocation !== r.invocation ||
+        result !== 'failed' ||
+        !Number.isSafeInteger(issuedAt) ||
+        !Number.isSafeInteger(validUntil) ||
+        issuedAt > Date.now() ||
+        validUntil <= Date.now() ||
+        validUntil - issuedAt > 45000
+      )
+        deny();
+      const payload = JSON.stringify({
+        protocol: 'ocw-ordinary-v1',
+        source: 'controller',
+        record: { binding, invocation, issuedAt, validUntil, outcome: result, released: true, exclusiveTerminal: true },
+      });
+      const packet = {
+        binding,
+        witness,
+        controller: { payload, signature: sign(null, Buffer.from(payload), key).toString('base64') },
+      };
       for (const source of ['controller', 'witness']) {
         outcome = await api.publishStopEvidence(packet.binding, source, packet[source]);
         if (outcome.state === 'stopped') break;

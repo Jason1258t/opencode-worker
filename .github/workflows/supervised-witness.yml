@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Jason1258t/tfc-server
-          ref: 470428d179ec0fd58ca406f50e655bee3e4552fa
+          ref: 2de93931b1d4494873b37a1657dff013d71b748f
           path: server-authority-fixture
       - uses: actions/setup-node@v4
         with:
@@ -67,7 +67,7 @@ jobs:
       - name: Bounded paired admission with lost responses and restart
         run: OCW_PAIRED_FIXTURE="$GITHUB_WORKSPACE/server-authority-fixture" node --test --test-name-pattern 'Worker ABI' test/bounded-paired-composition.mjs
       - name: Actual TaskService authority composition without process dispatch
-        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-taskservice-composition-native.mjs "$GITHUB_WORKSPACE/server-authority-fixture" 470428d179ec0fd58ca406f50e655bee3e4552fa
+        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-taskservice-composition-native.mjs "$GITHUB_WORKSPACE/server-authority-fixture" 2de93931b1d4494873b37a1657dff013d71b748f
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Jason1258t/tfc-server
-          ref: 470428d179ec0fd58ca406f50e655bee3e4552fa
+          ref: 2de93931b1d4494873b37a1657dff013d71b748f
           path: server-closure-fixture
       - uses: actions/setup-node@v4
         with:
@@ -93,7 +93,7 @@ jobs:
       - name: Actual TaskService closure and root release composition
         env:
           CLOSURE_KIND: ${{ matrix.closure-kind }}
-        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-release-composition-native.mjs "$GITHUB_WORKSPACE/server-closure-fixture" 470428d179ec0fd58ca406f50e655bee3e4552fa "$CLOSURE_KIND"
+        run: sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" "$(command -v node)" test/supervised-release-composition-native.mjs "$GITHUB_WORKSPACE/server-closure-fixture" 2de93931b1d4494873b37a1657dff013d71b748f "$CLOSURE_KIND"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

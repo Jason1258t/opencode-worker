@@ -39,3 +39,38 @@ Duplicate nonces within one service lifetime are rejected; the bounded 4096-entr
 Socket publication binds a random staging socket in the same witness directory, sets its custody, hard-links it to the fixed name without replacement and removes the staging name. The final inode has one link. Libuv knows only the removed staging path; normal close cannot implicitly unlink a replacement at the fixed name. Explicit cleanup checks the published inode. Unsupported socket hard-link publication fails closed, with no rename fallback. Reader and server enforce single-link socket custody.
 
 Each connection has an absolute fifteen-second deadline as well as an idle timeout; the service limits connections and listen backlog to four. Root cancellation is checked before and after the current process observation. Malformed requests, unknown operations, oversized bodies and repeated nonces receive a bounded generic hold response and close. A cancellation never receives a positive live launch response.
+
+## Проверка локального обзора
+
+Команды supervised-review.mjs принимают действие и ID допуска. Каталог operator
+и файлы в нём создаёт доверенный установщик с правами 0755 и 0444 соответственно.
+Каждый файл одноразовый. Не перенаправляйте вывод прямо в конечный файл.
+Перед публикацией проверьте exit code и JSON, используйте writeOnce.
+Корневой процесс не должен запускать код из каталога исполнителя.
+
+1. После подтверждённого освобождения cgroup команда collect под root сверяет
+   входы, review.md и отдельную копию. Два чтения Root окружают проверку.
+   Сохраните локальный результат, изучите содержание и сверяйте журнал
+   physical вызовов отдельно. В отчёт трекера запишите только полученную
+   строку report и сохраните её номер. Маркер ordinary-review.json обозначает
+   хеш объекта sourceCommit и changes с метаданными проверенного файла.
+2. Только после независимой приёмки создайте decision.json с scopeHash,
+   reportId, approvedDigest, deliveryVerified и noIrreversibleEffect.
+   Два последних поля должны быть подтверждены. Команда approve под UID
+   оператора выдаёт approval.json, check под UID эффекта выдаёт check.json.
+   Роли получают разные pair-key через LoadCredential. В пределах 10 секунд
+   оператор передаёт check.json в закрытый reconciliation-check. При потере
+   ответа удерживайте результат до сверки, повторно не утверждайте.
+3. После подтверждения от сервера сохраните scopeHash, reportId и актуальный
+   fence как fence.json. Команда effect под root сверяет результат повторно.
+   Контроллер независимо сверяет terminal и публикует activation/completion.json.
+   Команда witness под UID эффекта формирует witness.json со сроком 45 секунд.
+   Не подменяйте UUID запроса идентификатором systemd.
+4. Для доказанного отсутствия эффекта вместо collect используется
+   collect-failure или collect-stop. Требуется отдельное ручное подтверждение
+   safeRemainder в decision.json. Нельзя считать отсутствие отчёта таким
+   подтверждением. После fence.json для сбоя нужен effect, для остановки
+   дождитесь activation/stop-completion.json от контроллера. Затем approve
+   подписывает остаток, witness формирует witness.json либо stop.json.
+   При неопределённом исходе не выдавайте решение. После записи квитанции
+   освобождение требует отдельного разрешения Root.
