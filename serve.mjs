@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { installQuotaMonitor } from './quota-monitor.mjs';
 import { loadConfig, readEnvironment } from './config.mjs';
-import { ordinaryTaskService, fenceOrdinarySource } from './ordinary-task-service.mjs';
+import {
+  ordinaryTaskService,
+  fenceOrdinarySource,
+  validateOrdinaryProjects,
+  preflightOrdinaryObservation,
+} from './ordinary-task-service.mjs';
 import { configuredChannel } from './direct-channel.mjs';
 import { Worker } from './worker.mjs';
 import { startOperatorControl } from './operator-control.mjs';
@@ -32,12 +37,10 @@ applyProxyEnv(env);
 const directChannel = configuredChannel(process.env);
 let tracker = null;
 if (config.ordinaryTaskService !== undefined) {
-  if (
-    !directChannel ||
-    Object.keys(config.projects).length !== 1 ||
-    !config.projects[config.ordinaryTaskService?.project]?.ordinaryFree
-  )
-    throw Error('Нужны WSS и единственный проект ordinaryFree');
+  if (!directChannel) throw Error('Нужен WSS для ordinaryTaskService');
+  validateOrdinaryProjects(config);
+  if (config.ordinaryTaskService.observeOnly && process.env.OCW_SUPERVISED_POOL_FILE !== undefined)
+    throw Error('Режим наблюдения несовместим с пулом supervisor');
   tracker = ordinaryTaskService(config, env);
 } else
   try {
@@ -52,6 +55,8 @@ if (config.ordinaryTaskService !== undefined) {
     if (config.trackerPrivateRoute !== undefined) throw error;
     console.error(`Не удалось подключить трекер: только локальная очередь`);
   }
+const observeOnly = config.ordinaryTaskService?.observeOnly === true;
+preflightOrdinaryObservation(config);
 const worker = new Worker(config, undefined, undefined, tracker, { directChannel });
 worker.store.lock();
 if (config.passiveQuotaJournal === true) installQuotaMonitor(worker.store.db);
@@ -141,7 +146,7 @@ function updateCycle() {
       if (!worker.stopping) updateTimer = setTimeout(updateCycle, updateCheckMs);
     });
 }
-if (!worker.supervisedRuntime) updateCycle();
+if (!worker.supervisedRuntime && !observeOnly) updateCycle();
 // Планировщик заданий (ocw schedule): локальный цикл, без сети
 let scheduleTimer;
 function scheduleCycle() {
@@ -151,7 +156,7 @@ function scheduleCycle() {
       if (!worker.stopping) scheduleTimer = setTimeout(scheduleCycle, config.schedulePollMs);
     });
 }
-scheduleCycle();
+if (!observeOnly) scheduleCycle();
 // Зонд скорости моделей (#673): отдельный таймер между задачами,
 // не прерывает работающую попытку.
 let speedProbeTimer;
@@ -171,11 +176,11 @@ function speedProbeCycle() {
   }
   if (!worker.stopping) speedProbeTimer = setTimeout(speedProbeCycle, config.speedProbeIntervalMs);
 }
-if (!worker.supervisedRuntime) speedProbeCycle();
+if (!worker.supervisedRuntime && !observeOnly) speedProbeCycle();
 // Metadata only, fixed local handoff. No token, HTTP, or new installer defaults in the controller.
 let dailyExportTimer;
 const dailyExportTimeZone = process.env.OCW_DAILY_EXPORT_TZ;
-if (dailyExportTimeZone) {
+if (dailyExportTimeZone && !observeOnly) {
   let exportedDate;
   let exportError = false;
   const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url))).version;

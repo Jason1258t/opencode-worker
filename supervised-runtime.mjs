@@ -484,6 +484,7 @@ export async function openSupervisedRuntime(worker, filename) {
     !worker.directChannel ||
     !config.strictDirectPanel ||
     !config.ordinaryTaskService ||
+    config.ordinaryTaskService.observeOnly ||
     !process.env.CREDENTIALS_DIRECTORY
   )
     deny();

@@ -203,7 +203,9 @@ export class Worker {
     this.sensor = sensor;
     this.tracker = tracker;
     this.directChannel = directChannel;
-    this.store = new Store(path.join(config.stateDir, 'queue.db'));
+    this.store = new Store(path.join(config.stateDir, 'queue.db'), {
+      observeOnly: config.ordinaryTaskService?.observeOnly,
+    });
     this.trustedQuota = new TrustedQuota(this.store.db, config.trustedQuotaSources);
     this.workspaceHygiene = createWorkspaceHygiene();
     this.trustedScreenshot = new TrustedScreenshot(this.store.db, config.trustedScreenshot, {
@@ -1172,6 +1174,13 @@ export class Worker {
   /** Подходящий провайдер ждущей задачи: null, если ни один провайдер не подходит. */
   waitingFit(task) {
     if (this.supervisedRuntime) return this.supervisedRuntime.waitingFit(task);
+    if (this.config.ordinaryTaskService?.observeOnly)
+      return {
+        provider: null,
+        model: null,
+        reason: 'Режим наблюдения: требуется отдельный допуск supervisor',
+        eligibleExecutorIds: [],
+      };
     const evaluation = this.evaluateTask(task);
     const pairs = this.taskPairs(task, evaluation);
     const { assignment, reason } = selectAssignment({ pairs });
@@ -1575,7 +1584,7 @@ export class Worker {
         await publisher.publish(this.invalidateAdmission(structuredClone(snapshot)));
         return false;
       }
-      this.syncError = null;
+      this.syncError = this.observationQueueError ?? null;
       this.snapshotFingerprint = fingerprint;
       this.snapshotPublishedAt = Date.now();
       return !snapshot.admissionConflict;
@@ -2024,16 +2033,48 @@ export class Worker {
         queued = await this.tracker.queued();
       } catch (e) {
         this.syncError = `Очередь трекера недоступна: ${e.message}`;
+        if (this.config.ordinaryTaskService?.observeOnly) this.observationQueueError = this.syncError;
         return;
       }
-      await this.adoptTrackerQueue(queued);
+      if (this.config.ordinaryTaskService?.observeOnly) {
+        try {
+          await this.adoptTrackerQueue(queued);
+          this.observationQueueError = this.syncError;
+        } catch (e) {
+          this.syncError = `Очередь трекера не подтверждена: ${e.message}`;
+          this.observationQueueError = this.syncError;
+        }
+      } else await this.adoptTrackerQueue(queued);
     });
   }
   /** Применяет полный серверный порядок, включая добавленные зависимости, без повторного входа в serial. */
   async adoptTrackerQueue(queued) {
     queued = queued.filter((t) => t.workerMayTake !== false);
-    this.syncError = null;
     const trackerRows = new Map(queued.map((t) => [t.id, t]));
+    if (this.config.ordinaryTaskService?.observeOnly) {
+      // The newest canonical generation replaces only a never-started
+      // local observation. It is not a tracker requeue or retry.
+      const locals = this.store.list();
+      if (
+        locals.some(
+          (task) =>
+            task.status === 'running' ||
+            task.attempts.length ||
+            (trackerRows.has(task.devId) && trackerRows.get(task.devId).queueGeneration < task.queueGeneration),
+        )
+      )
+        throw Error('Каталог наблюдения содержит попытку или устаревшее поколение');
+      for (const task of locals) {
+        const generation = trackerRows.get(task.devId)?.queueGeneration;
+        if (
+          ['pending', 'blocked'].includes(task.status) &&
+          Number.isSafeInteger(generation) &&
+          generation > task.queueGeneration
+        )
+          this.store.update(task.id, { status: 'cancelled', error: 'В трекере появилась новая постановка' });
+      }
+    }
+    this.syncError = null;
     for (const task of this.store.list()) {
       const row = trackerRows.get(task.devId);
       const generation = row?.queueGeneration;
@@ -2124,7 +2165,7 @@ export class Worker {
           t.queueGeneration ?? null,
         );
         this.store.update(created.id, { trackerKind: t.kind ?? null, trackerArea: t.area ?? null });
-        if (!t.project || !this.config.projects[t.project])
+        if (!t.project || !Object.hasOwn(this.config.projects, t.project))
           this.store.update(created.id, { blockedReason: `Проект ${t.project || '(не задан)'} недоступен воркеру` });
         else if (t.blockedReason) this.store.update(created.id, { blockedReason: t.blockedReason });
         if (!this.config.ordinaryTaskService)
@@ -2395,7 +2436,7 @@ export class Worker {
         t.id,
         t.workerMayTake === false
           ? 'Воркеру запрещено брать задачу'
-          : !t.project || !this.config.projects[t.project]
+          : !t.project || !Object.hasOwn(this.config.projects, t.project)
             ? `Проект ${t.project || '(не задан)'} недоступен воркеру`
             : this.store
                   .list()
@@ -2458,6 +2499,7 @@ export class Worker {
    * (второй слот). Без аргумента — NVIDIA, как раньше.
    */
   async providerReady(name = SLOT_NVIDIA) {
+    if (this.config.ordinaryTaskService?.observeOnly) return false;
     if (name === SLOT_FREELLM) {
       if (!this.config.freellmapiEnabled) return false;
       return this.freellmapiReady();
@@ -3873,6 +3915,7 @@ export class Worker {
   }
 
   async launch(task, provider = SLOT_NVIDIA, { reason = null } = {}) {
+    if (this.config.ordinaryTaskService?.observeOnly) throw Error('Режим наблюдения не допускает запуск');
     if (this.supervisedRuntime) throw Error('Запуск доступен только через supervisor');
     const id = this.executorId(provider);
     const paused = () => this.store.paused() || this.executorPaused(id);
@@ -3926,6 +3969,8 @@ export class Worker {
       (!ordinary ||
         !this.tracker?.taskService ||
         !this.directChannel ||
+        // A multi-project source requires the separately enrolled supervisor;
+        // it must not fall through to the legacy local runner.
         task.project !== this.config.ordinaryTaskService.project)
     )
       return;
@@ -5624,6 +5669,7 @@ export class Worker {
   tick() {
     const isolatedCanary = isolatedCanaries.get(this);
     if (isolatedCanary) return this.serial(() => (this.stopping ? undefined : isolatedCanary.tick()));
+    if (this.config.ordinaryTaskService?.observeOnly) return this.serial(() => undefined);
     this.pollApprovedAnalytics(); // Independent of queue pause/dispatch; never waits on the receiver.
     // Проверка версии Open Code CLI — своим шагом: цикл воркера от неё не зависит.
     this._opencodeVersionCheck ??= this.checkOpencodeVersion()

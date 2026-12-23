@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, readEnvironment } from './config.mjs';
-import { ordinaryTaskService } from './ordinary-task-service.mjs';
+import { ordinaryTaskService, ordinarySourceMarker, validateOrdinaryProjects } from './ordinary-task-service.mjs';
 import { ordinaryScopeDigest } from './ordinary-execution.mjs';
 import { checkBoundedExecutorAdmission } from './bounded-executor-admission.mjs';
 import { readRegistrationFile } from './supervised-registration.mjs';
@@ -62,7 +62,8 @@ export function planPool({ tasks, rows, config, ready, allowed, now, expiresAt }
 async function inspect(file) {
   if (!process.getuid()) deny();
   const config = loadConfig(file);
-  if (!config.strictDirectPanel || !config.ordinaryTaskService) deny();
+  if (!config.strictDirectPanel || !config.ordinaryTaskService || config.ordinaryTaskService.observeOnly) deny();
+  validateOrdinaryProjects(config);
   const tracker = ordinaryTaskService(config, readEnvironment(config.environmentFile));
   const rows = await tracker.queued();
   const { ready, allowed, expiresAt } = readRegistrationFile('/var/lib/ocw-supervised/window.json', 0, 4096).data;
@@ -70,15 +71,7 @@ async function inspect(file) {
   try {
     db.exec('BEGIN');
     const get = (k) => db.prepare('select value from settings where key=?').get(k)?.value;
-    if (
-      get('paused') !== 'true' ||
-      get('ordinary-task-service') !==
-        JSON.stringify([
-          config.ordinaryTaskService.url,
-          config.ordinaryTaskService.project,
-          config.ordinaryTaskService.refPrefix,
-        ])
-    )
+    if (get('paused') !== 'true' || get('ordinary-task-service') !== ordinarySourceMarker(config.ordinaryTaskService))
       deny();
     const tasks = db
       .prepare('select data from tasks order by coalesce(queue_at,created),rowid')

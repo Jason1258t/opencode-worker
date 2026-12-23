@@ -56,6 +56,8 @@ export function createApi(worker, scheduler = null) {
     try {
       const url = new URL(req.url, 'http://localhost');
       const parts = url.pathname.split('/').filter(Boolean);
+      if (config.ordinaryTaskService?.observeOnly && req.method !== 'GET')
+        return reply(403, { error: 'Режим наблюдения: только чтение' });
       if (req.method === 'PUT' && (req.url.startsWith('/queue/') || parts[0] === 'queue')) {
         const queueId = parseQueueAssignmentPath(req.url);
         if (!queueId) return reply(400, { error: 'Некорректная запись очереди' });

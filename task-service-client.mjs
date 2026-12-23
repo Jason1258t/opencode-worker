@@ -41,7 +41,7 @@ export function isTaskServiceInvocationScope(executorId, profileId) {
   );
 }
 
-export function createTaskServiceClient({ url, token, project, instanceId, timeoutMs = 10000 }) {
+function taskServiceTransport({ url, token, timeoutMs = 10000 }) {
   const base = new URL(url);
   valid(
     (base.protocol === 'https:' || (base.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(base.hostname))) &&
@@ -51,7 +51,7 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
       !base.search &&
       !base.hash,
   );
-  valid([project, instanceId, token].every((x) => typeof x === 'string' && x.trim()));
+  valid(typeof token === 'string' && token.trim());
   valid(Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000);
   async function call(path, method = 'GET', body) {
     let status;
@@ -76,6 +76,36 @@ export function createTaskServiceClient({ url, token, project, instanceId, timeo
       });
     }
   }
+  return call;
+}
+
+// One canonical queue read, not a series of independently filtered project reads.
+// This capability has no mutation methods and never relaxes a project-bound client.
+export function createTaskServiceQueueReader(options) {
+  const call = taskServiceTransport(options);
+  return {
+    async get(id) {
+      const row = await call(taskPath(id));
+      return task(row, id, row.project);
+    },
+    async queued() {
+      const limit = 1000;
+      const page = await call(
+        '/tasks?' + new URLSearchParams({ state: 'queued', sort: 'queued_at', limit, offset: 0 }),
+      );
+      valid(Array.isArray(page.tasks) && page.count === page.tasks.length && page.tasks.length < limit);
+      return page.tasks.map((row) => {
+        task(row, null, row.project);
+        valid(row.state === 'queued');
+        return row;
+      });
+    },
+  };
+}
+
+export function createTaskServiceClient({ project, instanceId, ...options }) {
+  valid([project, instanceId].every((x) => typeof x === 'string' && x.trim()));
+  const call = taskServiceTransport(options);
   const get = async (id) => task(await call(taskPath(id)), id, project);
   async function write(id, op, body, method = 'POST') {
     try {
