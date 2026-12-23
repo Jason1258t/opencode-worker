@@ -516,14 +516,12 @@ try {
         assert.equal(value.max_tokens, 256);
         assert.equal(req.headers.authorization, 'Bearer synthetic-upstream-credential-only');
         upstreamHits++;
-        res
-          .writeHead(200, { 'content-type': 'application/json' })
-          .end(
-            JSON.stringify({
-              choices: [{ message: { content: 'fixture-model-ok' }, finish_reason: 'stop' }],
-              usage: { total_tokens: 5 },
-            }),
-          );
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            choices: [{ message: { content: 'fixture-model-ok' }, finish_reason: 'stop' }],
+            usage: { total_tokens: 5 },
+          }),
+        );
       });
       await new Promise((resolve, reject) => {
         modelUpstream.once('error', reject);

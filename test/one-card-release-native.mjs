@@ -85,6 +85,7 @@ test(
     ];
     for (const file of names)
       sudo('install', '-o', 'root', '-g', 'root', '-m', '0644', resolve(file), join(runtime, file));
+    sudo('/bin/bash', resolve('copy-runtime-domains.sh'), resolve('.'), runtime);
 
     const store = join(tmp, 'pack');
     const ordinary = { id: 'fixture-worker', name: 'fixture-worker', role: 'worker' };
