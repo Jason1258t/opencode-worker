@@ -185,3 +185,62 @@ export async function auditProjects(projects, tasks, end) {
 
 // Повторная сверка локальной копии перед отдельно разрешённой операцией менеджера.
 export { git as workspaceGit };
+
+// Прямой контроллер не владеет расписанием системного таймера.
+export function externalWeekly(config) {
+  return config.strictDirectPanel === true && Boolean(config.weeklyWorkspaceAuditJobId);
+}
+
+function readPrivateJson(file, uid) {
+  if (fs.realpathSync(file) !== file) throw Error('Подмена пути расписания');
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.uid !== uid || st.nlink !== 1 || st.mode & 0o022 || st.size > 1048576)
+      throw Error('Недоверенный источник расписания');
+    const data = Buffer.alloc(st.size + 1);
+    if (fs.readSync(fd, data) !== st.size) throw Error('Расписание изменилось');
+    return JSON.parse(data.subarray(0, st.size).toString());
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function weeklySnapshotJob(config, scheduler, read = readPrivateJson) {
+  const id = config.weeklyWorkspaceAuditJobId;
+  if (!id) return null;
+  try {
+    let source = config;
+    let jobs = scheduler?.list() ?? [];
+    if (externalWeekly(config)) {
+      if (jobs.some((j) => ['scheduled', 'running'].includes(j.status) && usesWeeklyAudit(j, id))) return null;
+      source = read('/etc/ocw-direct/weekly.json', 0);
+      if (
+        source.weeklyWorkspaceAuditJobId !== id ||
+        source.stateDir !== '/var/lib/ocworker/control' ||
+        source.stateDir === config.stateDir
+      )
+        return null;
+      const store = read(source.stateDir + '/schedule.json', process.getuid());
+      if (store.version !== 1) return null;
+      jobs = store.jobs;
+    }
+    const matches = jobs.filter((j) => j.id === id);
+    if (matches.length !== 1) return null;
+    const [job] = matches;
+    checkWeeklyJob(job, jobs, source);
+    if (externalWeekly(config)) {
+      if (job.kind || job.args.length !== 2 || job.args[1] !== '--json') return null;
+      const audit = job.lastResult?.audit;
+      if (
+        audit &&
+        (!Array.isArray(audit.projects) ||
+          !isDeepStrictEqual(audit.projects.map((p) => p.project).sort(), Object.keys(source.projects).sort()))
+      )
+        return { ...job, lastResult: null };
+    }
+    return job;
+  } catch {
+    return null;
+  }
+}

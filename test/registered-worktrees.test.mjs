@@ -676,3 +676,57 @@ test('прерванные команды без однозначной прив
     });
   }
 });
+
+import { weeklySnapshotJob } from '../weekly-workspace-audit.mjs';
+import { workspaceTelemetry } from '../workspace-telemetry.mjs';
+test('прямой Офис читает единственный внешний weekly и не запускает копию', async (t) => {
+  const { config, project } = registry(t);
+  const cwd = project('only');
+  const id = 'sch-fixture';
+  const scheduler = new Scheduler(config, () => assert.fail('повтор аудита'));
+  const job = scheduler.add({ ...weekly, cwd });
+  const source = {
+    weeklyWorkspaceAuditJobId: id,
+    stateDir: '/var/lib/ocworker/control',
+    projects: { ...config.projects },
+  };
+  for (let i = 1; i < 19; i++) source.projects['repo' + i] = { repo: '/fixture/' + i };
+  const rows = Object.keys(source.projects).map((project) => ({ project, counts: { dirty: 1 } }));
+  const external = {
+    ...job,
+    id,
+    lastResult: { finishedAt: 123, code: 0, audit: { complete: true, dryRun: true, projects: rows } },
+  };
+  const store = { version: 1, jobs: [external] };
+  const read = (file) => (file === '/etc/ocw-direct/weekly.json' ? source : store);
+  Object.assign(config, { strictDirectPanel: true, weeklyWorkspaceAuditJobId: id });
+  const snapshot = () => weeklySnapshotJob(config, scheduler, read);
+  assert.equal(snapshot(), null);
+  assert.throws(() => scheduler.add({ ...weekly, cwd }), /таймер/);
+  await scheduler.runDue();
+  assert.match(job.lastError, /таймер/);
+  scheduler.cancel(job.id);
+  const before = JSON.stringify(store);
+  const view = workspaceTelemetry({ job: snapshot(), jobId: id, tasks: [] });
+  assert.equal(view.weekly.lastAudit.projectCount, 19);
+  assert.equal(view.weekly.lastAudit.counts.dirty, 19);
+  assert.equal(JSON.stringify(store), before);
+  external.runAt++;
+  assert.equal(snapshot().runAt, external.runAt);
+  rows.pop();
+  assert.equal(snapshot().lastResult, null);
+  store.jobs.push({ ...external });
+  assert.equal(snapshot(), null);
+  store.jobs.pop();
+  external.args = ['scripts/workspaces.mjs', '--apply', '--remote', '--json'];
+  assert.equal(snapshot(), null);
+  external.args = weekly.args;
+  source.weeklyWorkspaceAuditJobId = 'sch-wrong';
+  assert.equal(snapshot(), null);
+  assert.equal(
+    weeklySnapshotJob(config, scheduler, () => {
+      throw Error('нет прав');
+    }),
+    null,
+  );
+});

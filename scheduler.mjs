@@ -2,7 +2,7 @@
 // Задания хранятся в <stateDir>/schedule.json (атомарная запись, 0600),
 // выполняются циклом serve.mjs от имени пользователя воркера. Каждое задание
 // перед запуском проходит проверку protected-paths (как и `ocw run`).
-import { auditProjects, checkWeeklyJob, usesWeeklyAudit } from './weekly-workspace-audit.mjs';
+import { auditProjects, checkWeeklyJob, externalWeekly, usesWeeklyAudit } from './weekly-workspace-audit.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -158,6 +158,8 @@ export class Scheduler {
       lastResult: null,
       lastError: null,
     };
+    if (externalWeekly(this.config) && usesWeeklyAudit(job, this.config.weeklyWorkspaceAuditJobId))
+      throw Error('Еженедельную проверку выполняет системный таймер');
     this.jobs.push(job);
     this.save();
     return job;
@@ -298,6 +300,7 @@ export class Scheduler {
     }
     try {
       if (usesWeeklyAudit(job, this.config.weeklyWorkspaceAuditJobId)) {
+        if (externalWeekly(this.config)) throw Error('Еженедельную проверку выполняет системный таймер');
         checkWeeklyJob(job, this.jobs, this.config);
         let tasks;
         try {

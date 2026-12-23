@@ -1,4 +1,4 @@
-import { checkWeeklyJob } from './weekly-workspace-audit.mjs';
+import { weeklySnapshotJob } from './weekly-workspace-audit.mjs';
 import { workspaceTelemetry } from './workspace-telemetry.mjs';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -1328,12 +1328,7 @@ export class Worker {
     return null;
   }
   async snapshot(statisticsProtocol) {
-    let workspaceJob = this.scheduler?.get(this.config.weeklyWorkspaceAuditJobId);
-    try {
-      if (workspaceJob) checkWeeklyJob(workspaceJob, this.scheduler.list(), this.config);
-    } catch {
-      workspaceJob = null;
-    }
+    const workspaceJob = weeklySnapshotJob(this.config, this.scheduler);
     const tasks = this.store.list();
     const workspaceResults = new Map(
       this.store.recentWorkspaceReports(40).map((row) => [`${row.taskId}:${row.number}`, row]),
