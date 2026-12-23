@@ -43,7 +43,7 @@ outbox записываются одной транзакцией только �
 установщик проекты не клонирует. Включает linger и user service `ocw`. Для выделенного пользователя делегирует
 cpu/io/memory/pids; конфиги стенда, Ollama, Docker, AutoLab и разделы дисков не меняет. Требуется доступ к npm и GitHub.
 
-Безопасное обновление (`update.sh`) и самообновление вызывают `setup-tools.sh --install`: ставят только недостающие
+Первичная установка, безопасное обновление (`update.sh`) и самообновление вызывают `setup-tools.sh --install`: ставят только недостающие
 базовые пакеты из настроенных репозиториев Ubuntu, без общего upgrade. Проверка без изменений:
 `bash /opt/opencode-worker/setup-tools.sh --check`.
 Набор включает Git/SSH, curl/wget и CA, ZIP/tar/gzip/bzip2/xz/zstd/7z, ripgrep/jq, patch/diff/file/rsync,

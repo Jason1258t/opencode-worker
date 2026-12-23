@@ -17,6 +17,20 @@ jobs:
       - run: npm run check
       - run: sudo -n "$(command -v node)" test/trusted-quota-custody.mjs
 
+  install-tools-argv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          image='docker.io/library/node@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
+          docker pull "$image"
+          docker run --rm --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
+            -e OCW_INSTALL_FIXTURE=networkless-oci "$image" bash /src/test/install-tools-argv-linux.sh
+
   daily-report-pack:
     runs-on: ubuntu-latest
     steps:

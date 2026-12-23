@@ -26,7 +26,7 @@ cp "$WORKER_CLONE/repo/README.md" "$worker_code/README.md"
 cp "$WORKER_CLONE/repo/config.example.json" "$WORKER_CLONE/repo/package.json" "$worker_code/"
 cp "$WORKER_CLONE/repo/protected-paths.json" "$WORKER_CLONE/repo/tools.json" "$WORKER_CLONE/repo/tools.example.json" "$worker_code/"
 # Установка базовых утилит из настроенных репозиториев (требует root).
-bash "$worker_code/setup-tools.sh --install"
+bash "$worker_code/setup-tools.sh" --install
 if [[ -f "$WORKER_CLONE/repo/REVISION" ]]; then
   cp "$WORKER_CLONE/repo/REVISION" "$worker_code/REVISION"
 else
