@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, normalize } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
+import { readPostAuditOrigins, originMatches } from './post-audit-origin.mjs';
 const deny = () => {
   throw Error('Инженерная очередь удержана: нет подтверждённой миграции');
 };
@@ -180,7 +181,11 @@ export function validateMigrationGate(gate, { stateDir, uid, sourceMarker }) {
   );
   return gate;
 }
-export function engineeringMigrationGate(gate, binding, { now = Date.now, queueTtlMs = 15000 } = {}) {
+export function engineeringMigrationGate(
+  gate,
+  binding,
+  { now = Date.now, queueTtlMs = 15000, readOrigins = () => [] } = {},
+) {
   gate = structuredClone(validateMigrationGate(gate, binding));
   const usable = () =>
     (gate.mode === 'new-origin' || (gate.mode === 'release' && !gate.globalHold)) &&
@@ -194,19 +199,42 @@ export function engineeringMigrationGate(gate, binding, { now = Date.now, queueT
       row.claimHolder === null &&
       row.doneAt === null &&
       row.result === null);
+  let dynamic = [],
+    dynamicRows = new Set(),
+    dynamicObservedAt = 0;
+  const activeDynamic = () =>
+    dynamic.filter(
+      (p) =>
+        dynamicRows.has(p.seed.devId) &&
+        now() >= p.issuedAt &&
+        now() < p.releaseUntil &&
+        now() >= dynamicObservedAt &&
+        now() - dynamicObservedAt <= Math.min(queueTtlMs, 60000),
+    );
   let observed = false,
     observedAt = 0,
     observedIds = new Set();
   const ready = () => observed && usable() && now() - observedAt <= Math.min(queueTtlMs, 60000) && now() >= observedAt;
   return Object.freeze({
     gate: structuredClone(gate),
-    canResume: ready,
+    canResume: () => ready() || activeDynamic().length > 0,
+    records() {
+      return readOrigins();
+    },
+    adoptable() {
+      return structuredClone(activeDynamic());
+    },
     inspect() {
       return {
         schema: 1,
         mode: gate.mode,
         globalHold: gate.globalHold,
-        ready: ready(),
+        ready: ready() || activeDynamic().length > 0,
+        postAudit: dynamic.map((p) => ({
+          ...p.seed,
+          releaseUntil: p.releaseUntil,
+          ready: activeDynamic().includes(p),
+        })),
         cutCreatedAt: gate.createdAt,
         releaseUntil: gate.releaseUntil,
         auditReportSha256: gate.auditReportSha256,
@@ -253,9 +281,42 @@ export function engineeringMigrationGate(gate, binding, { now = Date.now, queueT
       observed = false;
       observedAt = 0;
       observedIds = new Set();
+      dynamicRows = new Set();
+      dynamicObservedAt = 0;
     },
     observe(rows, localTasks = []) {
-      observedIds = new Set(Array.isArray(rows) ? rows.map((r) => r.id) : []);
+      dynamicRows = new Set();
+      dynamicObservedAt = 0;
+      observed = false;
+      dynamic = readOrigins();
+      const full =
+        Array.isArray(rows) &&
+        rows.every(
+          (r, i) =>
+            positive(r.id) &&
+            positive(r.queuedAt) &&
+            r.status === 'queued' &&
+            r.workerMayTake === true &&
+            (!i || rows[i - 1].queuedAt < r.queuedAt || (rows[i - 1].queuedAt === r.queuedAt && rows[i - 1].id < r.id)),
+        ) &&
+        new Set(rows.map((r) => r.id)).size === rows.length;
+      if (full) {
+        for (const p of dynamic) {
+          const row = rows.find((r) => r.id === p.seed.devId);
+          const locals = localTasks.filter((t) => t.id === p.seed.queueId || t.devId === p.seed.devId);
+          if (
+            row &&
+            originMatches(row, p) &&
+            locals.length <= 1 &&
+            (!locals.length || migrationDigest(JSON.stringify(locals[0])) === p.seed.taskSha256)
+          )
+            dynamicRows.add(p.seed.devId);
+        }
+        dynamicObservedAt = now();
+      }
+      // Only signed dynamic identities may be removed from legacy exact-cut comparison.
+      const legacyRows = Array.isArray(rows) ? rows.filter((r) => !dynamic.some((p) => p.seed.devId === r.id)) : rows;
+      observedIds = new Set(Array.isArray(legacyRows) ? legacyRows.map((r) => r.id) : []);
       // The exact approved incarnation may leave the queue after its own
       // supervised reservation. That is not evidence that dispatch is safe:
       // the independent consumed/permit guard remains mandatory.
@@ -284,8 +345,8 @@ export function engineeringMigrationGate(gate, binding, { now = Date.now, queueT
       });
       observed =
         usable() &&
-        Array.isArray(rows) &&
-        rows.every(
+        Array.isArray(legacyRows) &&
+        legacyRows.every(
           (r) =>
             r.workerMayTake === true &&
             r.status === 'queued' &&
@@ -294,19 +355,28 @@ export function engineeringMigrationGate(gate, binding, { now = Date.now, queueT
               gate.seed.find((s) => s.devId === r.id),
             ),
         ) &&
-        same(rows.map(canonicalTuple), expected);
+        same(legacyRows.map(canonicalTuple), expected);
       observedAt = observed ? now() : 0;
-      return observed;
+      return observed || activeDynamic().length > 0;
     },
     allows(task, row = null) {
       if (
-        !ready() ||
         !['pending', 'blocked'].includes(task?.status) ||
         !Array.isArray(task.attempts) ||
         task.attempts.length ||
         task.trackerQueueHold
       )
         return false;
+      const post = activeDynamic().find(
+        (p) =>
+          p.seed.queueId === task.id &&
+          p.seed.devId === task.devId &&
+          p.seed.project === task.project &&
+          p.seed.generation === task.queueGeneration,
+      );
+      if (post)
+        return migrationDigest(JSON.stringify(task)) === post.seed.taskSha256 && (!row || originMatches(row, post));
+      if (!ready()) return false;
       const seed = gate.seed.find(
         (r) =>
           r.queueId === task.id &&
@@ -335,8 +405,13 @@ export function engineeringMigrationGate(gate, binding, { now = Date.now, queueT
 export function loadEngineeringMigration(path, binding) {
   const bytes = readRootMigrationFile(path);
   const gate = validateMigrationGate(JSON.parse(bytes), binding);
+  const digest = migrationDigest(bytes);
   return {
-    digest: migrationDigest(bytes),
-    ...engineeringMigrationGate(gate, binding, { queueTtlMs: binding.queueTtlMs ?? 15000 }),
+    digest,
+    ...engineeringMigrationGate(gate, binding, {
+      queueTtlMs: binding.queueTtlMs ?? 15000,
+      readOrigins: () =>
+        readPostAuditOrigins(path + '.origins', gate, digest, { readRootMigrationFile, rootMigrationDirectory }),
+    }),
   };
 }

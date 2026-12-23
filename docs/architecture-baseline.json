@@ -96,7 +96,7 @@
       "id": "direct-storage:7caeaf1066e49c4a40494e0b61c6ba264616ef556be1ecd785add1dd177685e0:1",
       "kind": "direct-storage",
       "file": "api.mjs",
-      "line": 103,
+      "line": 109,
       "column": 81,
       "site": "store.db",
       "owner": "control"
@@ -105,7 +105,7 @@
       "id": "direct-storage:399d327eb8c33c5ff86a5e9001b40d3d925434bce6346cdb59615553794f2a8d:1",
       "kind": "direct-storage",
       "file": "api.mjs",
-      "line": 105,
+      "line": 111,
       "column": 38,
       "site": "store.db",
       "owner": "control"
@@ -114,7 +114,7 @@
       "id": "direct-storage:7a13cb9f4108fcd1566a03654d0652b9f83221b5b42ce57af8f8e6f2939ea85c:1",
       "kind": "direct-storage",
       "file": "api.mjs",
-      "line": 108,
+      "line": 114,
       "column": 79,
       "site": "store.db",
       "owner": "control"
@@ -141,7 +141,7 @@
       "id": "legacy-edge:a792d6a2576a49b1b938697c24e227077eee70ca70c0ed997e074464a81c1f4a:1",
       "kind": "legacy-edge",
       "file": "bounded-executor-admission.mjs",
-      "line": 7,
+      "line": 9,
       "column": 8,
       "site": "bounded-executor-admission.mjs->ordinary-execution.mjs",
       "owner": "tasks"
@@ -150,7 +150,7 @@
       "id": "legacy-edge:e415f570ca013ff8ac3f9a4ecf32ca8f04fe65b6753b676ebc987910e1abc995:1",
       "kind": "legacy-edge",
       "file": "bounded-executor-admission.mjs",
-      "line": 8,
+      "line": 10,
       "column": 40,
       "site": "bounded-executor-admission.mjs->assessment.mjs",
       "owner": "tasks"
@@ -159,7 +159,7 @@
       "id": "legacy-edge:e08494266c5c60c6a2ec28511e9d90e671237f285cccd5141c3ddf3c01d9125f:1",
       "kind": "legacy-edge",
       "file": "bounded-executor-admission.mjs",
-      "line": 9,
+      "line": 11,
       "column": 38,
       "site": "bounded-executor-admission.mjs->queue-assignment.mjs",
       "owner": "tasks"
@@ -168,7 +168,7 @@
       "id": "legacy-edge:51f002ced7fc206d4cfea98b72c6a91a41019f5e00af9ee8b4420ffdb3f43b46:1",
       "kind": "legacy-edge",
       "file": "bounded-model-profile.mjs",
-      "line": 1,
+      "line": 2,
       "column": 42,
       "site": "bounded-model-profile.mjs->freellmapi.mjs",
       "owner": "providers"
@@ -177,7 +177,7 @@
       "id": "legacy-edge:6b09c29d038c2b08600a9b88694d23109ae60b9a00734d91c63fea8fb52d4474:1",
       "kind": "legacy-edge",
       "file": "bounded-model-profile.mjs",
-      "line": 2,
+      "line": 3,
       "column": 71,
       "site": "bounded-model-profile.mjs->ordinary-execution.mjs",
       "owner": "providers"
@@ -186,7 +186,7 @@
       "id": "process-launch:780c6243c9b3fdf807b6ff24b127e9beb1e8d04ea25fd68d39b04a802a499066:1",
       "kind": "process-launch",
       "file": "check-distribution.mjs",
-      "line": 141,
+      "line": 165,
       "column": 7,
       "site": "execFileSync:process.execPath",
       "owner": "updates"
@@ -195,7 +195,7 @@
       "id": "process-launch:78e701b83a2748bf3b3a4a795a69e72ee17b0d6d3469018f6def8198b2fccece:1",
       "kind": "process-launch",
       "file": "check-distribution.mjs",
-      "line": 143,
+      "line": 167,
       "column": 7,
       "site": "execFileSync:bash",
       "owner": "updates"
@@ -213,7 +213,7 @@
       "id": "legacy-edge:574039069f697ea6143c587909d7a2f63161df97a4fe1852561042b2f51809b6:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 4,
+      "line": 5,
       "column": 8,
       "site": "config.mjs->bounded-executor-admission.mjs",
       "owner": "app"
@@ -222,7 +222,7 @@
       "id": "legacy-edge:9f73b928de5f5b96c7d3b718120323b42f2654ba0205ca4ef320f258036ae31b:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 5,
+      "line": 6,
       "column": 45,
       "site": "config.mjs->tracker-private-route.mjs",
       "owner": "app"
@@ -231,7 +231,7 @@
       "id": "legacy-edge:d310aeeb18449faa42e613c44d2e6a46ef977f9a58982a4ace0986aa7029736a:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 6,
+      "line": 7,
       "column": 38,
       "site": "config.mjs->trusted-quota.mjs",
       "owner": "app"
@@ -240,7 +240,7 @@
       "id": "legacy-edge:c81ee8b78f86f80c46e0f74da0dd422ee2a5f90b289f32bd9336566dadee710b:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 11,
+      "line": 12,
       "column": 8,
       "site": "config.mjs->trusted-screenshot.mjs",
       "owner": "app"
@@ -249,7 +249,7 @@
       "id": "legacy-edge:084c62e4bdb896af58fee3101e9e706222ff87f06c695c2918f1ef32b07cdbb3:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 12,
+      "line": 13,
       "column": 75,
       "site": "config.mjs->ordinary-execution.mjs",
       "owner": "app"
@@ -258,7 +258,7 @@
       "id": "legacy-edge:731f72b865091c4c91ad7fbc81671b15f306e1c41f29bf6b6ac00b9e734a8e7e:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 13,
+      "line": 14,
       "column": 49,
       "site": "config.mjs->pilot-workspace.mjs",
       "owner": "app"
@@ -267,7 +267,7 @@
       "id": "legacy-edge:07ab789763be5d2fe0ae2aa375b342b1f16af060015a5676034142b169e499be:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 14,
+      "line": 15,
       "column": 32,
       "site": "config.mjs->project-profiles.mjs",
       "owner": "app"
@@ -276,7 +276,7 @@
       "id": "legacy-edge:c3a68b996a9aa930dde4a5e6280be3f09c8c4024ea36618a7d05696aad6a23f0:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 18,
+      "line": 19,
       "column": 37,
       "site": "config.mjs->model.mjs",
       "owner": "app"
@@ -285,7 +285,7 @@
       "id": "legacy-edge:1f8217ff18fa6a04614ad96a73791ec99d29de280ca1b54089c23f976133e071:1",
       "kind": "legacy-edge",
       "file": "config.mjs",
-      "line": 19,
+      "line": 20,
       "column": 33,
       "site": "config.mjs->version.mjs",
       "owner": "app"
@@ -1186,7 +1186,7 @@
       "kind": "legacy-edge",
       "file": "ordinary-execute.mjs",
       "line": 6,
-      "column": 51,
+      "column": 73,
       "site": "ordinary-execute.mjs->ordinary-execution.mjs",
       "owner": "execution"
     },
@@ -1248,7 +1248,7 @@
       "id": "legacy-edge:fa81c00d24c51f8fa2f24f4f874a12e4af743eb0ef84e047f38361ca2d68721a:1",
       "kind": "legacy-edge",
       "file": "ordinary-execution.mjs",
-      "line": 4,
+      "line": 10,
       "column": 32,
       "site": "ordinary-execution.mjs->project-profiles.mjs",
       "owner": "execution"
@@ -1266,7 +1266,7 @@
       "id": "legacy-edge:f2565a001d914fcc157803da9d01a4c98eeb994c2859daa3bb822c915bc42667:1",
       "kind": "legacy-edge",
       "file": "ordinary-fixed-unit.mjs",
-      "line": 10,
+      "line": 11,
       "column": 38,
       "site": "ordinary-fixed-unit.mjs->ordinary-execution.mjs",
       "owner": "execution"
@@ -1275,7 +1275,7 @@
       "id": "legacy-edge:61baa0ed1de65e97ff3afc5f789558c317c99454e486b2da873c6a05543e121a:1",
       "kind": "legacy-edge",
       "file": "ordinary-fixed-unit.mjs",
-      "line": 11,
+      "line": 12,
       "column": 44,
       "site": "ordinary-fixed-unit.mjs->bounded-model-profile.mjs",
       "owner": "execution"
@@ -1284,7 +1284,7 @@
       "id": "legacy-edge:4531464ce9ae60058915c19ce2147866bc24ef603f8411ad424abf81d70c38bb:1",
       "kind": "legacy-edge",
       "file": "ordinary-fixed-unit.mjs",
-      "line": 12,
+      "line": 13,
       "column": 38,
       "site": "ordinary-fixed-unit.mjs->ordinary-execute.mjs",
       "owner": "execution"
@@ -1293,7 +1293,7 @@
       "id": "legacy-edge:37ab4a78eac34de0d694ff71073eccbaf1afc0f1e6c8ce4c0572edbe0d033b7f:1",
       "kind": "legacy-edge",
       "file": "ordinary-fixed-unit.mjs",
-      "line": 307,
+      "line": 322,
       "column": 63,
       "site": "ordinary-fixed-unit.mjs->supervised-broker.mjs",
       "owner": "execution"
@@ -1365,8 +1365,8 @@
       "id": "legacy-edge:6620c20260c86c05465181687e52525ceabfd47a3be4a09fdf71917a2ef209cd:1",
       "kind": "legacy-edge",
       "file": "ordinary-task-service.mjs",
-      "line": 1,
-      "column": 41,
+      "line": 5,
+      "column": 71,
       "site": "ordinary-task-service.mjs->task-service-client.mjs",
       "owner": "tasks"
     },
@@ -1375,7 +1375,7 @@
       "kind": "legacy-edge",
       "file": "ordinary-tracker-admission.mjs",
       "line": 1,
-      "column": 53,
+      "column": 75,
       "site": "ordinary-tracker-admission.mjs->ordinary-execution.mjs",
       "owner": "tasks"
     },
@@ -1959,8 +1959,8 @@
       "id": "legacy-edge:8523eb5577d372446ba46e3f89713ebc1b06f7d7ac581c2ce668bdf08daf4852:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 4,
-      "column": 58,
+      "line": 9,
+      "column": 8,
       "site": "serve.mjs->ordinary-task-service.mjs",
       "owner": "app"
     },
@@ -1968,7 +1968,7 @@
       "id": "legacy-edge:5404e0c5019b7167e060fd40874912cc8fa2e04d1386e3f8cfcacec2f214b894:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 5,
+      "line": 10,
       "column": 35,
       "site": "serve.mjs->direct-channel.mjs",
       "owner": "app"
@@ -1977,7 +1977,7 @@
       "id": "legacy-edge:a6d60d48dc5e77228711c277d2fd4187478915deb1db55ef8895b75bba795a21:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 6,
+      "line": 11,
       "column": 24,
       "site": "serve.mjs->worker.mjs",
       "owner": "app"
@@ -1986,7 +1986,7 @@
       "id": "legacy-edge:3f37426dbdda328fc1063d8639942e39fbdd0937a850b23bae667f4490aef653:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 7,
+      "line": 12,
       "column": 38,
       "site": "serve.mjs->operator-control.mjs",
       "owner": "app"
@@ -1995,7 +1995,7 @@
       "id": "legacy-edge:044c4307e16533a7399ea14fb8f8cdc4cdbc688a6d5b3fd880df3b57e0c21edc:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 8,
+      "line": 13,
       "column": 27,
       "site": "serve.mjs->api.mjs",
       "owner": "app"
@@ -2004,7 +2004,7 @@
       "id": "legacy-edge:9305e721125d2385f654f5562d814dfca0a980918deac5688a3ec12deb1c90b0:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 9,
+      "line": 14,
       "column": 39,
       "site": "serve.mjs->v1-diagnostic.mjs",
       "owner": "app"
@@ -2013,7 +2013,7 @@
       "id": "legacy-edge:247e2650efb5c4bbdc8783c0f2813784459f51d9e6b4e828203e6a82d3bdadc8:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 10,
+      "line": 15,
       "column": 31,
       "site": "serve.mjs->model.mjs",
       "owner": "app"
@@ -2022,7 +2022,7 @@
       "id": "legacy-edge:b4e722b89f5f98471bff70e3e7d76532faa4a5664bf4e91bd87b63be5b770f3a:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 11,
+      "line": 16,
       "column": 39,
       "site": "serve.mjs->tracker-tfc-plans.mjs",
       "owner": "app"
@@ -2031,7 +2031,7 @@
       "id": "legacy-edge:cea749ab413c8bd4b8115f4bb42daa404ce7c2135bddfec011de188681b66804:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 12,
+      "line": 17,
       "column": 27,
       "site": "serve.mjs->scheduler.mjs",
       "owner": "app"
@@ -2040,7 +2040,7 @@
       "id": "legacy-edge:6e579841cdc9982c867e33b8495e471ae29c6124879c11303b6b1b8587891399:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 14,
+      "line": 19,
       "column": 34,
       "site": "serve.mjs->daily-report-input.mjs",
       "owner": "app"
@@ -2049,7 +2049,7 @@
       "id": "legacy-edge:9d6de0e2ed11c556676200655f6cb7af501d31da550049286fc57e57b094dbdd:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 15,
+      "line": 20,
       "column": 35,
       "site": "serve.mjs->daily-report-publisher.mjs",
       "owner": "app"
@@ -2058,7 +2058,7 @@
       "id": "direct-storage:d3c3e9a11503b10a5f5885848a2fa0b3b6c0f151d7216162492e242c0ea4d376:1",
       "kind": "direct-storage",
       "file": "serve.mjs",
-      "line": 57,
+      "line": 70,
       "column": 62,
       "site": "worker.store.db",
       "owner": "app"
@@ -2067,7 +2067,7 @@
       "id": "legacy-edge:5e3d22de53fd978e777bc00c997bd99be3b3401ceb2dc86369d6501fab22341e:1",
       "kind": "legacy-edge",
       "file": "serve.mjs",
-      "line": 61,
+      "line": 77,
       "column": 43,
       "site": "serve.mjs->supervised-runtime.mjs",
       "owner": "app"
@@ -2076,7 +2076,7 @@
       "id": "direct-storage:d5a52ae02c138e0ca3320f46d965c882d65ca7d50a4dcc0d946b344c87b5a92b:1",
       "kind": "direct-storage",
       "file": "serve.mjs",
-      "line": 186,
+      "line": 205,
       "column": 41,
       "site": "worker.store.db",
       "owner": "app"
@@ -2221,7 +2221,7 @@
       "kind": "legacy-edge",
       "file": "store.mjs",
       "line": 1,
-      "column": 39,
+      "column": 55,
       "site": "store.mjs->quality-cases.mjs",
       "owner": "storage"
     },
@@ -2256,7 +2256,7 @@
       "id": "legacy-edge:efb595c826bd4762c9bc7a11de27213d79d87cd1ac239e77cdc9c67d522b60eb:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 3,
+      "line": 4,
       "column": 31,
       "site": "supervised-admission.mjs->supervised-broker-cli.mjs",
       "owner": "tasks"
@@ -2265,7 +2265,7 @@
       "id": "legacy-edge:b9511e96ec0cb595746f4487796e069144bdd2a095e675afae2a5aef2badb595:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 4,
+      "line": 5,
       "column": 59,
       "site": "supervised-admission.mjs->supervised-broker.mjs",
       "owner": "tasks"
@@ -2274,7 +2274,7 @@
       "id": "legacy-edge:a8fd8917ada50027915269abb9ea02b8e3c4897ec23d9c534d470b29b5960f73:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 5,
+      "line": 6,
       "column": 47,
       "site": "supervised-admission.mjs->bounded-executor-admission.mjs",
       "owner": "tasks"
@@ -2283,7 +2283,7 @@
       "id": "legacy-edge:8b98739be509f473ce5dc02e12469836f41746265f8818cb4a132479a3857389:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 6,
+      "line": 7,
       "column": 41,
       "site": "supervised-admission.mjs->supervised-pair.mjs",
       "owner": "tasks"
@@ -2292,7 +2292,7 @@
       "id": "legacy-edge:89c57b95a18a5bee85f46c825527447153e27167647aea6f8d6168782c9f8c6f:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 7,
+      "line": 8,
       "column": 34,
       "site": "supervised-admission.mjs->supervised-launcher.mjs",
       "owner": "tasks"
@@ -2301,7 +2301,7 @@
       "id": "legacy-edge:d9196f3bb1b43aaea0dd3c7618bc3b2c3a8564add634240bbd0265d6d7699a60:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 8,
+      "line": 9,
       "column": 57,
       "site": "supervised-admission.mjs->task-service-reconciliation.mjs",
       "owner": "tasks"
@@ -2310,7 +2310,7 @@
       "id": "legacy-edge:7862e12ecc1d1e6fb61244222828fd4b0b3738077b55da6f282d23d39a692e27:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 9,
+      "line": 10,
       "column": 41,
       "site": "supervised-admission.mjs->task-service-client.mjs",
       "owner": "tasks"
@@ -2319,7 +2319,7 @@
       "id": "legacy-edge:8ccdb72f5bb2fb9701234e78218feef1907810bba58d232eda6920235bfbd283:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 10,
+      "line": 11,
       "column": 79,
       "site": "supervised-admission.mjs->supervised-registration.mjs",
       "owner": "tasks"
@@ -2328,7 +2328,7 @@
       "id": "legacy-edge:690181b1d77ab4e51cfeefde7a69c1eefee46b80d6831d34d7d60165c2c5042b:1",
       "kind": "legacy-edge",
       "file": "supervised-admission.mjs",
-      "line": 11,
+      "line": 12,
       "column": 35,
       "site": "supervised-admission.mjs->ordinary-tracker-admission.mjs",
       "owner": "tasks"
@@ -2337,7 +2337,7 @@
       "id": "direct-storage:d6f1ec1b44908efff3fce4a3f843a42ee803c5aa07d76a9ad009fcd01bd469a2:1",
       "kind": "direct-storage",
       "file": "supervised-admission.mjs",
-      "line": 136,
+      "line": 147,
       "column": 3,
       "site": "store.db",
       "owner": "tasks"
@@ -2346,7 +2346,7 @@
       "id": "direct-storage:0438a0d5367e44a39cc41e96838ae81ad97e95e0d7492e55b3aab7d4a87ac0d4:1",
       "kind": "direct-storage",
       "file": "supervised-admission.mjs",
-      "line": 151,
+      "line": 162,
       "column": 5,
       "site": "store.db",
       "owner": "tasks"
@@ -2355,7 +2355,7 @@
       "id": "direct-storage:a9d93938ddc2660490b6dfcc47d81e5edf61484875ec2eb46648aeed3746315e:1",
       "kind": "direct-storage",
       "file": "supervised-admission.mjs",
-      "line": 153,
+      "line": 164,
       "column": 5,
       "site": "store.db",
       "owner": "tasks"
@@ -2391,7 +2391,7 @@
       "id": "legacy-edge:0d51715cef83b815c1806d4acf45fa07fb3ce6e848036d82765419d003515a48:1",
       "kind": "legacy-edge",
       "file": "supervised-broker.mjs",
-      "line": 3,
+      "line": 4,
       "column": 52,
       "site": "supervised-broker.mjs->supervised-task-authority-config.mjs",
       "owner": "control-boundary"
@@ -2400,7 +2400,7 @@
       "id": "legacy-edge:e87742aaff17934d30dc38323a1f78e8208e0711aa5e2a47c847ec0fd1974401:1",
       "kind": "legacy-edge",
       "file": "supervised-broker.mjs",
-      "line": 11,
+      "line": 12,
       "column": 40,
       "site": "supervised-broker.mjs->supervised-process-witness.mjs",
       "owner": "control-boundary"
@@ -2409,7 +2409,7 @@
       "id": "process-launch:fae0e62e80f96ee328a96847223836461965843d75baa43e81284cbb81c40fc2:1",
       "kind": "process-launch",
       "file": "supervised-broker.mjs",
-      "line": 261,
+      "line": 264,
       "column": 16,
       "site": "execFileSync:/usr/bin/busctl",
       "owner": "control-boundary"
@@ -2418,7 +2418,7 @@
       "id": "process-launch:6eab8506b9f091338ba7edfec9819c707e068da875442b9e57f2ff1c7f517268:1",
       "kind": "process-launch",
       "file": "supervised-broker.mjs",
-      "line": 281,
+      "line": 284,
       "column": 16,
       "site": "execFileSync:/usr/bin/systemctl",
       "owner": "control-boundary"
@@ -2427,7 +2427,7 @@
       "id": "process-launch:8a967be4cdb85b13d8cd18d667154c55fa98df980f897e29bd2b84fa9e7f08a0:1",
       "kind": "process-launch",
       "file": "supervised-broker.mjs",
-      "line": 477,
+      "line": 480,
       "column": 16,
       "site": "execFileSync:/usr/bin/busctl",
       "owner": "control-boundary"
@@ -2436,7 +2436,7 @@
       "id": "process-launch:2b3686491416488e956317bf460ff716f50c359050fc692118dfe8740cd3edc2:1",
       "kind": "process-launch",
       "file": "supervised-broker.mjs",
-      "line": 956,
+      "line": 1050,
       "column": 9,
       "site": "execFileSync:/usr/bin/systemctl",
       "owner": "control-boundary"
@@ -2445,7 +2445,7 @@
       "id": "process-launch:bca141349a0dc8ffda99dbe5250d192a4d96b684d6d2f705bff82aca9fead567:1",
       "kind": "process-launch",
       "file": "supervised-broker.mjs",
-      "line": 1213,
+      "line": 1307,
       "column": 7,
       "site": "execFileSync:/usr/bin/systemctl",
       "owner": "control-boundary"
@@ -2526,7 +2526,7 @@
       "id": "legacy-edge:83d78f06f196b6881c4e26afae573e4954e38d0872d680f68ed39c5cedec2292:1",
       "kind": "legacy-edge",
       "file": "supervised-gate-service.mjs",
-      "line": 1,
+      "line": 2,
       "column": 32,
       "site": "supervised-gate-service.mjs->quota-report.mjs",
       "owner": "control"
@@ -2535,7 +2535,7 @@
       "id": "legacy-edge:8ab669354266c428cd6a3200005c257ea0b3e2e811def5244bb6fe3ef5021656:1",
       "kind": "legacy-edge",
       "file": "supervised-gate-service.mjs",
-      "line": 2,
+      "line": 3,
       "column": 30,
       "site": "supervised-gate-service.mjs->supervised-gate-ready.mjs",
       "owner": "control"
@@ -2544,7 +2544,7 @@
       "id": "legacy-edge:a0feb3731e001e7fe5824be798382a5069d00ea3a78b9a24a031a9586750b9b1:1",
       "kind": "legacy-edge",
       "file": "supervised-gate-service.mjs",
-      "line": 10,
+      "line": 11,
       "column": 80,
       "site": "supervised-gate-service.mjs->supervised-registration.mjs",
       "owner": "control"
@@ -2553,7 +2553,7 @@
       "id": "legacy-edge:5cbd106e5afa75a60e97ab41feefc388170ea2a51b1e4827031544426b89b04e:1",
       "kind": "legacy-edge",
       "file": "supervised-gate-service.mjs",
-      "line": 11,
+      "line": 12,
       "column": 51,
       "site": "supervised-gate-service.mjs->supervised-model-gate.mjs",
       "owner": "control"
@@ -2562,7 +2562,7 @@
       "id": "legacy-edge:d91bb3be360e4326bb45579c1d60d3a3be402139ce3a2ec6603a8e33f742c105:1",
       "kind": "legacy-edge",
       "file": "supervised-gate-service.mjs",
-      "line": 12,
+      "line": 13,
       "column": 34,
       "site": "supervised-gate-service.mjs->supervised-launcher.mjs",
       "owner": "control"
@@ -2571,7 +2571,7 @@
       "id": "process-launch:b64f9fc2b3daf820ac0a29f61de992473dd99f2a8071cd4e53495a51530a9395:1",
       "kind": "process-launch",
       "file": "supervised-gate-service.mjs",
-      "line": 34,
+      "line": 35,
       "column": 15,
       "site": "execFileSync:/usr/bin/systemctl",
       "owner": "control"
@@ -2580,7 +2580,7 @@
       "id": "legacy-edge:9024bc920f38b497c679eea776f2f1a25ac06a7fbda2e13347245b4072fd1fea:1",
       "kind": "legacy-edge",
       "file": "supervised-launcher.mjs",
-      "line": 8,
+      "line": 9,
       "column": 27,
       "site": "supervised-launcher.mjs->supervised-broker.mjs",
       "owner": "execution"
@@ -2589,7 +2589,7 @@
       "id": "legacy-edge:1e98ecb923c680fc33b8dd667579b5ed91b4602851a0114b5faa01476caa9d5b:1",
       "kind": "legacy-edge",
       "file": "supervised-launcher.mjs",
-      "line": 9,
+      "line": 10,
       "column": 59,
       "site": "supervised-launcher.mjs->supervised-registration.mjs",
       "owner": "execution"
@@ -2598,7 +2598,7 @@
       "id": "legacy-edge:892883478009c2f0bd29ab0873cdf5f46bdac1323e8ca60fca75ceae46af489f:1",
       "kind": "legacy-edge",
       "file": "supervised-launcher.mjs",
-      "line": 10,
+      "line": 11,
       "column": 40,
       "site": "supervised-launcher.mjs->protected-socket-publication.mjs",
       "owner": "execution"
@@ -2607,7 +2607,7 @@
       "id": "legacy-edge:5df0f0a094726551718f5e80cee4335327ec0ab67bbe3700fc4fe48fafac33d9:1",
       "kind": "legacy-edge",
       "file": "supervised-launcher.mjs",
-      "line": 11,
+      "line": 12,
       "column": 43,
       "site": "supervised-launcher.mjs->task-service-reconciliation.mjs",
       "owner": "execution"
@@ -2643,7 +2643,7 @@
       "id": "legacy-edge:97e609221592f862f3a9e6c935193556f77a314925342408265bb49a1e425f2e:1",
       "kind": "legacy-edge",
       "file": "supervised-model-gate.mjs",
-      "line": 1,
+      "line": 3,
       "column": 55,
       "site": "supervised-model-gate.mjs->supervised-registration.mjs",
       "owner": "providers"
@@ -2652,7 +2652,7 @@
       "id": "legacy-edge:7da6e37394a3d61df6ffb4ff6a1409447f2043f2458db824a410c44a9e163fd6:1",
       "kind": "legacy-edge",
       "file": "supervised-model-gate.mjs",
-      "line": 7,
+      "line": 9,
       "column": 35,
       "site": "supervised-model-gate.mjs->bounded-call-budget.mjs",
       "owner": "providers"
@@ -2661,7 +2661,7 @@
       "id": "legacy-edge:17e1fec94229a6342030e63abcdc352f838b16a93a1a754c759076276325bcef:1",
       "kind": "legacy-edge",
       "file": "supervised-model-gate.mjs",
-      "line": 8,
+      "line": 10,
       "column": 44,
       "site": "supervised-model-gate.mjs->bounded-model-profile.mjs",
       "owner": "providers"
@@ -2670,7 +2670,7 @@
       "id": "legacy-edge:6ef8081eb119ac77603bf09f6486c3eda6e4fc64cf8d738ab89a26bbdb492cea:1",
       "kind": "legacy-edge",
       "file": "supervised-model-gate.mjs",
-      "line": 9,
+      "line": 11,
       "column": 30,
       "site": "supervised-model-gate.mjs->quota-journal.mjs",
       "owner": "providers"
@@ -2679,7 +2679,7 @@
       "id": "legacy-edge:1d528cdc533fc26e11032dc27bd5ff372c74571d59a2c21663525c0278aaa213:1",
       "kind": "legacy-edge",
       "file": "supervised-model-gate.mjs",
-      "line": 10,
+      "line": 12,
       "column": 34,
       "site": "supervised-model-gate.mjs->quota-opencode.mjs",
       "owner": "providers"
@@ -2688,7 +2688,7 @@
       "id": "legacy-edge:9960bdc1ab308c3f4db84b9021ce02bb7806ba2e3b3b9e1fa2b41c14d51152af:1",
       "kind": "legacy-edge",
       "file": "supervised-model-gate.mjs",
-      "line": 11,
+      "line": 13,
       "column": 40,
       "site": "supervised-model-gate.mjs->protected-socket-publication.mjs",
       "owner": "providers"
@@ -2697,7 +2697,7 @@
       "id": "legacy-edge:caa20d70419a399f1ca2009443bb9ec9310a19cbbc4b7a198283a58f689a4420:1",
       "kind": "legacy-edge",
       "file": "supervised-model-gate.mjs",
-      "line": 12,
+      "line": 14,
       "column": 59,
       "site": "supervised-model-gate.mjs->supervised-broker.mjs",
       "owner": "providers"
@@ -2706,7 +2706,7 @@
       "id": "legacy-edge:9a573574ccfa4a7d54efc092ace20119c7d4a02e913591959b5a175875166ffb:1",
       "kind": "legacy-edge",
       "file": "supervised-pair.mjs",
-      "line": 8,
+      "line": 9,
       "column": 59,
       "site": "supervised-pair.mjs->supervised-broker.mjs",
       "owner": "control"
@@ -2715,7 +2715,7 @@
       "id": "legacy-edge:5a6f51c87f7ab9733108122f59ad7e0c2a468a4f8c1e3eb6ac87a98c3773d84b:1",
       "kind": "legacy-edge",
       "file": "supervised-pair.mjs",
-      "line": 12,
+      "line": 13,
       "column": 8,
       "site": "supervised-pair.mjs->supervised-reservation-observer.mjs",
       "owner": "control"
@@ -2724,7 +2724,7 @@
       "id": "legacy-edge:6f3b1b4d4a262f9cda75094fd9bfe75788ff571404102f0dce9715a09e142539:1",
       "kind": "legacy-edge",
       "file": "supervised-pair.mjs",
-      "line": 13,
+      "line": 14,
       "column": 38,
       "site": "supervised-pair.mjs->supervised-registration.mjs",
       "owner": "control"
@@ -2733,7 +2733,7 @@
       "id": "legacy-edge:94c65353fb6fe720a6e862597c316c75dd11dce5fa25aa57e4dd0dc3479cb2b5:1",
       "kind": "legacy-edge",
       "file": "supervised-pair.mjs",
-      "line": 14,
+      "line": 15,
       "column": 34,
       "site": "supervised-pair.mjs->supervised-launcher.mjs",
       "owner": "control"
@@ -2742,7 +2742,7 @@
       "id": "legacy-edge:d1467600d5799661198a276b773ece4ce5cf8b2e97e3407777b6336ac5605601:1",
       "kind": "legacy-edge",
       "file": "supervised-pair.mjs",
-      "line": 15,
+      "line": 16,
       "column": 40,
       "site": "supervised-pair.mjs->protected-socket-publication.mjs",
       "owner": "control"
@@ -2761,7 +2761,7 @@
       "kind": "legacy-edge",
       "file": "supervised-plan.mjs",
       "line": 5,
-      "column": 37,
+      "column": 85,
       "site": "supervised-plan.mjs->ordinary-task-service.mjs",
       "owner": "control"
     },
@@ -2805,7 +2805,7 @@
       "id": "legacy-edge:261bb0ecdd77a9021ba72b793e0b86316f7acb07b1ef4b9b273a5b8b57dd939e:1",
       "kind": "legacy-edge",
       "file": "supervised-process-witness.mjs",
-      "line": 3,
+      "line": 4,
       "column": 52,
       "site": "supervised-process-witness.mjs->supervised-task-authority-config.mjs",
       "owner": "execution"
@@ -2814,7 +2814,7 @@
       "id": "process-launch:400bb8479557d6580cb90dcdedcee6d118ea83b014fe16fde80835fb68a0bda5:1",
       "kind": "process-launch",
       "file": "supervised-process-witness.mjs",
-      "line": 243,
+      "line": 246,
       "column": 20,
       "site": "execFileSync:/usr/bin/systemctl",
       "owner": "execution"
@@ -2922,7 +2922,7 @@
       "id": "legacy-edge:63b50c0a0cc2b9d92612daf63f25381aca02de144bedcd893fc946866bed2644:1",
       "kind": "legacy-edge",
       "file": "supervised-review.mjs",
-      "line": 6,
+      "line": 15,
       "column": 37,
       "site": "supervised-review.mjs->pilot-workspace.mjs",
       "owner": "delivery"
@@ -2931,7 +2931,7 @@
       "id": "legacy-edge:c65a490077dfff983c00960f20384134ed82bf6bb6a4edb8f81537a6820b14eb:1",
       "kind": "legacy-edge",
       "file": "supervised-review.mjs",
-      "line": 7,
+      "line": 16,
       "column": 61,
       "site": "supervised-review.mjs->supervised-broker.mjs",
       "owner": "delivery"
@@ -2940,7 +2940,7 @@
       "id": "legacy-edge:9ec50d1e2ab107907b210d45865779a06716af68244e8d8d297c5244e838b3a9:1",
       "kind": "legacy-edge",
       "file": "supervised-review.mjs",
-      "line": 8,
+      "line": 17,
       "column": 59,
       "site": "supervised-review.mjs->supervised-registration.mjs",
       "owner": "delivery"
@@ -2949,7 +2949,7 @@
       "id": "legacy-edge:2f2d703d83f833587c363506d49ab800bfd85b71930a83f76864d4c032fb873d:1",
       "kind": "legacy-edge",
       "file": "supervised-review.mjs",
-      "line": 9,
+      "line": 18,
       "column": 34,
       "site": "supervised-review.mjs->supervised-launcher.mjs",
       "owner": "delivery"
@@ -2958,7 +2958,7 @@
       "id": "legacy-edge:9a7ade869d2e329d5f5c3f5478692361124026e1e79d4154139807766bb74878:1",
       "kind": "legacy-edge",
       "file": "supervised-review.mjs",
-      "line": 10,
+      "line": 19,
       "column": 32,
       "site": "supervised-review.mjs->supervised-pair.mjs",
       "owner": "delivery"
@@ -2967,7 +2967,7 @@
       "id": "legacy-edge:3d9fba9871ee7717f985a59a58e0fcb3fe762e23f89e794f9c28bf75efb4365d:1",
       "kind": "legacy-edge",
       "file": "supervised-review.mjs",
-      "line": 11,
+      "line": 20,
       "column": 67,
       "site": "supervised-review.mjs->supervised-evidence.mjs",
       "owner": "delivery"
@@ -2976,7 +2976,7 @@
       "id": "legacy-edge:776952041bf15471d5dbc2c0cd512da9f6722887b99f352cca78fd95f1c9fd14:1",
       "kind": "legacy-edge",
       "file": "supervised-review.mjs",
-      "line": 12,
+      "line": 21,
       "column": 32,
       "site": "supervised-review.mjs->terminal-reconciliation.mjs",
       "owner": "delivery"
@@ -2985,7 +2985,7 @@
       "id": "legacy-edge:fde8a6a89835b8d0f2ba1a44a31243bb83a5235688afd31ac3bf23f70822650b:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 1,
+      "line": 18,
       "column": 33,
       "site": "supervised-runtime.mjs->supervised-review.mjs",
       "owner": "control"
@@ -2994,7 +2994,7 @@
       "id": "legacy-edge:8d70bbdea00f8b2eb5d7c30cebef1163262bce6385bf4e1f8ff27e744e3dbc75:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 2,
+      "line": 19,
       "column": 27,
       "site": "supervised-runtime.mjs->supervised-gate-ready.mjs",
       "owner": "control"
@@ -3003,7 +3003,7 @@
       "id": "legacy-edge:75e9c48f87f06403b6615ac77251a1e3a6cb0f8321431aa58c1e46b91514f2a0:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 7,
+      "line": 24,
       "column": 55,
       "site": "supervised-runtime.mjs->supervised-admission.mjs",
       "owner": "control"
@@ -3012,7 +3012,7 @@
       "id": "legacy-edge:7a62fa3f9a8113fba5ea290326f48dc52dfb66494ec8ccebbd9fbb88d90fcb7a:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 8,
+      "line": 25,
       "column": 70,
       "site": "supervised-runtime.mjs->supervised-broker.mjs",
       "owner": "control"
@@ -3021,7 +3021,7 @@
       "id": "legacy-edge:fd54f6b460d8f37d8722d21054662ca5821b685702d6d3191b3607fb2707f131:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 9,
+      "line": 26,
       "column": 59,
       "site": "supervised-runtime.mjs->supervised-registration.mjs",
       "owner": "control"
@@ -3030,7 +3030,7 @@
       "id": "legacy-edge:afa3b06e24d1bd28df4f20cfbd2e1033a1c6253b3f36b7e9c7e57eb2a105b04d:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 10,
+      "line": 27,
       "column": 57,
       "site": "supervised-runtime.mjs->task-service-reconciliation.mjs",
       "owner": "control"
@@ -3039,7 +3039,7 @@
       "id": "legacy-edge:e79142947ddb1263d1e3737b6c5222cd14ed18c651410ca701e9ece380c9f34f:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 11,
+      "line": 28,
       "column": 46,
       "site": "supervised-runtime.mjs->reconciliation-controller.mjs",
       "owner": "control"
@@ -3048,7 +3048,7 @@
       "id": "legacy-edge:d2e082cce475902fbd711b5cb829d027830e6695a45e4b3941d0a056e26906ac:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 12,
+      "line": 29,
       "column": 50,
       "site": "supervised-runtime.mjs->terminal-reconciliation.mjs",
       "owner": "control"
@@ -3057,7 +3057,7 @@
       "id": "legacy-edge:0346c35ef6c632831f61a83e4b9dc88475c79c1497719234ea863520e018c9db:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 13,
+      "line": 30,
       "column": 65,
       "site": "supervised-runtime.mjs->supervised-evidence.mjs",
       "owner": "control"
@@ -3066,7 +3066,7 @@
       "id": "legacy-edge:60c2846e8840b81d4881a893ce9dc5de7dbaf099eb92c2a542d396f439347766:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 14,
+      "line": 31,
       "column": 42,
       "site": "supervised-runtime.mjs->supervised-process-witness.mjs",
       "owner": "control"
@@ -3075,7 +3075,7 @@
       "id": "legacy-edge:06a9f37900b358c63356392429ec77b491f122f15edd000f418499a5f601bc75:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 15,
+      "line": 32,
       "column": 47,
       "site": "supervised-runtime.mjs->bounded-executor-admission.mjs",
       "owner": "control"
@@ -3084,7 +3084,7 @@
       "id": "legacy-edge:77fe1900ef3d0542c3633ab553cdaa922f82ae85c1511f19cf5feab0d0a45178:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 16,
+      "line": 33,
       "column": 34,
       "site": "supervised-runtime.mjs->supervised-launcher.mjs",
       "owner": "control"
@@ -3093,7 +3093,7 @@
       "id": "legacy-edge:ebcd0e95c5097ee4ce9319a8f00253f6cae2f09204f1ca3e3195dab993d51d0b:1",
       "kind": "legacy-edge",
       "file": "supervised-runtime.mjs",
-      "line": 17,
+      "line": 34,
       "column": 32,
       "site": "supervised-runtime.mjs->supervised-pair.mjs",
       "owner": "control"
@@ -3102,7 +3102,7 @@
       "id": "direct-storage:eb8ec33e8333e956e516e00b8ae0c4e6e18f6e33fa1f1daad810ccb6e5db5e16:1",
       "kind": "direct-storage",
       "file": "supervised-runtime.mjs",
-      "line": 202,
+      "line": 507,
       "column": 14,
       "site": "worker.store.db",
       "owner": "control"
@@ -3111,16 +3111,7 @@
       "id": "direct-storage:174b8e2a98512354b0b75788f95a93d8dcdd9c95d5f015cb70fcbab270638267:1",
       "kind": "direct-storage",
       "file": "supervised-runtime.mjs",
-      "line": 477,
-      "column": 18,
-      "site": "store.db",
-      "owner": "control"
-    },
-    {
-      "id": "direct-storage:8090df973d14c1b43684de5a3c68900892c81e72e20277db6a9557626adca36f:1",
-      "kind": "direct-storage",
-      "file": "supervised-runtime.mjs",
-      "line": 507,
+      "line": 919,
       "column": 18,
       "site": "store.db",
       "owner": "control"
@@ -3129,7 +3120,7 @@
       "id": "legacy-edge:a5404805f10735445722137597696b0a58d426574eb811a0181530efb38ce4b7:1",
       "kind": "legacy-edge",
       "file": "supervised-units.mjs",
-      "line": 1,
+      "line": 2,
       "column": 34,
       "site": "supervised-units.mjs->supervised-launcher.mjs",
       "owner": "execution"
@@ -3174,7 +3165,7 @@
       "id": "legacy-edge:a81e19868a9b995080b5bede94e9c4f02de4ffc7325ab5c431325006205a4960:1",
       "kind": "legacy-edge",
       "file": "task-service-reconciliation.mjs",
-      "line": 1,
+      "line": 2,
       "column": 71,
       "site": "task-service-reconciliation.mjs->task-service-client.mjs",
       "owner": "tasks"
@@ -3183,7 +3174,7 @@
       "id": "legacy-edge:cf0d4f13348df766faa0f76ab7495e0752d7d1e7c45f589e78763b6a121c9c88:1",
       "kind": "legacy-edge",
       "file": "task-service-reconciliation.mjs",
-      "line": 2,
+      "line": 3,
       "column": 46,
       "site": "task-service-reconciliation.mjs->terminal-reconciliation.mjs",
       "owner": "tasks"
@@ -3381,7 +3372,7 @@
       "id": "legacy-edge:3ca943e9cdc6f92faf4348bedcb129c00fc1a34754d414bda3569b615edf4424:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 6,
+      "line": 5,
       "column": 30,
       "site": "worker.mjs->trusted-quota.mjs",
       "owner": "app"
@@ -3390,7 +3381,7 @@
       "id": "legacy-edge:4da08b18279628d120cc86e0ae8ba39dc4489f51e35b077665aca29d45e01e22:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 7,
+      "line": 6,
       "column": 76,
       "site": "worker.mjs->release-checks.mjs",
       "owner": "app"
@@ -3399,7 +3390,7 @@
       "id": "legacy-edge:40d990bd925d7ec2ad617f1eff3e5daea3cee7144bef608e01b6a11478d540e9:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 8,
+      "line": 7,
       "column": 42,
       "site": "worker.mjs->isolated-controller-canary.mjs",
       "owner": "app"
@@ -3408,7 +3399,7 @@
       "id": "legacy-edge:05133efe0746eb96dc24c12cbb218d5cb890c15640811f1c03b9f4d503dbb392:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 9,
+      "line": 8,
       "column": 38,
       "site": "worker.mjs->trusted-unit-lifecycle.mjs",
       "owner": "app"
@@ -3417,7 +3408,7 @@
       "id": "legacy-edge:882e73fa8242539ae29ddd114f3d31dc84bbb640b9b609f870b77be52e35df83:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 10,
+      "line": 9,
       "column": 36,
       "site": "worker.mjs->interruption-recovery.mjs",
       "owner": "app"
@@ -3426,7 +3417,7 @@
       "id": "legacy-edge:635039bf99104d3151fc54e2008cb0cb3ce79c8252ce16df1620c844fe734769:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 11,
+      "line": 10,
       "column": 40,
       "site": "worker.mjs->workspace-hygiene.mjs",
       "owner": "app"
@@ -3435,7 +3426,7 @@
       "id": "legacy-edge:8bb945d80dc1baee6c0a5cbc878dcec077da045c814058dc424e40397b2d7183:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 12,
+      "line": 11,
       "column": 35,
       "site": "worker.mjs->trusted-screenshot.mjs",
       "owner": "app"
@@ -3444,7 +3435,7 @@
       "id": "legacy-edge:3c05523bb6c049e48238320f41226dbc65ac6325771509cba79cd093f5bf26ba:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 23,
+      "line": 22,
       "column": 8,
       "site": "worker.mjs->ordinary-execution.mjs",
       "owner": "app"
@@ -3453,7 +3444,7 @@
       "id": "legacy-edge:c8632e084e8cc725e9b1e5115e3014ecc1de27f04cf5d37912dada1d483b3c93:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 24,
+      "line": 23,
       "column": 82,
       "site": "worker.mjs->queue-assignment.mjs",
       "owner": "app"
@@ -3462,7 +3453,7 @@
       "id": "legacy-edge:d41d29e626abc29dac8c7c0a9269b7b0190a795719f1416491df6e6bcb638951:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 25,
+      "line": 24,
       "column": 47,
       "site": "worker.mjs->project-profiles.mjs",
       "owner": "app"
@@ -3471,7 +3462,7 @@
       "id": "legacy-edge:8ae47ac17e07edcaa35617dc15ffcdc7245be4d35d77591784ebfd445f63fc8a:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 26,
+      "line": 25,
       "column": 28,
       "site": "worker.mjs->model-tiers.mjs",
       "owner": "app"
@@ -3480,7 +3471,7 @@
       "id": "legacy-edge:6b8d97894e31ac7635c2bc5d1649cb8b0555b0bbc53319f3fa5ef8cc3472c5eb:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 32,
+      "line": 31,
       "column": 8,
       "site": "worker.mjs->nvidia-failover.mjs",
       "owner": "app"
@@ -3489,7 +3480,7 @@
       "id": "legacy-edge:15b7d7b0832132ef4fd2a1b6135eef4a87e6d9b7048eb3d0b7181d96c7b5713c:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 39,
+      "line": 38,
       "column": 8,
       "site": "worker.mjs->model-availability.mjs",
       "owner": "app"
@@ -3498,7 +3489,7 @@
       "id": "legacy-edge:cecd704ec07d2b31dfaaaceed4df7e9d63b49c45699d0663fad771ff44112e61:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 47,
+      "line": 46,
       "column": 8,
       "site": "worker.mjs->assessment.mjs",
       "owner": "app"
@@ -3507,7 +3498,7 @@
       "id": "legacy-edge:0afa09b488d04322d4a46b4739c72c90d751b33679757629a8c0c5a1c2e010db:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 52,
+      "line": 51,
       "column": 63,
       "site": "worker.mjs->store.mjs",
       "owner": "app"
@@ -3516,7 +3507,7 @@
       "id": "legacy-edge:b0f46fc84af516b3894a65a6f275d6542a1ae0aed9d8399630d47805c16467c1:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 53,
+      "line": 52,
       "column": 44,
       "site": "worker.mjs->executor.mjs",
       "owner": "app"
@@ -3525,7 +3516,7 @@
       "id": "legacy-edge:3ebf27674d94d2cd1852b95568ebc0dd2f043a8482d21dfabf570a6341460108:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 54,
+      "line": 53,
       "column": 64,
       "site": "worker.mjs->resources.mjs",
       "owner": "app"
@@ -3534,7 +3525,7 @@
       "id": "legacy-edge:16b4edab3bea67d4791ae088e77619f5e02f99e8a5adb88211a48586d59a4d4f:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 55,
+      "line": 54,
       "column": 40,
       "site": "worker.mjs->retry.mjs",
       "owner": "app"
@@ -3543,7 +3534,7 @@
       "id": "legacy-edge:7170cabf310df07e0377187fd75ad217244038c840550212b3d4ac9c5ce05baf:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 56,
+      "line": 55,
       "column": 53,
       "site": "worker.mjs->process.mjs",
       "owner": "app"
@@ -3552,7 +3543,7 @@
       "id": "legacy-edge:1c2bdb4fd6047507c5864eb6f750697642e15ab3e8296e598eb4d400e8124b77:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 57,
+      "line": 56,
       "column": 64,
       "site": "worker.mjs->scheduler.mjs",
       "owner": "app"
@@ -3561,7 +3552,7 @@
       "id": "legacy-edge:06a56f0dfb55891768d5f6ba73c15ef4ce60cd78438878b277627870a03ffc5b:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 65,
+      "line": 64,
       "column": 8,
       "site": "worker.mjs->config.mjs",
       "owner": "app"
@@ -3570,7 +3561,7 @@
       "id": "legacy-edge:78b1b0b6c3726755ece75dff8bb83477c33babffd4d543208deaba4c6c2d2b10:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 66,
+      "line": 65,
       "column": 71,
       "site": "worker.mjs->recovery.mjs",
       "owner": "app"
@@ -3579,7 +3570,7 @@
       "id": "legacy-edge:28da1c4f792f4d34d33973a011957c1124a32a23fa4e9a746c7b331057aa9628:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 67,
+      "line": 66,
       "column": 71,
       "site": "worker.mjs->journal.mjs",
       "owner": "app"
@@ -3588,7 +3579,7 @@
       "id": "legacy-edge:099548f702a393ac53fcf46f2fbc19d330021ee80d009e929984c957a252a0fb:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 68,
+      "line": 67,
       "column": 101,
       "site": "worker.mjs->artifacts.mjs",
       "owner": "app"
@@ -3597,7 +3588,7 @@
       "id": "legacy-edge:e38498a2bbdd367fdd4d4c723daa5a2436085d7fe5c7b02803e798a776d000af:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 69,
+      "line": 68,
       "column": 28,
       "site": "worker.mjs->loop.mjs",
       "owner": "app"
@@ -3606,7 +3597,7 @@
       "id": "legacy-edge:df4a1d95baf07f324e253b920e763d8d895e2faa0e4b09d5aacc634cfcbca5fe:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 70,
+      "line": 69,
       "column": 61,
       "site": "worker.mjs->net.mjs",
       "owner": "app"
@@ -3615,7 +3606,7 @@
       "id": "legacy-edge:0f66be4b2ea3dfde53adc1aad5446f9c724d4f3a5a06adc15e14104c263bfcc2:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 83,
+      "line": 82,
       "column": 8,
       "site": "worker.mjs->model.mjs",
       "owner": "app"
@@ -3624,7 +3615,7 @@
       "id": "legacy-edge:470b149cf6a7e76b5c783d4e03a452c7f0ab165344b9f4ecf633dff68dd7a785:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 92,
+      "line": 91,
       "column": 8,
       "site": "worker.mjs->freellmapi.mjs",
       "owner": "app"
@@ -3633,7 +3624,7 @@
       "id": "legacy-edge:83dfee1d7d94fc4a40e8ad8b574b2a87becf43fc406fa3a80cc3671d1b73532b:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 99,
+      "line": 98,
       "column": 8,
       "site": "worker.mjs->ollama.mjs",
       "owner": "app"
@@ -3642,7 +3633,7 @@
       "id": "legacy-edge:103edef75e52b10c027d590a6b53325b476bec3c48f4f9e3da68b195406fea76:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 107,
+      "line": 106,
       "column": 8,
       "site": "worker.mjs->model-picker.mjs",
       "owner": "app"
@@ -3651,7 +3642,7 @@
       "id": "legacy-edge:013cfdea94749858e338e43b21c599732bc94c8e1b061427cc6baf4b59212be0:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 108,
+      "line": 107,
       "column": 66,
       "site": "worker.mjs->providers.mjs",
       "owner": "app"
@@ -3660,7 +3651,7 @@
       "id": "legacy-edge:e558e476408d37e61b045ff00ea56f1fddea5aa102df1d64ae17b9c778457630:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 109,
+      "line": 108,
       "column": 31,
       "site": "worker.mjs->tracker-client.mjs",
       "owner": "app"
@@ -3669,7 +3660,7 @@
       "id": "legacy-edge:5df0824fa8afe0bfef41559b25cb7839419e560073495d75a3b34cbaa9114c1f:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 110,
+      "line": 109,
       "column": 32,
       "site": "worker.mjs->session.mjs",
       "owner": "app"
@@ -3678,7 +3669,7 @@
       "id": "legacy-edge:1ee12c28cc34f80ed1ec95e7a9fc2352228a6dc40e5603e85c2cd3725f111953:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 111,
+      "line": 110,
       "column": 49,
       "site": "worker.mjs->instance.mjs",
       "owner": "app"
@@ -3687,7 +3678,7 @@
       "id": "legacy-edge:f71ae31eabed773018bcf83d9b8783667e6c2b76167139e992707243b36d0413:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 112,
+      "line": 111,
       "column": 66,
       "site": "worker.mjs->version.mjs",
       "owner": "app"
@@ -3696,7 +3687,7 @@
       "id": "legacy-edge:01a0e93d97e3a3e3470a4e235d8b2fc75de20743ea337e99e3ec7a7b0104c10a:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 113,
+      "line": 112,
       "column": 47,
       "site": "worker.mjs->updater-client.mjs",
       "owner": "app"
@@ -3705,7 +3696,7 @@
       "id": "legacy-edge:b6bd4351af190b367f83bb9dc1df780c6c80b366b142ee214ee7522a9839c994:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 114,
+      "line": 113,
       "column": 35,
       "site": "worker.mjs->workspaces.mjs",
       "owner": "app"
@@ -3714,7 +3705,7 @@
       "id": "legacy-edge:fdc4409d64b3ef9ea0ffbd6f7dc4e5f154fd1d521f4bec9731afe9acbcc0af25:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 115,
+      "line": 114,
       "column": 30,
       "site": "worker.mjs->passive-stats.mjs",
       "owner": "app"
@@ -3723,7 +3714,7 @@
       "id": "legacy-edge:e8cd0edc5d7391f309b8c0c0aa2d2744681438e474000987cd0c5f1cb160e6d3:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 116,
+      "line": 115,
       "column": 32,
       "site": "worker.mjs->analytics.mjs",
       "owner": "app"
@@ -3732,7 +3723,7 @@
       "id": "legacy-edge:c12f6850e91d15522c679a38ed5dd33a7cb8800cbb935120cd3085812d5f5ee7:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 117,
+      "line": 116,
       "column": 43,
       "site": "worker.mjs->collector.mjs",
       "owner": "app"
@@ -3741,7 +3732,7 @@
       "id": "legacy-edge:3f6aac5543cba4c64508a9df9039c73cadc2eb0ab44443d04d726455a1c0826d:1",
       "kind": "legacy-edge",
       "file": "worker.mjs",
-      "line": 118,
+      "line": 117,
       "column": 28,
       "site": "worker.mjs->speed-probe.mjs",
       "owner": "app"
@@ -3750,7 +3741,7 @@
       "id": "direct-storage:938c321662d4f7fab785cd2e2667cb2a307690d29cf009be3c7192ee28d0ce46:1",
       "kind": "direct-storage",
       "file": "worker.mjs",
-      "line": 207,
+      "line": 208,
       "column": 42,
       "site": "this.store.db",
       "owner": "app"
@@ -3759,7 +3750,7 @@
       "id": "direct-storage:a374f2593a0bfaef34bafc5f4855df64379343dcc6b3342754e54ea44c22ccff:1",
       "kind": "direct-storage",
       "file": "worker.mjs",
-      "line": 209,
+      "line": 210,
       "column": 52,
       "site": "this.store.db",
       "owner": "app"
@@ -3768,7 +3759,7 @@
       "id": "direct-storage:ee6708897c344e9a704a4548016e7cecb0f17bb74f09d4d89606c50ed42e6dd3:1",
       "kind": "direct-storage",
       "file": "worker.mjs",
-      "line": 212,
+      "line": 213,
       "column": 50,
       "site": "this.store.db",
       "owner": "app"
@@ -3777,7 +3768,7 @@
       "id": "direct-storage:644dff7bdd7abb9ad269cf83fa10e54f14fb76f7201f643a6c872fb4c5f621dd:1",
       "kind": "direct-storage",
       "file": "worker.mjs",
-      "line": 1550,
+      "line": 1565,
       "column": 78,
       "site": "this.store.db",
       "owner": "app"

@@ -18,6 +18,8 @@ import { Scheduler } from './scheduler.mjs';
 import { readFileSync } from 'node:fs';
 import { exportDailyInput } from './daily-report-input.mjs';
 import { previousCivilDate } from './daily-report-publisher.mjs';
+import { currentCandidatePolicy } from './src/app/dynamic-pool-policy.mjs';
+import { openPoolMembershipLedger } from './src/storage/index.mjs';
 
 process.umask(0o077);
 const config = loadConfig(process.argv[2]);
@@ -73,7 +75,10 @@ if (
   (pool !== undefined || worker.store.getSetting('supervised-pool') !== undefined)
 ) {
   const { openSupervisedRuntime } = await import('./supervised-runtime.mjs');
-  worker.supervisedRuntime = await openSupervisedRuntime(worker, pool);
+  worker.supervisedRuntime = await openSupervisedRuntime(worker, pool, {
+    candidatePolicyFresh: currentCandidatePolicy,
+    poolLedger: openPoolMembershipLedger(worker.store),
+  });
 }
 await directChannel?.start(worker, process.env);
 const operator = config.strictDirectPanel ? await startOperatorControl(config.stateDir, directChannel) : null;

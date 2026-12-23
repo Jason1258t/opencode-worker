@@ -1,3 +1,4 @@
+import { openAICompatibleEndpoints } from './src/providers/index.mjs';
 import { validSybilRoute } from './src/common/index.mjs';
 import { readRegistration, registrationContext } from './supervised-registration.mjs';
 import { isDeepStrictEqual } from 'node:util';
@@ -115,10 +116,12 @@ export function modelGateRelay(options) {
   if (pinned?.identity !== identity) deny();
   const budget = boundedCallBudget(db, model);
   budget.deadline = Math.min(budget.deadline, policy.expiresAt);
-  const target = new URL(
-    (free ? 'http://127.0.0.1:3001' : sybil ? 'https://api.hub.sybil.com' : 'https://integrate.api.nvidia.com') +
-      '/v1/chat/completions',
-  );
+  const baseURL = free
+    ? 'http://127.0.0.1:3001/v1'
+    : sybil
+      ? 'https://api.hub.sybil.com/v1'
+      : 'https://integrate.api.nvidia.com/v1';
+  const target = new URL(openAICompatibleEndpoints(baseURL, { allowLoopback: free }).chat);
   const gate = {
     authorization: 'Bearer ' + credential,
     ...(sybil && {

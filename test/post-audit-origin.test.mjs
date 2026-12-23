@@ -1,0 +1,197 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { engineeringMigrationGate } from '../src/common/engineering-migration.mjs';
+import { validateOriginPolicy, validateOriginRecord, originDigest } from '../src/common/post-audit-origin.mjs';
+import { Store } from '../store.mjs';
+import { Worker } from '../worker.mjs';
+
+const H = 'a'.repeat(64),
+  sourceMarker = JSON.stringify(['https://fixture.invalid', ['repo-a', 'repo-b'], 'tfc:pack/pack:', 'engineering-v1']);
+const binding = { stateDir: '/state', uid: 1000, sourceMarker };
+const archives = ['control', 'control-direct', 'control-pair', 'control-1173'].map((id) => ({
+  id,
+  role: 'source',
+  sha256: H,
+}));
+const legacy = { devId: 90, project: 'repo-a', generation: 1, queuedAt: 800 };
+const old = { devId: 91, project: 'repo-b', generation: 1, queuedAt: 900 };
+const legacyTask = {
+  id: randomUUID(),
+  devId: 91,
+  project: 'repo-b',
+  queueGeneration: 1,
+  status: 'pending',
+  attempts: [],
+};
+const gate = {
+  schema: 1,
+  mode: 'new-origin',
+  ...binding,
+  auditManifestSha256: H,
+  auditReportSha256: H,
+  canonicalSha256: H,
+  createdAt: 1000,
+  releaseUntil: 1500,
+  globalHold: true,
+  archives,
+  archivedRecords: 0,
+  priorAudit: {
+    cutAt: 500,
+    reportSha256: H,
+    receiptSha256: H,
+    sources: archives.map((a) => ({ id: a.id, previousSha256: H, currentSha256: H, count: 0, sameDigest: true })),
+  },
+  canonical: [legacy, old],
+  lineage: [
+    { devId: 90, class: 'local-history-hold' },
+    { devId: 91, class: 'new-origin-verified' },
+  ],
+  seed: [
+    {
+      source: 'new-origin',
+      queueId: legacyTask.id,
+      ...old,
+      rowSha256: H,
+      taskSha256: originDigest(JSON.stringify(legacyTask)),
+      origin: 'new-origin',
+      proofSha256: H,
+      createdAt: 700,
+      rev: 2,
+    },
+  ],
+  heldDevIds: [90],
+  release: [legacyTask.id],
+};
+const digest = originDigest(JSON.stringify(gate));
+const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+const policy = {
+  schema: 1,
+  gateSha256: digest,
+  sourceMarker,
+  projects: ['repo-a'],
+  publicKey: publicKey.export({ format: 'pem', type: 'spki' }),
+  grantMs: 1000,
+  trackerSiteUrl: 'https://fixture.invalid/dev',
+};
+const parsed = validateOriginPolicy(policy, gate, digest);
+function signed(id = 101) {
+  const clean = {
+    apiVersion: 'task-service/v1',
+    id: 'tfc:pack/pack:' + id,
+    _externalDevId: id,
+    project: 'repo-a',
+    workerMayTake: true,
+    claimId: null,
+    claimHolder: null,
+    claimTtl: null,
+    claimExpiresAt: null,
+    doneAt: null,
+    result: null,
+    createdAt: 1100,
+    title: 'fresh',
+    body: 'body',
+    kind: 'feature',
+    area: null,
+  };
+  const open = { ...clean, state: 'open', executor: null, rev: 1, queueGeneration: 0, queuedAt: null };
+  const queued = { ...clean, state: 'queued', executor: 'OCWorker', rev: 2, queueGeneration: 1, queuedAt: 1200 };
+  const proof = {
+    schema: 1,
+    kind: 'task-service-direct-new-origin-v1',
+    origin: 'https://fixture.invalid',
+    openObservedAt: 1150,
+    queuedObservedAt: 1250,
+    open,
+    queued,
+  };
+  const proofSha256 = originDigest(JSON.stringify(proof));
+  const task = {
+    id: randomUUID(),
+    project: 'repo-a',
+    devId: id,
+    text: `Dev-задача #${id} «fresh» — dev_get id=${id} — https://fixture.invalid/dev?task=${id}`,
+    status: 'pending',
+    createdAt: 1100,
+    attempts: [],
+    queueGeneration: 1,
+    trackerKind: 'feature',
+    trackerArea: null,
+    migrationOrigin: { kind: 'post-audit-new-origin', proofSha256 },
+  };
+  const seed = {
+    source: 'post-audit',
+    queueId: task.id,
+    devId: id,
+    project: task.project,
+    generation: 1,
+    queuedAt: 1200,
+    rowSha256: originDigest(
+      JSON.stringify([task.id, task.project, task.devId, task.status, task.createdAt, JSON.stringify(task), 1200]),
+    ),
+    taskSha256: originDigest(JSON.stringify(task)),
+    origin: 'post-audit-new-origin',
+    proofSha256,
+    createdAt: 1100,
+    rev: 2,
+  };
+  const payload = {
+    schema: 1,
+    kind: 'post-audit-origin-v1',
+    gateSha256: digest,
+    policySha256: originDigest(JSON.stringify(policy)),
+    issuedAt: 1251,
+    releaseUntil: 2251,
+    proof,
+    seed,
+    task,
+  };
+  return { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), privateKey).toString('base64url') };
+}
+const row = (p) => ({ ...p.proof.queued, id: p.seed.devId, status: 'queued' });
+test('post-cut unsigned, historical, expired, wrong rev/model data and repeat attempt all hold', () => {
+  let now = 1600,
+    record = signed(),
+    p = validateOriginRecord(record, gate, digest, parsed);
+  const migration = engineeringMigrationGate(gate, binding, { now: () => now, readOrigins: () => [p] });
+  assert.equal(migration.canResume(), false);
+  assert.throws(() => validateOriginRecord({ ...record, signature: 'a'.repeat(86) }, gate, digest, parsed));
+  assert.throws(() => validateOriginRecord(signed(90), gate, digest, parsed));
+  assert.throws(() => validateOriginRecord(signed(91), gate, digest, parsed));
+  assert.equal(migration.observe([row(p)]), true);
+  assert.equal(migration.allows(p.task, row(p)), true);
+  assert.equal(migration.allows(legacyTask), false);
+  assert.equal(migration.allows({ ...p.task, attempts: [{}] }), false);
+  assert.equal(migration.allows(p.task, { ...row(p), rev: 3 }), false);
+  assert.equal(migration.observe([{ ...row(p), body: 'edited' }]), false);
+  assert.equal(migration.observe([row(p)], [{ ...p.task, attempts: [{}] }]), false);
+  assert.equal(migration.observe([row(p), row(p)]), false);
+  assert.equal(migration.observe([row(p)]), true);
+  now = 2251;
+  assert.equal(migration.canResume(), false);
+});
+test('adoption is transactional, same identity once, no unproved canonical row gets local task', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'origin-adopt-'));
+  const store = new Store(join(dir, 'q.db'), { observeOnly: true });
+  try {
+    const p = validateOriginRecord(signed(), gate, digest, parsed);
+    const migration = engineeringMigrationGate(gate, binding, { now: () => 1600, readOrigins: () => [p] });
+    const worker = { config: { ordinaryTaskService: { engineering: true } }, store, engineeringMigration: migration };
+    const unknown = { ...row(p), id: 102, queuedAt: 1222 };
+    await Worker.prototype.adoptTrackerQueue.call(worker, [row(p), unknown]);
+    assert.deepEqual(store.list(), [p.task]);
+    assert.equal(store.getSetting('post-audit-origin:' + p.task.id), p.seed.proofSha256);
+    await Worker.prototype.adoptTrackerQueue.call(worker, [row(p), unknown]);
+    assert.deepEqual(store.list(), [p.task]);
+    store.update(p.task.id, { attempts: [{ number: 1 }], status: 'cancelled', trackerQueueHold: true });
+    await Worker.prototype.adoptTrackerQueue.call(worker, [row(p), unknown]);
+    assert.equal(store.list().length, 1);
+    assert.equal(migration.allows(store.list()[0]), false);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -2087,6 +2087,18 @@ export class Worker {
       // Only a root-approved, fresh migration cut may supply engineering
       // identities. Never recreate a held historical generation with a new UUID.
       const permitted = this.engineeringMigration?.observe(queued, this.store.list()) === true;
+      if (permitted) {
+        const candidates = this.engineeringMigration.adoptable?.() ?? [];
+        // Ledger-created queue IDs are immutable and transactionally bound to their proof.
+        if (candidates.length) {
+          try {
+            this.store.adoptPostAuditOrigins(candidates);
+          } catch (e) {
+            this.engineeringMigration.invalidate();
+            throw e;
+          }
+        }
+      }
       this.syncError = permitted ? null : 'Инженерная очередь удержана до сверки миграции';
       if (!permitted) this.engineeringQueueCheckedAt = null;
       return;

@@ -89,6 +89,17 @@ export function createTaskServiceQueueReader(options) {
       const row = await call(taskPath(id));
       return task(row, id, row.project);
     },
+    async openPage(offset = 0) {
+      const limit = 200;
+      valid(Number.isSafeInteger(offset) && offset >= 0);
+      const page = await call('/tasks?' + new URLSearchParams({ state: 'open', sort: 'created_at', limit, offset }));
+      valid(Array.isArray(page.tasks) && page.tasks.length <= limit && page.count === page.tasks.length);
+      return page.tasks.map((row) => {
+        task(row, null, row.project);
+        valid(row.state === 'open');
+        return row;
+      });
+    },
     async queued() {
       const limit = 1000;
       const page = await call(

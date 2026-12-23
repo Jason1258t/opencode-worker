@@ -175,10 +175,55 @@ export function preflightOrdinaryObservation(config, migrationPath) {
     if (migration) {
       if (get(migrationMarker) !== migration.digest) throw Error('Инженерная миграция не совпадает');
       const sql = db.prepare('select id,project,dev_id,status,created,data,queue_at from tasks').all();
-      if (sql.length !== migration.gate.seed.length) throw Error('Инженерная очередь имеет постороннюю историю');
+      const postAudit = migration.records();
+      if (
+        migration.gate.seed.some((s) => !sql.some((r) => r.id === s.queueId)) ||
+        new Set(sql.map((r) => r.dev_id)).size !== sql.length
+      )
+        throw Error('Инженерная очередь имеет постороннюю историю');
+      for (const { key, value } of db
+        .prepare("select key,value from settings where key like 'post-audit-origin:%'")
+        .all()) {
+        const p = postAudit.find((p) => key === 'post-audit-origin:' + p.seed.queueId);
+        if (!p || value !== p.seed.proofSha256 || !sql.some((r) => r.id === p.seed.queueId))
+          throw Error('Post-audit origin held');
+      }
       for (const row of sql) {
-        const seed = migration.gate.seed.find((s) => s.queueId === row.id);
+        const post = postAudit.find((p) => p.seed.queueId === row.id);
+        const seed = migration.gate.seed.find((s) => s.queueId === row.id) ?? post?.seed;
         const t = JSON.parse(row.data);
+        let heldPost = false;
+        if (post) {
+          const saved = db
+            .prepare('select value from settings where key=?')
+            .get('post-audit-origin:' + post.seed.queueId)?.value;
+          const attempted =
+            t.attempts?.length === 1 &&
+            t.attempts[0]?.number === 1 &&
+            t.attempts[0]?.supervisedId &&
+            t.attempts[0]?.ordinaryAdmission?.profileId === 'bounded-engineering-v1' &&
+            t.attempts[0]?.ordinaryAdmission?.queueId === seed.queueId &&
+            t.attempts[0]?.ordinaryAdmission?.devId === seed.devId &&
+            t.attempts[0]?.ordinaryAdmission?.project === seed.project &&
+            t.attempts[0]?.ordinaryAdmission?.generation === seed.generation &&
+            t.attempts[0]?.ordinaryAdmission?.trackerRev === seed.rev;
+          heldPost =
+            Array.isArray(t.attempts) &&
+            t.attempts.length === 0 &&
+            t.trackerQueueHold === true &&
+            ['pending', 'blocked', 'cancelled'].includes(t.status) &&
+            ['text', 'createdAt', 'trackerKind', 'trackerArea'].every(
+              (k) => JSON.stringify(t[k]) === JSON.stringify(post.task[k]),
+            );
+          if (
+            saved !== seed.proofSha256 ||
+            t.migrationOrigin?.proofSha256 !== seed.proofSha256 ||
+            t.migrationOrigin?.kind !== 'post-audit-new-origin' ||
+            !Array.isArray(t.attempts) ||
+            (t.attempts.length ? !attempted : !heldPost && migrationDigest(JSON.stringify(t)) !== seed.taskSha256)
+          )
+            throw Error('Post-audit origin held');
+        }
         if (
           !seed ||
           row.project !== seed.project ||
@@ -190,7 +235,10 @@ export function preflightOrdinaryObservation(config, migrationPath) {
           t.queueGeneration !== seed.generation ||
           ((migration.gate.mode === 'hold' ||
             (migration.gate.globalHold && seed.origin === 'legacy') ||
-            (['pending', 'blocked'].includes(t.status) && Array.isArray(t.attempts) && !t.attempts.length)) &&
+            (!heldPost &&
+              ['pending', 'blocked'].includes(t.status) &&
+              Array.isArray(t.attempts) &&
+              !t.attempts.length)) &&
             ((migration.gate.mode === 'hold' && get('paused') !== 'true') ||
               migrationDigest(
                 JSON.stringify([row.id, row.project, row.dev_id, row.status, row.created, row.data, row.queue_at]),

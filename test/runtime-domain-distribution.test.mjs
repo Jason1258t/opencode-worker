@@ -17,11 +17,16 @@ test('staged installed runtime resolves protected domain imports; symlink destin
     [
       '--input-type=module',
       '-e',
-      "await import('./ordinary-fixed-unit.mjs');await import('./supervised-review.mjs');await import('./src/app/engineering-delivery.mjs');await import('./src/app/engineering-test-runner.mjs');",
+      "await import('./ordinary-fixed-unit.mjs');await import('./supervised-review.mjs');await import('./src/app/engineering-delivery.mjs');await import('./src/app/engineering-test-runner.mjs');await import('./supervised-model-gate.mjs');await import('./src/app/gateway-registry.mjs');await import('./src/app/engineering-provisioner.mjs');",
     ],
     { cwd: dir },
   );
-  for (const name of ['queue-route-audit.mjs', 'queue-route-seed.mjs'])
+  for (const name of [
+    'queue-route-audit.mjs',
+    'queue-route-seed.mjs',
+    'queue-origin-ledger.mjs',
+    'engineering-pool-transition.mjs',
+  ])
     assert.deepEqual(await readFile(join(dir, 'tools', name)), await readFile(join(root, 'tools', name)));
   const tool = spawnSync(process.execPath, [join(dir, 'tools', 'queue-route-seed.mjs')], { encoding: 'utf8' });
   assert.equal(tool.status, 2, tool.stderr);

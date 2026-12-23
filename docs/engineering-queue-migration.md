@@ -148,3 +148,58 @@ capture; the normal root supervisor grant, fresh direct queue TTL and exact
 canonical revision/creation time still gate actual execution. Any changed or
 missing unrelated row holds new dispatch; no retry or replacement UUID after
 an expired gate. This is not a blanket release of global historical HOLD.
+
+## Stage 2D: automatic, independent fresh-origin grants (no archive reset)
+
+The immutable initial gate and all historical dispositions remain unchanged.
+A root-owned origin ledger next to that exact gate, `<gatePath>.origins/`,
+can grant only newly created canonical cards. It has a root-protected
+`policy.json` with these exact fields:
+
+- `schema: 1`, `gateSha256`, `sourceMarker`: exact original immutable migration.
+- `projects`: explicit subset of its registered projects.
+- `publicKey`: Ed25519 public key PEM; independent private key root-only.
+- `grantMs`: finite per-card dispatch window, maximum 24h.
+- `trackerSiteUrl`: pinned HTTPS canonical tracker page.
+
+Do not reuse the operator key, model key or worker read token as signing key.
+Create the directory with root ownership, no writable group/world modes and
+read/traverse permissions for the controller/provisioner; public policy and
+signed records are root-owned and non-writable to them. Keep the signer,
+independent canonical GET-only token and observation directory root-private.
+The observation directory must be on the same filesystem as the ledger.
+The issuer's root-private JSON spec contains exactly `auditPath` (original pinned
+audit manifest), `gatePath`, `gid` (controller-readable group),
+`observationDir`, `readerTokenFile`, `signingKeyFile`.
+
+Run `node tools/queue-origin-ledger.mjs <spec>` as an operator-owned systemd
+oneshot on a short timer (e.g. 15 seconds). The command never writes to the
+TaskService, pauses/resumes the worker, resets archives, or runs a model.
+A freshly created task must be observed via exact canonical GET while still open,
+revision 1 and generation 0/null, after the original migration cut.
+Then a separately observed queued generation 1 must match its identity,
+project, body/title and creation time, with no claims or closure. A task
+created and queued before any open observation remains held rather than
+manufacturing a receipt. The issuer revalidates the archived inventory and
+excludes every old dev ID, queue ID and diagnostic collision. It publishes
+exactly one signed immutable record per new dev ID with a fixed new queue UUID.
+No operator approval is needed per task within the preapproved policy.
+
+The controller verifies signature, scope, task/row digests and deadline, then
+adopts that exact record in one SQLite transaction with a durable identity
+marker. Newly queued unproved rows remain held; they do not enable historical
+seeds. The original seed window continues to expire normally. Every dispatch
+still requires the independent supervised lane, current exact tracker row and
+the existing canonical admission and execution guards. A changed revision,
+project, body, queue generation, queue position, missing proof, expired grant
+or any prior attempt cannot start through this path.
+
+### Controlled successor generation (separate from fresh origin)
+
+Do not reissue a fresh grant for an older or previously granted ID, including
+a never-admitted attempt. A separate audited successor mechanism must verify
+the original root grant, exact canonical closure/no-start and physical release
+receipt; observe an explicit canonical withdrawal/requeue or another authorized
+new generation; bind the new revision, generation and distinct UUID to the
+predecessor proof; retain all archived and local history. Until implemented,
+such tasks remain held. Unknown historical IDs must never be treated as new.
