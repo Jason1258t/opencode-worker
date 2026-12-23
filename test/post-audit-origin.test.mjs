@@ -471,6 +471,11 @@ test('audited successor needs exact retired predecessor, next canonical generati
   assert.equal(migration.observe([row(p)], [closed]), true);
   assert.equal(migration.allows(p.task, row(p)), true);
   assert.equal(migration.allows(legacyTask), false);
+  assert.equal(migration.retiredAttemptAllows(p.task, closed, closed.attempts[0]), true);
+  assert.equal(migration.retiredAttemptAllows(p.task, { ...closed, status: 'failed' }, closed.attempts[0]), false);
+  assert.equal(migration.retiredAttemptAllows(p.task, closed, { ...closed.attempts[0], supervisedId: 'other' }), false);
+  assert.equal(migration.retiredAttemptAllows({ ...p.task, text: 'tampered' }, closed, closed.attempts[0]), false);
+
   const dir = mkdtempSync(join(tmpdir(), 'origin-successor-')),
     store = new Store(join(dir, 'q.db'), { observeOnly: true });
   try {

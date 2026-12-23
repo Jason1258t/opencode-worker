@@ -222,6 +222,62 @@ export function engineeringMigrationGate(
     records() {
       return readOrigins();
     },
+    // Only a currently allowed signed successor can retire an exact historical
+    // attempt for the bounded-review guard. Walk every independently signed
+    // predecessor link, never accept a bare generation increment or stale row.
+    retiredAttemptAllows(task, row, attempt) {
+      if (
+        !this.allows(task) ||
+        row.devId !== task.devId ||
+        row.project !== task.project ||
+        row.status !== 'cancelled' ||
+        row.trackerQueueHold !== true ||
+        row.attempts?.length !== 1 ||
+        !same(row.attempts[0], attempt)
+      )
+        return false;
+      const records = readOrigins();
+      let next = records.find((p) => p.seed.queueId === task.id);
+      if (!next || next.seed.taskSha256 !== migrationDigest(JSON.stringify(task))) return false;
+      const seen = new Set();
+      while (next?.proof.predecessor && !seen.has(next.seed.queueId)) {
+        seen.add(next.seed.queueId);
+        const predecessor = next.proof.predecessor;
+        const old = [...gate.seed, ...records.map((p) => p.seed)].find(
+          (seed) => migrationDigest(JSON.stringify(seed)) === predecessor.seedSha256,
+        );
+        if (
+          !old ||
+          old.devId !== task.devId ||
+          old.project !== task.project ||
+          old.generation + 1 !== next.seed.generation
+        )
+          return false;
+        if (old.queueId === row.id) {
+          const r = predecessor.retirement,
+            q = predecessor.receipt?.verifiedRequest,
+            a = attempt.ordinaryAdmission;
+          return Boolean(
+            r &&
+            q &&
+            ['never-admitted', 'stopped'].includes(r.kind) &&
+            r.queueId === row.id &&
+            row.queueGeneration === old.generation &&
+            attempt.number === 1 &&
+            attempt.supervisedId === r.id &&
+            a?.profileId === 'bounded-engineering-v1' &&
+            a.queueId === row.id &&
+            a.devId === row.devId &&
+            a.project === row.project &&
+            a.generation === old.generation &&
+            a.trackerRev === q.expectedRev &&
+            a.claimIdentity === r.claimIdentity,
+          );
+        }
+        next = records.find((p) => p.seed.queueId === old.queueId);
+      }
+      return false;
+    },
     adoptable() {
       return structuredClone(activeDynamic());
     },

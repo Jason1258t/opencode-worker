@@ -2226,6 +2226,7 @@ export class Worker {
       if (row.devId !== task.devId) continue;
       for (const attempt of row.attempts ?? []) {
         if (attempt.pilot !== true && !attempt.ordinaryAdmission) continue;
+        if (this.engineeringMigration?.retiredAttemptAllows?.(task, row, attempt) === true) continue;
         const saved = this.store.attemptResult(row.id, attempt.number);
         const preRecorded =
           saved?.result?.pre === true ||
