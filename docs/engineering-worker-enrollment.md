@@ -56,3 +56,21 @@ Prepare these paths with root-reviewed custody, no symlinks:
 5. Existing effect role `review-check` returns exact independently signed ticket (not a fresh arbitrary signature). Existing server paired `/reconciliation-check` must accept it, deferred checklist only. Root stores `operator/check.json`; read exact fence/report, store `operator/fence.json`. `node supervised-review.mjs effect <id>` verifies stopped process, actual candidate, original operator approval, independent signed Git effect and semantic receipt. Existing `review-witness` signs exact effect+artifact with `noIrreversibleEffect:false`; controller terminal pair remains signed and server checks historical acceptance. Verify canonical task `review` and exact external branch result; do not mark done/deployed. Release root lane only through existing proof. Physical cancellation/revocation remains supported; engineering terminal stop/no-effect release is deliberately held pending an independent no-effect recovery contract (server forbids stopped engineering success).
 
 Native deployment and acceptance still require owner authorization, concrete root custody and real credentials + checker policy, one actual model invocation and real canonical delivery per selected project. Source-only fixtures do not prove these. Do not replay old queue, alter production to fabricate acceptance, expose real credentials or claim all 19 automatically deliverable.
+
+### Optional existing scoped SSH deploy keys for the first two public projects
+
+For the owner-confirmed existing GitHub deploy keys on `Jason1258t/tfc-scripts` (ID 173084881, Ed25519 SHA256:oKIl+FypBDxFsO/xJWZ8gVw6J97Ls5CXSeswqdqxetw) and `Jason1258t/tfc-server` (ID 173084875, Ed25519 SHA256:o94VICt1qnWXtrRX6CSNL91e/pBH5ZNZiUOXXPB26SU), the root engineering manifest may additionally carry:
+
+```json
+{
+  "gitAccess": {
+    "mode": "ssh-deploy-public-read-v1",
+    "repository": "Jason1258t/tfc-scripts",
+    "deployKeyId": 173084881,
+    "keyFingerprint": "oKIl+FypBDxFsO/xJWZ8gVw6J97Ls5CXSeswqdqxetw",
+    "knownHostsSha256": "<sha256 exact LF-terminated public host line>"
+  }
+}
+```
+
+The exact root-pinned host line is `github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl` with one LF. This is GitHub's published Ed25519 host key, not accepted from keyscan. Root independently compares existing local private key's public-only derived fingerprint with GitHub deploy key metadata and verifies repository is public; no raw key leaves the server. For each controller action the native LoadCredential paths are `engineering-git-deploy-key` and `engineering-git-known-hosts`, and the writer bare clone's exact origin must be `ssh://git@github.com/<owner>/<repo>.git`. Fingerprint mismatch, host line mismatch, wrong route, or unrecognized key ID hold. Only those two explicitly authorized repository/key pairs are accepted; rotation needs owner-reviewed source and new manifest. No arbitrary SSH config, agent, jump host, proxy or trust-on-first-use. Reader bare clone uses exact canonical HTTPS without authentication; it receives no writer credential and exposes no push adapter. If public read fails, hold, not fallback to broad credentials. Remaining pairing/effect/readiness guarantees stay unchanged. Omitting gitAccess preserves existing protected HTTPS token routes.

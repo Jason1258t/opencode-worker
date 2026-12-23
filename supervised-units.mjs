@@ -1,4 +1,4 @@
-import { ENGINEERING_PROFILE } from './src/common/index.mjs';
+import { ENGINEERING_PROFILE, validateEngineeringGitAccess } from './src/common/index.mjs';
 import { checkLaunchRoles } from './supervised-launcher.mjs';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
@@ -149,6 +149,11 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, e
       ]).size !== 8
     )
       deny();
+    const ssh = validateEngineeringGitAccess(m.gitAccess, e.request.engineeringScope?.repository);
+    const writerCredentials = ssh
+      ? ['engineering-git-deploy-key', 'engineering-git-known-hosts']
+      : ['engineering-git-token'];
+    const readerCredentials = ssh ? [] : ['engineering-git-token'];
     const command = (action) => 'src/app/engineering-delivery.mjs ' + action + ' ' + id;
     const output = (action) => [
       'StandardOutput=truncate:/run/ocw-supervised/' + id + '/engineering-' + action + '.json',
@@ -162,14 +167,14 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, e
       groups: [m.semanticGid],
       net: true,
       paths: ['engineering-reader', 'engineering-attest'],
-      secrets: ['engineering-git-token', 'pair-key'],
+      secrets: [...readerCredentials, 'pair-key'],
     });
     unit('engineering-ready', roles.effectUid, command('ready'), {
       once: true,
       groups: [m.semanticGid],
       net: true,
       paths: ['engineering-reader'],
-      secrets: ['engineering-git-token', 'pair-key'],
+      secrets: [...readerCredentials, 'pair-key'],
       options: output('ready'),
     });
     for (const action of ['ready-writer', 'prepare', 'execute'])
@@ -178,7 +183,7 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, e
         groups: [m.semanticGid, e.supervisorControlGid],
         net: true,
         paths: ['engineering-writer'],
-        secrets: ['engineering-git-token', 'pair-key', ...(action === 'ready-writer' ? [] : ['controller-token'])],
+        secrets: [...writerCredentials, 'pair-key', ...(action === 'ready-writer' ? [] : ['controller-token'])],
         options: [...output(action), 'TimeoutStartSec=180'],
       });
   } else if (engineeringManifest !== undefined) deny();
