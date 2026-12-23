@@ -101,7 +101,7 @@ export function validateProvisionerConfig(c) {
     typeof c.migrationPath !== 'string' ||
     !(c.migrationPath.startsWith(root + '/') || c.migrationPath.startsWith('/etc/ocw-migrations/')) ||
     c.source?.engineering !== true ||
-    c.gitProxyRequired !== true
+    typeof c.gitProxyRequired !== 'boolean'
   )
     deny();
   const origin = new URL(c.source.url);
@@ -804,7 +804,7 @@ export async function preflightEngineeringProvisioner() {
   )
     deny();
   secret('reader-token');
-  secret('git-proxy');
+  if (c.gitProxyRequired) secret('git-proxy');
   registeredClient(c);
   for (const name of [
     'candidates',

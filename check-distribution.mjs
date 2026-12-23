@@ -69,6 +69,9 @@ const REQUIRED = [
   'src/app/engineering-provisioner.mjs',
   'src/app/engineering-native-layout.mjs',
   'src/app/engineering-registration.mjs',
+  'deploy/engineering-provisioner/ocw-engineering-provisioner.service',
+  'deploy/engineering-provisioner/ocw-engineering-provisioner-preflight.service',
+  'deploy/engineering-provisioner/ocw-engineering-provisioner.timer',
 ];
 // Root-установщик запускается владельцем вручную, а не воркером; его обращения к системным
 // путям — часть штатной установки, поэтому из деструктивного скана он исключён (bash -n всё равно проверяется).

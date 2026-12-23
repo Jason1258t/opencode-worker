@@ -148,18 +148,18 @@ The opt-in, root-only `engineering-provisioner.mjs` now performs candidate
 selection and native preparation, not merely registry parsing. The service and
 timer in `deploy/engineering-provisioner/` are separate installation artifacts;
 they are not enabled by updating Worker source. It uses a dedicated read-only
-TaskService token, root registration signing key/token and mandatory approved
-Git transport credential. A fixed `setpriv` child drops to the existing
+TaskService token, root registration signing key/token and explicitly approved Git transport (proxy credential or owner-authorized
+direct public Git read, never implicit fallback). A fixed `setpriv` child drops to the existing
 controller UID/GID with supplementary groups cleared before opening the local
 SQLite queue read-only. The canonical queue and exact audited migration gate
 remain authoritative. The project main ref is independently resolved at the
-canonical public GitHub URL over the approved proxy, and the isolated root-owned
+canonical public GitHub URL over the approved Git transport, and the isolated root-owned
 mirror advances only by a normal non-forced fetch. Only checked ordinary blobs
 and root-approved files are read. The queue is rechecked after preparation.
 
 Root configuration `/etc/ocw/engineering-provisioner.json` pins the existing
 source/queue state directory, controller UID/GID, protected migration manifest
-and mandatory proxy. Root-owned 0444 `native.json` under
+and exact Git transport policy. Root-owned 0444 `native.json` under
 `/etc/ocw/provisioner/native/<executor>/<project>/` contains the already
 provisioned role IDs/groups/port/public keys, primary GIDs, checked Git access,
 exact existing route policy, installed Worker revision/adapter digest and

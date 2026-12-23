@@ -23,3 +23,10 @@ for name in queue-route-audit.mjs queue-route-seed.mjs queue-origin-ledger.mjs e
   [[ -f "$source_dir/tools/$name" && ! -L "$source_dir/tools/$name" && ! -L "$destination/tools/$name" ]] || exit 78
   install -m 644 "$source_dir/tools/$name" "$destination/tools/$name"
 done
+# Opt-in provisioner unit templates are shipped but never enabled by update.
+[[ -d "$source_dir/deploy/engineering-provisioner" && ! -L "$source_dir/deploy" && ! -L "$source_dir/deploy/engineering-provisioner" && ! -L "$destination/deploy" && ! -L "$destination/deploy/engineering-provisioner" ]] || exit 78
+install -d -m 755 "$destination/deploy/engineering-provisioner"
+for name in ocw-engineering-provisioner.service ocw-engineering-provisioner-preflight.service ocw-engineering-provisioner.timer; do
+  [[ -f "$source_dir/deploy/engineering-provisioner/$name" && ! -L "$source_dir/deploy/engineering-provisioner/$name" && ! -L "$destination/deploy/engineering-provisioner/$name" ]] || exit 78
+  install -m 644 "$source_dir/deploy/engineering-provisioner/$name" "$destination/deploy/engineering-provisioner/$name"
+done
