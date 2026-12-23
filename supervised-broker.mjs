@@ -636,8 +636,8 @@ export function readReleasedReservation(id) {
     if (!s.isFile() || s.uid !== 0 || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600) fail();
     return s;
   };
-  const db = new DatabaseSync(path, { readOnly: true }),
-    before = custody(),
+  const before = custody(),
+    db = new DatabaseSync(path, { readOnly: true }),
     currentBoot = boot();
   const inspect = () => {
     const saved = db.prepare('select * from broker_dispatch where id=?').get(id);

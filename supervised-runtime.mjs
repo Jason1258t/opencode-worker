@@ -386,9 +386,17 @@ function readPool(filename) {
   return { legacy: false, envelope, ids: envelope.record.slots.map((s) => s.id), value };
 }
 function readPoolRetirement(id) {
-  const { data, hash } = readRegistrationFile('/var/lib/ocw-supervised/pool-retirements/' + id + '.json', 0, 65536);
+  const path = '/var/lib/ocw-supervised/pool-retirements/' + id + '.json';
+  const { data, hash } = readRegistrationFile(path, 0, 65536);
+  if (poolSha256(readRootMigrationFile(path, 65536)) !== hash) deny();
   const { enrollment: e } = loadDispatchEnrollment(id);
   if (
+    !same(
+      Object.keys(data).sort(),
+      'attempt,canonicalClosureSha256,claimIdentity,completionId,devId,executorId,generation,id,invocation,kind,physical,queueId,rootReleaseSha256,schema,scopeHash,verifiedAt'
+        .split(',')
+        .sort(),
+    ) ||
     data.schema !== 1 ||
     data.id !== id ||
     data.scopeHash !== dispatchScopeHash(e) ||
