@@ -163,8 +163,7 @@ function brokerRow(e) {
   // Broker sidecars, unlike controller state, are root-owned; read a live WAL only.
   for (const suffix of ['-wal', '-shm']) {
     const sidecar = fs.lstatSync(filename + suffix);
-    if (!sidecar.isFile() || sidecar.uid !== 0 || sidecar.nlink !== 1 || (sidecar.mode & 0o077) !== 0)
-      deny();
+    if (!sidecar.isFile() || sidecar.uid !== 0 || sidecar.nlink !== 1 || (sidecar.mode & 0o077) !== 0) deny();
   }
   const db = new DatabaseSync(filename, { readOnly: true });
   try {
@@ -460,6 +459,155 @@ function hold(ctx, reason) {
     });
   return { state: 'held', reason };
 }
+async function controllerBroker(ctx, op, mode) {
+  if (!['stop', 'mode'].includes(op) || (op === 'mode' ? mode !== 'hold' : mode !== undefined)) deny();
+  const { e, cfg, slot } = ctx;
+  const text = await command(
+    '/usr/bin/setpriv',
+    [
+      '--reuid=' + e.controllerUid,
+      '--regid=' + cfg.controllerGid,
+      '--groups=' + e.supervisorControlGid,
+      '--inh-caps=-all',
+      '--ambient-caps=-all',
+      '--no-new-privs',
+      '--',
+      '/usr/bin/node',
+      '/opt/opencode-worker/supervised-broker-cli.mjs',
+      op,
+      slot.id,
+      ...(mode ? [mode] : []),
+    ],
+    20000,
+  );
+  return JSON.parse(text);
+}
+async function recoverUnlaunched(ctx, { post, token, policy }) {
+  const { e, r, slot, root, life } = ctx,
+    operator = join(root, 'operator');
+  const opRead = (name) => readRegistrationFile(join(operator, name), 0, 2 * 1024 * 1024).data;
+  const opPut = (name, data) => immutable(operator, name, data);
+  if (!lifecyclePolicyAllows(policy, ctx.candidate, ctx.pins.pairScope[13]))
+    return hold(ctx, 'objective-auto-approval-policy-not-enrolled');
+  // Never stop a running process through this route. Exact native ledger and
+  // signed cancellation must both prove the reservation was unused.
+  const before = brokerRow(e);
+  if (before.state !== 'reserved' || before.manager !== null || before.pid !== null) deny();
+  if (!exists(join(root, 'cancelled'))) {
+    await controllerBroker(ctx, 'mode', 'hold');
+    const held = brokerRow(e);
+    if (held.mode !== 'hold' || held.state !== 'reserved' || held.manager !== null || held.pid !== null)
+      return { state: 'waiting-physical' };
+    const stopped = await controllerBroker(ctx, 'stop');
+    if (stopped.state !== 'cancelled-reserved-held' || stopped.neverDispatched !== true) deny();
+  }
+  const observation = readSupervisedReleaseObservation(slot.id);
+  if (observation.purpose !== 'unused-revocation' || observation.managerInvocation !== null) deny();
+  if (!exists(join(operator, 'stop-artifact.json')))
+    await command('/usr/bin/node', ['/opt/opencode-worker/supervised-review.mjs', 'collect-stop', slot.id]);
+  const candidate = opRead('stop-artifact.json');
+  if (
+    candidate.action !== 'collect-stop' ||
+    candidate.scopeHash !== slot.scopeHash ||
+    candidate.invocation !== null ||
+    candidate.pid !== null ||
+    candidate.boot !== observation.boot ||
+    !same(candidate.artifact, { sourceCommit: r.engineeringScope.sourceCommit, changes: [] })
+  )
+    deny();
+  // Root stop artifact prompts the actual Controller to durably revoke; no
+  // direct backend status PATCH and no fabricated consumed receipt.
+  const control = await publicRead(e, token, 'reconciliation-control', { claimIdentity: r.claimIdentity });
+  if (control?.control?.state !== 'stop-pending') return { state: 'waiting-canonical-stop' };
+  const armed = control.control;
+  if (
+    armed.terminal !== 'revoked' ||
+    armed.launch?.state !== 'consumed' ||
+    armed.launch.claimIdentity !== r.claimIdentity ||
+    armed.launch.invocation !== r.invocation
+  )
+    deny();
+  const digest = poolSha256(JSON.stringify(candidate.artifact)),
+    intentPath = join(life, 'stop-report-intent.json');
+  const intent = exists(intentPath)
+    ? rootRead(intentPath)
+    : immutable(life, 'stop-report-intent.json', {
+        claimIdentity: r.claimIdentity,
+        invocation: r.invocation,
+        completionId: randomUUID(),
+        artifact: digest,
+      });
+  if (
+    !uuid(intent.completionId) ||
+    !same(intent, {
+      claimIdentity: r.claimIdentity,
+      invocation: r.invocation,
+      completionId: intent.completionId,
+      artifact: digest,
+    })
+  )
+    deny();
+  const reportPath = join(life, 'stop-report-receipt.json');
+  const report = exists(reportPath)
+    ? rootRead(reportPath)
+    : immutable(
+        life,
+        'stop-report-receipt.json',
+        reportReceipt(await post(e.ref, 'reconciliation-report', intent), ctx, intent),
+      );
+  if (
+    !same(report, {
+      schema: 1,
+      taskId: e.devId,
+      ...intent,
+      reportId: report.reportId,
+      recordedAt: report.recordedAt,
+    }) ||
+    !pos(report.reportId) ||
+    !pos(report.recordedAt)
+  )
+    deny();
+  opPut('stop-decision.json', {
+    scopeHash: slot.scopeHash,
+    approvedDigest: digest,
+    reportId: report.reportId,
+    deliveryVerified: true,
+    noIrreversibleEffect: true,
+    safeRemainder: true,
+  });
+  if (!exists(join(operator, 'stop-fence.json'))) {
+    const response = await publicRead(e, token, 'reconciliation-fence', { claimIdentity: r.claimIdentity });
+    if (!hex(response?.fence)) deny();
+    opPut('stop-fence.json', {
+      scopeHash: slot.scopeHash,
+      reportId: report.reportId,
+      fence: response.fence,
+      completionId: intent.completionId,
+    });
+  }
+  const completionPath = join(root, 'activation/stop-completion.json');
+  if (!exists(completionPath)) return { state: 'waiting-stop-controller-seal' };
+  const binding = readRegistrationFile(completionPath, e.controllerUid, 16384).data;
+  if (
+    binding.completionId !== intent.completionId ||
+    binding.reportId !== report.reportId ||
+    binding.start?.claimIdentity !== r.claimIdentity
+  )
+    deny();
+  if (!exists(join(operator, 'stop-approval.json'))) {
+    const approval = await fixedUnit(ctx, 'review-approve', 'approve.json', 15000);
+    if (!approval?.operatorSignature || approval.scope?.artifact !== digest || !same(approval.scope?.binding, binding))
+      deny();
+    opPut('stop-approval.json', approval);
+  }
+  if (!exists(join(operator, 'stop.json'))) {
+    const witness = await fixedUnit(ctx, 'engineering-no-effect', 'engineering-no-effect.json', 50000);
+    if (!witness?.signature || !witness.payload) deny();
+    opPut('stop.json', witness);
+  }
+  return { state: 'waiting-canonical-stopped' };
+}
+
 async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
   const { root, e, r, slot, life } = ctx,
     operator = join(root, 'operator');
@@ -470,7 +618,8 @@ async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
     broker = brokerRow(e);
   if (!current) return { state: 'idle' };
   const { row } = current;
-  if (broker.state === 'reserved' && row.phase === 'consumed' && !row.stop) {
+  if (broker.state === 'reserved' && row.phase === 'consumed' && !row.stop && !exists(join(root, 'cancelled'))) {
+    if (e.admission.expiresAt <= Date.now()) return recoverUnlaunched(ctx, { post, token, policy });
     if (
       !dispatchAllowed ||
       local.paused ||
@@ -479,13 +628,12 @@ async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
       broker.mode !== 'normal'
     )
       return { state: 'held-paused' };
-    if (e.admission.expiresAt <= Date.now()) return hold(ctx, 'consumed-admission-expired-before-dispatch');
     // Real authority receipt plus root physical reserved observation, not a local inference.
     const permit = join(root, 'supervisor/dispatch-permit.json');
     if (exists(permit)) {
       const existing = readRegistrationFile(permit, 0, 16384).data;
       if (existing.launchAuthorization && existing.launchAuthorization.validUntil <= Date.now())
-        return hold(ctx, 'consumed-short-launch-authorization-expired');
+        return recoverUnlaunched(ctx, { post, token, policy });
       return { state: 'dispatch-permit-ready' };
     }
     await prepareDispatchPermit(slot.id);
@@ -511,6 +659,8 @@ async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
       return { state: 'stop-release-ready' };
     }
   }
+  if (broker.state === 'reserved' && row.phase === 'consumed' && (row.stop || exists(join(root, 'cancelled'))))
+    return recoverUnlaunched(ctx, { post, token, policy });
   if (broker.state !== 'drained-held' || row.phase !== 'registered' || row.stop || exists(join(root, 'cancelled')))
     return { state: 'waiting-terminal' };
   const observed = readSupervisedReleaseObservation(slot.id),

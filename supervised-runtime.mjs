@@ -753,9 +753,13 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
         start,
         fence,
         reportId: request.reportId,
-        completionId: randomUUID(),
+        completionId: engineering && request.completionId !== undefined ? request.completionId : randomUUID(),
       };
       if (
+        (engineering &&
+          request.completionId !== undefined &&
+          (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(request.completionId) ||
+            binding.completionId !== request.completionId)) ||
         !same(binding, {
           principal: pins.pairScope[1],
           start,
