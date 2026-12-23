@@ -16,7 +16,7 @@ import { validateSupervisedDocuments } from '../ordinary-fixed-unit.mjs';
 import { boundedUnitExecutionConfig, boundedOpenCodeEnvironment } from '../bounded-model-profile.mjs';
 import { planPool } from '../supervised-plan.mjs';
 import { ordinaryContract } from '../ordinary-execution.mjs';
-import { terminalPacket } from '../supervised-runtime.mjs';
+import { terminalPacket, engineeringStopRequested } from '../supervised-runtime.mjs';
 import {
   reviewScope,
   neverDispatchedArtifact,
@@ -537,4 +537,32 @@ test('engineering consumed never-dispatched stop binds exact empty artifact and 
       witness: envelope({ ...record, effect: { kind: 'git-branch-created-v1' } }, authority.privateKey),
     }),
   );
+});
+
+test('root collected no-dispatch artifact is the only engineering stop request in strict direct mode', () => {
+  const f = fixture(),
+    e = f.e,
+    scopeHash = f.spec.scopeHash,
+    currentBoot = randomUUID();
+  const candidate = {
+    action: 'collect-stop',
+    scopeHash,
+    boot: currentBoot,
+    invocation: null,
+    pid: null,
+    artifact: { sourceCommit: e.request.engineeringScope.sourceCommit, changes: [] },
+    recovery: { scopeHash },
+  };
+  const cancellation = { schema: 1, scopeHash, boot: currentBoot, managerInvocation: null };
+  const args = { candidate, cancellation, e, scopeHash, currentBoot };
+  assert.equal(engineeringStopRequested(args), true);
+  for (const bad of [
+    { ...args, candidate: { ...candidate, scopeHash: 'f'.repeat(64) } },
+    { ...args, candidate: { ...candidate, pid: '123' } },
+    { ...args, candidate: { ...candidate, recovery: undefined } },
+    { ...args, cancellation: { ...cancellation, managerInvocation: 'f'.repeat(32) } },
+    { ...args, currentBoot: randomUUID() },
+    { ...args, e: { ...e, request: { ...e.request, profileId: 'bounded-docs-review-v1' } } },
+  ])
+    assert.throws(() => engineeringStopRequested(bad));
 });

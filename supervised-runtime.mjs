@@ -3,6 +3,7 @@ import {
   engineeringDescriptor,
   validateEngineeringEffect,
   readEngineeringRoute,
+  readEngineeringRecoveryManifest,
 } from './src/common/index.mjs';
 import { stopReviewRoute } from './supervised-review.mjs';
 import { gateReady } from './supervised-gate-ready.mjs';
@@ -144,6 +145,26 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
     witness,
     controller: { payload: text, signature: sign(null, Buffer.from(text), key).toString('base64') },
   };
+}
+
+// Protected root collection is the stop request in strict direct mode.
+// No ordinary panel/CLI status mutation or operator DB edit may manufacture
+// it. Root collection already made a native never-dispatched observation;
+// the broker repeats the stop fence before control revocation.
+export function engineeringStopRequested({ candidate, cancellation, e, scopeHash, currentBoot }) {
+  if (
+    e.request.profileId !== ENGINEERING_PROFILE ||
+    candidate.action !== 'collect-stop' ||
+    candidate.scopeHash !== scopeHash ||
+    candidate.invocation !== null ||
+    candidate.pid !== null ||
+    candidate.boot !== currentBoot ||
+    candidate.recovery?.scopeHash !== scopeHash ||
+    !same(candidate.artifact, { sourceCommit: e.request.engineeringScope.sourceCommit, changes: [] }) ||
+    !same(cancellation, { schema: 1, scopeHash, boot: currentBoot, managerInvocation: null })
+  )
+    deny();
+  return true;
 }
 
 function terminalPreparation({ id, pins, e, root, protocol, intent, key, checkerId }) {
@@ -654,7 +675,28 @@ async function openLane(worker, id, controllerToken) {
       if (row.phase === 'reserve-intent' || row.phase === 'start-intent') {
         if (await withdraw(task)) return;
       }
+      let rootStop = false;
+      const stopArtifact = join(root, 'operator', 'stop-artifact.json');
+      if (engineering && exists(stopArtifact)) {
+        const candidate = readRegistrationFile(stopArtifact, 0, 32768).data;
+        rootStop = engineeringStopRequested({
+          candidate,
+          e,
+          scopeHash,
+          currentBoot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+          cancellation: readRegistrationFile(join(root, 'cancelled'), 0, 4096).data,
+        });
+        readEngineeringRecoveryManifest({
+          root,
+          scopeHash,
+          e,
+          pins,
+          recovery: candidate.recovery,
+          roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
+        });
+      }
       if (
+        rootStop ||
         row.stop ||
         task.cancelRequested ||
         controller.status().state === 'stopping' ||
