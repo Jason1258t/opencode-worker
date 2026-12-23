@@ -12,6 +12,12 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const hex = /^[0-9a-f]{64}$/;
 const validToken = (n) => typeof n === 'string' && token.test(n);
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
+const validUuid = (n) => typeof n === 'string' && uuid.test(n);
+const object = (n) => n !== null && typeof n === 'object' && !Array.isArray(n);
+const encode = (n) => JSON.stringify(n, (_, v) => (typeof v === 'bigint' ? { sqliteInteger: String(v) } : v));
+const sqlValue = (n) =>
+  typeof n === 'bigint' && n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
+const identityHash = (n) => hash(encode([n]));
 const nullablePositive = (n) => n === null || positive(n);
 const localStates = ['pending', 'blocked', 'running', 'completed', 'failed', 'cancelled'];
 const canonicalStates = [
@@ -213,62 +219,102 @@ function readQueue(source, seen) {
         .map((r) => r.name),
     );
     valid(tables.has('tasks'), 'missing-tasks-table');
-    const ids = new Set();
-    rows = db
-      .prepare(
-        'SELECT id,project,dev_id,status,created,data,queue_at FROM tasks ORDER BY COALESCE(queue_at,created),rowid',
-      )
-      .all()
-      .map((row, i) => {
-        const task = parse(row.data, 'invalid-task-json');
-        valid(
-          typeof row.id === 'string' &&
-            uuid.test(row.id) &&
-            validToken(row.project) &&
-            positive(row.dev_id) &&
-            localStates.includes(row.status) &&
-            positive(row.created) &&
-            nullablePositive(row.queue_at) &&
-            task &&
-            typeof task === 'object' &&
-            row.id === task.id &&
-            row.project === task.project &&
-            row.dev_id === task.devId &&
-            row.status === task.status &&
-            row.created === task.createdAt &&
-            nullablePositive(task.queueGeneration ?? null) &&
-            Array.isArray(task.attempts) &&
-            !ids.has(row.id),
-          'invalid-or-duplicate-local-identity',
+    const diagnostics = [];
+    const columns = new Set(
+      db
+        .prepare('PRAGMA table_info(tasks)')
+        .all()
+        .map((r) => r.name),
+    );
+    const taskColumns = ['id', 'project', 'dev_id', 'status', 'created', 'data', 'queue_at'];
+    const select = taskColumns.map((name) => (columns.has(name) ? name : `NULL AS ${name}`)).join(',');
+    const order = [
+      columns.has('queue_at') && columns.has('created')
+        ? 'COALESCE(queue_at,created)'
+        : columns.has('created')
+          ? 'created'
+          : columns.has('queue_at')
+            ? 'queue_at'
+            : null,
+      'rowid',
+    ]
+      .filter(Boolean)
+      .join(',');
+    const statement = db.prepare(`SELECT ${select} FROM tasks ORDER BY ${order}`);
+    statement.setReadBigInts(true);
+    rows = statement.all().map((raw, i) => {
+      const row = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, sqlValue(v)]));
+      const failed = [];
+      const critical = [];
+      let task = null;
+      try {
+        if (typeof row.data === 'string') task = JSON.parse(row.data);
+      } catch {
+        /* diagnostic below */
+      }
+      if (!object(task)) {
+        failed.push('json-data');
+        task = {};
+      }
+      const check = (condition, name) => {
+        if (!condition) failed.push(name);
+      };
+      const compare = (sql, json, sqlValid, jsonValid, field, identity = false) => {
+        check(sqlValid, 'sql-' + field);
+        check(jsonValid, 'json-' + field);
+        if (sqlValid && jsonValid && sql !== json) {
+          failed.push('mismatch-' + field);
+          if (identity) critical.push('identity-mismatch-' + field);
+        }
+      };
+      compare(row.id, task.id, validUuid(row.id), validUuid(task.id), 'uuid', true);
+      compare(row.dev_id, task.devId, positive(row.dev_id), positive(task.devId), 'dev-id', true);
+      compare(row.project, task.project, validToken(row.project), validToken(task.project), 'project');
+      compare(row.status, task.status, localStates.includes(row.status), localStates.includes(task.status), 'status');
+      compare(row.created, task.createdAt, positive(row.created), positive(task.createdAt), 'created-at');
+      check(columns.has('queue_at') && positive(row.queue_at), 'sql-queue-at');
+      check(positive(task.queueGeneration), 'json-generation');
+      check(Array.isArray(task.attempts), 'json-attempts');
+      if (!positive(row.dev_id)) critical.push('unknown-local-dev-id');
+      const unknown =
+        (task.error !== undefined &&
+          task.error !== null &&
+          task.error !== '' &&
+          !(row.status === 'blocked' && task.error === task.blockedReason)) ||
+        Object.keys(task).some(
+          (key) => !safeFields.has(key) && !(neutralFields.has(key) && task[key] === neutralFields.get(key)),
         );
-        ids.add(row.id);
-        const unknown =
-          (task.error !== undefined &&
-            task.error !== null &&
-            task.error !== '' &&
-            !(row.status === 'blocked' && task.error === task.blockedReason)) ||
-          Object.keys(task).some(
-            (key) => !safeFields.has(key) && !(neutralFields.has(key) && task[key] === neutralFields.get(key)),
-          );
-        return {
-          source: source.id,
-          role: source.role,
-          queueId: row.id,
-          devId: row.dev_id,
-          project: row.project,
-          generation: task.queueGeneration ?? null,
-          queuedAt: row.queue_at,
-          sourceOrder: i,
-          status: row.status,
-          attempts: task.attempts.length,
-          uncertain: unknown,
-          evidence: [],
-          rowSha256: hash(
-            JSON.stringify([row.id, row.project, row.dev_id, row.status, row.created, row.data, row.queue_at]),
-          ),
-        };
-      });
-    const byId = new Map(rows.map((r) => [r.queueId, r]));
+      const queueId = validUuid(row.id) ? row.id : null;
+      return {
+        source: source.id,
+        role: source.role,
+        queueId,
+        ...(queueId === null && { invalidQueueIdSha256: identityHash(row.id) }),
+        devId: positive(row.dev_id) ? row.dev_id : null,
+        ...(!positive(row.dev_id) && { invalidDevIdSha256: identityHash(row.dev_id) }),
+        ...(positive(task.devId) && task.devId !== row.dev_id && { jsonDevId: task.devId }),
+        ...(validUuid(task.id) && task.id !== row.id && { jsonQueueId: task.id }),
+        ...(task.devId !== undefined && !positive(task.devId) && { invalidJsonDevIdSha256: identityHash(task.devId) }),
+        ...(task.id !== undefined && !validUuid(task.id) && { invalidJsonQueueIdSha256: identityHash(task.id) }),
+        project: validToken(row.project) ? row.project : null,
+        generation: positive(task.queueGeneration) ? task.queueGeneration : null,
+        queuedAt: positive(row.queue_at) ? row.queue_at : null,
+        sourceOrder: i,
+        status: localStates.includes(row.status) ? row.status : 'unknown',
+        attempts: Array.isArray(task.attempts) ? task.attempts.length : null,
+        uncertain: unknown,
+        failed,
+        critical,
+        evidence: [],
+        rowSha256: hash(encode([row.id, row.project, row.dev_id, row.status, row.created, row.data, row.queue_at])),
+      };
+    });
+    const byId = new Map();
+    for (const row of rows) {
+      const key = row.queueId ? identityHash(row.queueId) : row.invalidQueueIdSha256;
+      if (!byId.has(key)) byId.set(key, []);
+      byId.get(key).push(row);
+    }
     for (const [table, column] of [
       ['attempt_results', 'task_id'],
       ['attempt_release', 'task_id'],
@@ -279,16 +325,43 @@ function readQueue(source, seen) {
       ['generation_events', 'task_id'],
     ]) {
       if (!tables.has(table)) continue;
-      for (const { id } of db.prepare(`SELECT DISTINCT ${column} AS id FROM ${table}`).all()) {
-        if (byId.has(id)) byId.get(id).evidence.push(table);
-        else if (
-          ['attempt_results', 'attempt_release', 'attempt_release_intent', 'queue_assignment_receipts'].includes(table)
-        )
-          throw Error('orphan-task-evidence');
-        else if (typeof id === 'string' && /^[1-9]\d*$/.test(id))
-          for (const row of rows.filter((r) => String(r.devId) === id)) row.evidence.push(table);
+      if (
+        !db
+          .prepare(`PRAGMA table_info(${table})`)
+          .all()
+          .some((c) => c.name === column)
+      ) {
+        diagnostics.push({ source: source.id, table, reason: 'missing-evidence-identity-column' });
+        continue;
+      }
+      const evidenceStatement = db.prepare(`SELECT DISTINCT ${column} AS id FROM ${table} ORDER BY id`);
+      evidenceStatement.setReadBigInts(true);
+      for (const { id: raw } of evidenceStatement.all()) {
+        const id = sqlValue(raw);
+        const exactRows = byId.get(identityHash(id)) ?? [];
+        const strict = [
+          'attempt_results',
+          'attempt_release',
+          'attempt_release_intent',
+          'queue_assignment_receipts',
+        ].includes(table);
+        const numeric = typeof id === 'string' && /^[1-9]\d*$/.test(id) ? Number(id) : id;
+        const matches = exactRows.length
+          ? exactRows
+          : !strict && positive(numeric)
+            ? rows.filter((r) => r.devId === numeric)
+            : [];
+        if (matches.length) for (const row of matches) row.evidence.push(table);
+        else if (strict || (id !== null && id !== ''))
+          diagnostics.push({
+            source: source.id,
+            table,
+            evidenceIdSha256: identityHash(id),
+            reason: 'orphan-task-evidence',
+          });
       }
     }
+    rows.diagnostics = diagnostics;
   } finally {
     db.close();
   }
@@ -315,7 +388,8 @@ function audit(manifest, files, manifestHash) {
     names = new Set();
   const canonicalFile = pin(manifest.canonical, true, files);
   const canonical = canonicalRows(parse(canonicalFile.data, 'invalid-canonical-json'), known);
-  const local = [];
+  const local = [],
+    diagnostics = [];
   for (const s of manifest.sources) {
     valid(
       exact(s, ['id', 'role', 'path', 'sha256']) &&
@@ -325,46 +399,70 @@ function audit(manifest, files, manifestHash) {
       'invalid-source',
     );
     names.add(s.id);
-    local.push(...readQueue(s, files));
+    const rows = readQueue(s, files);
+    local.push(...rows);
+    diagnostics.push(...rows.diagnostics);
   }
   const byUuid = new Map(),
     byDev = new Map();
   for (const row of local) {
-    if (!byUuid.has(row.queueId)) byUuid.set(row.queueId, []);
-    byUuid.get(row.queueId).push(row);
-    if (!byDev.has(row.devId)) byDev.set(row.devId, []);
-    byDev.get(row.devId).push(row);
+    const key = row.queueId ? identityHash(row.queueId) : row.invalidQueueIdSha256;
+    if (!byUuid.has(key)) byUuid.set(key, []);
+    byUuid.get(key).push(row);
+    if (row.devId !== null) {
+      if (!byDev.has(row.devId)) byDev.set(row.devId, []);
+      byDev.get(row.devId).push(row);
+    }
   }
   const conflicts = new Set(),
     exactPresent = new Set();
+  const affected = new Set();
+  for (const row of local) {
+    if (row.failed.length && row.devId !== null) affected.add(row.devId);
+    for (const reason of row.critical) {
+      diagnostics.push({ source: row.source, sourceOrder: row.sourceOrder, reason });
+      if (row.devId !== null) conflicts.add(row.devId);
+      if (row.jsonDevId !== undefined) conflicts.add(row.jsonDevId);
+    }
+  }
   for (const rows of byUuid.values()) {
     if (rows.length === 1) continue;
     // The only permitted repeat is a byte-identical row already in the
     // destination. Historical copies or changed evidence are ambiguous.
     if (
       rows.length === 2 &&
+      rows.every((r) => r.queueId !== null && r.failed.length === 0) &&
       rows[0].role !== rows[1].role &&
       rows[0].rowSha256 === rows[1].rowSha256 &&
       JSON.stringify(rows[0].evidence) === JSON.stringify(rows[1].evidence)
     )
       exactPresent.add(rows[0].queueId);
-    else for (const r of rows) conflicts.add(r.devId);
+    else {
+      for (const r of rows) if (r.devId !== null) conflicts.add(r.devId);
+      diagnostics.push({
+        reason: 'duplicate-local-identity',
+        queueIdentitySha256: identityHash(rows[0].queueId ?? rows[0].invalidQueueIdSha256),
+      });
+    }
   }
   for (const [devId, rows] of byDev) {
     // Different terminal generations are ordinary history. Two UUIDs for the
     // same positive generation, or multiple active UUIDs, are not.
-    const distinctActive = new Set(rows.filter(active).map((r) => r.queueId));
+    const distinctActive = new Set(rows.filter(active).map((r) => r.queueId ?? r.invalidQueueIdSha256));
     const generations = new Map();
     for (const r of rows)
       if (r.generation !== null) {
-        if (generations.has(r.generation) && generations.get(r.generation) !== r.queueId) conflicts.add(devId);
-        generations.set(r.generation, r.queueId);
+        const key = r.queueId ?? r.invalidQueueIdSha256;
+        if (generations.has(r.generation) && generations.get(r.generation) !== key) conflicts.add(devId);
+        generations.set(r.generation, key);
       }
     if (distinctActive.size > 1) conflicts.add(devId);
   }
   function verdict(r) {
     const c = canonical.get(r.devId);
     if (conflicts.has(r.devId)) return 'hold-collision';
+    if (r.failed.length) return 'hold-malformed-local-record';
+    if (affected.has(r.devId)) return 'hold-malformed-related-record';
     if (!pending(r)) return r.status === 'running' ? 'hold-running' : 'hold-terminal';
     if (r.attempts || r.uncertain || r.evidence.length) return 'hold-execution-evidence';
     if (!c) return 'hold-no-canonical-row';
@@ -386,15 +484,16 @@ function audit(manifest, files, manifestHash) {
         )
     )
       return 'hold-prior-execution';
-    if (conflicts.size) return 'hold-global-collision';
+    if (conflicts.size || diagnostics.length) return 'hold-global-collision';
     return r.role === 'destination' || exactPresent.has(r.queueId) ? 'already-present-exact' : 'safe-never-started';
   }
   const inventory = local.map((r) => {
     const c = canonical.get(r.devId);
-    const { uncertain, ...out } = r;
+    const { uncertain, critical: _critical, failed, ...out } = r;
     return {
       ...out,
-      identityGuard: uncertain ? 'unknown-lifecycle-fields' : 'known-fields',
+      identityGuard: failed.length ? 'malformed-record' : uncertain ? 'unknown-lifecycle-fields' : 'known-fields',
+      ...(failed.length && { validationFailures: failed }),
       canonicalOrder: c?.queueOrder ?? null,
       canonicalGeneration: c?.queueGeneration ?? null,
       canonicalProject: c?.project ?? null,
@@ -429,6 +528,7 @@ function audit(manifest, files, manifestHash) {
     registry: [...known].sort(),
     sources: manifest.sources.map((s) => ({ id: s.id, role: s.role, sha256: s.sha256 })),
     conflicts: [...conflicts].sort((a, b) => a - b),
+    diagnostics,
     queued,
     inventory,
   };
@@ -444,7 +544,7 @@ try {
     manifestFile.sha256,
   );
   process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-  if (result.conflicts.length) process.exitCode = 2;
+  if (result.conflicts.length || result.diagnostics.length) process.exitCode = 2;
 } catch (error) {
   // Do not leak SQLite payloads, task text or filesystem paths in a failure.
   const reason = /^[a-z0-9-]+$/.test(error?.message ?? '') ? error.message : 'input-unreadable-or-invalid';
