@@ -1,3 +1,4 @@
+import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
 // Изолированный клиент контракта task-service/v1. Не заменяет допуск исполнителя.
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const version = 'task-service/v1';
@@ -37,7 +38,7 @@ async function readJson(response) {
 export function isTaskServiceInvocationScope(executorId, profileId) {
   return (
     (executorId === 'freellmapi' && profileId === 'ordinary-local-code-v1') ||
-    (['main', 'freellmapi'].includes(executorId) && profileId === 'bounded-docs-review-v1')
+    (['main', 'freellmapi'].includes(executorId) && ['bounded-docs-review-v1', ENGINEERING_PROFILE].includes(profileId))
   );
 }
 
@@ -129,7 +130,19 @@ export function createTaskServiceClient({ project, instanceId, ...options }) {
     ref,
     devId,
     recovery,
-    { queueId, generation, attempt, claimIdentity, expectedRev, executorId, profileId, branch, note, invocation },
+    {
+      queueId,
+      generation,
+      attempt,
+      claimIdentity,
+      expectedRev,
+      executorId,
+      profileId,
+      branch,
+      note,
+      invocation,
+      engineeringScope,
+    },
   ) {
     const path = taskPath(ref);
     valid(Number.isSafeInteger(devId) && devId > 0 && ref.endsWith(':' + devId));
@@ -154,6 +167,10 @@ export function createTaskServiceClient({ project, instanceId, ...options }) {
       branch,
       note,
     };
+    if (profileId === ENGINEERING_PROFILE) {
+      valid(invocation !== undefined);
+      body.engineeringScope = validateEngineeringScope({ ...body, engineeringScope }, devId);
+    } else valid(engineeringScope === undefined);
     let result;
     if (recovery === 'consume') {
       valid(invocation !== undefined);

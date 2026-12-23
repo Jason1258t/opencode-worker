@@ -1,3 +1,11 @@
+import { verifyTrustedEngineeringReceipt } from './src/delivery/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  engineeringDescriptor,
+  readEngineeringCandidate,
+  validateEngineeringEffect,
+  readEngineeringRoute,
+} from './src/common/index.mjs';
 import { createHash, createPublicKey, sign, verify } from 'node:crypto';
 import { constants, openSync, fstatSync, readSync, closeSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
@@ -68,7 +76,7 @@ export async function inspectReview(work, d) {
   }
 }
 
-export function reviewScope(p, request, artifact, reportId) {
+export function reviewScope(p, request, artifact, reportId, engineering) {
   const [, , , devId, project, branch, queueId, generation, attempt, baseRev, invocation, commit, pinned, criterion] =
     p;
   if (
@@ -104,8 +112,12 @@ export function reviewScope(p, request, artifact, reportId) {
     claimIdentity: request.claimIdentity,
     committedRev: baseRev + 1,
   };
+  if (request.profileId === ENGINEERING_PROFILE) {
+    if (!engineering || !same(p[18], request.engineeringScope)) deny();
+    validateEngineeringEffect(request, devId, engineering.descriptor, artifact, engineering.effect);
+  } else if (engineering) deny();
   return {
-    protocol: 'ordinary-check-fixture-v1',
+    protocol: engineering ? 'ordinary-engineering-check-v1' : 'ordinary-check-fixture-v1',
     receipt,
     invocation,
     reportId,
@@ -113,6 +125,7 @@ export function reviewScope(p, request, artifact, reportId) {
     artifact: hash(bytes(artifact)),
     num: 1,
     criterion,
+    ...(engineering && { engineeringScope: request.engineeringScope, effect: engineering.effect }),
   };
 }
 export function counterData(p, scope) {
@@ -138,6 +151,164 @@ export function envelope(record, key, source = 'witness') {
   return { payload, signature: sign(null, Buffer.from(payload), key).toString('base64') };
 }
 
+// The actual writer/reader/checker is enrolled separately. This path does not
+// run Git or accept a local patch as delivery. All terminal actions require its
+// role-16 signed readback and original role-14 approval of the exact effect.
+async function engineeringReview({ action, id, ctx, pins, roles, read, inspect }) {
+  const { root, e, scopeHash, spec } = ctx,
+    p = pins.pairScope,
+    r = e.request,
+    uid = process.getuid();
+  if (lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false })) deny(); // no engineering success through stop
+  const route = readEngineeringRoute({
+    root,
+    scopeHash,
+    e,
+    roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
+    pins,
+    fresh: false,
+  });
+  const candidate = read('operator/artifact'),
+    decision = read('operator/decision');
+  const artifact = candidate.artifact,
+    prepared = read('operator/engineering-prepared');
+  const descriptor = engineeringDescriptor({
+    taskRef: e.ref,
+    devId: e.devId,
+    request: r,
+    files: spec.documents.files.map((f) => f.path),
+  });
+  const scope = reviewScope(p, r, artifact, decision.reportId, { descriptor, effect: prepared.effect });
+  const context = {
+    request: r,
+    devId: e.devId,
+    taskRef: e.ref,
+    files: descriptor.files,
+    scopeHash,
+    pairScope: p,
+    reportId: scope.reportId,
+    requiredChecks: route.requiredChecks,
+  };
+  if (
+    candidate.action !== 'collect' ||
+    candidate.scopeHash !== scopeHash ||
+    decision.scopeHash !== scopeHash ||
+    decision.approvedDigest !== scope.artifact ||
+    !same(prepared.checkScope, scope) ||
+    !prepared.semanticReceipt
+  )
+    deny();
+  if (action === 'approve') {
+    if (uid !== roles.operatorUid) deny();
+    const issuedAt = Date.now(),
+      ticket = { ...scope, issuedAt, validUntil: issuedAt + 10000 };
+    return {
+      scope: ticket,
+      operatorSignature: sign(null, counterData(p, ticket), pairSigningKey(pins, 14)).toString('base64'),
+    };
+  }
+  const approval = read('operator/approval'),
+    receipt = read('operator/engineering-receipt');
+  const effect = verifyTrustedEngineeringReceipt({ context, artifact, prepared, approval, receipt });
+  if (action === 'check') {
+    if (uid !== roles.effectUid) deny();
+    const ticket = checkCounter(p, scope, approval);
+    return { scope: ticket, operatorSignature: approval.operatorSignature, signature: receipt.checkSignature };
+  }
+  const check = read('operator/check');
+  if (
+    !same(check.scope, approval.scope) ||
+    check.operatorSignature !== approval.operatorSignature ||
+    check.signature !== receipt.checkSignature
+  )
+    deny();
+  checkCounter(p, scope, approval, check.scope.issuedAt);
+  const fence = read('operator/fence');
+  if (fence.scopeHash !== scopeHash || fence.reportId !== scope.reportId) deny();
+  if (action === 'effect') {
+    if (uid !== 0) deny();
+    const observed = readSupervisedReleaseObservation(id);
+    if (
+      observed.managerInvocation !== candidate.invocation ||
+      observed.saved.pid !== candidate.pid ||
+      observed.boot !== candidate.boot ||
+      !same(artifact, await inspect())
+    )
+      deny();
+    const enrollment = { ...e, managerInvocation: candidate.invocation };
+    const launch = {
+      ref: e.ref,
+      devId: e.devId,
+      request: r,
+      launch: {
+        admission: e.admission,
+        boot: candidate.boot,
+        invocation: candidate.invocation,
+        pid: candidate.pid,
+        cgroup: '/system.slice/ocw-supervised-' + id + '.service',
+      },
+    };
+    const binding = supervisedEffectBinding(enrollment, launch);
+    const result = validateSupervisedEffect(
+      {
+        schema: 1,
+        binding,
+        checkerId: 'code-effect',
+        kind: 'accepted',
+        checks: 'passed',
+        delivery: 'verified',
+        recordedAt: Date.now(),
+        reportId: scope.reportId,
+        fence: fence.fence,
+      },
+      binding,
+      'code-effect',
+    );
+    if (!same(observed, readSupervisedReleaseObservation(id))) deny();
+    writeOnce(join(root, 'operator'), 'effect.json', result);
+    return { state: 'recorded' };
+  }
+  if (action !== 'witness' || uid !== roles.effectUid) deny();
+  const localEffect = read('operator/effect');
+  if (
+    localEffect.kind !== 'accepted' ||
+    localEffect.checkerId !== 'code-effect' ||
+    localEffect.delivery !== 'verified' ||
+    localEffect.reportId !== scope.reportId ||
+    localEffect.fence !== fence.fence
+  )
+    deny();
+  const binding = read('activation/completion', e.controllerUid);
+  terminalIntent(scope.receipt, fence.fence, binding.completionId);
+  if (
+    !same(binding, {
+      principal: p[1],
+      start: scope.receipt,
+      reportId: scope.reportId,
+      fence: fence.fence,
+      completionId: binding.completionId,
+    })
+  )
+    deny();
+  const issuedAt = Date.now();
+  return envelope(
+    {
+      binding,
+      invocation: r.invocation,
+      issuedAt,
+      validUntil: issuedAt + 45000,
+      outcome: 'success',
+      noIrreversibleEffect: false,
+      acceptance: 'verified',
+      requiredDelivery: 'verified',
+      acceptedCheck: scope,
+      artifact,
+      effect,
+    },
+    pairSigningKey(pins, 16),
+  );
+}
+
 async function run(action, id) {
   const ctx = registrationArchive(id);
   const { root, e, spec, scopeHash } = ctx;
@@ -146,6 +317,19 @@ async function run(action, id) {
     p = pins.pairScope,
     roles = checkLaunchRoles(read('launch-roles'), ctx);
   const r = e.request,
+    engineering = r.profileId === ENGINEERING_PROFILE,
+    descriptor = engineering
+      ? engineeringDescriptor({
+          taskRef: e.ref,
+          devId: e.devId,
+          request: r,
+          files: spec.documents.files.map((f) => f.path),
+        })
+      : null,
+    inspect = () =>
+      engineering
+        ? readEngineeringCandidate(join(root, 'runner'), spec.documents, descriptor)
+        : inspectReview(join(root, 'runner'), spec.documents),
     uid = process.getuid(),
     dir = join(root, 'operator');
   directory(dir, 0, 0o755);
@@ -158,7 +342,7 @@ async function run(action, id) {
   )
     deny();
   if (['collect', 'collect-failure', 'collect-stop'].includes(action)) {
-    if (uid !== 0) deny();
+    if (uid !== 0 || (engineering && action !== 'collect')) deny();
     const before = readSupervisedReleaseObservation(id);
     const stopped = action === 'collect-stop';
     if (
@@ -168,9 +352,7 @@ async function run(action, id) {
     )
       deny();
     const artifact =
-      action === 'collect'
-        ? await inspectReview(join(root, 'runner'), spec.documents)
-        : { sourceCommit: spec.documents.sourceCommit, changes: [] };
+      action === 'collect' ? await inspect() : { sourceCommit: spec.documents.sourceCommit, changes: [] };
     if (!same(before, readSupervisedReleaseObservation(id))) deny();
     if (stopped && stopReviewRoute(root) !== 'remainder') deny();
     writeOnce(dir, stopped ? 'stop-artifact.json' : 'artifact.json', {
@@ -183,6 +365,7 @@ async function run(action, id) {
     });
     return { report: 'ordinary-review.json sha256 ' + hash(bytes(artifact)), artifact };
   }
+  if (engineering) return engineeringReview({ action, id, ctx, pins, roles, read, inspect });
   const cancelled = Boolean(lstatSync(join(root, 'cancelled'), { throwIfNoEntry: false }));
   const route = cancelled ? stopReviewRoute(root) : null;
   const prior = route === 'sealed',

@@ -311,6 +311,35 @@ test('serve.mjs rejects Pack fallback and old supervisor before queue.db opens',
   }
 });
 
+test('engineering direct source requires an enrolled supervisor before the DB is opened', async (t) => {
+  const f = await fixture(t);
+  const tokenFile = join(f.root, 'wss.token');
+  writeFileSync(tokenFile, 'fixture');
+  const { observeOnly: _, ...source } = f.source;
+  writeFileSync(
+    f.file,
+    JSON.stringify({
+      ...f.raw,
+      ordinaryTaskService: { ...source, engineering: true },
+      nvidiaUnlimitedAdmission: { model: 'nvidia/approved', transport: 'opencode' },
+    }),
+  );
+  const result = spawnSync(process.execPath, ['serve.mjs', f.file], {
+    cwd: new URL('../', import.meta.url),
+    encoding: 'utf8',
+    timeout: 5000,
+    env: {
+      HOME: f.root,
+      OCW_TASK_TOKEN: 'fixture',
+      OCW_WSS_URL: 'wss://127.0.0.1/ocw/events',
+      OCW_WSS_TOKEN_FILE: tokenFile,
+    },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /инженерного источника нужен точный защищённый supervisor/);
+  assert.equal(existsSync(join(f.stateDir, 'queue.db')), false);
+});
+
 test('serve.mjs positive: isolated observation startup, direct GET and no dispatch', async (t) => {
   const f = await fixture(t);
   const key = join(f.root, 'tls.key');

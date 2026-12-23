@@ -7,6 +7,7 @@ import { createServer, createConnection } from 'node:net';
 import { join, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
+import { ENGINEERING_PROFILE, engineeringDescriptor, engineeringSourcePath } from './src/common/index.mjs';
 import { BOUNDED_DOCS_PROFILE } from './ordinary-execution.mjs';
 import { boundedUnitExecutionConfig } from './bounded-model-profile.mjs';
 import { executeOrdinaryBrief } from './ordinary-execute.mjs';
@@ -59,7 +60,7 @@ export function validateEnrollment(value, id) {
   if (!enrollmentPattern.test(id)) reject();
   return validateDocuments(value, id);
 }
-function validateDocuments(value, id) {
+function validateDocuments(value, id, engineering = false) {
   if (
     !exact(value, enrollmentKeys) ||
     value.schema !== 1 ||
@@ -74,7 +75,7 @@ function validateDocuments(value, id) {
     value.controllerUid === value.runnerUid ||
     !pos(value.expiresAt) ||
     !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.sourceCommit ?? '') ||
-    !pilotArtifactName(value.expectedFile) ||
+    (engineering ? value.expectedFile !== null : !pilotArtifactName(value.expectedFile)) ||
     !routePattern.test(value.route ?? '') ||
     !utf(value.brief, 8 * 1024) ||
     !value.brief.trim() ||
@@ -88,7 +89,7 @@ function validateDocuments(value, id) {
   for (const f of value.files) {
     if (
       !exact(f, ['path', 'text', 'sha256']) ||
-      !pilotDocPath(f.path) ||
+      !(engineering ? engineeringSourcePath(f.path) : pilotDocPath(f.path)) ||
       f.path === value.expectedFile ||
       names.has(f.path) ||
       !utf(f.text, 32 * 1024) ||
@@ -273,15 +274,27 @@ export function validateSupervisedDocuments(spec, enrollment) {
     [enrollment.controllerUid, enrollment.runnerUid, enrollment.witnessUid].includes(spec.gateUid)
   )
     reject();
-  const d = validateDocuments(spec.documents, a.id);
+  const engineering = r.profileId === ENGINEERING_PROFILE;
+  const d = validateDocuments(spec.documents, a.id, engineering);
+  if (engineering) {
+    const descriptor = engineeringDescriptor({
+      taskRef: enrollment.ref,
+      devId: enrollment.devId,
+      request: r,
+      files: d.files.map((f) => f.path),
+    });
+    if (descriptor.sourceCommit !== d.sourceCommit) reject();
+  }
   const x = spec.descriptor;
   if (
     !x ||
     x.executorId !== r.executorId ||
-    x.profileId !== BOUNDED_DOCS_PROFILE ||
+    x.profileId !== (engineering ? ENGINEERING_PROFILE : BOUNDED_DOCS_PROFILE) ||
     r.profileId !== x.profileId ||
     x.transport !== 'opencode' ||
-    !['nvidia/' + d.route, 'freellmapi/' + d.route].includes(x.model) ||
+    !(engineering
+      ? x.model === 'nvidia/' + d.route
+      : ['nvidia/' + d.route, 'freellmapi/' + d.route].includes(x.model)) ||
     d.controllerUid !== enrollment.controllerUid ||
     d.runnerUid !== enrollment.runnerUid ||
     d.scope.devId !== a.devId ||
@@ -294,7 +307,7 @@ export function validateSupervisedDocuments(spec, enrollment) {
     !utf(r.note, 1024) ||
     !r.note.trim() ||
     r.note.trim() !== r.note ||
-    d.expectedFile !== 'review.md'
+    d.expectedFile !== (engineering ? null : 'review.md')
   )
     reject();
   boundedUnitExecutionConfig(x, 'http://127.0.0.1:1');
@@ -388,7 +401,7 @@ async function runDocuments(root, a, operator, gateUid, unit, descriptor) {
   try {
     await executeOrdinaryBrief({
       config: { ...boundedUnitExecutionConfig(descriptor, bridge.url), passiveQuotaJournal: gateUid === 0 },
-      profile: { profile: BOUNDED_DOCS_PROFILE, requiredTools: ['read', 'edit'], expectedFile: a.expectedFile },
+      profile: { profile: descriptor.profileId, requiredTools: ['read', 'edit'], expectedFile: a.expectedFile },
       snapshot: { workspace, commit: a.sourceCommit, inputs },
       attemptDir: work,
       key,

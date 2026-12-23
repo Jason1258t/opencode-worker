@@ -1,3 +1,4 @@
+import { ENGINEERING_PROFILE, engineeringDescriptor } from './src/common/index.mjs';
 import { join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { brokerCommand } from './supervised-broker-cli.mjs';
@@ -130,6 +131,7 @@ export async function publishSupervisedSlot(worker, task, e, policy, stillReady)
       executorId: r.executorId,
       profileId: r.profileId,
       digest: policy.scopeDigest,
+      ...(r.profileId === ENGINEERING_PROFILE && { engineeringScope: r.engineeringScope }),
     },
   };
   let saved;
@@ -180,10 +182,12 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
   const e = initial.enrollment,
     r = e.request,
     scopeHash = dispatchScopeHash(e);
+  const engineering = r.profileId === ENGINEERING_PROFILE;
   if (
     process.getuid() !== e.controllerUid ||
     !e.taskServiceOrigin ||
-    r.profileId !== 'bounded-docs-review-v1' ||
+    (!engineering && r.profileId !== 'bounded-docs-review-v1') ||
+    (engineering && worker.config.ordinaryTaskService?.engineering !== true) ||
     e.ref !== refPrefix + e.devId ||
     !r.note
   )
@@ -195,6 +199,7 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
     executorId: r.executorId,
     profileId: r.profileId,
     admissionNote: r.note,
+    ...(engineering && { engineeringRequest: r }),
   };
   const inspection = createTaskServiceClient({ ...options, token: controllerToken, instanceId: r.executorId });
   const protocol = createOrdinaryTaskServiceReconciliation({ ...options, token: controllerToken, refPrefix });
@@ -210,6 +215,7 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
       const { spec, documentsHash } = fresh();
       const policy = checkBoundedExecutorAdmission({ ...input, now: Date.now() });
       const { task, project } = input;
+      const profile = engineering ? project.ordinaryEngineering : project.ordinaryFree;
       if (
         !policy.ok ||
         policy.scopeDigest !== spec.scopeDigest ||
@@ -224,24 +230,34 @@ export function supervisedAdmission(id, { db, worker, controller, controllerToke
         task.queueGeneration !== r.generation ||
         input.row.rev !== r.expectedRev ||
         r.attempt !== 1 ||
-        project.ordinaryFree.sourceCommit !== spec.documents.sourceCommit ||
+        profile.sourceCommit !== spec.documents.sourceCommit ||
         !isDeepStrictEqual(
-          project.ordinaryFree.files,
+          profile.files,
           spec.documents.files.map((f) => f.path),
         ) ||
-        project.ordinaryFree.expectedFile !== spec.documents.expectedFile ||
+        (engineering ? spec.documents.expectedFile !== null : profile.expectedFile !== spec.documents.expectedFile) ||
         (await protocol.negotiate(true, true)) !== 'v3'
       )
         deny();
+      if (engineering) {
+        const descriptor = engineeringDescriptor({ taskRef: e.ref, devId: e.devId, request: r, files: profile.files });
+        if (descriptor.repository !== profile.repository || descriptor.sourceCommit !== profile.sourceCommit) deny();
+        // Explicitly refuse engineering start until a trusted delivery route is provisioned.
+        // The new route may use the root-owned checker; no candidate-only success.
+        if (!worker.supervisedRuntime?.engineeringDeliveryReady?.(id)) deny();
+      }
       const { brief } = await readOrdinaryBrief({
         task,
-        profile: project.ordinaryFree,
+        profile,
         attempt: { ordinaryAdmission: { trackerRev: r.expectedRev } },
         taskService: inspection,
         taskRef: e.ref,
       });
       if (brief !== spec.documents.brief) deny();
-      const stillReady = () => fresh().documentsHash === documentsHash && Date.now() < policy.expiresAt;
+      const stillReady = () =>
+        fresh().documentsHash === documentsHash &&
+        Date.now() < policy.expiresAt &&
+        (!engineering || worker.supervisedRuntime?.engineeringDeliveryReady?.(id) === true);
       const launch = isolatedLauncher(id);
       const before = await command('inspect');
       if (

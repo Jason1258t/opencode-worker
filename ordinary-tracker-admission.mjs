@@ -1,4 +1,4 @@
-import { isBoundedDocs, qualifiesBoundedDocs } from './ordinary-execution.mjs';
+import { isBoundedDocs, isBoundedEngineering, qualifiesBoundedDocs } from './ordinary-execution.mjs';
 
 /**
  * Read the current tracker revision and return the bounded public brief.
@@ -23,7 +23,12 @@ export async function readOrdinaryBrief({ tracker, task, attempt, profile, taskS
     latest.queueGeneration !== task.queueGeneration ||
     latest.status !== 'queued' ||
     latest.workerMayTake !== true ||
-    (isBoundedDocs(profile) && !qualifiesBoundedDocs(latest))
+    (isBoundedDocs(profile) && !qualifiesBoundedDocs(latest)) ||
+    (isBoundedEngineering(profile) &&
+      (latest.id !== profile.devId ||
+        latest.rev !== profile.expectedRev ||
+        latest.queueGeneration !== profile.generation ||
+        latest.blockedReason))
   )
     throw new Error('ordinaryFree: утверждённая версия карточки устарела');
   const brief = [latest.title, latest.body].filter((x) => typeof x === 'string').join('\n\n');
@@ -34,6 +39,7 @@ export async function readOrdinaryBrief({ tracker, task, attempt, profile, taskS
 
 export async function claimOrdinaryBrief(args) {
   const { tracker, task, attempt, profile, taskService, claimIdentity } = args;
+  if (isBoundedEngineering(profile)) throw Error('Инженерный claim разрешён только supervisor');
   const { brief, rev, current } = await readOrdinaryBrief(args);
   const proof = attempt.ordinaryAdmission;
   // CAS is an explicit, mandatory route version. Old tracker rejects the top-level discriminator.

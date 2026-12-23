@@ -323,6 +323,12 @@ prepare_code() {
   # Копируем только код службы из корня клона (как install.sh копирует из корня релиза)
   local staging="$STAGING_DIR"
   cp "$work/repo/"*.mjs "$staging/"
+  if [[ -f "$work/repo/copy-runtime-domains.sh" ]]; then
+    bash "$work/repo/copy-runtime-domains.sh" "$work/repo" "$staging"
+    install -m 644 "$work/repo/copy-runtime-domains.sh" "$staging/"
+  elif [[ -d "$work/repo/src" ]] && [[ -n $(find "$work/repo/src" -type f -name '*.mjs' -print -quit) ]]; then
+    fail "релиз содержит runtime src без проверенного копирования"
+  fi
   cp "$work/repo/update.sh" "$work/repo/setup-tools.sh" "$work/repo/self-update.sh" "$work/repo/updater-install.sh" "$staging/"
   chmod 755 "$staging/update.sh" "$staging/setup-tools.sh" "$staging/self-update.sh" "$staging/updater-install.sh"
   cp "$work/repo/README.md" "$staging/"

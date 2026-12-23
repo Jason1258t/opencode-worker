@@ -1,3 +1,4 @@
+import { ENGINEERING_PROFILE } from './src/common/index.mjs';
 import { checkLaunchRoles } from './supervised-launcher.mjs';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
@@ -6,7 +7,7 @@ const deny = () => {
 };
 
 // Только генерация статических файлов. Команда и каталоги не берутся из карточек или переменных окружения.
-export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port }) {
+export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, engineeringManifest }) {
   if (
     !/^[a-f0-9]{64}$/.test(spec.scopeHash) ||
     !/^[a-f0-9]{32}$/.test(id) ||
@@ -121,6 +122,66 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port })
       },
     );
   }
+  if (e.request?.profileId === ENGINEERING_PROFILE) {
+    const m = engineeringManifest;
+    if (
+      !m ||
+      m.scopeHash !== spec.scopeHash ||
+      ![m.semanticUid, m.semanticGid, m.testGid].every((x) => Number.isSafeInteger(x) && x > 0) ||
+      [
+        e.controllerUid,
+        e.runnerUid,
+        e.witnessUid,
+        roles.admissionUid,
+        roles.operatorUid,
+        roles.effectUid,
+        spec.gateUid,
+      ].includes(m.semanticUid) ||
+      new Set([
+        runnerGid,
+        pairGid,
+        readyGid,
+        roles.controlGid,
+        e.supervisorControlGid,
+        e.witnessReadGid,
+        m.semanticGid,
+        m.testGid,
+      ]).size !== 8
+    )
+      deny();
+    const command = (action) => 'src/app/engineering-delivery.mjs ' + action + ' ' + id;
+    const output = (action) => [
+      'StandardOutput=truncate:/run/ocw-supervised/' + id + '/engineering-' + action + '.json',
+      'StandardError=journal',
+    ];
+    unit('engineering-semantic', 0, command('serve-semantic'), {
+      paths: ['engineering-semantic', 'engineering-test-jobs'],
+      secrets: ['semantic-key'],
+    });
+    unit('engineering-attest', roles.effectUid, command('serve-attest'), {
+      groups: [m.semanticGid],
+      net: true,
+      paths: ['engineering-reader', 'engineering-attest'],
+      secrets: ['engineering-git-token', 'pair-key'],
+    });
+    unit('engineering-ready', roles.effectUid, command('ready'), {
+      once: true,
+      groups: [m.semanticGid],
+      net: true,
+      paths: ['engineering-reader'],
+      secrets: ['engineering-git-token', 'pair-key'],
+      options: output('ready'),
+    });
+    for (const action of ['ready-writer', 'prepare', 'execute'])
+      unit('engineering-' + action, e.controllerUid, command(action), {
+        once: true,
+        groups: [m.semanticGid, e.supervisorControlGid],
+        net: true,
+        paths: ['engineering-writer'],
+        secrets: ['engineering-git-token', 'pair-key', ...(action === 'ready-writer' ? [] : ['controller-token'])],
+        options: [...output(action), 'TimeoutStartSec=180'],
+      });
+  } else if (engineeringManifest !== undefined) deny();
   return out;
 }
 // Единственная системная служба на обе линии. Старый user unit останавливают до запуска.
@@ -133,6 +194,33 @@ export function supervisedControllerUnit(lanes) {
   const groups = new Set(
     lanes.flatMap((x) => [x.e.supervisorControlGid, x.e.witnessReadGid, x.roles.controlGid, x.readyGid, x.pairGid]),
   );
+  if (lanes.some((l) => l.engineeringManifest)) {
+    if (
+      lanes.some((l) => !l.engineeringManifest) ||
+      a.engineeringManifest.semanticUid === b.engineeringManifest.semanticUid
+    )
+      deny();
+    const semanticGroups = lanes.flatMap((l) => [l.engineeringManifest.semanticGid, l.engineeringManifest.testGid]);
+    if (
+      new Set(semanticGroups).size !== semanticGroups.length ||
+      semanticGroups.some((g) => groups.has(g) || lanes.some((l) => l.spec.documents.runnerGid === g))
+    )
+      deny();
+    for (const l of lanes)
+      for (const peer of lanes)
+        if (
+          [
+            peer.e.controllerUid,
+            peer.e.runnerUid,
+            peer.e.witnessUid,
+            peer.roles.admissionUid,
+            peer.roles.operatorUid,
+            peer.roles.effectUid,
+            peer.spec.gateUid,
+          ].includes(l.engineeringManifest.semanticUid)
+        )
+          deny();
+  }
   for (const x of lanes) {
     if (groups.has(x.spec.documents.runnerGid)) deny();
     for (const y of lanes)

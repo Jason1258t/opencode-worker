@@ -1,3 +1,4 @@
+import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
 import { createTaskServiceClient, isTaskServiceInvocationScope } from './task-service-client.mjs';
 import { createTerminalReconciliation } from './terminal-reconciliation.mjs';
 import { isDeepStrictEqual } from 'node:util';
@@ -149,7 +150,7 @@ async function exchange(base, token, method, target, payload) {
 function factoryScope(executorId, profileId, admissionNote) {
   if (
     !isTaskServiceInvocationScope(executorId, profileId) ||
-    (profileId === 'bounded-docs-review-v1' &&
+    (['bounded-docs-review-v1', ENGINEERING_PROFILE].includes(profileId) &&
       (typeof admissionNote !== 'string' ||
         !admissionNote.trim() ||
         admissionNote.trim() !== admissionNote ||
@@ -169,8 +170,20 @@ export function createOrdinaryTaskServiceReconciliation({
   executorId = 'freellmapi',
   profileId = 'ordinary-local-code-v1',
   admissionNote,
+  engineeringRequest,
 }) {
   factoryScope(executorId, profileId, admissionNote);
+  const engineering = profileId === ENGINEERING_PROFILE;
+  if (
+    engineering
+      ? !engineeringRequest ||
+        engineeringRequest.project !== project ||
+        engineeringRequest.executorId !== executorId ||
+        engineeringRequest.note !== admissionNote ||
+        engineeringRequest.profileId !== profileId
+      : engineeringRequest !== undefined
+  )
+    throw Error('Неверный инженерный scope');
   const controller = createTaskServiceClient({ url, token, project, instanceId: executorId });
   if (typeof refPrefix !== 'string' || !/^tfc:[\w.-]+\/[\w.-]+:$/.test(refPrefix))
     throw Error('Неверная область TaskService');
@@ -218,7 +231,7 @@ export function createOrdinaryTaskServiceReconciliation({
       typeof invocation !== 'string'
     )
       invalid();
-    return {
+    const request = {
       queueId: x.queueId,
       generation: x.generation,
       attempt: x.attempt,
@@ -229,7 +242,10 @@ export function createOrdinaryTaskServiceReconciliation({
       ...(admissionNote !== undefined && { note: admissionNote }),
       branch,
       invocation,
+      ...(engineering && { engineeringScope: validateEngineeringScope(engineeringRequest, x.devId) }),
     };
+    if (engineering && !isDeepStrictEqual({ ...request, project }, engineeringRequest)) invalid();
+    return request;
   }
   function invalid() {
     throw Error('Неверная область запуска v3');
@@ -269,6 +285,7 @@ export function createTaskServiceLauncher({
   executorId = 'freellmapi',
   profileId = 'ordinary-local-code-v1',
   admissionNote,
+  engineeringRequest,
 }) {
   factoryScope(executorId, profileId, admissionNote);
   const launcher = createTaskServiceClient({ url, token, project, instanceId: executorId });
@@ -276,6 +293,9 @@ export function createTaskServiceLauncher({
     const request = structuredClone(params);
     if (
       request.executorId !== executorId ||
+      (profileId === ENGINEERING_PROFILE
+        ? !isDeepStrictEqual(request, engineeringRequest)
+        : engineeringRequest !== undefined) ||
       request.profileId !== profileId ||
       (admissionNote !== undefined && request.note !== admissionNote) ||
       typeof saveAdmission !== 'function'

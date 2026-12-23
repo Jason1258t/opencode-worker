@@ -1,3 +1,4 @@
+import { ENGINEERING_PROFILE, readEngineeringRoute } from './src/common/index.mjs';
 import { createServer, createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { join } from 'node:path';
@@ -124,8 +125,24 @@ export async function serveLauncher(id, token) {
   const initial = channel(id, false);
   const { dir, e, path, uid, gid } = initial;
   const r = e.request;
+  // Until the independent production checker adapter is provisioned, even
+  // direct access to the admission socket cannot start an engineering lane.
+  const ensureDelivery = () => {
+    if (r.profileId === ENGINEERING_PROFILE) {
+      const ctx = registrationContext(id);
+      readEngineeringRoute({
+        root: ctx.root,
+        scopeHash: ctx.scopeHash,
+        e: ctx.e,
+        roles: { ...initial.roles, gateUid: ctx.spec.gateUid, runnerGid: ctx.spec.documents.runnerGid },
+        pins: readRegistrationFile(join(ctx.root, 'execution-pins.json'), 0, 65536).data,
+      });
+    }
+  };
+  ensureDelivery();
   const validateDirectory = () => {
     if (!isDeepStrictEqual(initial, channel(id, false))) deny();
+    ensureDelivery();
   };
   const launch = createTaskServiceLauncher({
     url: e.taskServiceOrigin,
@@ -134,6 +151,7 @@ export async function serveLauncher(id, token) {
     executorId: r.executorId,
     profileId: r.profileId,
     admissionNote: r.note,
+    ...(r.profileId === ENGINEERING_PROFILE && { engineeringRequest: r }),
   });
   const server = createServer((socket) => {
     void exchangeLaunch(

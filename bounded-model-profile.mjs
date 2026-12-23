@@ -1,3 +1,4 @@
+import { ENGINEERING_PROFILE } from './src/common/index.mjs';
 import { pilotOpenCodeEnvironment } from './freellmapi.mjs';
 import { BOUNDED_DOCS_PROFILE, validateBoundedFreellmapiRoutes } from './ordinary-execution.mjs';
 
@@ -38,7 +39,9 @@ export function boundedBridgeURL(value) {
 export function boundedUnitExecutionConfig(descriptor, bridge) {
   if (
     !exact(descriptor, ['executorId', 'profileId', 'model', 'transport']) ||
-    descriptor.profileId !== BOUNDED_DOCS_PROFILE ||
+    ![BOUNDED_DOCS_PROFILE, ENGINEERING_PROFILE].includes(descriptor.profileId) ||
+    (descriptor.profileId === ENGINEERING_PROFILE &&
+      (descriptor.transport !== 'opencode' || !descriptor.model?.startsWith('nvidia/'))) ||
     !/^[a-z][a-z0-9-]{0,62}$/.test(descriptor.transport ?? '') ||
     typeof descriptor.model !== 'string' ||
     descriptor.model.length > 128
@@ -59,6 +62,7 @@ export function boundedUnitExecutionConfig(descriptor, bridge) {
     freellmapiUrl: url,
     boundedModelBridge: url,
     boundedExecutorProvider: provider,
+    ...(descriptor.profileId === ENGINEERING_PROFILE && { boundedProfileId: ENGINEERING_PROFILE }),
     boundedExecutorId: descriptor.executorId,
     childIdleTimeoutMs: 20000,
     passiveQuotaJournal: true,
@@ -72,7 +76,7 @@ export function boundedOpenCodeEnvironment({ home, config, key }) {
   boundedUnitExecutionConfig(
     {
       executorId: config.boundedExecutorId,
-      profileId: BOUNDED_DOCS_PROFILE,
+      profileId: config.boundedProfileId ?? BOUNDED_DOCS_PROFILE,
       model: config.model,
       transport: 'opencode',
     },

@@ -16,6 +16,8 @@ fi
 [[ ! -L "$updater_code" ]] || { echo 'Каталог updater не может быть ссылкой' >&2; exit 1; }
 install -d -o root -g root -m 755 "$updater_code"
 install -o root -g root -m 644 "$source_dir/"*.mjs "$updater_code/"
+bash "$source_dir/copy-runtime-domains.sh" "$source_dir" "$updater_code"
+install -o root -g root -m 644 "$source_dir/copy-runtime-domains.sh" "$updater_code/"
 install -o root -g root -m 755 "$source_dir/update.sh" "$source_dir/setup-tools.sh" \
   "$source_dir/self-update.sh" "$source_dir/updater-install.sh" "$updater_code/"
 install -o root -g root -m 644 "$source_dir/protected-paths.json" "$source_dir/tools.json" \
