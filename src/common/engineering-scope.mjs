@@ -55,11 +55,34 @@ export function engineeringDestination({ project, devId, generation, attempt, in
     deny();
   return 'refs/heads/ocw/' + project + '/' + [devId, generation, attempt, invocation.slice(0, 12)].join('-');
 }
+export const SYBIL_FREE_UNTIL = Date.parse('2026-12-31T10:00:00Z');
+export const SYBIL_MODELS = Object.freeze([
+  'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1214',
+  'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1017',
+]);
+export function validSybilRoute(route, executorId) {
+  return (
+    executorId === 'freellmapi' &&
+    exact(route, ['provider', 'model', 'transport', 'freeUntil']) &&
+    route.provider === 'sybil' &&
+    SYBIL_MODELS.includes(route.model) &&
+    route.transport === 'opencode' &&
+    pos(route.freeUntil) &&
+    route.freeUntil <= SYBIL_FREE_UNTIL
+  );
+}
 export function validateEngineeringScope(request, devId) {
   const s = request?.engineeringScope;
   if (
     request?.profileId !== ENGINEERING_PROFILE ||
-    !exact(s, ['sourceCommit', 'repository', 'destinationRef', 'scopeSha256']) ||
+    !exact(s, [
+      'sourceCommit',
+      'repository',
+      'destinationRef',
+      'scopeSha256',
+      ...(Object.hasOwn(s ?? {}, 'providerRoute') ? ['providerRoute'] : []),
+    ]) ||
+    (Object.hasOwn(s ?? {}, 'providerRoute') && !validSybilRoute(s.providerRoute, request.executorId)) ||
     !hex40.test(s.sourceCommit ?? '') ||
     !repositoryId.test(s.repository ?? '') ||
     s.repository.endsWith('.git') ||
@@ -74,6 +97,14 @@ export function validateEngineeringScope(request, devId) {
     repository: s.repository,
     destinationRef: s.destinationRef,
     scopeSha256: s.scopeSha256,
+    ...(s.providerRoute && {
+      providerRoute: {
+        provider: s.providerRoute.provider,
+        model: s.providerRoute.model,
+        transport: s.providerRoute.transport,
+        freeUntil: s.providerRoute.freeUntil,
+      },
+    }),
   };
 }
 export function engineeringDescriptor({ taskRef, devId, request, files }) {
@@ -106,6 +137,7 @@ export function engineeringDescriptor({ taskRef, devId, request, files }) {
     claimIdentity,
     invocation,
     files: [...files],
+    ...(s.providerRoute && { providerRoute: s.providerRoute }),
   };
   if (hash(canonicalEngineeringJson(descriptor)) !== s.scopeSha256) deny();
   return descriptor;

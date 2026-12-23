@@ -24,7 +24,7 @@ export function summarizeCalls(databases, from, to) {
       .iterate(to, from)) {
       const { id, provider, model, transport, origin, started, ended, status, metadata } = row;
       if (
-        !['nvidia', 'freellmapi', 'ollama'].includes(provider) ||
+        !['nvidia', 'freellmapi', 'ollama', 'sybil'].includes(provider) ||
         !['live', 'probe', 'benchmark', 'metadata'].includes(origin) ||
         !['fetch', 'proxy', 'tool-check', 'speed', 'opencode'].includes(transport) ||
         typeof model !== 'string' ||

@@ -329,3 +329,76 @@ test('actual code candidate reconstructs edits and terminal packet requires exac
   await writeFile(join(work, 'ordinary-review.json'), JSON.stringify({ ...artifact, changes: [] }), { mode: 0o600 });
   await assert.rejects(readEngineeringCandidate(work, docs, f.descriptor));
 });
+
+test('mixed NVIDIA / Sybil pool pins provider route to exact second task, no expired/held admissions', () => {
+  const a = fixture('alpha', 1, 'main'),
+    b = fixture('beta', 2, 'freellmapi');
+  const model = 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1214';
+  const now = Date.parse('2026-12-24T00:00:00Z'),
+    freeUntil = Date.parse('2026-12-31T10:00:00Z');
+  const route = { provider: 'sybil', model, transport: 'opencode', freeUntil };
+  b.descriptor.providerRoute = route;
+  b.request.engineeringScope = {
+    ...b.request.engineeringScope,
+    scopeSha256: hash(canonicalEngineeringJson(b.descriptor)),
+    providerRoute: route,
+  };
+  b.ordinaryEngineering.providerRoute = route;
+  b.spec.descriptor.model = model;
+  b.spec.documents.route = model.slice('sybil/'.length);
+  assert.deepEqual(
+    engineeringDescriptor({ taskRef: b.e.ref, devId: b.e.devId, request: b.request, files: b.descriptor.files }),
+    b.descriptor,
+  );
+  assert.equal(validateSupervisedDocuments(b.spec, b.e), b.spec.documents);
+  const conf = boundedUnitExecutionConfig(b.spec.descriptor, 'http://127.0.0.1:1234');
+  const env = boundedOpenCodeEnvironment({ home: '/tmp/fixture', config: conf, key: 'synthetic-local-only' });
+  assert.equal(env.SYBIL_API_KEY, 'synthetic-local-only');
+  assert.equal(env.NVIDIA_API_KEY, undefined);
+  assert.equal(env.FREELLMAPI_API_KEY, undefined);
+  assert.deepEqual(JSON.parse(env.OPENCODE_CONFIG_CONTENT).enabled_providers, ['sybil']);
+  assert.throws(() =>
+    boundedUnitExecutionConfig({ ...b.spec.descriptor, executorId: 'main' }, 'http://127.0.0.1:1234'),
+  );
+  const config = {
+    ordinaryTaskService: { engineering: true },
+    strictDirectPanel: true,
+    agentName: 'OCWorker',
+    nvidiaUnlimitedAdmission: { model: 'nvidia/approved', transport: 'opencode' },
+    sybilFreeAdmission: { model, transport: 'opencode', freeUntil },
+    projects: {
+      alpha: { ordinaryEngineering: a.ordinaryEngineering },
+      beta: { ordinaryEngineering: b.ordinaryEngineering },
+    },
+  };
+  const input = {
+    tasks: [a.task, b.task],
+    rows: [a.row, b.row],
+    config,
+    ready: [
+      { id: 'main', model: 'nvidia/approved', transport: 'opencode', enabled: true, ready: true, busy: false },
+      { id: 'freellmapi', model, transport: 'opencode', enabled: true, ready: true, busy: false },
+    ],
+    allowed: [1, 2],
+    now,
+    expiresAt: now + 60000,
+  };
+  const plans = planPool(input);
+  assert.equal(plans.length, 2);
+  assert.equal(plans.find((x) => x.grant.devId === 1).policy.budgetBasis, 'owner-unlimited');
+  assert.equal(plans.find((x) => x.grant.devId === 2).policy.budgetBasis, 'owner-sybil-free');
+  assert.deepEqual(plans.find((x) => x.grant.devId === 2).policy.providerRoute, route);
+  for (const changed of [
+    { ...input, now: freeUntil, expiresAt: freeUntil + 60000 },
+    { ...input, ready: [input.ready[0], { ...input.ready[1], model: 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1017' }] },
+    { ...input, rows: [a.row, { ...b.row, workerMayTake: false }] },
+    { ...input, config: { ...config, sybilFreeAdmission: { ...config.sybilFreeAdmission, freeUntil: freeUntil + 1 } } },
+  ]) {
+    assert.ok(!planPool(changed).some((x) => x.grant.devId === 2));
+  }
+  const changed = structuredClone(b.request);
+  changed.engineeringScope.providerRoute.freeUntil--;
+  assert.throws(() =>
+    engineeringDescriptor({ taskRef: b.e.ref, devId: b.e.devId, request: changed, files: b.descriptor.files }),
+  );
+});

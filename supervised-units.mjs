@@ -102,6 +102,9 @@ export function supervisedUnits({ id, e, spec, roles, pairGid, readyGid, port, e
       options: [
         'LoadCredential=inference:/etc/ocw-supervised/' + id + '/supervised/inference',
         'LoadCredential=upstream:/etc/ocw-supervised/' + id + '/gate/upstream',
+        ...(spec.descriptor?.model?.startsWith('sybil/')
+          ? ['ReadWritePaths=/var/lib/ocw-supervised/sybil-account']
+          : []),
         ...(op === 'serve' ? ['EnvironmentFile=/etc/ocw-supervised/' + id + '/gate/proxy.env'] : []),
       ],
     });

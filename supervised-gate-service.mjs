@@ -1,3 +1,4 @@
+import { sybilAccountLedger } from './src/common/index.mjs';
 import { summarizeCalls } from './quota-report.mjs';
 import { publishReady } from './supervised-gate-ready.mjs';
 import { join } from 'node:path';
@@ -135,6 +136,71 @@ export async function runGate(id, op) {
   const secret = (name) => readFileSync(join(process.env.CREDENTIALS_DIRECTORY, name), 'utf8').trim();
   const sessionHash = createHash('sha256').update(secret('inference')).digest('hex');
   const options = { scopeHash, descriptor: spec.descriptor, sessionHash, credential: secret('upstream'), policy };
+  if (
+    op === 'enroll' &&
+    (lstatSync(file).size !== 0 ||
+      ['-shm', '-wal', '-journal'].some((s) => lstatSync(file + s, { throwIfNoEntry: false })))
+  )
+    deny();
+  let accountDb;
+  if (policy.budgetBasis === 'owner-sybil-free') {
+    const proof = read('sybil-account'),
+      accountDir = '/var/lib/ocw-supervised/sybil-account',
+      file = join(accountDir, 'account.db');
+    const identity = createHash('sha256').update(options.credential).digest('hex');
+    const validateAccount = () => {
+      const d = lstatSync(accountDir),
+        f = lstatSync(file),
+        parent = lstatSync('/var/lib/ocw-supervised');
+      if (
+        !parent.isDirectory() ||
+        parent.uid !== 0 ||
+        parent.mode & 0o022 ||
+        !d.isDirectory() ||
+        d.uid !== uid ||
+        (d.mode & 0o7777) !== 0o700 ||
+        !f.isFile() ||
+        f.nlink !== 1 ||
+        f.uid !== uid ||
+        (f.mode & 0o7777) !== 0o600 ||
+        Object.keys(proof).sort().join(',') !== 'accountIdentity,directory,file,initialize,scopeHash' ||
+        !same(read('sybil-account'), proof) ||
+        !same(proof.directory, [d.dev, d.ino]) ||
+        !same(proof.file, [f.dev, f.ino]) ||
+        proof.scopeHash !== scopeHash ||
+        proof.accountIdentity !== identity ||
+        typeof proof.initialize !== 'boolean' ||
+        !same(policy.providerRoute, e.request.engineeringScope?.providerRoute)
+      )
+        deny();
+      for (const suffix of ['-wal', '-shm', '-journal']) {
+        const side = lstatSync(file + suffix, { throwIfNoEntry: false });
+        if (side && (!side.isFile() || side.uid !== uid || side.nlink !== 1 || side.mode & 0o077)) deny();
+      }
+    };
+    validateAccount();
+    accountDb = new DatabaseSync(file);
+    try {
+      const ledger = sybilAccountLedger(accountDb, { identity, initialize: op === 'enroll' && proof.initialize });
+      options.accountGate = {
+        ready(...args) {
+          validateAccount();
+          return ledger.ready(...args);
+        },
+        reserve(...args) {
+          validateAccount();
+          return ledger.reserve(...args);
+        },
+        throttle(...args) {
+          validateAccount();
+          return ledger.throttle(...args);
+        },
+      };
+    } catch (error) {
+      accountDb.close();
+      throw error;
+    }
+  }
   const verifyRoute = () => {
     const proof = read('free-route');
     if (
@@ -157,26 +223,35 @@ export async function runGate(id, op) {
       enrollModelGate(db, options, policy.budgetBasis === 'owner-task-budget' ? verifyRoute() : null);
     } finally {
       db.close();
+      accountDb?.close();
     }
     return;
   }
-  const close = await publishModelGate(id, {
-    ...options,
-    runnerGid: spec.documents.runnerGid,
-    verifyRoute,
-    env: Object.fromEntries(['HTTPS_PROXY', 'NO_PROXY'].filter((k) => process.env[k]).map((k) => [k, process.env[k]])),
-    verifyLive: (hash, record) => {
-      check();
-      if (hash !== scopeHash || !same(read('gate-policy'), policy)) return false;
-      const before = manager(id);
-      const proc = (name) => readFileSync(join('/proc', record.pid, name), 'utf8');
-      return (
-        currentRunner(id, e, record, before, proc('status'), proc('cgroup')) &&
-        same(before, manager(id)) &&
-        registrationContext(id).scopeHash === scopeHash
-      );
-    },
-  });
+  let close;
+  try {
+    close = await publishModelGate(id, {
+      ...options,
+      runnerGid: spec.documents.runnerGid,
+      verifyRoute,
+      env: Object.fromEntries(
+        ['HTTPS_PROXY', 'NO_PROXY'].filter((k) => process.env[k]).map((k) => [k, process.env[k]]),
+      ),
+      verifyLive: (hash, record) => {
+        check();
+        if (hash !== scopeHash || !same(read('gate-policy'), policy)) return false;
+        const before = manager(id);
+        const proc = (name) => readFileSync(join('/proc', record.pid, name), 'utf8');
+        return (
+          currentRunner(id, e, record, before, proc('status'), proc('cgroup')) &&
+          same(before, manager(id)) &&
+          registrationContext(id).scopeHash === scopeHash
+        );
+      },
+    });
+  } catch (error) {
+    accountDb?.close();
+    throw error;
+  }
   try {
     const status = await publishReady(id, () => {
       check();
@@ -195,9 +270,11 @@ export async function runGate(id, op) {
     return async () => {
       status.close();
       await close();
+      accountDb?.close();
     };
   } catch (error) {
     await close();
+    accountDb?.close();
     throw error;
   }
 }

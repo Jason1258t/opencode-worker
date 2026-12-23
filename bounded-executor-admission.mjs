@@ -1,3 +1,4 @@
+import { validSybilRoute } from './src/common/index.mjs';
 import {
   isBoundedDocs,
   isBoundedEngineering,
@@ -53,6 +54,16 @@ export function validateNvidiaUnlimitedAdmission(policy) {
     !identifier(policy.transport)
   )
     throw new Error('nvidiaUnlimitedAdmission: нужны точные NVIDIA model и transport');
+  return policy;
+}
+
+export function validateSybilFreeAdmission(policy) {
+  if (policy === undefined || policy === null) return null;
+  if (
+    !exact(policy, ['model', 'transport', 'freeUntil']) ||
+    !validSybilRoute({ provider: 'sybil', ...policy }, 'freellmapi')
+  )
+    throw Error('sybilFreeAdmission: exact free route required');
   return policy;
 }
 
@@ -117,7 +128,11 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     !identifier(executor.id) ||
     !['main', 'freellmapi'].includes(executor.id) ||
     !modelId(executor.model) ||
-    (engineering && (!executor.model.startsWith('nvidia/') || executor.transport !== 'opencode')) ||
+    (engineering &&
+      (executor.transport !== 'opencode' ||
+        (profile.providerRoute
+          ? executor.id !== 'freellmapi' || executor.model !== profile.providerRoute.model
+          : !executor.model.startsWith('nvidia/')))) ||
     !identifier(executor.transport) ||
     executor.enabled !== true ||
     executor.ready !== true ||
@@ -145,11 +160,22 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     return reject('grant');
   const reserveTokens = ordinaryProfileAssessment(profile, {}).budget.tokens[0] * FREE_LLM_QUOTA_RESERVE;
   let unlimited = false;
+  let sybil = false;
   let taskBudget = false;
   const budget = ordinaryProfileAssessment(profile, {}).budget;
   try {
     const policy = validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
     const nvidia = executor.model.startsWith('nvidia/');
+    const sybilPolicy = validateSybilFreeAdmission(config.sybilFreeAdmission);
+    sybil =
+      engineering &&
+      !!profile.providerRoute &&
+      executor.id === 'freellmapi' &&
+      sybilPolicy?.model === executor.model &&
+      sybilPolicy.transport === executor.transport &&
+      sybilPolicy.freeUntil === profile.providerRoute.freeUntil &&
+      now < sybilPolicy.freeUntil &&
+      grant.expiresAt <= sybilPolicy.freeUntil;
     unlimited = nvidia && policy?.model === executor.model && policy?.transport === executor.transport;
     const freePolicy = validateFreellmapiTaskBudgetAdmission(config.freellmapiTaskBudgetAdmission);
     taskBudget =
@@ -161,7 +187,8 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
       freePolicy.maxTaskTokens >= budget.tokens[1];
     if (
       (nvidia && !unlimited) ||
-      (profile.route === null && !unlimited) ||
+      (profile.route === null && !unlimited && !sybil) ||
+      (executor.model.startsWith('sybil/') && !sybil) ||
       (executor.model.startsWith('freellmapi/') && !taskBudget)
     )
       return reject('quota');
@@ -171,6 +198,7 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
   if (
     !unlimited &&
     !taskBudget &&
+    !sybil &&
     (!exact(quota, quotaKeys) ||
       quota.executorId !== executor.id ||
       quota.model !== executor.model ||
@@ -192,10 +220,11 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     model: executor.model,
     transport: executor.transport,
     scopeDigest,
-    reserveTokens: unlimited || taskBudget ? budget.tokens[1] : reserveTokens,
-    ...((unlimited || taskBudget) && { taskBudget: { tokens: budget.tokens[1], timeMs: budget.timeMs[1] } }),
+    reserveTokens: unlimited || taskBudget || sybil ? budget.tokens[1] : reserveTokens,
+    ...((unlimited || taskBudget || sybil) && { taskBudget: { tokens: budget.tokens[1], timeMs: budget.timeMs[1] } }),
     ...(taskBudget && { budgetBasis: 'owner-task-budget' }),
     ...(unlimited && { budgetBasis: 'owner-unlimited' }),
-    expiresAt: unlimited || taskBudget ? grant.expiresAt : Math.min(grant.expiresAt, quota.expiresAt),
+    ...(sybil && { budgetBasis: 'owner-sybil-free', providerRoute: profile.providerRoute }),
+    expiresAt: unlimited || taskBudget || sybil ? grant.expiresAt : Math.min(grant.expiresAt, quota.expiresAt),
   };
 }

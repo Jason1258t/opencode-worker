@@ -58,7 +58,7 @@ export function quotaJournal(db, now = Date.now) {
     },
     begin({ provider, account, pool, model, transport, origin }, id = randomUUID()) {
       if (
-        !['nvidia', 'freellmapi', 'ollama'].includes(provider) ||
+        !['nvidia', 'freellmapi', 'ollama', 'sybil'].includes(provider) ||
         !['live', 'probe', 'benchmark', 'metadata'].includes(origin) ||
         ![account, pool, model, transport].every(
           (x) =>
