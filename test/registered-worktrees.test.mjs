@@ -403,7 +403,19 @@ test('отдельный допуск, восстановимый архив и 
   assert.equal(fs.existsSync(source), false);
   assert.equal(git(path.join(dir, 'tree'), 'rev-parse', 'HEAD').trim(), head);
   await assert.rejects(api.apply(request));
-  const receipt = await api.apply(grant(plan, archiveId));
+  const operationId = createHash('sha256').update(request.grantId).digest('hex');
+  const held = await api.archiveReceipt(plan, 'quarantine', operationId);
+  assert.equal(held.status, 'quarantined');
+  assert.equal(held.sha256, sha256);
+  assert.equal(held.queueId, id);
+  await assert.rejects(api.archiveReceipt(plan, 'quarantine', 'a'.repeat(64)));
+  const restore = grant(plan, archiveId);
+  const receipt = await api.apply(restore);
+  await assert.rejects(api.archiveReceipt(plan, 'quarantine', operationId));
+  assert.equal(
+    (await api.archiveReceipt(plan, 'restore', createHash('sha256').update(restore.grantId).digest('hex'))).status,
+    'restored',
+  );
   assert.equal(receipt.sha256, sha256);
   assert.equal(fs.readFileSync(path.join(source, 'tracked'), 'utf8'), 'delivered');
   assert.equal(git(repo, 'show-ref'), refs);
