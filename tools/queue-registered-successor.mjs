@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual as same } from 'node:util';
 import { readOwned, decode } from '../supervised-authority-transport.mjs';
 import { readRootMigrationFile, rootMigrationDirectory } from '../src/common/engineering-migration.mjs';
+import { priorOriginBudget, makeOriginBudget } from '../src/common/origin-budget.mjs';
 import { originDigest } from '../src/common/post-audit-origin.mjs';
 import { validateRegisteredOriginRetirement } from '../src/common/registered-origin-retirement.mjs';
 import { engineeringRegistrationClient } from '../src/app/engineering-registration.mjs';
@@ -123,7 +124,7 @@ async function verifyWithdrawnNow(p, r, poolKey) {
   const pool = verifyPoolMembership(rootJSON(join(ROOT, 'pool.json')), createPublicKey(poolKey));
   check(!pool.record.slots.some((s) => s.id === p.id));
 }
-export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin, refPrefix }) {
+export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin, refPrefix, priorRecords = [] }) {
   check(
     process.platform === 'linux' &&
       process.getuid() === 0 &&
@@ -208,5 +209,10 @@ export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin
   check(same(readback, r.readback));
   if (descriptor.withdrawn) await verifyWithdrawnNow(p, r, poolPublicKey);
   else verifyNoNativeNow(id, p.claimIdentity, p.invocation, poolPublicKey);
-  return { seedSha256: originDigest(JSON.stringify(seed)), registrationOnly: evidence };
+  const prior = priorOriginBudget(seed, priorRecords);
+  return {
+    seedSha256: originDigest(JSON.stringify(seed)),
+    registrationOnly: evidence,
+    ...(prior.calls > 0 && { budget: makeOriginBudget(seed, priorRecords, null) }),
+  };
 }

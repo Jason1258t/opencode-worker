@@ -169,7 +169,7 @@ async function scan(spec) {
         try {
           const predecessor = await (
             matches[0].registeredOnly ? readRegisteredSuccessorEvidence : readSuccessorEvidence
-          )(old, matches[0], parsed);
+          )(old, matches[0], { ...parsed, priorRecords: records });
           const open = await reader.get(ref);
           if (
             open.state !== 'open' ||
@@ -196,12 +196,14 @@ async function scan(spec) {
           const saved = JSON.parse(privateFile(path));
           const predecessor = await (
             matches[0].registeredOnly ? readRegisteredSuccessorEvidence : readSuccessorEvidence
-          )(old, matches[0], parsed);
+          )(old, matches[0], { ...parsed, priorRecords: records });
           require(
             predecessor.registrationOnly
               ? same(saved.predecessor, predecessor)
               : same(saved.predecessor.retirement, predecessor.retirement) &&
-                  same(saved.predecessor.receipt, predecessor.receipt),
+                  same(saved.predecessor.receipt, predecessor.receipt) &&
+                  same(saved.predecessor.budget, predecessor.budget) &&
+                  same(saved.predecessor.dispatchedStop, predecessor.dispatchedStop),
           );
           const queued = await reader.get(ref);
           const proof = {
@@ -214,7 +216,7 @@ async function scan(spec) {
             queued,
             predecessor,
           };
-          validateSuccessorProof(proof, gate, parsed, seeds);
+          validateSuccessorProof(proof, gate, parsed, seeds, records);
           issue(proof);
         } catch {
           /* Missing or changed proof stays held, no automatic requeue. */
@@ -286,7 +288,7 @@ async function scan(spec) {
         task,
       };
     const record = { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), key).toString('base64url') };
-    validateOriginRecord(record, gate, digest, parsed, [...gate.seed, ...records.map((r) => r.seed)]);
+    validateOriginRecord(record, gate, digest, parsed, [...gate.seed, ...records.map((r) => r.seed)], records);
     // Exclusive root publication is the durable identity burn. Never overwrite.
     publish(join(dir, filename), record, spec.observationDir, spec.gid);
     records.push(payload);
