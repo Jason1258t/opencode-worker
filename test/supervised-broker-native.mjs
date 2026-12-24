@@ -503,6 +503,11 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   );
   const naturalStart = ok('natural-one-start', call(ids[6], 'start'));
   assert.equal(naturalStart.state, 'dispatched');
+  const runningObservation = ok('natural-current-process-inspect', call(ids[6], 'inspect'));
+  assert.equal(runningObservation.state, 'dispatched');
+  assert.equal(runningObservation.drained, false);
+  assert.equal(runningObservation.runnerActive, true);
+
   const naturalLive = spawn(
     '/usr/sbin/runuser',
     ['-u', users[2], '--', process.execPath, source + '/supervised-live-witness.mjs', 'serve', ids[6]],
@@ -530,6 +535,11 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
     as(users[2], [source + '/supervised-witness-cli.mjs', 'terminal', ids[6]]),
   );
   assert.equal(childHeld.phase, 'held-not-empty');
+  const descendantOnly = ok('natural-descendant-only-inspect', call(ids[6], 'inspect'));
+  assert.equal(descendantOnly.state, 'dispatched');
+  assert.equal(descendantOnly.drained, false);
+  assert.equal(descendantOnly.runnerActive, false);
+
   fs.writeFileSync(source + '/natural-child-release', 'fixture', { mode: 0o644, flag: 'wx' });
   let naturalTerminal;
   for (let n = 0; n < 50; n++) {
@@ -550,6 +560,7 @@ const poll=setInterval(()=>{if(fs.existsSync(release)){clearTimeout(deadline);cl
   const naturalDrain = ok('natural-signed-drain-inspect', call(ids[6], 'inspect'));
   assert.equal(naturalDrain.state, 'drained-held');
   assert.equal(naturalDrain.drained, true);
+  assert.equal(naturalDrain.runnerActive, false);
   assert.equal(naturalDrain.managerInvocation, naturalStart.managerInvocation);
   assert.deepEqual(ok('natural-repeated-drain-inspect', call(ids[6], 'inspect')), naturalDrain);
   assert.notEqual(capture('natural-no-domain-release', call(ids[6], 'release')).status, 0);

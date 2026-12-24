@@ -3,6 +3,12 @@ import { createHash } from 'node:crypto';
 // A production wire descriptor, not a launch permission. Every caller must
 // separately establish the authority and custody of the descriptor.
 export const ENGINEERING_PROFILE = 'bounded-engineering-v1';
+// Engineering source/result bounds do not alter the docs or ordinary protocol.
+export const ENGINEERING_FILE_BYTES = 64 * 1024;
+export const ENGINEERING_TOTAL_BYTES = 192 * 1024;
+export const ENGINEERING_DOCUMENT_BYTES = 512 * 1024;
+export const ENGINEERING_EVIDENCE_PAYLOAD_BYTES = 1280 * 1024;
+export const ENGINEERING_EVIDENCE_BYTES = 2 * 1024 * 1024;
 const exact = (v, keys) =>
   v &&
   typeof v === 'object' &&
@@ -165,14 +171,16 @@ export function engineeringArtifactHash(descriptor, artifact) {
       typeof c.content !== 'string' ||
       c.content.includes('\0') ||
       Buffer.from(c.content).toString('utf8') !== c.content ||
-      Buffer.byteLength(c.content) > 32768 ||
+      Buffer.byteLength(c.content) > ENGINEERING_FILE_BYTES ||
       hash(c.content) !== c.after
     )
       deny();
     bytes += Buffer.byteLength(c.content);
-    if (bytes > 96 * 1024) deny();
+    if (bytes > ENGINEERING_TOTAL_BYTES) deny();
   }
-  return hash(JSON.stringify(artifact));
+  const serialized = JSON.stringify(artifact);
+  if (Buffer.byteLength(serialized) > ENGINEERING_DOCUMENT_BYTES) deny();
+  return hash(serialized);
 }
 export function validateEngineeringEffect(request, devId, descriptor, artifact, effect) {
   const s = validateEngineeringScope(request, devId);

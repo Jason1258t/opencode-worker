@@ -174,6 +174,72 @@ test('native selector respects canonical order, active/held/paused executor and 
   assert.throws(() =>
     selectEngineeringCandidate({ ...input, migrationGate: { observe: () => false, allows: () => true } }),
   );
+  const demands = [];
+  const stale = {
+    ...input,
+    readEvidence: () => ({ ...data.evidence, verifiedAt: now - 60001 }),
+    onMissingEvidence: (d) => demands.push(d),
+  };
+  assert.equal(selectEngineeringCandidate(stale), null);
+  assert.equal(demands.length, 1);
+  assert.equal(demands[0].task.id, data.task.id);
+  demands.length = 0;
+  for (const changed of [
+    { outstanding: ['main'] },
+    { local: { ...input.local, pausedExecutors: ['main'] } },
+    { rows: [] },
+    { local: { ...input.local, tasks: [{ ...data.task, trackerQueueHold: true }] } },
+    { local: { ...input.local, tasks: [{ ...data.task, notBefore: now + 1 }] } },
+    {
+      local: {
+        ...input.local,
+        tasks: [{ ...data.task, queueAssignment: { queueGeneration: 7, executorId: 'freellmapi' } }],
+      },
+    },
+  ]) {
+    assert.equal(selectEngineeringCandidate({ ...stale, ...changed }), null);
+  }
+  assert.equal(demands.length, 0);
+  const { demandProbeKey, freshRouteEvidence } = await import('../src/app/engineering-provisioner.mjs');
+  const route = {
+    executorId: 'freellmapi',
+    providerId: 'sybil',
+    gatewayId: 'sybil-api',
+    modelId: 'sybil-1214',
+    networkProfile: 'direct-sybil',
+    upstreamModel: 'deepseek-ai/DeepSeek-V4.1-Flash-1214',
+    freeUntil: 1798711200000,
+  };
+  const demand = { task: data.task, row: data.row, route, registrySha256: data.registrySha256 };
+  const key = demandProbeKey(demand);
+  assert.match(key, /^[a-f0-9]{64}$/);
+  assert.equal(demandProbeKey({ ...demand, row: { ...data.row, rev: 9 } }), key); // Reorder/revision cannot spend again.
+  assert.notEqual(
+    demandProbeKey({ ...demand, task: { ...data.task, queueGeneration: 8 }, row: { ...data.row, queueGeneration: 8 } }),
+    key,
+  );
+  assert.equal(demandProbeKey({ ...demand, route: { ...route, providerId: 'nvidia' } }), null);
+  assert.equal(demandProbeKey({ ...demand, route: { ...route, freeUntil: route.freeUntil + 1 } }), null);
+  assert.equal(
+    freshRouteEvidence({ ...data.evidence, freeUntil: data.route.freeUntil + 1 }, data.route, data.registrySha256, now),
+    false,
+  );
+});
+
+test('demand probe reservation admits only the exclusive file creator even with identical bytes', async (t) => {
+  const { claimDemandProbe } = await import('../src/app/engineering-provisioner.mjs');
+  const { mkdtempSync, readFileSync, rmSync, lstatSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'demand-probe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'stamp.json'),
+    value = { schema: 1, startedAt: now };
+  assert.equal(claimDemandProbe(path, value), true);
+  assert.equal(claimDemandProbe(path, value), false);
+  assert.equal(claimDemandProbe(path, { ...value, startedAt: now + 1 }), false);
+  assert.deepEqual(JSON.parse(readFileSync(path)), value);
+  assert.equal(lstatSync(path).mode & 0o777, 0o444);
 });
 
 test('native renderer produces fixed draft and validates exact manager fingerprint before seal', async () => {

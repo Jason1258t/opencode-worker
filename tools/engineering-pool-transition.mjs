@@ -24,6 +24,7 @@ import { verifyRegistrationReceipt } from '../src/app/engineering-registration.m
 import { validateSupervisedDocuments } from '../ordinary-fixed-unit.mjs';
 import {
   rootMigrationDirectory,
+  ENGINEERING_DOCUMENT_BYTES,
   readRootMigrationFile,
   canonicalEngineeringJson,
   poolSha256,
@@ -316,7 +317,7 @@ function registeredNeverReserved(db, config, scope, uid) {
   const candidate = readRegistrationFile(join(root, 'candidate.json'), 0, 1048576).data;
   const reg = readRegistrationFile(join(root, 'provisioner-registration.json'), 0, 16384).data;
   const profile = readRegistrationFile(join(root, 'ordinaryEngineering.json'), 0, 65536).data;
-  const spec = readRegistrationFile(join(root, 'documents.json'), 0, 65536).data;
+  const spec = readRegistrationFile(join(root, 'documents.json'), 0, ENGINEERING_DOCUMENT_BYTES).data;
   if (
     !candidate ||
     !['registered', 'ready'].includes(verifyRegistrationReceipt(reg, candidate, reg.profileSha256).state) ||

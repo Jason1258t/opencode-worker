@@ -13,6 +13,7 @@ import {
   fchmodSync,
   linkSync,
   unlinkSync,
+  renameSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { hostname as localHostname } from 'node:os';
@@ -22,6 +23,9 @@ import { run } from '../../process.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   canonicalEngineeringJson,
+  ENGINEERING_FILE_BYTES,
+  ENGINEERING_TOTAL_BYTES,
+  ENGINEERING_DOCUMENT_BYTES,
   readRootMigrationFile,
   rootMigrationDirectory,
   loadEngineeringMigration,
@@ -247,7 +251,7 @@ async function verifySource(p, proxy) {
         } finally {
           closeSync(fd);
         }
-        if (lstatSync(out).size > 32768) deny();
+        if (lstatSync(out).size > ENGINEERING_FILE_BYTES) deny();
         const raw = readFileSync(out),
           text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
         if (!Buffer.from(text).equals(raw)) deny();
@@ -257,6 +261,11 @@ async function verifySource(p, proxy) {
       }
     }
   }
+  if (
+    documents.reduce((n, f) => n + Buffer.byteLength(f.text), 0) > ENGINEERING_TOTAL_BYTES ||
+    Buffer.byteLength(JSON.stringify(documents)) > ENGINEERING_DOCUMENT_BYTES - 16384
+  )
+    deny();
   return { source: { repository: p.repository, ref: p.sourceRef, commit, verifiedAt: Date.now() }, documents };
 }
 
@@ -271,6 +280,7 @@ export function selectEngineeringCandidate({
   outstanding,
   now,
   readEvidence,
+  onMissingEvidence = () => {},
 }) {
   if (policy.registrySha256 !== registrySha256 || !migrationGate.observe(rows, local.tasks)) deny();
   const busy = new Set([
@@ -287,6 +297,16 @@ export function selectEngineeringCandidate({
       !p ||
       !task ||
       task.status !== 'pending' ||
+      task.recovery ||
+      task.cancelRequested ||
+      task.waitNetwork ||
+      !Array.isArray(task.attempts) ||
+      task.attempts.length ||
+      (task.notBefore !== undefined && (!Number.isSafeInteger(task.notBefore) || task.notBefore > now)) ||
+      row.status !== 'queued' ||
+      row.workerMayTake !== true ||
+      row.claimId !== null ||
+      row.claimHolder !== null ||
       task.blockedReason ||
       task.trackerQueueHold ||
       !migrationGate.allows(task, row) ||
@@ -295,33 +315,210 @@ export function selectEngineeringCandidate({
       continue;
     for (const choice of p.routes) {
       if (busy.has(choice.executorId)) continue;
+      let route;
       try {
-        const route = configuredModelRoute(registry, choice.executorId, choice.modelId, now);
+        route = configuredModelRoute(registry, choice.executorId, choice.modelId, now);
         if (route.networkProfile !== choice.networkProfile) continue;
-        const evidence = readEvidence(route);
-        if (
-          evidence.registrySha256 !== registrySha256 ||
-          evidence.modelId !== route.modelId ||
-          evidence.gatewayId !== route.gatewayId ||
-          evidence.providerId !== route.providerId ||
-          evidence.networkProfile !== route.networkProfile ||
-          evidence.freeOnly !== true ||
-          evidence.tools !== true ||
-          !Number.isSafeInteger(evidence.verifiedAt) ||
-          evidence.verifiedAt > now ||
-          now - evidence.verifiedAt > 60000 ||
-          !Number.isSafeInteger(evidence.freeUntil) ||
-          evidence.freeUntil <= now
-        )
-          continue;
-        return { task, row, p, choice, evidence };
       } catch {
         continue;
       }
+      const assignment = task.queueAssignment;
+      if (
+        assignment?.queueGeneration === task.queueGeneration &&
+        (assignment.requiresPilot || !['shared', route.executorId].includes(assignment.executorId))
+      )
+        continue;
+      try {
+        const evidence = readEvidence(route);
+        if (freshRouteEvidence(evidence, route, registrySha256, now)) return { task, row, p, choice, evidence };
+      } catch {
+        /* no proof is not a valid route */
+      }
+      onMissingEvidence({ task, row, p, choice, route });
     }
   }
   return null;
 }
+
+export function freshRouteEvidence(evidence, route, registrySha256, now) {
+  return (
+    exact(evidence, [
+      'registrySha256',
+      'gatewayId',
+      'providerId',
+      'modelId',
+      'networkProfile',
+      'verifiedAt',
+      'freeUntil',
+      'tools',
+      'freeOnly',
+    ]) &&
+    evidence.registrySha256 === registrySha256 &&
+    evidence.modelId === route.modelId &&
+    evidence.gatewayId === route.gatewayId &&
+    evidence.providerId === route.providerId &&
+    evidence.networkProfile === route.networkProfile &&
+    evidence.freeOnly === true &&
+    evidence.tools === true &&
+    Number.isSafeInteger(evidence.verifiedAt) &&
+    evidence.verifiedAt <= now &&
+    now - evidence.verifiedAt <= 60000 &&
+    Number.isSafeInteger(evidence.freeUntil) &&
+    evidence.freeUntil <= route.freeUntil &&
+    evidence.freeUntil > now
+  );
+}
+
+// Only the already owner-approved independent synthetic tool probes are
+// eligible. No generic arbitrary command, secret scope, or provider fallback.
+function approvedProbeRoute(route) {
+  if (route.freeUntil !== 1798711200000) return null;
+  if (
+    route.executorId === 'freellmapi' &&
+    route.providerId === 'sybil' &&
+    route.gatewayId === 'sybil-api' &&
+    route.modelId === 'sybil-1214' &&
+    route.networkProfile === 'direct-sybil' &&
+    route.upstreamModel === 'deepseek-ai/DeepSeek-V4.1-Flash-1214'
+  )
+    return 'sybil';
+  if (
+    route.executorId === 'main' &&
+    route.providerId === 'nvidia' &&
+    route.gatewayId === 'nvidia-api' &&
+    route.modelId === 'nvidia-nemotron-super' &&
+    route.networkProfile === 'nvidia-tunnel' &&
+    route.upstreamModel === 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+  )
+    return 'nvidia';
+  return null;
+}
+export function demandProbeKey({ task, row, route, registrySha256 }) {
+  if (
+    !approvedProbeRoute(route) ||
+    !/^[a-f0-9]{64}$/.test(registrySha256) ||
+    task.id === undefined ||
+    row.id !== task.devId ||
+    row.queueGeneration !== task.queueGeneration
+  )
+    return null;
+  return createHash('sha256')
+    .update(canonicalEngineeringJson([task.id, row.id, row.queueGeneration, route.modelId, registrySha256]))
+    .digest('hex');
+}
+
+// A reservation is a single winner even when two root invocations have
+// byte-identical timestamps. A partial write is permanently held; the caller
+// may start the unit only after the new directory entry is durable.
+export function claimDemandProbe(path, value) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    writeFileSync(fd, JSON.stringify(value));
+    fchmodSync(fd, 0o444);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  const parent = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    fsyncSync(parent);
+  } finally {
+    closeSync(parent);
+  }
+  return true;
+}
+
+async function refreshDemandedRoute(demand, registrySha256, guard) {
+  const key = demandProbeKey({ ...demand, registrySha256 });
+  if (!key || Date.now() >= demand.route.freeUntil || !(await guard())) return false;
+  const dir = join(root, 'route-evidence');
+  rootMigrationDirectory(dir);
+  const stamp = join(dir, '.demand-' + key + '.json');
+  if (lstatSync(stamp, { throwIfNoEntry: false })) return false;
+  const provider = approvedProbeRoute(demand.route),
+    unit = 'ocw-' + provider + '-route-probe.service';
+  const probeUnit = '/etc/systemd/system/' + unit;
+  if (provider === 'sybil') {
+    const probeProgram = '/opt/ocw-route-probe/sybil-probe.mjs';
+    for (const [path, expected] of [
+      [probeUnit, '5129b41e4b6f61b11041b9656dd6d454f58c442594511769751fcdad56aea84f'],
+      [probeProgram, 'e806c642a7fd31a0a955e4d38ef40244a4cbf7c1ee28d337f92dfa592d614e51'],
+    ]) {
+      if (createHash('sha256').update(readRootMigrationFile(path, 65536)).digest('hex') !== expected) deny();
+    }
+  } else if (provider === 'nvidia') {
+    if (
+      !readRootMigrationFile(probeUnit, 65536).equals(
+        readRootMigrationFile('/opt/opencode-worker/deploy/engineering-provisioner/' + unit, 65536),
+      )
+    )
+      deny();
+    readRootMigrationFile('/opt/opencode-worker/tools/nvidia-route-probe.mjs', 65536);
+  } else deny();
+  const systemctl = async (args, timeout = 10000) => {
+    const r = await run('/usr/bin/systemctl', args, {
+      env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+      timeout,
+      allowFailure: true,
+    });
+    if (r.code !== 0 || r.timedOut) deny();
+    return r.stdout.trim();
+  };
+  if (
+    (await systemctl(['show', '--value', '-p', 'FragmentPath', unit])) !== probeUnit ||
+    (await systemctl(['show', '--value', '-p', 'DropInPaths', unit])) !== '' ||
+    (await systemctl(['show', '--value', '-p', 'ActiveState', unit])) !== 'inactive'
+  )
+    return false;
+  if (!(await guard())) return false;
+  // Persist the attempt BEFORE any paid/free network side effect. A crash or
+  // unknown response holds this exact queue generation instead of repeating.
+  const startedAt = Date.now();
+  if (
+    !claimDemandProbe(stamp, {
+      schema: 1,
+      key,
+      queueId: demand.task.id,
+      devId: demand.row.id,
+      generation: demand.row.queueGeneration,
+      registrySha256,
+      modelId: demand.route.modelId,
+      startedAt,
+    })
+  )
+    return false;
+  await systemctl(['start', unit], 55000);
+  if ((await systemctl(['show', '--value', '-p', 'Result', unit])) !== 'success') return false;
+  const output = '/run/ocw-' + provider + '-route-probe.json',
+    st = lstatSync(output);
+  if (st.uid !== 0 || (st.mode & 0o7777) !== 0o600) return false;
+  const evidence = decode(readRootMigrationFile(output, 16384));
+  if (!freshRouteEvidence(evidence, demand.route, registrySha256, Date.now()) || evidence.verifiedAt < startedAt)
+    return false;
+  const path = join(dir, demand.route.modelId + '.json');
+  if (lstatSync(path, { throwIfNoEntry: false })) readConfig(path, 16384);
+  const temp = path + '.' + randomBytes(8).toString('hex');
+  immutableWrite(temp, evidence);
+  try {
+    renameSync(temp, path);
+  } finally {
+    if (lstatSync(temp, { throwIfNoEntry: false })) unlinkSync(temp);
+  }
+  const parent = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    fsyncSync(parent);
+  } finally {
+    closeSync(parent);
+  }
+  return true;
+}
+
 function outstandingCandidates(migration) {
   const registeredRetirements = migration.records();
   const dir = join(root, 'candidates');
@@ -346,7 +543,7 @@ function outstandingCandidates(migration) {
       const registration = readConfig(join(state, 'provisioner-registration.json'), 16384);
       const release = verifyRegistrationReceipt(readConfig(releasePath, 16384), c, registration.profileSha256);
       const actors = readConfig(actorsPath, 16384),
-        spec = readConfig(join(state, 'documents.json'), 65536);
+        spec = readConfig(join(state, 'documents.json'), ENGINEERING_DOCUMENT_BYTES);
       if (
         release.state !== 'released' ||
         actors.id !== id ||
@@ -416,7 +613,7 @@ async function releaseRetiredCandidate(id, retirement) {
   if (
     !same(e.request, candidate.request) ||
     retirement.id !== id ||
-    retirement.scopeHash !== readConfig(join(state, 'documents.json'), 65536).scopeHash
+    retirement.scopeHash !== readConfig(join(state, 'documents.json'), ENGINEERING_DOCUMENT_BYTES).scopeHash
   )
     deny();
   const cfg = validateProvisionerConfig(readConfig(configPath));
@@ -650,6 +847,7 @@ export async function provisionEngineeringCandidate() {
       /* preserve existing intent */
     }
   }
+  const demands = [];
   chosen ??= selectEngineeringCandidate({
     policy,
     registry,
@@ -663,8 +861,41 @@ export async function provisionEngineeringCandidate() {
     ],
     now: Date.now(),
     readEvidence,
+    onMissingEvidence: (demand) => demands.push(demand),
   });
-  if (!chosen) return null;
+  if (!chosen) {
+    for (const demand of demands) {
+      if (
+        await refreshDemandedRoute(demand, sha256, async () => {
+          const current = await readLocal(c, migration),
+            currentPool = poolState(current),
+            currentRows = await tracker.queued();
+          if (
+            current.paused ||
+            !currentPool.applied ||
+            currentPool.marker !== pool.marker ||
+            current.pausedExecutors.includes(demand.choice.executorId) ||
+            !migration.observe(currentRows, current.tasks)
+          )
+            return false;
+          const task = current.tasks.find((t) => t.id === demand.task.id),
+            row = currentRows.find((r) => r.id === demand.row.id);
+          return (
+            !!task &&
+            !!row &&
+            row.rev === demand.row.rev &&
+            row.queueGeneration === demand.row.queueGeneration &&
+            task.status === 'pending' &&
+            task.attempts.length === 0 &&
+            !task.trackerQueueHold &&
+            migration.allows(task, row)
+          );
+        })
+      )
+        break;
+    }
+    return null;
+  }
   const { task, row, p, choice } = chosen;
   const { source, documents } = await verifySource(p, c.gitProxyRequired ? secret('git-proxy') : undefined);
   let selected;

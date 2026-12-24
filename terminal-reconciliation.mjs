@@ -1,5 +1,6 @@
 // #1048 isolated controller adapter. Not invoked by either ordinary runner or production scheduler.
 import { createHash, randomUUID } from 'node:crypto';
+import { ENGINEERING_EVIDENCE_BYTES, ENGINEERING_EVIDENCE_PAYLOAD_BYTES } from './src/common/index.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -76,6 +77,7 @@ export function createTerminalReconciliation({
   orderedControl = false,
   exclusiveLaunch = false,
   signedEvidence = false,
+  engineeringEvidence = false,
   send,
 }) {
   // send is dedicated controller-only transport, must return raw HTTP {status,body} and never append "by".
@@ -181,7 +183,8 @@ export function createTerminalReconciliation({
       !['controller', 'witness'].includes(source) ||
       !startReceipt({ startReceipt: start }, start) ||
       typeof payload !== 'string' ||
-      Buffer.byteLength(payload) > 16384 ||
+      Buffer.byteLength(payload) >
+        (engineeringEvidence && source === 'witness' ? ENGINEERING_EVIDENCE_PAYLOAD_BYTES : 16384) ||
       typeof signature !== 'string' ||
       signature.length !== 88
     )
@@ -196,15 +199,17 @@ export function createTerminalReconciliation({
     const stop = stopInvocation !== null;
     if (stop && (!uuid(stopInvocation) || message.record.invocation !== stopInvocation))
       throw Error('Другая остановка');
+    const request = { claimIdentity: start.claimIdentity, source, payload, signature };
+    if (
+      engineeringEvidence &&
+      source === 'witness' &&
+      Buffer.byteLength(JSON.stringify(request)) > ENGINEERING_EVIDENCE_BYTES
+    )
+      throw new TypeError('Некорректное свидетельство');
     if ((await negotiate(stop, stop)) !== supported) throw Error('Публикация не подтверждена');
     const r = await post(
       'tasks/' + start.devId + (stop ? '/reconciliation-stop-evidence' : '/reconciliation-evidence'),
-      {
-        claimIdentity: start.claimIdentity,
-        source,
-        payload,
-        signature,
-      },
+      request,
     );
     if (stop) {
       const state = r.body?.stop?.state;

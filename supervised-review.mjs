@@ -1,6 +1,7 @@
 import { verifyTrustedEngineeringReceipt } from './src/delivery/index.mjs';
 import {
   ENGINEERING_PROFILE,
+  ENGINEERING_EVIDENCE_BYTES,
   engineeringDescriptor,
   engineeringArtifactHash,
   readEngineeringCandidate,
@@ -425,7 +426,14 @@ async function engineeringReview({ action, id, ctx, pins, roles, read, inspect }
 async function run(action, id) {
   const ctx = registrationArchive(id);
   const { root, e, spec, scopeHash } = ctx;
-  const read = (name, uid = 0) => readRegistrationFile(join(root, name + '.json'), uid, 65536).data;
+  const read = (name, uid = 0) =>
+    readRegistrationFile(
+      join(root, name + '.json'),
+      uid,
+      e.request.profileId === ENGINEERING_PROFILE && ['operator/artifact', 'operator/stop-artifact'].includes(name)
+        ? ENGINEERING_EVIDENCE_BYTES
+        : 65536,
+    ).data;
   const pins = read('execution-pins'),
     p = pins.pairScope,
     roles = checkLaunchRoles(read('launch-roles'), ctx);

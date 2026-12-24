@@ -31,6 +31,7 @@ test('staged installed runtime resolves protected domain imports; symlink destin
     'origin-policy-io.mjs',
     'queue-origin-policy.mjs',
     'engineering-pool-transition.mjs',
+    'nvidia-route-probe.mjs',
     'engineering-lifecycle.mjs',
   ])
     assert.deepEqual(await readFile(join(dir, 'tools', name)), await readFile(join(root, 'tools', name)));

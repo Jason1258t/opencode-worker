@@ -1170,6 +1170,17 @@ export function openSupervisedBroker(id) {
     return {
       state: transition ? 'drained-held' : saved.state,
       drained,
+      // Current process evidence, unlike the historical dispatch PID. This
+      // uses the same pinned systemd/cgroup observation already read above.
+      runnerActive:
+        !drained &&
+        !transition &&
+        preserved &&
+        saved.state === 'dispatched' &&
+        s.ActiveState === 'active' &&
+        s.SubState === 'running' &&
+        s.MainPID === saved.pid &&
+        present,
       managerInvocation: saved.manager,
       boot: saved.boot,
       pid: saved.pid,

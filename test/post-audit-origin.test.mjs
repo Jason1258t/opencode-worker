@@ -18,6 +18,8 @@ import { join } from 'node:path';
 import { engineeringMigrationGate } from '../src/common/engineering-migration.mjs';
 import {
   validateOriginPolicy,
+  existingOriginKind,
+  validateExistingOpenAuthorization,
   validateOriginRecord,
   validateOriginPublishStaging,
   validateSuccessorPolicy,
@@ -220,6 +222,132 @@ test('post-cut unsigned, historical, expired, wrong rev/model data and repeat at
   assert.equal(migration.observe([row(p)]), true);
   now = 2251;
   assert.equal(migration.canResume(), false);
+});
+test('one explicit existing-origin authorization is exact and cannot admit historical or modified cards', () => {
+  const base = signed().payload;
+  const open = {
+    ...base.proof.open,
+    createdAt: 900,
+    rev: 2,
+    body: 'Description\nOCW profile: objective-v1',
+    checklist: [{ id: 'criterion', text: 'Exact test', done: false, order: 0 }],
+  };
+  const queued = {
+    ...base.proof.queued,
+    createdAt: open.createdAt,
+    body: open.body,
+    checklist: open.checklist,
+    rev: 3,
+  };
+  function authorize(o = open, patch = {}) {
+    const payload = {
+      schema: 1,
+      kind: 'existing-open-authorization-v1',
+      gateSha256: digest,
+      policySha256: originDigest(JSON.stringify(policy)),
+      devId: o._externalDevId,
+      ref: o.id,
+      project: o.project,
+      createdAt: o.createdAt,
+      rev: o.rev,
+      openSha256: originDigest(JSON.stringify(o)),
+      profileId: 'objective-v1',
+      checklistSha256: originDigest(JSON.stringify(o.checklist)),
+      authorizedAt: base.proof.openObservedAt,
+      expiresAt: base.proof.openObservedAt + 30 * 60 * 1000,
+      ...patch,
+    };
+    return { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), privateKey).toString('base64url') };
+  }
+  const authorization = authorize();
+  const proof = { ...base.proof, kind: existingOriginKind, open, queued, authorization };
+  function signedProof(input = proof, issuedAt = base.issuedAt) {
+    const proofSha256 = originDigest(JSON.stringify(input));
+    const task = { ...base.task, createdAt: open.createdAt, migrationOrigin: { kind: base.seed.origin, proofSha256 } };
+    const seed = {
+      ...base.seed,
+      createdAt: open.createdAt,
+      rev: queued.rev,
+      proofSha256,
+      taskSha256: originDigest(JSON.stringify(task)),
+      rowSha256: originDigest(
+        JSON.stringify([
+          task.id,
+          task.project,
+          task.devId,
+          task.status,
+          task.createdAt,
+          JSON.stringify(task),
+          queued.queuedAt,
+        ]),
+      ),
+    };
+    const payload = { ...base, proof: input, seed, task, issuedAt, releaseUntil: issuedAt + policy.grantMs };
+    return { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), privateKey).toString('base64url') };
+  }
+  const p = validateOriginRecord(signedProof(), gate, digest, parsed);
+  assert.equal(p.seed.rev, 3);
+  assert.throws(() =>
+    validateOriginRecord(
+      signedProof({ ...proof, kind: 'task-service-direct-new-origin-v1', authorization: undefined }),
+      gate,
+      digest,
+      parsed,
+    ),
+  );
+  assert.throws(() =>
+    validateOriginRecord(
+      signedProof({ ...proof, authorization: { ...authorization, signature: 'a'.repeat(86) } }),
+      gate,
+      digest,
+      parsed,
+    ),
+  );
+  assert.throws(() => validateOriginRecord(signedProof({ ...proof, open: { ...open, rev: 3 } }), gate, digest, parsed));
+  assert.throws(() =>
+    validateOriginRecord(signedProof({ ...proof, queued: { ...queued, rev: 4 } }), gate, digest, parsed),
+  );
+  assert.throws(() =>
+    validateOriginRecord(
+      signedProof({ ...proof, queued: { ...queued, checklist: [{ ...queued.checklist[0], text: 'changed' }] } }),
+      gate,
+      digest,
+      parsed,
+    ),
+  );
+  assert.throws(() =>
+    validateOriginRecord(
+      signedProof(
+        { ...proof, queuedObservedAt: authorization.payload.expiresAt + 1 },
+        authorization.payload.expiresAt + 2,
+      ),
+      gate,
+      digest,
+      parsed,
+    ),
+  );
+  const held = { ...open, id: 'tfc:pack/pack:90', _externalDevId: 90 };
+  assert.throws(() =>
+    validateExistingOpenAuthorization(authorize(held), gate, parsed, held, base.proof.openObservedAt),
+  );
+  const missing = { ...open, checklist: [] };
+  assert.throws(() =>
+    validateExistingOpenAuthorization(authorize(missing), gate, parsed, missing, base.proof.openObservedAt),
+  );
+  const changedProfile = { ...open, body: open.body + '\nOCW profile: other' };
+  assert.throws(() =>
+    validateExistingOpenAuthorization(
+      authorize(changedProfile),
+      gate,
+      parsed,
+      changedProfile,
+      base.proof.openObservedAt,
+    ),
+  );
+  const m = engineeringMigrationGate(gate, binding, { now: () => 1600, readOrigins: () => [p] });
+  assert.equal(m.observe([row(p)]), true);
+  assert.equal(m.allows(p.task, row(p)), true);
+  assert.equal(m.observe([{ ...row(p), checklist: [] }]), false);
 });
 test('adoption is transactional, same identity once, no unproved canonical row gets local task', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'origin-adopt-'));

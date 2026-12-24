@@ -55,6 +55,7 @@ const REQUIRED = [
   'src/app/dynamic-pool-policy.mjs',
   'tools/engineering-pool-transition.mjs',
   'tools/engineering-lifecycle.mjs',
+  'tools/nvidia-route-probe.mjs',
   'src/common/engineering-scope.mjs',
   'src/common/engineering-artifact.mjs',
   'src/common/engineering-route.mjs',
@@ -76,6 +77,7 @@ const REQUIRED = [
   'deploy/engineering-provisioner/ocw-engineering-lifecycle.service',
   'deploy/engineering-provisioner/ocw-engineering-lifecycle@.service',
   'deploy/engineering-provisioner/ocw-engineering-lifecycle.timer',
+  'deploy/engineering-provisioner/ocw-nvidia-route-probe.service',
 ];
 // Root-установщик запускается владельцем вручную, а не воркером; его обращения к системным
 // путям — часть штатной установки, поэтому из деструктивного скана он исключён (bash -n всё равно проверяется).
