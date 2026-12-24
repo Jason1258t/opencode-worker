@@ -2,6 +2,8 @@ import {
   ENGINEERING_PROFILE,
   ENGINEERING_DOCUMENT_BYTES,
   ENGINEERING_EVIDENCE_BYTES,
+  supervisedExecutionPhase,
+  supervisedExecutionIdentity,
   engineeringDescriptor,
   engineeringArtifactHash,
   validateEngineeringEffect,
@@ -674,10 +676,35 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
       task.queueGeneration === r.generation
     );
   }
+  // Presentation cache only. Never invoke a broker operation from snapshot:
+  // inspect consumes an authenticated nonce and may durably record drainage.
+  let phaseObservation = null;
+  const phaseIdentity = {
+    scopeId: id,
+    queueId: r.queueId,
+    devId: e.devId,
+    generation: r.generation,
+    attempt: r.attempt,
+    executorId: r.executorId,
+  };
+  function capturePhase(task, physical, extra = {}) {
+    const identity = supervisedExecutionIdentity(task);
+    if (!matches(task) || !same(identity, phaseIdentity)) {
+      phaseObservation = null;
+      return;
+    }
+    phaseObservation = { identity, physical, observedAt: Date.now(), ...extra };
+  }
+  async function inspectPhysical(task) {
+    phaseObservation = null; // errors must never leave a green prior observation
+    const physical = (await api.inspect()).physical;
+    capturePhase(task, physical);
+    return physical;
+  }
   async function settle(task, stopped = null) {
     const receipt = controller.committedReceipt() ?? stopped;
     if (!receipt) return;
-    const physical = (await api.inspect()).physical;
+    const physical = await inspectPhysical(task);
     if (physical.state !== 'released') {
       if (!permit('release')) return;
       if ((await api.release()).state !== 'released') deny();
@@ -738,8 +765,10 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
     }
   }
   async function stop(task) {
+    phaseObservation = null;
     if (await withdraw(task)) return worker.store.get(task.id);
     const { physical, control } = await api.stop();
+    capturePhase(task, physical, { stopRequested: true });
     if (engineering && control?.state === 'never-admitted') {
       // Only a canonical no-start fence can release a reservation after an
       // ambiguous start POST. Independent Root permit is mandatory.
@@ -929,6 +958,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
     provider: spec.descriptor.model.split('/')[0],
     engineeringReady,
     matches,
+    executionPhase: (task) => supervisedExecutionPhase(task, phaseObservation),
     accepts: (task) =>
       matches(task) &&
       active() &&
@@ -980,6 +1010,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
       if (task?.status !== 'running' && task) await withdraw(task);
     },
     async reconcile(task) {
+      phaseObservation = null;
       const row = intent.read();
       if (!row || !matches(task)) deny();
       if (row.phase === 'reserve-intent' || row.phase === 'start-intent') {
@@ -1044,6 +1075,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
           'consumed-admission-expired-before-dispatch': 'Допуск истёк до физического запуска; требуется сверка',
           'consumed-short-launch-authorization-expired': 'Короткий допуск физического запуска истёк; требуется сверка',
         };
+        capturePhase(task, null, { lifecycleHeld: true });
         worker.error = reasons[held.reason] ?? 'Инженерная приёмка удержана до независимой сверки';
         return;
       }
@@ -1065,7 +1097,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
         await api.register();
       }
       if (!['registered', 'dispatch-intent'].includes(intent.read().phase)) return;
-      const state = (await api.inspect()).physical;
+      const state = await inspectPhysical(task);
       if (state.state === 'dispatched') return;
       if (state.state !== 'released') {
         const result = await api.reconcile();
@@ -1364,6 +1396,12 @@ export async function openSupervisedRuntime(worker, filename, { candidatePolicyF
       ]);
       if (results.some((r) => r.status === 'rejected')) worker.error ??= 'Очередь supervisor удержана до сверки';
       if (poolHold) worker.error = poolHold;
+    },
+    executionPhase(task) {
+      // A stale/invalid pool cannot supply public positive activity. The
+      // exact local reservation remains visible as unknown.
+      const lane = !poolHold && lanes.find((l) => l.id === task.attempts.at(-1)?.supervisedId && l.matches(task));
+      return lane ? lane.executionPhase(task) : supervisedExecutionPhase(task, null);
     },
     reconcile: (task) => find(task).reconcile(task),
     stop: (task) => find(task).stop(task),

@@ -1,3 +1,4 @@
+import { supervisedExecutionPhase } from './src/common/index.mjs';
 import { weeklySnapshotJob } from './weekly-workspace-audit.mjs';
 import { workspaceTelemetry } from './workspace-telemetry.mjs';
 import { randomUUID } from 'node:crypto';
@@ -1268,7 +1269,11 @@ export class Worker {
       if (attempt?.assignmentReason) parts.push(attempt.assignmentReason);
       else if (pair?.reason) parts.push(pair.reason);
       if (evaluation?.reason) parts.push(evaluation.reason);
+      const executionPhase = attempt?.supervisedId
+        ? (this.supervisedRuntime?.executionPhase?.(task) ?? supervisedExecutionPhase(task, null))
+        : null;
       byProvider[provider] = {
+        ...(executionPhase && { executionPhase }),
         devId: task.devId,
         queueId: task.id,
         provider,
@@ -1352,7 +1357,11 @@ export class Worker {
       const attempt = task?.attempts.at(-1);
       if (!attempt) return null;
       const useful = lastUsefulStep(readJournal(attempt.dir, { limit: 60 }));
+      const executionPhase = attempt.supervisedId
+        ? (this.supervisedRuntime?.executionPhase?.(task) ?? supervisedExecutionPhase(task, null))
+        : null;
       return {
+        ...(executionPhase && { executionPhase }),
         ...entry(task),
         ...(attempt.ordinaryAdmission && {
           project: task.project,
