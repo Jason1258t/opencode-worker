@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createQuotaRelay, protectedInferenceRetry } from '../quota-opencode.mjs';
 import { boundedCallBudget, ENGINEERING_CALL_DURATION_MS } from '../bounded-call-budget.mjs';
+import { protectedDeliveryFence, protectedRouteThrottle } from '../supervised-model-gate.mjs';
 import { quotaJournal } from '../quota-journal.mjs';
 const stream =
   'data: ' +
@@ -37,10 +38,14 @@ async function fixture(t, respond, { provider = 'nvidia', opts = {} } = {}) {
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
   const expiry = Date.now() + 10000;
+  const fence = protectedDeliveryFence(db, 'a'.repeat(64));
   const gate = {
     authenticated: () => true,
     authorization: 'Bearer synthetic-test',
-    allow: () => budget.armVerifiedDispatch(expiry),
+    allow: () => !fence.held() && budget.armVerifiedDispatch(expiry),
+    beginDelivery: fence.begin,
+    completeDelivery: fence.complete,
+    holdDelivery: fence.hold,
     preflightDeadline: () => expiry,
     beforeDispatch: () => quotaCharges++,
     networkRetry: policy,
@@ -138,6 +143,12 @@ test('partial response bytes or tool output never replay; provider 429 never loc
   await wait(30);
   assert.equal(f.counts().upstreamCalls, 1);
   assert.ok(f.callRows()[0].firstByteMs !== null);
+  const replay = await f.send();
+  assert.equal(replay.status, 403);
+  assert.equal(f.counts().upstreamCalls, 1);
+  // A new gate object on the same ledger cannot forget the partial stream.
+  assert.equal(protectedDeliveryFence(f.db, 'a'.repeat(64)).held(), true);
+
   const limited = await fixture(t, ({ res }) => res.writeHead(429, { 'retry-after': '1' }).end('limited'));
   const x = await limited.send();
   assert.equal(x.status, 429);
@@ -205,6 +216,72 @@ test('retry cap and provider reservation rejection never create an extra POST', 
   assert.equal(stopped.counts().upstreamCalls, 1);
   assert.equal(stopped.callRows().length, 1);
   assert.equal(reservations, 2);
+});
+test('same protected lane rejects overlapping logical request while first physical result unresolved', async (t) => {
+  let startedResolve;
+  const started = new Promise((resolve) => (startedResolve = resolve));
+  const f = await fixture(t, ({ res, n }) => {
+    if (n === 1) {
+      startedResolve();
+      setTimeout(() => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(stream), 15);
+    } else res.writeHead(200, { 'content-type': 'text/event-stream' }).end(stream);
+  });
+  const initial = f.send();
+  await started;
+  assert.equal((await f.send()).status, 429);
+  assert.equal(await (await initial).text(), stream);
+  assert.equal(f.counts().upstreamCalls, 1);
+  assert.equal(f.db.prepare('select calls from bounded_call_budget').get().calls, 1);
+});
+test('crash-left forwarding fence blocks restart; completed delivery alone permits next request', () => {
+  const db = new DatabaseSync(':memory:'),
+    scope = 'a'.repeat(64),
+    logical = '12345678-1234-1234-1234-123456789abc';
+  const f = protectedDeliveryFence(db, scope);
+  f.begin(logical, 0);
+  assert.equal(protectedDeliveryFence(db, scope).held(), true);
+  assert.throws(() => protectedDeliveryFence(db, scope).begin('12345678-1234-1234-1234-123456789abd', 0));
+  f.complete(logical, 0);
+  const next = protectedDeliveryFence(db, scope);
+  assert.equal(next.held(), false);
+  next.begin('12345678-1234-1234-1234-123456789abd', 0);
+  next.hold('12345678-1234-1234-1234-123456789abd', 0);
+  assert.equal(protectedDeliveryFence(db, scope).held(), true);
+  db.close();
+});
+test('valid terminal finish_reason-only EOF allows followup, but truncated/malformed delivered SSE fences all further requests', async (t) => {
+  const noDone = stream.replace('data: [DONE]\n\n', '');
+  const ok = await fixture(t, ({ res }) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(noDone));
+  assert.equal(await (await ok.send()).text(), noDone);
+  assert.equal(await (await ok.send()).text(), noDone);
+  assert.equal(ok.counts().upstreamCalls, 2);
+  assert.equal(protectedDeliveryFence(ok.db, 'a'.repeat(64)).held(), false);
+  for (const body of [
+    'data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] }) + '\n\n',
+    'data: ' +
+      JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }) +
+      '\n\ndata: broken\n\n',
+  ]) {
+    const broken = await fixture(t, ({ res }) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(body));
+    assert.equal(await (await broken.send()).text(), body);
+    assert.equal((await broken.send()).status, 403);
+    assert.equal(broken.counts().upstreamCalls, 1);
+  }
+});
+test('NVIDIA native 429 throttle is durable until bounded provider retry-after, not an alternate request', () => {
+  const db = new DatabaseSync(':memory:'),
+    scope = 'a'.repeat(64);
+  const state = protectedRouteThrottle(db, scope, () => 500000);
+  state.throttle('120', 1000);
+  assert.throws(() => state.requireAvailable(1001), { statusCode: 429, retryAfter: 120 });
+  assert.throws(() => protectedRouteThrottle(db, scope, () => 500000).requireAvailable(120999), {
+    statusCode: 429,
+    retryAfter: 1,
+  });
+  assert.doesNotThrow(() => state.requireAvailable(121000));
+  state.throttle('1', 200000); // unknown/account scope gets minimum60s
+  assert.throws(() => state.requireAvailable(200001), { statusCode: 429, retryAfter: 60 });
+  db.close();
 });
 test('new engineering budget is longer; existing unarmed old duration never upgraded', () => {
   let now = 1000;

@@ -249,7 +249,10 @@ async function relayProtectedInference({
         if (!value.done && value.value?.length) {
           first = value.value;
           firstByteSeen = true;
-        }
+        } else
+          throw Object.assign(Error('Provider returned empty successful response'), {
+            code: 'ERR_STREAM_PREMATURE_CLOSE',
+          });
       }
       const visible = {};
       for (const k of [
@@ -261,6 +264,7 @@ async function relayProtectedInference({
         'x-routed-via',
       ])
         if (response.headers[k]) visible[k] = response.headers[k];
+      gate.beginDelivery(logicalRequestId, retryIndex);
       forwarded = true;
       res.writeHead(response.statusCode, visible);
       let responseBytes = 0;
@@ -288,6 +292,8 @@ async function relayProtectedInference({
         : response;
       await pipeline(source, tap, res);
       call.delivery('complete');
+      if (accepted && !call.terminalEvidence()) gate.holdDelivery(logicalRequestId, retryIndex);
+      else gate.completeDelivery(logicalRequestId, retryIndex);
       return;
     } catch (error) {
       clearTimeout(timer);
@@ -296,6 +302,7 @@ async function relayProtectedInference({
       call.failure(reason);
       response?.destroy();
       upstream?.destroy();
+      if (forwarded) gate.holdDelivery(logicalRequestId, retryIndex);
       const delay = delayFor(retryIndex, response);
       if (
         forwarded ||
@@ -319,6 +326,7 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
   const client = target.protocol === 'https:' ? https : http;
   const agent = new client.Agent({ keepAlive: true, maxSockets: 32, ...(!local && { proxyEnv: env }) });
   const active = new Set();
+  let protectedBusy = false;
   const server = http.createServer((req, res) => {
     if (
       req.method !== 'POST' ||
@@ -387,21 +395,29 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
         }
         if (gate?.networkRetry) {
           const policy = validatedRetry(gate.networkRetry);
-          await relayProtectedInference({
-            client,
-            agent,
-            target,
-            provider,
-            headers,
-            input,
-            journal,
-            budget,
-            gate,
-            abort,
-            res,
-            cutoff,
-            policy,
-          });
+          if (!['beginDelivery', 'completeDelivery', 'holdDelivery'].every((k) => typeof gate[k] === 'function'))
+            budget.refuse('delivery-fence', 403);
+          if (protectedBusy) budget.refuse('concurrent-protected-inference', 429);
+          protectedBusy = true;
+          try {
+            await relayProtectedInference({
+              client,
+              agent,
+              target,
+              provider,
+              headers,
+              input,
+              journal,
+              budget,
+              gate,
+              abort,
+              res,
+              cutoff,
+              policy,
+            });
+          } finally {
+            protectedBusy = false;
+          }
           return;
         }
         const body = budget.admit(input, cutoff);
