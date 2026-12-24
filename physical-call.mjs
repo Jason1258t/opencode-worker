@@ -219,6 +219,9 @@ export function physicalCall(db, id, lineage = {}, clock = () => performance.now
       pending = '';
       decoder = null;
     },
+    terminalFrameSeen() {
+      return sse && (finished.size > 0 || done);
+    },
     terminalEvidence() {
       return nativeTerminal;
     },

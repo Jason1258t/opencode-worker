@@ -1,4 +1,8 @@
 import http from 'node:http';
+import { createServer, createConnection } from 'node:net';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -18,7 +22,7 @@ const stream =
   JSON.stringify({ choices: [], usage: { total_tokens: 10 } }) +
   '\n\ndata: [DONE]\n\n';
 const policy = { maxAttempts: 3, noHeadersMs: 35, firstByteMs: 35, backoffsMs: [5, 10], minRemainingMs: 10 };
-async function fixture(t, respond, { provider = 'nvidia', opts = {} } = {}) {
+async function fixture(t, respond, { provider = 'nvidia', opts = {}, bridge = false } = {}) {
   const db = new DatabaseSync(':memory:');
   const model = 'synthetic/coding',
     budget = boundedCallBudget(db, model, Date.now, {
@@ -60,16 +64,50 @@ async function fixture(t, respond, { provider = 'nvidia', opts = {} } = {}) {
     budget,
     gate,
   });
-  relay.server.listen(0, '127.0.0.1');
-  await once(relay.server, 'listening');
+  let relayPort, bridgeServer, bridgeDir;
+  const connections = new Set();
+  if (bridge) {
+    bridgeDir = mkdtempSync(join(tmpdir(), 'ocw-sse-terminal-'));
+    const path = join(bridgeDir, 'model.sock');
+    relay.server.listen(path);
+    await once(relay.server, 'listening');
+    // Same byte-transparent TCP -> Unix model.sock bridge as native runner.
+    bridgeServer = createServer({ pauseOnConnect: true }, (incoming) => {
+      const target = createConnection(path);
+      connections.add(incoming);
+      const close = () => {
+        incoming.destroy();
+        target.destroy();
+        connections.delete(incoming);
+      };
+      incoming.once('error', close).once('close', close);
+      target.once('error', close).once('close', close);
+      target.once('connect', () => {
+        incoming.pipe(target);
+        target.pipe(incoming);
+        incoming.resume();
+      });
+    });
+    bridgeServer.listen(0, '127.0.0.1');
+    await once(bridgeServer, 'listening');
+    relayPort = bridgeServer.address().port;
+  } else {
+    relay.server.listen(0, '127.0.0.1');
+    await once(relay.server, 'listening');
+    relayPort = relay.server.address().port;
+  }
+
   t.after(async () => {
+    for (const c of connections) c.destroy();
+    if (bridgeServer) await new Promise((r) => bridgeServer.close(r));
     await relay.close();
+    if (bridgeDir) rmSync(bridgeDir, { recursive: true, force: true });
     upstream.closeAllConnections();
     await new Promise((r) => upstream.close(r));
     db.close();
   });
   const send = () =>
-    fetch('http://127.0.0.1:' + relay.server.address().port + '/v1/chat/completions', {
+    fetch('http://127.0.0.1:' + relayPort + '/v1/chat/completions', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model, messages: [], stream: true }),
@@ -263,7 +301,7 @@ test('valid terminal finish_reason-only EOF allows followup, but truncated/malfo
       '\n\ndata: broken\n\n',
   ]) {
     const broken = await fixture(t, ({ res }) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(body));
-    assert.equal(await (await broken.send()).text(), body);
+    await assert.rejects(async () => (await broken.send()).text());
     assert.equal((await broken.send()).status, 403);
     assert.equal(broken.counts().upstreamCalls, 1);
   }
@@ -307,4 +345,100 @@ test('new engineering budget is longer; existing unarmed old duration never upgr
   });
   assert.equal(reopened.armVerifiedDispatch(900000), 500000);
   db.close();
+});
+
+const toolPrefix =
+  'data: ' +
+  JSON.stringify({
+    choices: [
+      {
+        index: 0,
+        delta: {
+          tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'read', arguments: '{}' } }],
+        },
+        finish_reason: null,
+      },
+    ],
+  }) +
+  '\n\n';
+const terminalTail =
+  'data: ' +
+  JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }) +
+  '\n\ndata: ' +
+  JSON.stringify({ choices: [], usage: { total_tokens: 12 } }) +
+  '\n\ndata: [DONE]\n\n';
+for (const provider of ['nvidia', 'sybil'])
+  test(
+    'native ' +
+      provider +
+      ' tool-call consumer cancels after terminal frame over actual Unix bridge but complete EOF is delivered',
+    async (t) => {
+      let providerEnded = false;
+      const f = await fixture(
+        t,
+        ({ res, n }) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          if (n === 1) {
+            res.write(toolPrefix);
+            const split = terminalTail.indexOf('\n\n') + 1;
+            res.write(terminalTail.slice(0, split));
+            setTimeout(() => {
+              res.write(terminalTail.slice(split));
+              setTimeout(() => {
+                providerEnded = true;
+                res.end();
+              }, 25);
+            }, 5);
+          } else res.end(stream);
+        },
+        { provider, bridge: true },
+      );
+      const r = await f.send(),
+        reader = r.body.getReader();
+      let text = '';
+      let prefixBeforeEOF = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += Buffer.from(value).toString();
+        if (text.includes('call_1') && !providerEnded) prefixBeforeEOF = true;
+        if (
+          text.includes('"finish_reason":"tool_calls"') &&
+          text.includes('\n\n', text.indexOf('"finish_reason":"tool_calls"'))
+        ) {
+          assert.equal(providerEnded, true);
+          assert.equal(f.callRows()[0].termination, 'eof');
+          await reader.cancel();
+          break;
+        }
+      }
+      assert.equal(prefixBeforeEOF, true);
+      await wait(15);
+      const first = f.callRows()[0];
+      assert.equal(first.deliveryOutcome, 'complete');
+      assert.equal(first.usageState, 'reported');
+      assert.equal(protectedDeliveryFence(f.db, 'a'.repeat(64)).held(), false);
+      assert.equal(await (await f.send()).text(), stream);
+      assert.equal(f.counts().upstreamCalls, 2);
+    },
+  );
+test('client cancellation during nonterminal tool bytes cannot complete or retrigger protected inference', async (t) => {
+  const f = await fixture(
+    t,
+    ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(toolPrefix);
+      setTimeout(() => res.end(terminalTail), 40);
+    },
+    { bridge: true },
+  );
+  const reader = (await f.send()).body.getReader();
+  const first = await reader.read();
+  assert.ok(Buffer.from(first.value).toString().includes('call_1'));
+  await reader.cancel();
+  await wait(30);
+  assert.equal(f.callRows()[0].deliveryOutcome, 'failed');
+  assert.equal(protectedDeliveryFence(f.db, 'a'.repeat(64)).held(), true);
+  assert.equal((await f.send()).status, 403);
+  assert.equal(f.counts().upstreamCalls, 1);
 });

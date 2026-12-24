@@ -159,6 +159,69 @@ function validatedRetry(policy) {
   return policy;
 }
 
+// A terminal SSE frame is actionable: the harness may cancel its reader as
+// soon as it sees finish_reason or [DONE]. Do not publish that frame before
+// authoritative upstream EOF. Stream the nonterminal prefix normally; retain
+// the bounded terminal tail in memory only, and finish the HTTP response with
+// that tail as one write. Only actual downstream finish is delivery success.
+function finishDownstream(res, tail) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      res.off('finish', finished);
+      res.off('close', closed);
+      res.off('error', failed);
+    };
+    const finished = () => {
+      cleanup();
+      if (res.writableFinished) resolve();
+      else reject(Error('Downstream finish not confirmed'));
+    };
+    const failed = (e) => {
+      cleanup();
+      reject(e);
+    };
+    const closed = () => {
+      if (res.writableFinished) finished();
+      else failed(Object.assign(Error('Downstream closed before finish'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }));
+    };
+    res.once('finish', finished);
+    res.once('close', closed);
+    res.once('error', failed);
+    if (res.destroyed || res.writableEnded) {
+      failed(Object.assign(Error('Downstream already closed'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }));
+      return;
+    }
+    try {
+      res.end(tail);
+    } catch (e) {
+      failed(e);
+    }
+  });
+}
+async function deliverProtectedTerminal({ response, source, call, res, budget, abort }) {
+  const sse = /^text\/event-stream(?:;|$)/i.test(response.headers['content-type'] || '');
+  let responseBytes = 0,
+    terminalTail = !sse;
+  const tail = []; // bounded by existing whole-response cap
+  for await (const chunk of source) {
+    call.chunk(chunk);
+    responseBytes += chunk.length;
+    if (responseBytes > budget.responseBytes)
+      throw Object.assign(Error('Bounded response limit'), { name: 'AbortError', code: 'BOUNDED_RESPONSE_LIMIT' });
+    terminalTail ||= call.terminalFrameSeen();
+    if (terminalTail) tail.push(Buffer.from(chunk));
+    else if (!res.write(chunk)) await once(res, 'drain', { signal: abort.signal });
+  }
+  if (!response.complete || !response.readableEnded)
+    throw Object.assign(Error('Provider response incomplete'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+  call.finish({ status: response.statusCode, headers: response.headers });
+  // Upstream EOF alone is not delivery. A malformed/truncated/error frame
+  // cannot become an actionable terminal even if a prefix was forwarded.
+  if (!call.terminalEvidence() || !terminalTail || abort.signal.aborted)
+    throw Object.assign(Error('Protected terminal not confirmed'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+  await finishDownstream(res, Buffer.concat(tail));
+}
+
 async function relayProtectedInference({
   client,
   agent,
@@ -290,10 +353,10 @@ async function relayProtectedInference({
             if (iterator) yield* { [Symbol.asyncIterator]: () => iterator };
           })()
         : response;
-      await pipeline(source, tap, res);
+      if (accepted) await deliverProtectedTerminal({ response, source, call, res, budget, abort });
+      else await pipeline(source, tap, res);
       call.delivery('complete');
-      if (accepted && !call.terminalEvidence()) gate.holdDelivery(logicalRequestId, retryIndex);
-      else gate.completeDelivery(logicalRequestId, retryIndex);
+      gate.completeDelivery(logicalRequestId, retryIndex);
       return;
     } catch (error) {
       clearTimeout(timer);
@@ -355,7 +418,9 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
       );
     };
     if (budget) setDeadline(Number.isSafeInteger(initialCutoff) ? initialCutoff : Date.now());
-    res.on('close', () => abort.abort());
+    res.on('close', () => {
+      if (!res.writableFinished) abort.abort();
+    });
     async function exchange() {
       const headers = { 'content-type': req.headers['content-type'], 'accept-encoding': 'identity' };
       for (const k of [
