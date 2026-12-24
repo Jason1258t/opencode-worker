@@ -159,7 +159,7 @@ test('native selector respects canonical order, active/held/paused executor and 
     registrySha256: data.registrySha256,
     rows: [data.row],
     local: { tasks: [data.task], pausedExecutors: [] },
-    migrationGate: { observe: () => true, allows: () => true },
+    migrationGate: { observe: () => true, allows: () => true, records: () => [] },
     outstanding: [],
     now,
     readEvidence: () => data.evidence,

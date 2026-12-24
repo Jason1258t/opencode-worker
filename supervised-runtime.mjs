@@ -21,6 +21,7 @@ import {
   canonicalEngineeringJson,
   validateCandidateOrdinaryProfile,
   engineeringOrdinaryScopeDigest,
+  remainingOriginBudget,
 } from './src/common/index.mjs';
 import { stopReviewRoute } from './supervised-review.mjs';
 import { gateReady } from './supervised-gate-ready.mjs';
@@ -990,6 +991,11 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
         deny();
       const row = (await worker.tracker.request('GET', 'tasks/' + task.devId)).task;
       if (engineering && worker.engineeringMigration?.allows(task, row) !== true) deny();
+      if (
+        dynamic &&
+        !same(dynamic.retryBudget, remainingOriginBudget(worker.engineeringMigration.records(), task.id) ?? undefined)
+      )
+        deny();
       const { executorId, model, transport } = spec.descriptor;
       const input = {
         config: dynamic?.laneConfig ?? worker.config,

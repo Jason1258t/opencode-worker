@@ -30,6 +30,8 @@ import {
   rootMigrationDirectory,
   loadEngineeringMigration,
   releasedRegistrationCandidate,
+  remainingOriginBudget,
+  validEngineeringRetryBudget,
 } from '../common/index.mjs';
 import { ordinaryTaskService, ordinarySourceMarker } from '../../ordinary-task-service.mjs';
 import { readEngineeringQueueSnapshot } from '../storage/index.mjs';
@@ -313,6 +315,8 @@ export function selectEngineeringCandidate({
       p.allowedFiles.length > 6
     )
       continue;
+    const retryBudget = remainingOriginBudget(migrationGate.records(), task.id);
+    if (retryBudget !== null && !validEngineeringRetryBudget(retryBudget, task.queueGeneration, task.id)) continue;
     for (const choice of p.routes) {
       if (busy.has(choice.executorId)) continue;
       let route;

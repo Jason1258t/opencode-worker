@@ -11,7 +11,12 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { rootMigrationDirectory, readRootMigrationFile } from '../common/index.mjs';
+import {
+  rootMigrationDirectory,
+  readRootMigrationFile,
+  remainingOriginBudget,
+  validEngineeringRetryBudget,
+} from '../common/index.mjs';
 import {
   validateEngineeringProjectPolicy,
   engineeringCandidateInput,
@@ -44,7 +49,12 @@ function durableExisting(path) {
  * server mutation endpoint.
  */
 export async function prepareProtectedEngineeringCandidate({ readVerified, migrationGate }) {
-  if (process.getuid() !== 0 || typeof readVerified !== 'function' || typeof migrationGate?.allows !== 'function')
+  if (
+    process.getuid() !== 0 ||
+    typeof readVerified !== 'function' ||
+    typeof migrationGate?.allows !== 'function' ||
+    typeof migrationGate?.records !== 'function'
+  )
     reject();
   rootMigrationDirectory(directory);
   const policy = validateEngineeringProjectPolicy(readImmutable(policyPath, 1024 * 1024));
@@ -53,11 +63,15 @@ export async function prepareProtectedEngineeringCandidate({ readVerified, migra
   const data = await readVerified();
   const now = Date.now();
   const route = configuredModelRoute(registry, data.executorId, data.modelId, now);
+  const retryBudget = remainingOriginBudget(migrationGate.records(), data.task.id);
+  if (retryBudget !== null && !validEngineeringRetryBudget(retryBudget, data.task.queueGeneration, data.task.id))
+    reject();
   const input = engineeringCandidateInput({
     ...data,
     policy,
     registrySha256: sha256,
     route,
+    retryBudget: retryBudget ?? undefined,
     now,
     migrationAllows: (task, row) => migrationGate.allows(task, row),
   });
