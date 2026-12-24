@@ -143,14 +143,15 @@ export function validatePreRegistrationRetirement(evidence, old, refPrefix) {
 export function registrationPreviousQueueId(evidence) {
   return evidence.finalEnvelope.record.candidate.request.queueId;
 }
-export function preRegistrationRepinMatches(r, open) {
+export function preRegistrationRepinMatches(r, open, queued) {
   const old = r.canonicalQueued,
     source = r.candidate.input.sourceCommit;
   return (
     open.rev === old.rev + 2 &&
     open.workerMayTake === true &&
     open.body === old.body.replace(source, r.nextSourceCommit) &&
-    ['title', 'kind', 'area', 'priority', 'checklist'].every((k) => same(open[k], old[k]))
+    ['title', 'kind', 'area', 'priority', 'checklist'].every((k) => same(open[k], old[k])) &&
+    (queued === undefined || ['priority', 'checklist'].every((k) => same(queued[k], open[k])))
   );
 }
 export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {

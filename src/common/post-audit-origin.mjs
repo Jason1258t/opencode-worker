@@ -210,7 +210,7 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds, priorRec
     const registered = validateRegisteredOriginRetirement(p.registrationOnly, old, parsed.refPrefix);
     check(registered.verifiedAt <= proof.openObservedAt);
     if (registered.kind === 'pre-registration-cancelled-v1') {
-      check(preRegistrationRepinMatches(registered, open));
+      check(preRegistrationRepinMatches(registered, open, queued));
       minimumOpenRev = old.rev + 2;
     }
     validateOriginBudget(p.budget, old, priorRecords, null);

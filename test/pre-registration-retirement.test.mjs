@@ -133,6 +133,10 @@ test('pre-registration cancellation is a distinct authenticated absence, not fab
   assert.equal(releasedRegistrationCandidate([{ proof: { predecessor: { registrationOnly: e } } }], candidate), true);
   const open = { ...canonicalQueued, state: 'open', executor: null, rev: 5, queuedAt: null, body: 'source ' + next };
   assert.equal(preRegistrationRepinMatches(record, open), true);
+  const queued = { ...open, state: 'queued', rev: 6, queueGeneration: 2 };
+  assert.equal(preRegistrationRepinMatches(record, open, queued), true);
+  assert.equal(preRegistrationRepinMatches(record, open, { ...queued, checklist: [] }), false);
+  assert.equal(preRegistrationRepinMatches(record, open, { ...queued, priority: 'changed' }), false);
   assert.equal(preRegistrationRepinMatches(record, { ...open, body: open.body + ' altered' }), false);
   assert.equal(preRegistrationRepinMatches(record, { ...open, checklist: [] }), false);
   assert.throws(() =>
