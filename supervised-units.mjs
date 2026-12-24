@@ -1,4 +1,8 @@
-import { ENGINEERING_PROFILE, validateEngineeringGitAccess } from './src/common/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  validateEngineeringGitAccess,
+  ENGINEERING_UNIT_RUNTIME_SECONDS,
+} from './src/common/index.mjs';
 import { checkLaunchRoles } from './supervised-launcher.mjs';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
@@ -88,7 +92,7 @@ export function supervisedUnits({
       'TasksMax=64',
       'MemoryMax=512M',
       'CPUQuota=100%',
-      'RuntimeMaxSec=180',
+      'RuntimeMaxSec=' + (e.request?.profileId === ENGINEERING_PROFILE ? ENGINEERING_UNIT_RUNTIME_SECONDS : 180),
     ],
   });
   unit('broker', 0, 'supervised-broker-cli.mjs serve ' + id, { options: ['ReadWritePaths=/var/lib/ocw-supervised'] });
