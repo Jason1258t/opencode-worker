@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { pilotArtifactName, pilotDocPath } from './pilot-workspace.mjs';
 import {
   ENGINEERING_PROFILE,
+  ENGINEERING_TASK_DURATION_MS,
   validEngineeringFiles,
   validSybilRoute,
   engineeringOrdinaryScopeDigest,
@@ -25,7 +26,7 @@ export function ordinaryProfileAssessment(profile, existing) {
       tier: 'B',
       requiresS: false,
       noCloseWatch: true,
-      budget: { tokens: [2000, 15000], timeMs: [60000, 300000] },
+      budget: { tokens: [2000, 15000], timeMs: [60000, ENGINEERING_TASK_DURATION_MS] },
       reason: 'Ограниченная инженерная правка: только утверждённые публичные исходники.',
     };
   if (!isBoundedDocs(profile)) return { ...existing, noCloseWatch: true };

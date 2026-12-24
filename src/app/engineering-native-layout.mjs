@@ -68,7 +68,9 @@ export function renderEngineeringNative({
   const { input, admission, request, profile } = candidate;
   if (
     !routePolicy ||
-    Object.keys(routePolicy).some((k) => !['nvidiaUnlimitedAdmission', 'sybilFreeAdmission'].includes(k))
+    Object.keys(routePolicy).some(
+      (k) => !['nvidiaUnlimitedAdmission', 'sybilFreeAdmission', 'engineeringRequestTimeoutMs'].includes(k),
+    )
   )
     deny();
   if (

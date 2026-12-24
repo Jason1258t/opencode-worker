@@ -1,4 +1,4 @@
-import { validSybilRoute } from './src/common/index.mjs';
+import { validSybilRoute, validEngineeringRequestTimeout } from './src/common/index.mjs';
 import {
   isBoundedDocs,
   isBoundedEngineering,
@@ -163,6 +163,7 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
   let sybil = false;
   let taskBudget = false;
   const budget = ordinaryProfileAssessment(profile, {}).budget;
+  if (engineering && !validEngineeringRequestTimeout(config.engineeringRequestTimeoutMs)) return reject('quota');
   try {
     const policy = validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
     const nvidia = executor.model.startsWith('nvidia/');
@@ -221,6 +222,8 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     transport: executor.transport,
     scopeDigest,
     reserveTokens: unlimited || taskBudget || sybil ? budget.tokens[1] : reserveTokens,
+    ...(engineering &&
+      config.engineeringRequestTimeoutMs !== undefined && { requestTimeoutMs: config.engineeringRequestTimeoutMs }),
     ...((unlimited || taskBudget || sybil) && { taskBudget: { tokens: budget.tokens[1], timeMs: budget.timeMs[1] } }),
     ...(taskBudget && { budgetBasis: 'owner-task-budget' }),
     ...(unlimited && { budgetBasis: 'owner-unlimited' }),
