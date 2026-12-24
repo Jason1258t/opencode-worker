@@ -482,37 +482,120 @@ async function controllerBroker(ctx, op, mode) {
   );
   return JSON.parse(text);
 }
-async function recoverUnlaunched(ctx, { post, token, policy }) {
+// Root-only request to relinquish a drained model attempt whose native
+// pre-effect acceptance failed. Bind the original collected artifact and report;
+// require no native writer intent, approval, effect or check. The independent
+// effect authority still has to verify actual destination absence before signing.
+function dispatchedStopRequest(ctx) {
+  const { root, e, r, slot, life } = ctx;
+  const operator = join(root, 'operator');
+  const original = rootRead(join(operator, 'artifact.json'));
+  const decision = rootRead(join(operator, 'decision.json'));
+  const held = rootRead(join(operator, 'lifecycle-hold.json'));
+  const report = rootRead(join(life, 'report-receipt.json'));
+  const intent = rootRead(join(life, 'report-intent.json'));
+  const digest = poolSha256(JSON.stringify(original.artifact));
+  const observed = readSupervisedReleaseObservation(slot.id);
+  if (
+    observed.purpose !== 'terminal-or-revocation' ||
+    observed.saved.state !== 'drained-held' ||
+    original.action !== 'collect' ||
+    original.scopeHash !== slot.scopeHash ||
+    original.boot !== observed.boot ||
+    original.invocation !== observed.managerInvocation ||
+    original.pid !== observed.saved.pid ||
+    held.reason !== 'objective-semantic-check-failed-or-unverified' ||
+    held.scopeHash !== slot.scopeHash ||
+    held.claimIdentity !== r.claimIdentity ||
+    held.invocation !== r.invocation ||
+    decision.scopeHash !== slot.scopeHash ||
+    decision.approvedDigest !== digest ||
+    decision.reportId !== report.reportId ||
+    decision.completionId !== report.completionId ||
+    report.artifact !== digest ||
+    report.claimIdentity !== r.claimIdentity ||
+    report.invocation !== r.invocation ||
+    !same(intent, {
+      claimIdentity: r.claimIdentity,
+      invocation: r.invocation,
+      completionId: report.completionId,
+      artifact: digest,
+    }) ||
+    !uuid(report.completionId) ||
+    !pos(report.reportId) ||
+    ['engineering-prepared.json', 'engineering-receipt.json', 'effect.json', 'approval.json', 'check.json'].some(
+      (name) => exists(join(operator, name)),
+    ) ||
+    fs.readdirSync(join(root, 'engineering-writer', 'intents')).length !== 0 ||
+    !same(observed, readSupervisedReleaseObservation(slot.id))
+  )
+    deny();
+  return {
+    schema: 1,
+    id: slot.id,
+    scopeHash: slot.scopeHash,
+    claimIdentity: r.claimIdentity,
+    invocation: r.invocation,
+    managerInvocation: original.invocation,
+    pid: original.pid,
+    boot: original.boot,
+    artifactSha256: digest,
+    reportId: report.reportId,
+    completionId: report.completionId,
+  };
+}
+
+async function recoverUnlaunched(ctx, { post, token, policy, dispatched = false }) {
   const { e, r, slot, root, life } = ctx,
     operator = join(root, 'operator');
   const opRead = (name) => readRegistrationFile(join(operator, name), 0, 2 * 1024 * 1024).data;
   const opPut = (name, data) => immutable(operator, name, data);
   if (!lifecyclePolicyAllows(policy, ctx.candidate, ctx.pins.pairScope[13]))
     return hold(ctx, 'objective-auto-approval-policy-not-enrolled');
-  // Never stop a running process through this route. Exact native ledger and
-  // signed cancellation must both prove the reservation was unused.
+  // Never stop a running process through this route. Exact native ledger
+  // and cancellation prove either unused reservation or explicit drained stop.
+  const request = dispatched ? dispatchedStopRequest(ctx) : null;
+  if (dispatched && !same(opRead('dispatched-stop-request.json'), request)) deny();
   const before = brokerRow(e);
-  if (before.state !== 'reserved' || before.manager !== null || before.pid !== null) deny();
+  const physicalMatches = (value) =>
+    dispatched
+      ? value.state === 'drained-held' && value.manager === request.managerInvocation && value.pid === request.pid
+      : value.state === 'reserved' && value.manager === null && value.pid === null;
+  if (!physicalMatches(before)) deny();
   if (!exists(join(root, 'cancelled'))) {
     await controllerBroker(ctx, 'mode', 'hold');
     const held = brokerRow(e);
-    if (held.mode !== 'hold' || held.state !== 'reserved' || held.manager !== null || held.pid !== null)
-      return { state: 'waiting-physical' };
+    if (held.mode !== 'hold' || !physicalMatches(held)) return { state: 'waiting-physical' };
     const stopped = await controllerBroker(ctx, 'stop');
-    if (stopped.state !== 'cancelled-reserved-held' || stopped.neverDispatched !== true) deny();
+    if (
+      dispatched
+        ? stopped.state !== 'drained-held' || stopped.drained !== true
+        : stopped.state !== 'cancelled-reserved-held' || stopped.neverDispatched !== true
+    )
+      deny();
   }
   const observation = readSupervisedReleaseObservation(slot.id);
-  if (observation.purpose !== 'unused-revocation' || observation.managerInvocation !== null) deny();
+  if (
+    dispatched
+      ? observation.purpose !== 'terminal-or-revocation' || observation.managerInvocation !== request.managerInvocation
+      : observation.purpose !== 'unused-revocation' || observation.managerInvocation !== null
+  )
+    deny();
   if (!exists(join(operator, 'stop-artifact.json')))
     await command('/usr/bin/node', ['/opt/opencode-worker/supervised-review.mjs', 'collect-stop', slot.id]);
   const candidate = opRead('stop-artifact.json');
   if (
     candidate.action !== 'collect-stop' ||
     candidate.scopeHash !== slot.scopeHash ||
-    candidate.invocation !== null ||
-    candidate.pid !== null ||
-    candidate.boot !== observation.boot ||
-    !same(candidate.artifact, { sourceCommit: r.engineeringScope.sourceCommit, changes: [] })
+    (dispatched
+      ? candidate.dispatchedNoEffect !== true ||
+        candidate.invocation !== request.managerInvocation ||
+        candidate.pid !== request.pid ||
+        poolSha256(JSON.stringify(candidate.artifact)) !== request.artifactSha256
+      : candidate.invocation !== null ||
+        candidate.pid !== null ||
+        !same(candidate.artifact, { sourceCommit: r.engineeringScope.sourceCommit, changes: [] })) ||
+    candidate.boot !== observation.boot
   )
     deny();
   // Root stop artifact prompts the actual Controller to durably revoke; no
@@ -528,7 +611,7 @@ async function recoverUnlaunched(ctx, { post, token, policy }) {
   )
     deny();
   const digest = poolSha256(JSON.stringify(candidate.artifact)),
-    intentPath = join(life, 'stop-report-intent.json');
+    intentPath = join(life, dispatched ? 'report-intent.json' : 'stop-report-intent.json');
   const intent = exists(intentPath)
     ? rootRead(intentPath)
     : immutable(life, 'stop-report-intent.json', {
@@ -547,7 +630,7 @@ async function recoverUnlaunched(ctx, { post, token, policy }) {
     })
   )
     deny();
-  const reportPath = join(life, 'stop-report-receipt.json');
+  const reportPath = join(life, dispatched ? 'report-receipt.json' : 'stop-report-receipt.json');
   const report = exists(reportPath)
     ? rootRead(reportPath)
     : immutable(
@@ -682,6 +765,12 @@ async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
       return { state: 'stop-release-ready' };
     }
   }
+  if (
+    broker.state === 'drained-held' &&
+    row.phase === 'registered' &&
+    exists(join(operator, 'dispatched-stop-request.json'))
+  )
+    return recoverUnlaunched(ctx, { post, token, policy, dispatched: true });
   if (broker.state === 'reserved' && row.phase === 'consumed' && (row.stop || exists(join(root, 'cancelled'))))
     return recoverUnlaunched(ctx, { post, token, policy });
   if (broker.state !== 'drained-held' || row.phase !== 'registered' || row.stop || exists(join(root, 'cancelled')))
@@ -885,6 +974,18 @@ export async function engineeringLifecycleScan() {
     }),
   );
 }
+export function requestDispatchedEngineeringStop(scopeId) {
+  if (!id(scopeId)) deny();
+  const cfg = lifecycleConfig(),
+    local = readLocal(cfg),
+    membership = currentPool(local),
+    slot = membership.slots.find((s) => s.id === scopeId);
+  if (!local.paused || !membership.dispatchAllowed || !slot) deny();
+  const ctx = actualScope(slot, cfg),
+    task = exactTask(local, ctx.e);
+  if (!task || task.row.phase !== 'registered' || task.row.stop || exists(join(ctx.root, 'cancelled'))) deny();
+  return immutable(join(ctx.root, 'operator'), 'dispatched-stop-request.json', dispatchedStopRequest(ctx));
+}
 export async function engineeringLifecycleTick(scopeId) {
   if (!id(scopeId)) deny();
   const cfg = lifecycleConfig(),
@@ -917,9 +1018,19 @@ export async function engineeringLifecycleTick(scopeId) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     const [op, scopeId, ...extra] = process.argv.slice(2);
-    if (extra.length || !((op === 'scan' && scopeId === undefined) || (op === 'scope' && id(scopeId)))) deny();
+    if (
+      extra.length ||
+      !((op === 'scan' && scopeId === undefined) || (['scope', 'request-dispatched-stop'].includes(op) && id(scopeId)))
+    )
+      deny();
     console.log(
-      JSON.stringify(op === 'scan' ? await engineeringLifecycleScan() : await engineeringLifecycleTick(scopeId)),
+      JSON.stringify(
+        op === 'scan'
+          ? await engineeringLifecycleScan()
+          : op === 'request-dispatched-stop'
+            ? requestDispatchedEngineeringStop(scopeId)
+            : await engineeringLifecycleTick(scopeId),
+      ),
     );
   } catch {
     console.error('Protected engineering lifecycle held');

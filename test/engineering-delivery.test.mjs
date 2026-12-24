@@ -10,7 +10,7 @@ import {
   engineeringRecoveryPin,
   ENGINEERING_PROFILE,
 } from '../src/common/index.mjs';
-import { runEngineeringChecks } from '../src/app/engineering-test-runner.mjs';
+import { runEngineeringChecks, materializeEngineeringCandidate } from '../src/app/engineering-test-runner.mjs';
 import { supervisedUnits } from '../supervised-units.mjs';
 const hash = (v) => createHash('sha256').update(v).digest('hex');
 const pub = (k) => k.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
@@ -301,4 +301,34 @@ test('retained engineering recovery pin never re-enables an old admission and on
   assert.throws(() =>
     engineeringRecoveryPin({ ...metadata, recovery: { ...recovery, historicalManifestSha256: 'e'.repeat(64) } }),
   );
+});
+
+test('safe engineering archive rejects traversal, absolute, link, special and duplicate members', async (t) => {
+  const dir = await realpath(await mkdtemp('/tmp/ocw-eng-archive-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const before = 'export const x=1;\n',
+    after = 'export const x=2;\n';
+  const descriptor = { sourceCommit: 'a'.repeat(40), files: ['src.mjs'] };
+  const artifact = {
+    sourceCommit: descriptor.sourceCommit,
+    changes: [{ file: 'src.mjs', before: hash(before), after: hash(after), content: after }],
+  };
+  const create = `import tarfile,sys,io
+path,kind,before=sys.argv[1:]
+with tarfile.open(path,'w') as t:
+ def add_file(name):
+  b=before.encode(); i=tarfile.TarInfo(name); i.size=len(b); t.addfile(i,io.BytesIO(b))
+ add_file('src.mjs')
+ if kind=='traversal': add_file('../escape')
+ elif kind=='absolute': add_file('/absolute')
+ elif kind=='duplicate': add_file('src.mjs')
+ else:
+  i=tarfile.TarInfo('bad'); i.type={'symlink':tarfile.SYMTYPE,'hardlink':tarfile.LNKTYPE,'fifo':tarfile.FIFOTYPE}[kind]; i.linkname='src.mjs';t.addfile(i)
+`;
+  for (const kind of ['traversal', 'absolute', 'duplicate', 'symlink', 'hardlink', 'fifo']) {
+    const sourceArchive = join(dir, kind + '.tar'),
+      workspace = await mkdtemp(join(dir, 'work-'));
+    execFileSync('/usr/bin/python3', ['-I', '-c', create, sourceArchive, kind, before]);
+    await assert.rejects(materializeEngineeringCandidate({ workspace, sourceArchive, artifact, descriptor }));
+  }
 });

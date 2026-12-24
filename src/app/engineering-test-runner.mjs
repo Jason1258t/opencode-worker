@@ -20,6 +20,51 @@ async function regular(root, file) {
   if (!st.isFile() || st.nlink !== 1 || (await fs.realpath(target)) !== target) deny();
   return target;
 }
+// GNU tar 1.35 uses openat2(RESOLVE_BENEATH) during extraction, which
+// may be unavailable in the hardened systemd namespace. Keep the sandbox
+// unchanged and materialize only ordinary file bytes from a bounded Git tar.
+const safeGitArchiveExtractor = String.raw`
+import os, shutil, sys, tarfile
+archive, root = sys.argv[1:]
+assert os.path.realpath(root) == root and not os.listdir(root)
+assert os.stat(archive).st_size <= 32 * 1024 * 1024
+count = total = 0
+seen = set()
+with tarfile.open(archive, mode='r:') as tar:
+    for member in tar:
+        count += 1
+        assert count <= 20000
+        assert member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+        name = member.name.rstrip('/') if member.isdir() else member.name
+        parts = name.split('/')
+        assert name and all(part not in ('', '.', '..') for part in parts)
+        assert not name.startswith('/') and chr(92) not in name and not any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        assert name not in seen
+        seen.add(name)
+        # Python 3.12+ data_filter provides a second independent path check.
+        # The explicit regular-only/path checks also cover older test hosts.
+        if hasattr(tarfile, 'data_filter'):
+            assert tarfile.data_filter(member, root) is not None
+        dest = os.path.join(root, *parts)
+        assert os.path.commonpath((root, dest)) == root
+        if member.isdir():
+            os.makedirs(dest, mode=0o700, exist_ok=True)
+            assert os.path.realpath(dest) == dest and os.path.isdir(dest)
+            continue
+        assert member.size >= 0
+        total += member.size
+        assert total <= 32 * 1024 * 1024
+        parent = os.path.dirname(dest)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        assert os.path.realpath(parent) == parent
+        source = tar.extractfile(member)
+        assert source is not None
+        fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with source, os.fdopen(fd, 'wb') as output:
+            shutil.copyfileobj(source, output, length=65536)
+        assert os.stat(dest, follow_symlinks=False).st_size == member.size
+`;
+
 // Runs in a separate unprivileged transient service. Never pass model, tracker,
 // Git, operator or semantic signing credentials to this process.
 export async function materializeEngineeringCandidate({ workspace, sourceArchive, artifact, descriptor }) {
@@ -27,7 +72,7 @@ export async function materializeEngineeringCandidate({ workspace, sourceArchive
   if (root !== resolve(workspace) || (await fs.readdir(root)).length) deny();
   engineeringArtifactHash(descriptor, artifact);
   const env = { PATH: '/usr/bin:/bin', HOME: root, LANG: 'C', LC_ALL: 'C', NODE_NO_WARNINGS: '1' };
-  await exec('/usr/bin/tar', ['-xf', sourceArchive, '-C', root, '--no-same-owner', '--no-same-permissions'], {
+  await exec('/usr/bin/python3', ['-I', '-S', '-c', safeGitArchiveExtractor, sourceArchive, root], {
     env,
     cwd: root,
     timeout: 15000,

@@ -1,6 +1,7 @@
 import {
   ENGINEERING_PROFILE,
   engineeringDescriptor,
+  engineeringArtifactHash,
   validateEngineeringEffect,
   readEngineeringRoute,
   readEngineeringRecoveryManifest,
@@ -182,7 +183,8 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
       record.safeRemainder !== true ||
       record.requiredDelivery !== 'none-pending' ||
       record.acceptance !== 'incomplete' ||
-      !same(record.artifact, { sourceCommit: request.engineeringScope.sourceCommit, changes: [] }) ||
+      (engineering.dispatchedNoEffect !== true &&
+        !same(record.artifact, { sourceCommit: request.engineeringScope.sourceCommit, changes: [] })) ||
       !same(record.remainder, {
         num: 1,
         criterion: pins.pairScope[13],
@@ -190,6 +192,7 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
       })
     )
       deny();
+    if (!success && engineering.dispatchedNoEffect === true) engineeringArtifactHash(descriptor, record.artifact);
   }
   const text = JSON.stringify({
     protocol: 'ocw-ordinary-v1',
@@ -208,17 +211,26 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
 // No ordinary panel/CLI status mutation or operator DB edit may manufacture
 // it. Root collection already made a native never-dispatched observation;
 // the broker repeats the stop fence before control revocation.
-export function engineeringStopRequested({ candidate, cancellation, e, scopeHash, currentBoot }) {
+export function engineeringStopRequested({ candidate, cancellation, e, scopeHash, currentBoot, descriptor }) {
+  const dispatched = candidate.dispatchedNoEffect === true;
+  if (dispatched) engineeringArtifactHash(descriptor, candidate.artifact);
   if (
     e.request.profileId !== ENGINEERING_PROFILE ||
     candidate.action !== 'collect-stop' ||
     candidate.scopeHash !== scopeHash ||
-    candidate.invocation !== null ||
-    candidate.pid !== null ||
+    (dispatched
+      ? !/^[a-f0-9]{32}$/.test(candidate.invocation ?? '') || !/^[1-9]\d*$/.test(String(candidate.pid))
+      : candidate.invocation !== null || candidate.pid !== null) ||
     candidate.boot !== currentBoot ||
     candidate.recovery?.scopeHash !== scopeHash ||
-    !same(candidate.artifact, { sourceCommit: e.request.engineeringScope.sourceCommit, changes: [] }) ||
-    !same(cancellation, { schema: 1, scopeHash, boot: currentBoot, managerInvocation: null })
+    (!dispatched &&
+      !same(candidate.artifact, { sourceCommit: e.request.engineeringScope.sourceCommit, changes: [] })) ||
+    !same(cancellation, {
+      schema: 1,
+      scopeHash,
+      boot: currentBoot,
+      managerInvocation: dispatched ? candidate.invocation : null,
+    })
   )
     deny();
   return true;
@@ -774,12 +786,18 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
       return;
     }
     if (controller.committedReceipt()) return settle(task);
-    // Engineering stop is deliberately limited to an unused physical
-    // reservation with separately countersigned no-effect evidence.
+    const stopCandidateFile = join(root, 'operator', 'stop-artifact.json');
+    const dispatchedNoEffect =
+      engineering &&
+      exists(stopCandidateFile) &&
+      readRegistrationFile(stopCandidateFile, 0, 32768).data.dispatchedNoEffect === true;
+    // The dispatched route is allowed only with a Root collected exact local
+    // artifact and a separate independent no-external-effect witness.
     if (
       engineering &&
       physical.state !== 'released' &&
-      !(physical.state === 'cancelled-reserved-held' && physical.neverDispatched === true)
+      !(physical.state === 'cancelled-reserved-held' && physical.neverDispatched === true) &&
+      !(dispatchedNoEffect && physical.state === 'drained-held' && physical.drained === true)
     )
       return;
     let outcome = physical.state === 'released' ? await protocol.revoke(intent.receipt(), r.invocation, true) : control;
@@ -848,6 +866,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
           engineering: {
             request: r,
             devId: e.devId,
+            dispatchedNoEffect,
             descriptor: engineeringDescriptor({
               taskRef: e.ref,
               devId: e.devId,
@@ -944,6 +963,12 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
           scopeHash,
           currentBoot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
           cancellation: readRegistrationFile(join(root, 'cancelled'), 0, 4096).data,
+          descriptor: engineeringDescriptor({
+            taskRef: e.ref,
+            devId: e.devId,
+            request: r,
+            files: spec.documents.files.map((f) => f.path),
+          }),
         });
         readEngineeringRecoveryManifest({
           root,

@@ -620,7 +620,12 @@ async function main(action, id) {
     if (uid !== roles.effectUid) deny();
     const candidate = ctx.read('operator/stop-artifact');
     const readMarker = () => readRegistrationFile(join(root, 'cancelled'), 0, 4096).data;
-    const expectedMarker = { schema: 1, scopeHash: ctx.scopeHash, boot: candidate.boot, managerInvocation: null };
+    const expectedMarker = {
+      schema: 1,
+      scopeHash: ctx.scopeHash,
+      boot: candidate.boot,
+      managerInvocation: candidate.dispatchedNoEffect === true ? candidate.invocation : null,
+    };
     const boot = () => fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
     if (candidate.scopeHash !== ctx.scopeHash || !same(readMarker(), expectedMarker) || boot() !== candidate.boot)
       deny();
@@ -631,6 +636,7 @@ async function main(action, id) {
       decision: ctx.read('operator/stop-decision'),
       fence: ctx.read('operator/stop-fence'),
       binding: readRegistrationFile(join(root, 'activation/stop-completion.json'), e.controllerUid, 8192).data,
+      descriptor: ctx.descriptor,
     });
     const approval = ctx.read('operator/stop-approval');
     const reader = (await route(ctx, true)).adapter;
