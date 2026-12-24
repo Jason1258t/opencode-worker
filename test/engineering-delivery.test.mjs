@@ -367,4 +367,18 @@ test('root approved public Git registry supports another exact repository and re
     validateEngineeringGitRegistry({ ...registry, entries: [pin, { ...pin, repository: 'Jason1258t/other' }] }),
   );
   assert.throws(() => validateEngineeringGitRegistry({ ...registry, entries: [{ ...pin, privateKey: 'no' }] }));
+  assert.throws(() =>
+    validateEngineeringGitRegistry({
+      ...registry,
+      entries: [
+        pin,
+        {
+          ...pin,
+          repository: pin.repository.toLowerCase(),
+          deployKeyId: 2,
+          keyFingerprint: Buffer.alloc(32, 7).toString('base64').replace(/=+$/, ''),
+        },
+      ],
+    }),
+  );
 });
