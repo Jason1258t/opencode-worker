@@ -150,3 +150,37 @@ test('deferred gate clock starts exactly once after verified dispatch; old expir
   assert.throws(() => boundedCallBudget(old, 'synthetic/docs', () => now, opts));
   old.close();
 });
+
+test('signed successor remaining physical allowance cannot reset across restart', () => {
+  const db = new DatabaseSync(':memory:');
+  const retryBudget = {
+    schema: 1,
+    priorGeneration: 2,
+    priorQueueId: '12345678-1234-1234-1234-123456789012',
+    closureSha256: 'a'.repeat(64),
+    proofSha256: 'b'.repeat(64),
+    usedCalls: 1,
+    outputReserved: 1250,
+    remainingCalls: 11,
+    remainingOutputTokens: 13750,
+  };
+  let now = 1000;
+  const opts = { deferUntilVerifiedDispatch: true, durationMs: 720000, retryBudget };
+  const b = boundedCallBudget(db, 'synthetic/engineering', () => now, opts);
+  b.armVerifiedDispatch(800000);
+  for (let i = 0; i < 11; i++) assert.equal(JSON.parse(b.admit(body('synthetic/engineering'))).max_tokens, 1250);
+  assert.throws(() => b.admit(body('synthetic/engineering')), { statusCode: 429 });
+  assert.equal(db.prepare('select output_reserved from bounded_call_budget').get().output_reserved, 13750);
+  assert.throws(() => boundedCallBudget(db, 'synthetic/engineering', () => now, { ...opts, retryBudget: undefined }));
+  assert.throws(() =>
+    boundedCallBudget(db, 'synthetic/engineering', () => now, {
+      ...opts,
+      retryBudget: { ...retryBudget, remainingCalls: 12 },
+    }),
+  );
+  now += 100;
+  const reopened = boundedCallBudget(db, 'synthetic/engineering', () => now, opts);
+  assert.equal(reopened.deadline, 721000);
+  assert.throws(() => reopened.admit(body('synthetic/engineering')), { statusCode: 429 });
+  db.close();
+});

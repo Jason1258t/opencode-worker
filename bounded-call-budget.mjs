@@ -1,4 +1,4 @@
-import { ENGINEERING_TASK_DURATION_MS } from './src/common/index.mjs';
+import { ENGINEERING_TASK_DURATION_MS, validEngineeringRetryBudget } from './src/common/index.mjs';
 // Локальные caps одной single-use попытки, не remaining или точный input-tokenizer upstream.
 export const boundedCallLimits = Object.freeze({
   calls: 12,
@@ -10,10 +10,22 @@ export const boundedCallLimits = Object.freeze({
 
 // Owner-approved native engineering bound; legacy docs retain 140 seconds.
 export const ENGINEERING_CALL_DURATION_MS = ENGINEERING_TASK_DURATION_MS;
-export const boundedCallBudgetEncoding = (deferred = false, durationMs = boundedCallLimits.durationMs) => {
+export const boundedCallBudgetEncoding = (deferred = false, durationMs = boundedCallLimits.durationMs, retryBudget) => {
   if (![boundedCallLimits.durationMs, ENGINEERING_CALL_DURATION_MS].includes(durationMs))
     throw Error('Неверный срок бюджета');
-  const limits = { ...boundedCallLimits, durationMs };
+  if (
+    retryBudget !== undefined &&
+    (!deferred || durationMs !== ENGINEERING_CALL_DURATION_MS || !validEngineeringRetryBudget(retryBudget))
+  )
+    throw Error('Неверный остаток бюджета');
+  const limits = {
+    ...boundedCallLimits,
+    durationMs,
+    ...(retryBudget !== undefined && {
+      calls: retryBudget.remainingCalls,
+      outputTokens: retryBudget.remainingOutputTokens,
+    }),
+  };
   return JSON.stringify(deferred ? { ...limits, clock: 'verified-dispatch-v1' } : limits);
 };
 
@@ -21,7 +33,7 @@ export function boundedCallBudget(
   db,
   model,
   now = Date.now,
-  { deferUntilVerifiedDispatch = false, durationMs = boundedCallLimits.durationMs } = {},
+  { deferUntilVerifiedDispatch = false, durationMs = boundedCallLimits.durationMs, retryBudget } = {},
 ) {
   if (typeof deferUntilVerifiedDispatch !== 'boolean') throw Error('Неверный режим бюджета');
   if (typeof model !== 'string' || !model || model.length > 128) throw Error('Неверная модель бюджета');
@@ -29,7 +41,8 @@ export function boundedCallBudget(
     id INTEGER PRIMARY KEY CHECK(id=1), model TEXT NOT NULL, limits_json TEXT NOT NULL,
     expires_at INTEGER NOT NULL, calls INTEGER NOT NULL, output_reserved INTEGER NOT NULL,
     local_refusals INTEGER NOT NULL, last_refusal TEXT)`);
-  const limits = boundedCallBudgetEncoding(deferUntilVerifiedDispatch, durationMs);
+  const limits = boundedCallBudgetEncoding(deferUntilVerifiedDispatch, durationMs, retryBudget);
+  const capLimits = JSON.parse(limits);
   db.prepare(`INSERT OR IGNORE INTO bounded_call_budget VALUES(1,?,?,?,0,0,0,NULL)`).run(
     model,
     limits,
@@ -37,9 +50,13 @@ export function boundedCallBudget(
   );
   const state = () => db.prepare('SELECT * FROM bounded_call_budget WHERE id=1').get();
   const saved = state();
-  const priorDeferred = deferUntilVerifiedDispatch && saved.limits_json === boundedCallBudgetEncoding(true);
+  const priorDeferred =
+    retryBudget === undefined && deferUntilVerifiedDispatch && saved.limits_json === boundedCallBudgetEncoding(true);
   const priorArmed =
-    deferUntilVerifiedDispatch && saved.limits_json === boundedCallBudgetEncoding() && saved.expires_at > 0;
+    retryBudget === undefined &&
+    deferUntilVerifiedDispatch &&
+    saved.limits_json === boundedCallBudgetEncoding() &&
+    saved.expires_at > 0;
   const effectiveDurationMs = priorDeferred || priorArmed ? boundedCallLimits.durationMs : durationMs;
   if (
     saved.model !== model ||
@@ -47,10 +64,11 @@ export function boundedCallBudget(
     !Number.isSafeInteger(saved.expires_at) ||
     saved.expires_at < 0 ||
     (saved.expires_at === 0 &&
-      (!deferUntilVerifiedDispatch || saved.limits_json !== boundedCallBudgetEncoding(true, effectiveDurationMs)))
+      (!deferUntilVerifiedDispatch ||
+        saved.limits_json !== boundedCallBudgetEncoding(true, effectiveDurationMs, retryBudget)))
   )
     throw Error('Бюджет попытки не совпал');
-  const canArm = saved.limits_json === boundedCallBudgetEncoding(true, effectiveDurationMs);
+  const canArm = saved.limits_json === boundedCallBudgetEncoding(true, effectiveDurationMs, retryBudget);
   function reject(reason, statusCode) {
     db.prepare('UPDATE bounded_call_budget SET local_refusals=local_refusals+1,last_refusal=? WHERE id=1').run(reason);
     throw Object.assign(Error('Локальный бюджет попытки удержан'), { boundedRejection: true, statusCode });
@@ -119,22 +137,22 @@ export function boundedCallBudget(
       const field = Object.hasOwn(body, 'max_completion_tokens') ? 'max_completion_tokens' : 'max_tokens';
       if (body[field] !== undefined && (!Number.isSafeInteger(body[field]) || body[field] <= 0))
         reject('output-cap', 400);
-      const cap = Math.min(
-        body[field] ?? Infinity,
-        Math.floor(boundedCallLimits.outputTokens / boundedCallLimits.calls),
-      );
+      let cap = Math.min(body[field] ?? Infinity, Math.floor(boundedCallLimits.outputTokens / boundedCallLimits.calls));
       // Нельзя вернуть резерв после ошибки/unknown usage. Каждый retry занимает отдельную долю.
       db.exec('BEGIN IMMEDIATE');
       let reason;
       try {
         const row = state();
         if (!Number.isSafeInteger(deadline) || now() >= Math.min(deadline, row.expires_at)) reason = 'deadline';
-        else if (row.calls >= boundedCallLimits.calls || row.output_reserved + cap > boundedCallLimits.outputTokens)
-          reason = 'call-budget';
-        else
-          db.prepare('UPDATE bounded_call_budget SET calls=calls+1,output_reserved=output_reserved+? WHERE id=1').run(
-            cap,
-          );
+        else if (row.calls >= capLimits.calls || row.output_reserved >= capLimits.outputTokens) reason = 'call-budget';
+        else {
+          if (retryBudget !== undefined) cap = Math.min(cap, capLimits.outputTokens - row.output_reserved);
+          if (row.output_reserved + cap > capLimits.outputTokens) reason = 'call-budget';
+          else
+            db.prepare('UPDATE bounded_call_budget SET calls=calls+1,output_reserved=output_reserved+? WHERE id=1').run(
+              cap,
+            );
+        }
         db.exec('COMMIT');
       } catch (error) {
         db.exec('ROLLBACK');

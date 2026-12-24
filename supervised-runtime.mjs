@@ -442,7 +442,7 @@ export function readDynamicSlotScope(slot, config, candidatePolicyFresh) {
   )
     deny();
   const modelPolicyFresh = () => typeof candidatePolicyFresh === 'function' && candidatePolicyFresh(i) === true;
-  return { e, scopeHash, profile: p, laneProject, laneConfig, modelPolicyFresh };
+  return { e, scopeHash, profile: p, laneProject, laneConfig, modelPolicyFresh, retryBudget: i.retryBudget };
 }
 function protectedPoolKey() {
   const filename = '/etc/ocw-supervised/pool-signing.pub';
@@ -996,6 +996,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
         project: dynamic?.laneProject ?? worker.config.projects[project],
         task,
         row,
+        ...(dynamic?.retryBudget !== undefined && { retryBudget: dynamic.retryBudget }),
         executor: { id: executorId, model, transport, enabled: true, ready: true, busy: false },
         grant: {
           version: 1,
