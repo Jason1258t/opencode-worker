@@ -1,5 +1,10 @@
 import { openAICompatibleEndpoints } from './src/providers/index.mjs';
-import { ENGINEERING_PROFILE, ENGINEERING_REQUEST_TIMEOUT_MS, validSybilRoute } from './src/common/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  ENGINEERING_REQUEST_TIMEOUT_MS,
+  validSybilRoute,
+  validEngineeringRetryBudget,
+} from './src/common/index.mjs';
 import { readRegistration, registrationContext } from './supervised-registration.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -47,6 +52,12 @@ function gateIdentity({ scopeHash, descriptor, policy, sessionHash, credential }
     deny();
   const free = provider === 'freellmapi',
     sybil = provider === 'sybil';
+  if (
+    policy.retryBudget !== undefined &&
+    (descriptor.profileId !== ENGINEERING_PROFILE ||
+      !validEngineeringRetryBudget(policy.retryBudget, descriptor.generation))
+  )
+    deny();
   const requestTimeoutMs = policy.requestTimeoutMs ?? ENGINEERING_REQUEST_TIMEOUT_MS;
   if (
     policy.requestTimeoutMs !== undefined &&
@@ -81,6 +92,7 @@ function gateIdentity({ scopeHash, descriptor, policy, sessionHash, credential }
     digest(credential).toString('hex'),
     ...(sybil ? [policy.providerRoute] : []),
     ...(policy.requestTimeoutMs !== undefined ? [{ requestTimeoutMs }] : []),
+    ...(policy.retryBudget !== undefined ? [{ retryBudget: policy.retryBudget }] : []),
   ]);
   return { identity, model, provider, free, sybil, requestTimeoutMs };
 }
@@ -232,6 +244,7 @@ export function enrollModelGate(db, options, route) {
     boundedCallBudget(db, model, Date.now, {
       deferUntilVerifiedDispatch: true,
       durationMs: durationFor(options.descriptor),
+      retryBudget: options.policy.retryBudget,
     });
     quotaJournal(db);
     if (options.descriptor.profileId === ENGINEERING_PROFILE && !free) protectedDeliveryFence(db, options.scopeHash);
@@ -257,6 +270,7 @@ export function modelGateRelay(options) {
   const budget = boundedCallBudget(db, model, Date.now, {
     deferUntilVerifiedDispatch: true,
     durationMs: durationFor(options.descriptor),
+    retryBudget: options.policy.retryBudget,
   });
   const delivery =
     options.descriptor.profileId === ENGINEERING_PROFILE && !free ? protectedDeliveryFence(db, scopeHash) : null;
@@ -443,9 +457,11 @@ export async function publishModelGate(id, { runnerGid, ...options }) {
         !Number.isSafeInteger(saved.expires_at) ||
         saved.expires_at < 0 ||
         (saved.expires_at === 0 &&
-          ![boundedCallBudgetEncoding(true), boundedCallBudgetEncoding(true, durationFor(options.descriptor))].includes(
-            saved.limits_json,
-          )) ||
+          !(
+            options.policy.retryBudget !== undefined
+              ? [boundedCallBudgetEncoding(true, durationFor(options.descriptor), options.policy.retryBudget)]
+              : [boundedCallBudgetEncoding(true), boundedCallBudgetEncoding(true, durationFor(options.descriptor))]
+          ).includes(saved.limits_json)) ||
         (saved.expires_at !== 0 && saved.expires_at <= Date.now())
       )
         deny();

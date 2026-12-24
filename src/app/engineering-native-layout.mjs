@@ -243,6 +243,7 @@ export function renderEngineeringNative({
     row,
     executor: { id: input.executorId, model, transport, enabled: true, ready: true, busy: false },
     grant,
+    ...(input.retryBudget !== undefined && { retryBudget: input.retryBudget }),
     now,
   });
   if (!policy.ok) deny();

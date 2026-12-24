@@ -28,6 +28,7 @@ test('staged installed runtime resolves protected domain imports; symlink destin
     'origin-publish.mjs',
     'queue-successor-evidence.mjs',
     'queue-registered-successor.mjs',
+    'queue-pre-registration-retire.mjs',
     'origin-policy-io.mjs',
     'queue-origin-policy.mjs',
     'engineering-pool-transition.mjs',

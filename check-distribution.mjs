@@ -50,6 +50,7 @@ const REQUIRED = [
   'src/common/pool-membership.mjs',
   'src/common/post-audit-origin.mjs',
   'tools/queue-origin-ledger.mjs',
+  'tools/queue-pre-registration-retire.mjs',
   'src/storage/index.mjs',
   'src/storage/pool-membership.mjs',
   'src/app/dynamic-pool-policy.mjs',

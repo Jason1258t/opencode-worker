@@ -7,6 +7,7 @@ import {
   engineeringSourcePath,
   validEngineeringFiles,
   validSybilRoute,
+  validEngineeringRetryBudget,
 } from '../common/index.mjs';
 
 const deny = () => {
@@ -107,6 +108,7 @@ export function engineeringCandidateInput({
   route,
   evidence,
   migrationAllows,
+  retryBudget,
   now,
 }) {
   const validated = validateEngineeringProjectPolicy(policy);
@@ -116,6 +118,7 @@ export function engineeringCandidateInput({
 
   if (
     !p ||
+    (retryBudget !== undefined && !validEngineeringRetryBudget(retryBudget, task?.queueGeneration, task?.id)) ||
     registrySha256 !== validated.registrySha256 ||
     typeof migrationAllows !== 'function' ||
     !migrationAllows(task, row) ||
@@ -235,6 +238,7 @@ export function engineeringCandidateInput({
     model: route.providerId + '/' + route.upstreamModel,
     networkProfile: route.networkProfile,
     ...(providerRoute && { providerRoute }),
+    ...(retryBudget !== undefined && { retryBudget: structuredClone(retryBudget) }),
     expiresAt: Math.min(now + p.leaseMs, evidence.freeUntil),
   };
 }

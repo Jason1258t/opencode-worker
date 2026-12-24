@@ -2,7 +2,8 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
-import { validateRegisteredOriginRetirement } from './registered-origin-retirement.mjs';
+import { validateOriginBudget } from './origin-budget.mjs';
+import { preRegistrationRepinMatches, validateRegisteredOriginRetirement } from './registered-origin-retirement.mjs';
 
 export const originDigest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const pos = (v) => Number.isSafeInteger(v) && v > 0;
@@ -175,7 +176,7 @@ export function validateOriginProof(proof, gate, parsed) {
 export function successorOpenQueuedAt(old, kind, queuedAt) {
   return queuedAt === null || (kind === 'stopped' && pos(old?.queuedAt) && queuedAt === old.queuedAt);
 }
-export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
+export function validateSuccessorProof(proof, gate, parsed, priorSeeds, priorRecords = []) {
   check(
     parsed.allowSuccessors === true &&
       exact(proof, 'schema,kind,origin,openObservedAt,queuedObservedAt,open,queued,predecessor') &&
@@ -188,7 +189,13 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
   const { open, queued, predecessor: p } = proof,
     id = queued?._externalDevId;
   check(
-    (exact(p, 'seedSha256,retirement,receipt,physical') || exact(p, 'seedSha256,registrationOnly')) &&
+    (exact(
+      p,
+      'seedSha256,retirement,receipt,physical' +
+        (p.budget ? ',budget' : '') +
+        (p.dispatchedStop ? ',dispatchedStop' : ''),
+    ) ||
+      exact(p, 'seedSha256,registrationOnly' + (p.budget ? ',budget' : ''))) &&
       hash(p.seedSha256),
   );
   const old = priorSeeds.find((x) => originDigest(JSON.stringify(x)) === p.seedSha256);
@@ -202,6 +209,11 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
   if (p.registrationOnly) {
     const registered = validateRegisteredOriginRetirement(p.registrationOnly, old, parsed.refPrefix);
     check(registered.verifiedAt <= proof.openObservedAt);
+    if (registered.kind === 'pre-registration-cancelled-v1') {
+      check(preRegistrationRepinMatches(registered, open, queued));
+      minimumOpenRev = old.rev + 2;
+    }
+    validateOriginBudget(p.budget, old, priorRecords, null);
   } else {
     const r = p.retirement,
       c = p.receipt,
@@ -252,12 +264,26 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
         v.id === r.id &&
         v.scopeHash === r.scopeHash &&
         v.released === true &&
-        v.managerInvocation === null &&
-        v.pid === null &&
+        ((v.managerInvocation === null && v.pid === null && !p.dispatchedStop) ||
+          (r.kind === 'stopped' &&
+            typeof v.managerInvocation === 'string' &&
+            /^[a-f0-9]{32}$/.test(v.managerInvocation) &&
+            typeof v.pid === 'string' &&
+            /^[1-9][0-9]*$/.test(v.pid) &&
+            exact(p.dispatchedStop, 'schema,kind,scopeHash,stopArtifactSha256,recoverySha256,failureEvidenceSha256') &&
+            p.dispatchedStop.schema === 1 &&
+            ['dispatched-failure-no-result', 'dispatched-no-effect'].includes(p.dispatchedStop.kind) &&
+            p.dispatchedStop.scopeHash === r.scopeHash &&
+            hash(p.dispatchedStop.stopArtifactSha256) &&
+            hash(p.dispatchedStop.recoverySha256) &&
+            (p.dispatchedStop.kind === 'dispatched-failure-no-result'
+              ? hash(p.dispatchedStop.failureEvidenceSha256)
+              : p.dispatchedStop.failureEvidenceSha256 === null))) &&
         pos(v.journalSequence) &&
         typeof v.boot === 'string' &&
         typeof v.currentBoot === 'string',
     );
+    validateOriginBudget(p.budget, old, priorRecords, v);
     minimumOpenRev = old.rev + (r.kind === 'stopped' ? 2 : 1);
   }
   const clean = (q) =>
@@ -298,7 +324,7 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds) {
   );
   return queued;
 }
-export function validateOriginRecord(record, gate, digest, parsed, priorSeeds = gate.seed) {
+export function validateOriginRecord(record, gate, digest, parsed, priorSeeds = gate.seed, priorRecords = []) {
   check(
     exact(record, 'payload,signature') &&
       typeof record.signature === 'string' &&
@@ -317,7 +343,7 @@ export function validateOriginRecord(record, gate, digest, parsed, priorSeeds = 
   );
   const successor = p.kind === 'post-audit-successor-v1';
   const q = successor
-      ? validateSuccessorProof(p.proof, gate, parsed, priorSeeds)
+      ? validateSuccessorProof(p.proof, gate, parsed, priorSeeds, priorRecords)
       : validateOriginProof(p.proof, gate, parsed),
     proofSha256 = originDigest(JSON.stringify(p.proof));
   const s = p.seed,
@@ -554,7 +580,7 @@ export function readPostAuditOrigins(dir, gate, digest, ops) {
         ) &&
         record.payload.proof?.openObservedAt >= history.projectApprovedAt.get(record.payload.seed?.project),
     );
-    const p = validateOriginRecord(record, gate, digest, history.retained.get(policyDigest), priorSeeds);
+    const p = validateOriginRecord(record, gate, digest, history.retained.get(policyDigest), priorSeeds, records);
     check(name === originFilename(p.proof.queued.id, p.seed.generation));
     records.push(p);
     priorSeeds.push(p.seed);

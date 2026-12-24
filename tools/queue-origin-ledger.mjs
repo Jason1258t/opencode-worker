@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { preRegistrationRepinMatches } from '../src/common/registered-origin-retirement.mjs';
 // Run as a root-owned periodic oneshot with the pinned config. Read-only canonical
 // GETs; only root-private observation files and signed immutable ledger are written.
 import { randomUUID, sign } from 'node:crypto';
@@ -169,7 +170,7 @@ async function scan(spec) {
         try {
           const predecessor = await (
             matches[0].registeredOnly ? readRegisteredSuccessorEvidence : readSuccessorEvidence
-          )(old, matches[0], parsed);
+          )(old, matches[0], { ...parsed, priorRecords: records });
           const open = await reader.get(ref);
           if (
             open.state !== 'open' ||
@@ -180,6 +181,11 @@ async function scan(spec) {
             !successorOpenQueuedAt(old, matches[0].kind, open.queuedAt) ||
             open.rev < old.rev + (matches[0].kind === 'stopped' ? 2 : 1) ||
             !['claimId', 'claimHolder', 'claimTtl', 'claimExpiresAt', 'doneAt', 'result'].every((k) => open[k] === null)
+          )
+            continue;
+          if (
+            matches[0].preRegistration &&
+            !preRegistrationRepinMatches(predecessor.registrationOnly.finalEnvelope.record, open)
           )
             continue;
           publish(path, { origin: parsed.origin, openObservedAt: Date.now(), open, predecessor }, spec.observationDir);
@@ -196,12 +202,14 @@ async function scan(spec) {
           const saved = JSON.parse(privateFile(path));
           const predecessor = await (
             matches[0].registeredOnly ? readRegisteredSuccessorEvidence : readSuccessorEvidence
-          )(old, matches[0], parsed);
+          )(old, matches[0], { ...parsed, priorRecords: records });
           require(
             predecessor.registrationOnly
               ? same(saved.predecessor, predecessor)
               : same(saved.predecessor.retirement, predecessor.retirement) &&
-                  same(saved.predecessor.receipt, predecessor.receipt),
+                  same(saved.predecessor.receipt, predecessor.receipt) &&
+                  same(saved.predecessor.budget, predecessor.budget) &&
+                  same(saved.predecessor.dispatchedStop, predecessor.dispatchedStop),
           );
           const queued = await reader.get(ref);
           const proof = {
@@ -214,7 +222,7 @@ async function scan(spec) {
             queued,
             predecessor,
           };
-          validateSuccessorProof(proof, gate, parsed, seeds);
+          validateSuccessorProof(proof, gate, parsed, seeds, records);
           issue(proof);
         } catch {
           /* Missing or changed proof stays held, no automatic requeue. */
@@ -286,7 +294,7 @@ async function scan(spec) {
         task,
       };
     const record = { payload, signature: sign(null, Buffer.from(JSON.stringify(payload)), key).toString('base64url') };
-    validateOriginRecord(record, gate, digest, parsed, [...gate.seed, ...records.map((r) => r.seed)]);
+    validateOriginRecord(record, gate, digest, parsed, [...gate.seed, ...records.map((r) => r.seed)], records);
     // Exclusive root publication is the durable identity burn. Never overwrite.
     publish(join(dir, filename), record, spec.observationDir, spec.gid);
     records.push(payload);

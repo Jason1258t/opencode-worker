@@ -1,3 +1,9 @@
+import {
+  makeOriginBudget,
+  remainingOriginBudget,
+  validateOriginBudget,
+  originBudgetMatches,
+} from '../src/common/origin-budget.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
@@ -564,6 +570,56 @@ test('audited successor needs exact retired predecessor, next canonical generati
     },
   };
   assert.equal(validateOriginRecord(make(stoppedProof), gate, digest, parsed2).seed.generation, 2);
+  const dispatched = { ...physical, managerInvocation: 'd'.repeat(32), pid: '1234' };
+  const budget = makeOriginBudget(old, [], dispatched, {
+    calls: 1,
+    outputReserved: 1250,
+    physicalCalls: 1,
+    unresolvedCalls: 1,
+    ledgerIdentitySha256: H,
+    modelIdentitySha256: H,
+  });
+  const dispatchedProof = {
+    ...stoppedProof,
+    predecessor: {
+      ...stoppedProof.predecessor,
+      physical: dispatched,
+      budget,
+      dispatchedStop: {
+        schema: 1,
+        kind: 'dispatched-failure-no-result',
+        scopeHash: retirement.scopeHash,
+        stopArtifactSha256: H,
+        recoverySha256: H,
+        failureEvidenceSha256: H,
+      },
+    },
+  };
+  const charged = validateOriginRecord(make(dispatchedProof), gate, digest, parsed2);
+  assert.equal(charged.proof.predecessor.budget.remainingOutputTokens, 13750);
+  const remaining = remainingOriginBudget([{ seed: old }, charged], charged.seed.queueId);
+  assert.equal(remaining.remainingCalls, 11);
+  assert.equal(remaining.remainingOutputTokens, 13750);
+  assert.equal(remaining.priorQueueId, old.queueId);
+  assert.equal(originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, undefined), false);
+  assert.equal(originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, remaining), true);
+  assert.equal(originBudgetMatches([], old.queueId, undefined), true);
+  assert.equal(
+    originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, { ...remaining, remainingCalls: 12 }),
+    false,
+  );
+  assert.equal(remaining.proofSha256, charged.seed.proofSha256);
+  const carried = makeOriginBudget(charged.seed, [charged], physical);
+  assert.equal(carried.usedCalls, 1);
+  assert.equal(carried.remainingOutputTokens, 13750);
+  assert.throws(() => validateOriginBudget(undefined, charged.seed, [charged], physical));
+  assert.throws(() => validateOriginBudget({ ...carried, usedCalls: 0 }, charged.seed, [charged], physical));
+  const { budget: ignoredBudget, ...noBudget } = dispatchedProof.predecessor;
+  assert.throws(() => validateOriginRecord(make({ ...dispatchedProof, predecessor: noBudget }), gate, digest, parsed2));
+  assert.ok(ignoredBudget);
+  const { dispatchedStop: ignoredStop, ...noStop } = dispatchedProof.predecessor;
+  assert.ok(ignoredStop);
+  assert.throws(() => validateOriginRecord(make({ ...dispatchedProof, predecessor: noStop }), gate, digest, parsed2));
   const retainedStopped = { ...stoppedProof, open: { ...stoppedProof.open, queuedAt: old.queuedAt } };
   assert.equal(validateOriginRecord(make(retainedStopped), gate, digest, parsed2).seed.generation, 2);
   assert.throws(() =>

@@ -21,6 +21,7 @@ import {
   canonicalEngineeringJson,
   validateCandidateOrdinaryProfile,
   engineeringOrdinaryScopeDigest,
+  originBudgetMatches,
 } from './src/common/index.mjs';
 import { stopReviewRoute } from './supervised-review.mjs';
 import { gateReady } from './supervised-gate-ready.mjs';
@@ -442,7 +443,7 @@ export function readDynamicSlotScope(slot, config, candidatePolicyFresh) {
   )
     deny();
   const modelPolicyFresh = () => typeof candidatePolicyFresh === 'function' && candidatePolicyFresh(i) === true;
-  return { e, scopeHash, profile: p, laneProject, laneConfig, modelPolicyFresh };
+  return { e, scopeHash, profile: p, laneProject, laneConfig, modelPolicyFresh, retryBudget: i.retryBudget };
 }
 function protectedPoolKey() {
   const filename = '/etc/ocw-supervised/pool-signing.pub';
@@ -990,12 +991,15 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
         deny();
       const row = (await worker.tracker.request('GET', 'tasks/' + task.devId)).task;
       if (engineering && worker.engineeringMigration?.allows(task, row) !== true) deny();
+      if (engineering && !originBudgetMatches(worker.engineeringMigration.records(), task.id, dynamic?.retryBudget))
+        deny();
       const { executorId, model, transport } = spec.descriptor;
       const input = {
         config: dynamic?.laneConfig ?? worker.config,
         project: dynamic?.laneProject ?? worker.config.projects[project],
         task,
         row,
+        ...(dynamic?.retryBudget !== undefined && { retryBudget: dynamic.retryBudget }),
         executor: { id: executorId, model, transport, enabled: true, ready: true, busy: false },
         grant: {
           version: 1,

@@ -1,4 +1,4 @@
-import { validSybilRoute, validEngineeringRequestTimeout } from './src/common/index.mjs';
+import { validSybilRoute, validEngineeringRequestTimeout, validEngineeringRetryBudget } from './src/common/index.mjs';
 import {
   isBoundedDocs,
   isBoundedEngineering,
@@ -86,7 +86,17 @@ export function validateFreellmapiTaskBudgetAdmission(policy) {
  * Не подтверждает происхождение grant/quota, не резервирует бюджет и не выполняет CAS.
  * Transport — непрозрачный идентификатор: здесь нет URL, ключей или сетевого адаптера.
  */
-export function checkBoundedExecutorAdmission({ config, project, task, row, executor, grant, quota, now } = {}) {
+export function checkBoundedExecutorAdmission({
+  config,
+  project,
+  task,
+  row,
+  executor,
+  grant,
+  quota,
+  retryBudget,
+  now,
+} = {}) {
   let profile;
   try {
     profile = validatedOrdinaryProfile(task?.project, project, config);
@@ -95,6 +105,11 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
   }
   const engineering = isBoundedEngineering(profile);
   if (!isBoundedDocs(profile) && !engineering) return reject('scope');
+  if (
+    retryBudget !== undefined &&
+    (!engineering || !validEngineeringRetryBudget(retryBudget, task?.queueGeneration, task?.id))
+  )
+    return reject('quota');
   if (
     !positive(now) ||
     typeof task?.id !== 'string' ||
@@ -222,6 +237,7 @@ export function checkBoundedExecutorAdmission({ config, project, task, row, exec
     transport: executor.transport,
     scopeDigest,
     reserveTokens: unlimited || taskBudget || sybil ? budget.tokens[1] : reserveTokens,
+    ...(retryBudget !== undefined && { retryBudget: structuredClone(retryBudget) }),
     ...(engineering &&
       config.engineeringRequestTimeoutMs !== undefined && { requestTimeoutMs: config.engineeringRequestTimeoutMs }),
     ...((unlimited || taskBudget || sybil) && { taskBudget: { tokens: budget.tokens[1], timeMs: budget.timeMs[1] } }),
