@@ -383,7 +383,7 @@ function populated(cgroup) {
   }
 }
 // Это fail-closed наблюдение, а не блокировка fork/UID: альтернативные launch inputs запрещает host preflight.
-export function assertRunnerAbsent(uid) {
+export function assertRunnerAbsent(uid, scanAttempts = 4) {
   if (
     process.platform !== 'linux' ||
     process.getuid() !== 0 ||
@@ -397,34 +397,39 @@ export function assertRunnerAbsent(uid) {
       .readdirSync('/proc')
       .filter((v) => /^[1-9][0-9]*$/.test(v))
       .sort();
-  return assertStableProcessScan(pids, (pid) => {
-    const dir = join('/proc', pid);
-    const status = () => {
-      const text = fs.readFileSync(join(dir, 'status'), 'utf8');
-      const match = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m.exec(text);
-      if (!match) fail();
-      return match.slice(1).map(Number);
-    };
-    const stamp = () => {
-      const text = fs.readFileSync(join(dir, 'stat'), 'utf8');
-      const end = text.lastIndexOf(')');
-      const fields = text
-        .slice(end + 2)
-        .trim()
-        .split(/\s+/);
-      if (end < 1 || !/^\d+$/.test(fields[19] ?? '')) fail();
-      return fields[19];
-    };
-    const start = stamp(),
-      owners = status();
-    if (owners.includes(uid)) fail();
-    if (stamp() !== start || !isDeepStrictEqual(owners, status())) fail();
-  });
+  return assertStableProcessScan(
+    pids,
+    (pid) => {
+      const dir = join('/proc', pid);
+      const status = () => {
+        const text = fs.readFileSync(join(dir, 'status'), 'utf8');
+        const match = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m.exec(text);
+        if (!match) fail();
+        return match.slice(1).map(Number);
+      };
+      const stamp = () => {
+        const text = fs.readFileSync(join(dir, 'stat'), 'utf8');
+        const end = text.lastIndexOf(')');
+        const fields = text
+          .slice(end + 2)
+          .trim()
+          .split(/\s+/);
+        if (end < 1 || !/^\d+$/.test(fields[19] ?? '')) fail();
+        return fields[19];
+      };
+      const start = stamp(),
+        owners = status();
+      if (owners.includes(uid)) fail();
+      if (stamp() !== start || !isDeepStrictEqual(owners, status())) fail();
+    },
+    scanAttempts,
+  );
 }
 
-export function assertStableProcessScan(pids, inspect) {
+export function assertStableProcessScan(pids, inspect, passes = 4) {
+  if (!Number.isSafeInteger(passes) || passes < 1 || passes > 12) fail();
   // При смене списка процессов повторяем только чтение. Обнаруженный UID и ошибки доступа окончательны.
-  for (let pass = 0; pass < 4; pass++) {
+  for (let pass = 0; pass < passes; pass++) {
     const before = pids();
     let vanished = false;
     for (const pid of before) {
@@ -1521,9 +1526,17 @@ export function openSupervisedBroker(id) {
             laneOwner: db.prepare('SELECT id FROM broker_lane WHERE runner=?').get(e.runnerUid)?.id ?? null,
           };
         }
-        assertRunnerAbsent(e.runnerUid);
-        const candidate = manager(unit);
-        pinned(candidate, e, unit);
+        let phase = 'runner-absence';
+        let candidate;
+        try {
+          assertRunnerAbsent(e.runnerUid, e.request.profileId === ENGINEERING_PROFILE ? 12 : 4);
+          phase = 'native-unit-observation';
+          candidate = manager(unit);
+          pinned(candidate, e, unit);
+        } catch (error) {
+          if (e.request.profileId === ENGINEERING_PROFILE) console.error('Engineering broker pre-stage held: ' + phase);
+          throw error;
+        }
         if (
           candidate.ActiveState !== 'inactive' ||
           candidate.SubState !== 'dead' ||

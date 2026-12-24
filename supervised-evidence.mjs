@@ -192,7 +192,8 @@ export function openSupervisedEvidence(admissionId, checkerId) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   try {
     const [action, admissionId, checkerId] = process.argv.slice(2);
-    if (process.argv.length !== 5 || !['launch', 'terminal', 'effect'].includes(action)) fail();
+    if (process.argv.length !== 5 || !['launch', 'terminal', 'effect', 'terminal-accepted-history'].includes(action))
+      fail();
     const evidence = openSupervisedEvidence(admissionId, checkerId);
     const frame = evidence.readHistoricalLaunch();
     const { enrollment } = loadSupervisedEnrollment(admissionId, 'controller');
@@ -204,7 +205,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
           ? null
           : action === 'terminal'
             ? evidence.readWitness(binding)
-            : evidence.readEffectReceipt(binding);
+            : action === 'terminal-accepted-history'
+              ? validateSupervisedTerminal(enrollment, frame, readWitnessFrame(admissionId, 'terminal.json'), binding)
+              : evidence.readEffectReceipt(binding);
     console.log(JSON.stringify({ historical: true, evidence: result }));
   } catch {
     console.error('Чтение свидетельства удержано: нет подтверждённой области и прав.');

@@ -586,3 +586,62 @@ test('sole queued origin can disappear after consume without stranding exact aut
     db.close();
   }
 });
+
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { canonicalEngineeringJson } from '../src/common/index.mjs';
+import { acceptedRecoveryPair } from '../supervised-pair.mjs';
+test('stopped engineering terminal pair accepts only fresh original accepted effect dual proof', () => {
+  const keys = [14, 16].map(() => generateKeyPairSync('ed25519')),
+    p = { pairScope: [] };
+  p.pairScope[14] = keys[0].publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  p.pairScope[16] = keys[1].publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  const invocation = randomUUID(),
+    claimIdentity = randomUUID(),
+    binding = {
+      principal: 'controller:fixture',
+      start: { claimIdentity },
+      completionId: randomUUID(),
+      fence: 'a'.repeat(64),
+      reportId: 3,
+    };
+  const e = { request: { profileId: 'bounded-engineering-v1', invocation, claimIdentity } },
+    effect = { artifactSha256: 'b'.repeat(64), resultCommit: 'c'.repeat(40) },
+    record = {
+      binding,
+      invocation,
+      issuedAt: 1000,
+      outcome: 'success',
+      acceptance: 'verified',
+      requiredDelivery: 'verified',
+      noIrreversibleEffect: false,
+      effect,
+    };
+  const payload = JSON.stringify({ protocol: 'ocw-ordinary-v1', source: 'witness', record }),
+    witness = { payload, signature: sign(null, Buffer.from(payload), keys[1].privateKey).toString('base64') };
+  const scope = {
+    schema: 1,
+    kind: 'engineering-accepted-recovery-v1',
+    binding,
+    invocation,
+    artifactSha256: effect.artifactSha256,
+    effect,
+    issuedAt: 2000,
+    validUntil: 92000,
+  };
+  const proof = {
+    scope,
+    operatorSignature: sign(null, Buffer.from(canonicalEngineeringJson(scope)), keys[0].privateKey).toString('base64'),
+    effectSignature: sign(null, Buffer.from(canonicalEngineeringJson(scope)), keys[1].privateKey).toString('base64'),
+  };
+  const v = { proof, witness, p, e, binding, now: 3000 };
+  assert.equal(acceptedRecoveryPair(v), true);
+  assert.throws(() => acceptedRecoveryPair({ ...v, now: 92000 }));
+  assert.throws(() => acceptedRecoveryPair({ ...v, binding: { ...binding, fence: 'd'.repeat(64) } }));
+  assert.throws(() => acceptedRecoveryPair({ ...v, proof: { ...proof, effectSignature: proof.operatorSignature } }));
+  assert.throws(() =>
+    acceptedRecoveryPair({
+      ...v,
+      proof: { ...proof, scope: { ...scope, effect: { ...effect, resultCommit: 'e'.repeat(40) } } },
+    }),
+  );
+});

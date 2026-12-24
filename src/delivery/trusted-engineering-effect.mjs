@@ -395,6 +395,23 @@ export async function attestTrustedEngineeringEffect({
   };
 }
 
+/** Verify the historical original signatures, then independently read the exact existing remote effect.
+ * This contains no writer operation, and does not renew or reuse old push authority. */
+export async function readHistoricalEngineeringEffect({ context, artifact, prepared, approval, receipt, readOnly }) {
+  const effect = verifyTrustedEngineeringReceipt({ context, artifact, prepared, approval, receipt });
+  const { descriptor } = pinned(context, artifact);
+  check(
+    typeof readOnly?.inspectRepository === 'function' &&
+      typeof readOnly?.inspectCommit === 'function' &&
+      !('createOnly' in readOnly) &&
+      !('stageCommit' in readOnly),
+  );
+  repository(descriptor, await readOnly.inspectRepository(descriptor), effect.resultCommit);
+  exactCommit(descriptor, artifact, effect.resultCommit, await readOnly.inspectCommit(descriptor, effect.resultCommit));
+  repository(descriptor, await readOnly.inspectRepository(descriptor), effect.resultCommit);
+  return effect;
+}
+
 /** Historical verification for supervised terminal path; not fresh authorization to push. */
 export function verifyTrustedEngineeringReceipt({ context, artifact, prepared, approval, receipt }) {
   ticket(context, artifact, prepared, approval, Date.now(), true);

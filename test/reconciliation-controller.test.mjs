@@ -546,3 +546,48 @@ test('engineering long admission requires independent short physical launch auth
     assert.throws(() => f.controller.recordAdmission({ ...spec, launchAuthorization: bad }), /trusted live launch/);
   assert.equal(f.controller.recordAdmission({ ...spec, launchAuthorization: authorization }).state, 'admitted');
 });
+
+test('genuine historical engineering accepted receipt resolves original ordered hold without new delivery; retained outbox hold survives', async (t) => {
+  const engineering = { ...scope, profileId: 'bounded-engineering-v1', checkerId: 'code-effect' };
+  let terminal,
+    effect,
+    saved,
+    answer = null,
+    sends = 0;
+  const f = await fixture(t, {
+    options: { scope: engineering, orderedControl: true, readWitness: () => terminal, readEffectReceipt: () => effect },
+    tracker: {
+      async deliver(intent) {
+        sends++;
+        saved = intent;
+        return { state: 'conflict' };
+      },
+      async revoke() {
+        return { state: 'revoked' };
+      },
+      async readReceipt() {
+        return answer;
+      },
+    },
+  });
+  f.controller.recordAdmission({ ...f.spec, profileId: engineering.profileId });
+  const p = f.prove();
+  terminal = { ...p.proof, phase: 'process-exited-success' };
+  effect = {
+    ...p.effect,
+    binding: { ...p.effect.binding, profileId: engineering.profileId },
+    checkerId: 'code-effect',
+    delivery: 'verified',
+  };
+  assert.equal((await f.controller.tick()).state, 'held');
+  assert.equal(sends, 1);
+  assert.equal(f.box.pending().length, 0);
+  answer = receipt(saved);
+  f.restart();
+  assert.equal((await f.controller.stop()).state, 'committed');
+  assert.equal(sends, 1);
+  assert.deepEqual(f.controller.committedReceipt(), answer);
+  f.restart();
+  assert.equal((await f.controller.tick()).state, 'committed');
+  assert.equal(sends, 1);
+});

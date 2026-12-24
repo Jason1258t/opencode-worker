@@ -18,6 +18,7 @@ import {
   readSupervisedReleaseObservation,
   writeOnce,
 } from '../supervised-broker.mjs';
+import { acceptedRecoveryScope, acceptedRecoveryPair } from '../supervised-pair.mjs';
 import { readRegistrationFile } from '../supervised-registration.mjs';
 import { prepareDispatchPermit } from '../supervised-dispatch-permit.mjs';
 import { prepareReleasePermit } from '../supervised-release-permit.mjs';
@@ -31,6 +32,7 @@ import {
   poolSha256,
   ENGINEERING_PROFILE,
   validDispatchedEngineeringFailure,
+  readEngineeringRecoveryManifest,
 } from '../src/common/index.mjs';
 
 const base = '/var/lib/ocw-supervised',
@@ -239,7 +241,7 @@ export function privateLifecycleTransport({ cfg, token, ca }) {
   return async function post(ref, action, body) {
     if (
       !/^tfc:[\w.-]+\/[\w.-]+:[1-9]\d*$/.test(ref) ||
-      !['reconciliation-report', 'reconciliation-check-signed'].includes(action)
+      !['reconciliation-report', 'reconciliation-check-signed', 'reconciliation-accepted-recovery'].includes(action)
     )
       deny();
     const bytes = Buffer.from(JSON.stringify(body));
@@ -251,7 +253,7 @@ export function privateLifecycleTransport({ cfg, token, ca }) {
         {
           method: 'POST',
           agent: false,
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(action === 'reconciliation-accepted-recovery' ? 25000 : 10000),
           rejectUnauthorized: true,
           ...(ca && { ca }),
           headers: {
@@ -397,7 +399,7 @@ async function fixedUnit(ctx, role, output, timeout) {
     deny();
   return rootOutput(out);
 }
-async function controllerEvidence(ctx) {
+async function controllerEvidence(ctx, acceptedHistory = false) {
   const { e, cfg, slot } = ctx;
   const text = await command('/usr/bin/setpriv', [
     '--reuid=' + e.controllerUid,
@@ -409,7 +411,7 @@ async function controllerEvidence(ctx) {
     '--',
     '/usr/bin/node',
     '/opt/opencode-worker/supervised-evidence.mjs',
-    'terminal',
+    acceptedHistory ? 'terminal-accepted-history' : 'terminal',
     slot.id,
     'code-effect',
   ]);
@@ -488,7 +490,7 @@ async function controllerBroker(ctx, op, mode) {
 // require no native writer intent, approval, effect or check. The independent
 // effect authority still has to verify actual destination absence before signing.
 function dispatchedStopRequest(ctx) {
-  const { root, e, r, slot, life } = ctx;
+  const { root, r, slot, life } = ctx;
   const operator = join(root, 'operator');
   const original = rootRead(join(operator, 'artifact.json'));
   const decision = rootRead(join(operator, 'decision.json'));
@@ -773,6 +775,189 @@ export function neverAdmittedPermitCandidate(row, broker, cancelled) {
   );
 }
 
+async function acceptedRecoveryObservation(ctx) {
+  const { root, e, r, slot, pins, plan } = ctx,
+    local = readLocal(ctx.cfg),
+    current = exactTask(local, e),
+    op = join(root, 'operator'),
+    observed = readSupervisedReleaseObservation(slot.id),
+    terminal = await controllerEvidence(ctx, true);
+  const read = (name) => rootRead(join(op, name + '.json'), 2 * 1024 * 1024);
+  const candidate = read('artifact'),
+    witness = read('witness'),
+    record = JSON.parse(witness.payload).record,
+    effect = read('effect'),
+    decision = read('decision'),
+    approval = read('approval'),
+    check = read('check'),
+    completion = readRegistrationFile(join(root, 'activation/completion.json'), e.controllerUid, 16384).data;
+  if (
+    !local.paused ||
+    current?.row.phase !== 'registered' ||
+    current.row.stop !== 1 ||
+    !exists(join(root, 'cancelled')) ||
+    observed.purpose !== 'terminal-or-revocation' ||
+    observed.saved.state !== 'drained-held' ||
+    terminal?.phase !== 'process-exited-success' ||
+    terminal.exit !== 0 ||
+    terminal.invocation !== observed.managerInvocation ||
+    terminal.boot !== observed.boot ||
+    candidate.invocation !== observed.managerInvocation ||
+    candidate.pid !== observed.saved.pid ||
+    candidate.boot !== observed.boot ||
+    candidate.scopeHash !== slot.scopeHash ||
+    !same(record.binding, completion) ||
+    record.invocation !== r.invocation ||
+    effect.kind !== 'accepted' ||
+    effect.delivery !== 'verified' ||
+    effect.checks !== 'passed' ||
+    effect.completionId !== completion.completionId ||
+    effect.reportId !== completion.reportId ||
+    effect.fence !== completion.fence ||
+    decision.reportId !== completion.reportId ||
+    decision.completionId !== completion.completionId ||
+    !same(record.artifact, candidate.artifact) ||
+    record.effect?.artifactSha256 !== poolSha256(JSON.stringify(candidate.artifact)) ||
+    !same(check.scope, approval.scope) ||
+    check.operatorSignature !== approval.operatorSignature ||
+    !same(observed, readSupervisedReleaseObservation(slot.id))
+  )
+    deny();
+  const docs = plan.sealed.documents,
+    roles = { ...plan.sealed.launchRoles, gateUid: docs.gateUid, runnerGid: docs.documents.runnerGid };
+  const { recovery } = readEngineeringRecoveryManifest({ root, scopeHash: slot.scopeHash, e, roles, pins });
+  return {
+    record,
+    witness,
+    observed,
+    recovery,
+    request: {
+      schema: 1,
+      id: slot.id,
+      scopeHash: slot.scopeHash,
+      claimIdentity: r.claimIdentity,
+      invocation: r.invocation,
+      managerInvocation: observed.managerInvocation,
+      pid: observed.saved.pid,
+      boot: observed.boot,
+      artifactSha256: record.effect.artifactSha256,
+      reportId: completion.reportId,
+      completionId: completion.completionId,
+      recovery,
+    },
+  };
+}
+async function acceptedRecoveryRole(ctx, role) {
+  const { slot, root, plan } = ctx,
+    id = slot.id,
+    operator = role === 'operator',
+    roles = plan.sealed.launchRoles,
+    uid = operator ? roles.operatorUid : roles.effectUid,
+    kind = operator ? 'operator' : 'reader',
+    unit = 'ocw-engineering-accepted-recovery-' + kind + '-' + id + '.service',
+    credential = '/etc/ocw-supervised/' + id + '/' + (operator ? 'operator' : 'engineering-attest') + '/pair-key';
+  const st = fs.lstatSync(credential);
+  if (!st.isFile() || st.uid !== 0 || st.nlink !== 1 || (st.mode & 0o7777) !== 0o400 || !pos(uid)) deny();
+  const args = [
+    '--wait',
+    '--pipe',
+    '--collect',
+    '--quiet',
+    '--unit=' + unit,
+    '--uid=' + uid,
+    '--property=NoNewPrivileges=yes',
+    '--property=PrivateDevices=yes',
+    '--property=PrivateTmp=yes',
+    '--property=ProtectSystem=strict',
+    '--property=ProtectHome=yes',
+    '--property=ProtectKernelModules=yes',
+    '--property=ProtectKernelTunables=yes',
+    '--property=ProtectControlGroups=yes',
+    '--property=RestrictNamespaces=yes',
+    '--property=CapabilityBoundingSet=',
+    '--property=RestrictSUIDSGID=yes',
+    '--property=KillMode=control-group',
+    '--property=RuntimeMaxSec=35',
+    '--property=UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH SSH_AUTH_SOCK TFC_PACK_URL TFC_PACK_TOKEN OCW_TOKEN',
+    '--property=LoadCredential=pair-key:' + credential,
+    ...(operator
+      ? ['--property=PrivateNetwork=yes']
+      : ['--property=ReadWritePaths=' + join(root, 'engineering-reader')]),
+    '/usr/bin/node',
+    '/opt/opencode-worker/src/app/engineering-delivery.mjs',
+    'accepted-recovery-' + kind,
+    id,
+  ];
+  return JSON.parse(await command('/usr/bin/systemd-run', args, 40000));
+}
+async function recoverAcceptedEffect(ctx, { post, token }) {
+  const { root, e, r } = ctx,
+    op = join(root, 'operator'),
+    read = (name) => rootRead(join(op, name + '.json'), 2 * 1024 * 1024);
+  const before = await acceptedRecoveryObservation(ctx),
+    request = read('accepted-recovery-request');
+  if (!same(request, before.request)) deny();
+  const control = await publicRead(e, token, 'reconciliation-control', { claimIdentity: r.claimIdentity });
+  if (
+    control?.control?.state !== 'stop-pending' ||
+    control.control.terminal !== 'revoked' ||
+    control.control.launch?.state !== 'consumed' ||
+    control.control.launch.claimIdentity !== r.claimIdentity ||
+    control.control.launch.invocation !== r.invocation
+  )
+    deny();
+  if (exists(join(op, 'accepted-recovery-scope.json'))) return { state: 'accepted-recovery-held-no-replay' };
+  const t = Date.now(),
+    scope = {
+      schema: 1,
+      kind: 'engineering-accepted-recovery-v1',
+      binding: before.record.binding,
+      invocation: r.invocation,
+      artifactSha256: request.artifactSha256,
+      effect: before.record.effect,
+      issuedAt: t,
+      validUntil: t + 90000,
+    };
+  acceptedRecoveryScope({ scope, witness: before.witness, p: ctx.pins, e });
+  immutable(op, 'accepted-recovery-scope.json', scope);
+  const operator = await acceptedRecoveryRole(ctx, 'operator'),
+    reader = await acceptedRecoveryRole(ctx, 'reader');
+  const proof = { scope, operatorSignature: operator.signature, effectSignature: reader.signature };
+  if (
+    !same(operator.scope, scope) ||
+    !same(reader.scope, scope) ||
+    !same(before, await acceptedRecoveryObservation(ctx))
+  )
+    deny();
+  acceptedRecoveryPair({
+    proof,
+    witness: before.witness,
+    p: ctx.pins,
+    e,
+    binding: {
+      principal: scope.binding.principal,
+      start: scope.binding.start,
+      completionId: scope.binding.completionId,
+      fence: scope.binding.fence,
+    },
+  });
+  immutable(op, 'accepted-recovery-proof.json', proof);
+  const body = {
+    claimIdentity: r.claimIdentity,
+    queueId: r.queueId,
+    generation: r.generation,
+    attempt: r.attempt,
+    baseRev: scope.binding.start.committedRev,
+    completionId: scope.binding.completionId,
+    fence: scope.binding.fence,
+    ...proof,
+  };
+  const result = await post(e.ref, 'reconciliation-accepted-recovery', body);
+  if (result?.receipt?.completionId !== scope.binding.completionId || result.receipt.status !== 'review') deny();
+  immutable(op, 'accepted-recovery-response.json', result);
+  return { state: 'accepted-recovery-committed' };
+}
+
 async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
   const { root, e, r, slot, life } = ctx,
     operator = join(root, 'operator');
@@ -822,6 +1007,7 @@ async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
       return { state: 'terminal-release-ready' };
     }
   }
+  if (exists(join(operator, 'accepted-recovery-request.json'))) return recoverAcceptedEffect(ctx, { post, token });
   if (exists(stopCompletion)) {
     const binding = readRegistrationFile(stopCompletion, e.controllerUid, 16384).data;
     const control = await publicRead(e, token, 'reconciliation-control', { claimIdentity: r.claimIdentity });
@@ -1081,6 +1267,17 @@ export async function requestDispatchedEngineeringFailureStop(scopeId) {
     deny();
   return immutable(join(ctx.root, 'operator'), 'dispatched-failure-stop-request.json', request);
 }
+export async function requestAcceptedEngineeringRecovery(scopeId) {
+  if (!id(scopeId)) deny();
+  const cfg = lifecycleConfig(),
+    local = readLocal(cfg),
+    membership = currentPool(local),
+    slot = membership.slots.find((s) => s.id === scopeId);
+  if (!local.paused || !membership.dispatchAllowed || !slot) deny();
+  const ctx = actualScope(slot, cfg),
+    { request } = await acceptedRecoveryObservation(ctx);
+  return immutable(join(ctx.root, 'operator'), 'accepted-recovery-request.json', request);
+}
 export async function engineeringLifecycleTick(scopeId) {
   if (!id(scopeId)) deny();
   const cfg = lifecycleConfig(),
@@ -1117,7 +1314,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       extra.length ||
       !(
         (op === 'scan' && scopeId === undefined) ||
-        (['scope', 'request-dispatched-stop', 'request-dispatched-failure-stop'].includes(op) && id(scopeId))
+        (['scope', 'request-dispatched-stop', 'request-dispatched-failure-stop', 'request-accepted-recovery'].includes(
+          op,
+        ) &&
+          id(scopeId))
       )
     )
       deny();
@@ -1129,7 +1329,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             ? requestDispatchedEngineeringStop(scopeId)
             : op === 'request-dispatched-failure-stop'
               ? await requestDispatchedEngineeringFailureStop(scopeId)
-              : await engineeringLifecycleTick(scopeId),
+              : op === 'request-accepted-recovery'
+                ? await requestAcceptedEngineeringRecovery(scopeId)
+                : await engineeringLifecycleTick(scopeId),
       ),
     );
   } catch {

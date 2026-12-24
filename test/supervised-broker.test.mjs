@@ -378,3 +378,55 @@ test('actual SQLite default hold is normalized once; explicit hold and prior nat
   assert.throws(() => initializeDynamicBrokerMode(db, id, e, () => true));
   db.close();
 });
+
+import { exactWithdrawnLocalIntent } from '../tools/engineering-pool-transition.mjs';
+test('exact local terminal withdrawal may prove never-reserved only with pending zero attempts and matching closed intent', () => {
+  const r = enrollment.request,
+    row = { status: 'pending', data: JSON.stringify({ trackerQueueHold: true, attempts: [] }) };
+  const intent = {
+    id,
+    scope_hash: dispatchScopeHash(enrollment),
+    queue: r.queueId,
+    generation: r.generation,
+    claim: r.claimIdentity,
+    invocation: r.invocation,
+    phase: 'withdrawn',
+    stop: 1,
+    receipt: null,
+  };
+  assert.equal(exactWithdrawnLocalIntent([intent], enrollment, id, row), true);
+  assert.equal(exactWithdrawnLocalIntent([], enrollment, id, row), true);
+  for (const changed of [{ phase: 'start-intent' }, { stop: 0 }, { receipt: '{}' }, { claim: randomUUID() }])
+    assert.equal(exactWithdrawnLocalIntent([{ ...intent, ...changed }], enrollment, id, row), false);
+  assert.equal(exactWithdrawnLocalIntent([intent, intent], enrollment, id, row), false);
+  assert.equal(
+    exactWithdrawnLocalIntent([intent], enrollment, id, {
+      ...row,
+      data: JSON.stringify({ trackerQueueHold: true, attempts: [{}] }),
+    }),
+    false,
+  );
+});
+test('engineering pre-stage permits additional stable read passes, never an unsafe process', () => {
+  let calls = 0;
+  const gone = Object.assign(new Error('gone'), { code: 'ENOENT' });
+  assertStableProcessScan(
+    () => ['1'],
+    () => {
+      if (++calls < 6) throw gone;
+    },
+    12,
+  );
+  assert.equal(calls, 6);
+  assert.throws(
+    () =>
+      assertStableProcessScan(
+        () => ['1'],
+        () => {
+          throw Error('UID present');
+        },
+        12,
+      ),
+    /UID present/,
+  );
+});
