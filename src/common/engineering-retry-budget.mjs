@@ -26,8 +26,8 @@ export function validEngineeringRetryBudget(v, generation, queueId) {
     (queueId === undefined || queueId !== v.priorQueueId) &&
     [v.closureSha256, v.proofSha256].every((x) => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x)) &&
     [v.usedCalls, v.outputReserved, v.remainingCalls, v.remainingOutputTokens].every(Number.isSafeInteger) &&
-    v.usedCalls > 0 &&
-    v.outputReserved > 0 &&
+    v.usedCalls >= 0 &&
+    v.outputReserved >= v.usedCalls &&
     v.remainingCalls > 0 &&
     v.remainingOutputTokens > 0 &&
     v.usedCalls + v.remainingCalls === 12 &&
