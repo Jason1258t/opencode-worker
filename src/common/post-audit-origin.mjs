@@ -91,7 +91,7 @@ export function validateExistingOpenAuthorization(record, gate, parsed, open, ob
       a.openSha256 === originDigest(JSON.stringify(open)) &&
       typeof open.body === 'string' &&
       same(
-        open.body.split(/\r?\n/).filter((line) => /^OCW profile:/.test(line)),
+        open.body.split(/\r?\n/).filter((line) => line.startsWith('OCW profile:')),
         ['OCW profile: ' + a.profileId],
       ) &&
       Array.isArray(open.checklist) &&
