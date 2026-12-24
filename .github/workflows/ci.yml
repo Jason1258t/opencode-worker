@@ -156,3 +156,23 @@ jobs:
         with:
           node-version: 24
       - run: bash test/workspace-owners-native.sh
+
+  addon-jdk-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Jason1258t/tfc-addons
+          ref: a35c9b343f644e996df161c813006519bc577efe
+          path: addon-fixture
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 test/addon-jdk-contract.py
+      - run: sudo -n /usr/bin/python3 -I test/addon-jdk-linux.py "$JAVA_HOME" "$GITHUB_WORKSPACE/addon-fixture"
