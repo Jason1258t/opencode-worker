@@ -38,6 +38,34 @@ export function canonicalEngineeringJson(v) {
     );
   return JSON.stringify(v);
 }
+// A drained physical failure is distinct from an unused reservation. The
+// root lifecycle obtains this historical terminal observation independently;
+// signed downstream roles verify its exact enrollment and manager identity.
+export function validDispatchedEngineeringFailure(candidate, e) {
+  const t = candidate?.failureEvidence;
+  return (
+    candidate?.dispatchedNoEffect === true &&
+    candidate.dispatchedFailureNoResult === true &&
+    exact(t, ['admission', 'invocation', 'boot', 'cgroup', 'phase', 'exit']) &&
+    canonicalEngineeringJson(t.admission) === canonicalEngineeringJson(e?.admission) &&
+    typeof e?.admission?.id === 'string' &&
+    /^[a-f0-9]{32}$/.test(e.admission.id) &&
+    t.invocation === candidate.invocation &&
+    /^[a-f0-9]{32}$/.test(t.invocation ?? '') &&
+    t.boot === candidate.boot &&
+    uuid.test(t.boot ?? '') &&
+    t.cgroup === '/system.slice/ocw-supervised-' + e.admission.id + '.service' &&
+    t.phase === 'definitive-process-failure' &&
+    Number.isSafeInteger(t.exit) &&
+    t.exit > 0 &&
+    t.exit <= 255 &&
+    /^[1-9]\d*$/.test(String(candidate.pid)) &&
+    exact(candidate.artifact, ['sourceCommit', 'changes']) &&
+    candidate.artifact.sourceCommit === e.request?.engineeringScope?.sourceCommit &&
+    Array.isArray(candidate.artifact.changes) &&
+    candidate.artifact.changes.length === 0
+  );
+}
 export function engineeringSourcePath(v) {
   return (
     typeof v === 'string' &&

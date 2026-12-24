@@ -30,6 +30,7 @@ import {
   canonicalEngineeringJson,
   poolSha256,
   ENGINEERING_PROFILE,
+  validDispatchedEngineeringFailure,
 } from '../src/common/index.mjs';
 
 const base = '/var/lib/ocw-supervised',
@@ -545,7 +546,61 @@ function dispatchedStopRequest(ctx) {
   };
 }
 
-async function recoverUnlaunched(ctx, { post, token, policy, dispatched = false }) {
+function dispatchedFailureStopRequest(ctx, terminal) {
+  const { root, e, r, slot, life } = ctx,
+    operator = join(root, 'operator');
+  const held = rootRead(join(operator, 'lifecycle-hold.json')),
+    observed = readSupervisedReleaseObservation(slot.id);
+  const artifact = { sourceCommit: r.engineeringScope.sourceCommit, changes: [] };
+  const candidate = {
+    dispatchedNoEffect: true,
+    dispatchedFailureNoResult: true,
+    invocation: observed.managerInvocation,
+    boot: observed.boot,
+    pid: observed.saved.pid,
+    artifact,
+    failureEvidence: terminal,
+  };
+  if (
+    observed.purpose !== 'terminal-or-revocation' ||
+    observed.saved.state !== 'drained-held' ||
+    observed.scopeHash !== slot.scopeHash ||
+    !validDispatchedEngineeringFailure(candidate, e) ||
+    held.reason !== 'native-process-failure-needs-no-effect-recovery' ||
+    held.scopeHash !== slot.scopeHash ||
+    held.claimIdentity !== r.claimIdentity ||
+    held.invocation !== r.invocation ||
+    [
+      'artifact.json',
+      'decision.json',
+      'engineering-prepared.json',
+      'engineering-receipt.json',
+      'effect.json',
+      'approval.json',
+      'check.json',
+      'dispatched-stop-request.json',
+    ].some((name) => exists(join(operator, name))) ||
+    ['report-intent.json', 'report-receipt.json'].some((name) => exists(join(life, name))) ||
+    exists(join(root, 'runner', 'ordinary-review.json')) ||
+    fs.readdirSync(join(root, 'engineering-writer', 'intents')).length !== 0 ||
+    !same(observed, readSupervisedReleaseObservation(slot.id))
+  )
+    deny();
+  return {
+    schema: 1,
+    id: slot.id,
+    scopeHash: slot.scopeHash,
+    claimIdentity: r.claimIdentity,
+    invocation: r.invocation,
+    managerInvocation: observed.managerInvocation,
+    pid: observed.saved.pid,
+    boot: observed.boot,
+    artifactSha256: poolSha256(JSON.stringify(artifact)),
+    failureEvidence: terminal,
+  };
+}
+
+async function recoverUnlaunched(ctx, { post, token, policy, dispatched = false, failure = false }) {
   const { e, r, slot, root, life } = ctx,
     operator = join(root, 'operator');
   const opRead = (name) => readRegistrationFile(join(operator, name), 0, 2 * 1024 * 1024).data;
@@ -554,8 +609,14 @@ async function recoverUnlaunched(ctx, { post, token, policy, dispatched = false 
     return hold(ctx, 'objective-auto-approval-policy-not-enrolled');
   // Never stop a running process through this route. Exact native ledger
   // and cancellation prove either unused reservation or explicit drained stop.
-  const request = dispatched ? dispatchedStopRequest(ctx) : null;
-  if (dispatched && !same(opRead('dispatched-stop-request.json'), request)) deny();
+  const requestFile = failure ? 'dispatched-failure-stop-request.json' : 'dispatched-stop-request.json';
+  if (failure && !dispatched) deny();
+  const request = dispatched
+    ? failure
+      ? dispatchedFailureStopRequest(ctx, opRead(requestFile).failureEvidence)
+      : dispatchedStopRequest(ctx)
+    : null;
+  if (dispatched && !same(opRead(requestFile), request)) deny();
   const before = brokerRow(e);
   const physicalMatches = (value) =>
     dispatched
@@ -591,7 +652,11 @@ async function recoverUnlaunched(ctx, { post, token, policy, dispatched = false 
       ? candidate.dispatchedNoEffect !== true ||
         candidate.invocation !== request.managerInvocation ||
         candidate.pid !== request.pid ||
-        poolSha256(JSON.stringify(candidate.artifact)) !== request.artifactSha256
+        poolSha256(JSON.stringify(candidate.artifact)) !== request.artifactSha256 ||
+        (failure
+          ? !validDispatchedEngineeringFailure(candidate, e) ||
+            !same(candidate.failureEvidence, request.failureEvidence)
+          : candidate.dispatchedFailureNoResult === true)
       : candidate.invocation !== null ||
         candidate.pid !== null ||
         !same(candidate.artifact, { sourceCommit: r.engineeringScope.sourceCommit, changes: [] })) ||
@@ -611,7 +676,7 @@ async function recoverUnlaunched(ctx, { post, token, policy, dispatched = false 
   )
     deny();
   const digest = poolSha256(JSON.stringify(candidate.artifact)),
-    intentPath = join(life, dispatched ? 'report-intent.json' : 'stop-report-intent.json');
+    intentPath = join(life, dispatched && !failure ? 'report-intent.json' : 'stop-report-intent.json');
   const intent = exists(intentPath)
     ? rootRead(intentPath)
     : immutable(life, 'stop-report-intent.json', {
@@ -630,7 +695,7 @@ async function recoverUnlaunched(ctx, { post, token, policy, dispatched = false 
     })
   )
     deny();
-  const reportPath = join(life, dispatched ? 'report-receipt.json' : 'stop-report-receipt.json');
+  const reportPath = join(life, dispatched && !failure ? 'report-receipt.json' : 'stop-report-receipt.json');
   const report = exists(reportPath)
     ? rootRead(reportPath)
     : immutable(
@@ -765,6 +830,12 @@ async function processScope(ctx, { post, token, policy, dispatchAllowed }) {
       return { state: 'stop-release-ready' };
     }
   }
+  if (
+    broker.state === 'drained-held' &&
+    row.phase === 'registered' &&
+    exists(join(operator, 'dispatched-failure-stop-request.json'))
+  )
+    return recoverUnlaunched(ctx, { post, token, policy, dispatched: true, failure: true });
   if (
     broker.state === 'drained-held' &&
     row.phase === 'registered' &&
@@ -986,6 +1057,30 @@ export function requestDispatchedEngineeringStop(scopeId) {
   if (!task || task.row.phase !== 'registered' || task.row.stop || exists(join(ctx.root, 'cancelled'))) deny();
   return immutable(join(ctx.root, 'operator'), 'dispatched-stop-request.json', dispatchedStopRequest(ctx));
 }
+export async function requestDispatchedEngineeringFailureStop(scopeId) {
+  if (!id(scopeId)) deny();
+  const cfg = lifecycleConfig(),
+    local = readLocal(cfg),
+    membership = currentPool(local),
+    slot = membership.slots.find((s) => s.id === scopeId);
+  if (!local.paused || !membership.dispatchAllowed || !slot) deny();
+  const ctx = actualScope(slot, cfg),
+    task = exactTask(local, ctx.e);
+  if (!task || task.row.phase !== 'registered' || task.row.stop || exists(join(ctx.root, 'cancelled'))) deny();
+  // Historical authenticated controller/witness evidence, not a local exit guess.
+  const terminal = await controllerEvidence(ctx),
+    request = dispatchedFailureStopRequest(ctx, terminal);
+  const unit = 'ocw-supervised-' + scopeId + '.service';
+  if (
+    (await systemctl(['show', '--value', '-p', 'InvocationID', unit])) !== request.managerInvocation ||
+    (await systemctl(['show', '--value', '-p', 'ExecMainPID', unit])) !== String(request.pid) ||
+    (await systemctl(['show', '--value', '-p', 'MainPID', unit])) !== '0' ||
+    (await systemctl(['show', '--value', '-p', 'ActiveState', unit])) !== 'failed' ||
+    (await systemctl(['show', '--value', '-p', 'ExecMainStatus', unit])) !== String(terminal.exit)
+  )
+    deny();
+  return immutable(join(ctx.root, 'operator'), 'dispatched-failure-stop-request.json', request);
+}
 export async function engineeringLifecycleTick(scopeId) {
   if (!id(scopeId)) deny();
   const cfg = lifecycleConfig(),
@@ -1020,7 +1115,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const [op, scopeId, ...extra] = process.argv.slice(2);
     if (
       extra.length ||
-      !((op === 'scan' && scopeId === undefined) || (['scope', 'request-dispatched-stop'].includes(op) && id(scopeId)))
+      !(
+        (op === 'scan' && scopeId === undefined) ||
+        (['scope', 'request-dispatched-stop', 'request-dispatched-failure-stop'].includes(op) && id(scopeId))
+      )
     )
       deny();
     console.log(
@@ -1029,7 +1127,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           ? await engineeringLifecycleScan()
           : op === 'request-dispatched-stop'
             ? requestDispatchedEngineeringStop(scopeId)
-            : await engineeringLifecycleTick(scopeId),
+            : op === 'request-dispatched-failure-stop'
+              ? await requestDispatchedEngineeringFailureStop(scopeId)
+              : await engineeringLifecycleTick(scopeId),
       ),
     );
   } catch {

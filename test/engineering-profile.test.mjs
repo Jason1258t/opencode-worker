@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ENGINEERING_PROFILE,
+  validDispatchedEngineeringFailure,
   canonicalEngineeringJson,
   engineeringDestination,
   engineeringDescriptor,
@@ -648,6 +649,61 @@ test('engineering consumed never-dispatched stop binds exact empty artifact and 
     }),
   );
   assert.throws(() => engineeringStopRemainder({ ...args, descriptor: f.descriptor, candidate: dispatched }));
+
+  // A real historical failed runner is not an unused reservation. Its empty
+  // no-result artifact is authorized only by the exact failed observation.
+  const noResult = {
+    ...candidate,
+    invocation: 'd'.repeat(32),
+    pid: '456',
+    dispatchedNoEffect: true,
+    dispatchedFailureNoResult: true,
+  };
+  noResult.failureEvidence = {
+    admission: e.admission,
+    invocation: noResult.invocation,
+    boot: noResult.boot,
+    cgroup: '/system.slice/ocw-supervised-' + e.admission.id + '.service',
+    phase: 'definitive-process-failure',
+    exit: 78,
+  };
+  assert.equal(validDispatchedEngineeringFailure(noResult, e), true);
+  assert.deepEqual(engineeringStopRemainder({ ...args, descriptor: f.descriptor, candidate: noResult }), expected);
+  const failureParams = {
+    ...params,
+    engineering: { ...params.engineering, dispatchedNoEffect: true, dispatchedFailureNoResult: true },
+  };
+  assert.ok(terminalPacket({ ...failureParams, witness: envelope(record, authority.privateKey) }).controller.signature);
+  assert.throws(() => terminalPacket({ ...failureParams, witness: envelope(retained, authority.privateKey) }));
+  const cancelled = { schema: 1, scopeHash, boot: noResult.boot, managerInvocation: noResult.invocation };
+  assert.equal(
+    engineeringStopRequested({
+      candidate: { ...noResult, recovery: { scopeHash } },
+      cancellation: cancelled,
+      e,
+      scopeHash,
+      currentBoot: noResult.boot,
+      descriptor: f.descriptor,
+    }),
+    true,
+  );
+  for (const changed of [
+    { ...noResult, failureEvidence: { ...noResult.failureEvidence, exit: 0 } },
+    { ...noResult, failureEvidence: { ...noResult.failureEvidence, invocation: 'e'.repeat(32) } },
+    {
+      ...noResult,
+      failureEvidence: {
+        ...noResult.failureEvidence,
+        admission: { ...e.admission, generation: e.admission.generation + 1 },
+      },
+    },
+    { ...noResult, pid: null },
+    { ...noResult, artifact },
+    { ...noResult, dispatchedNoEffect: false },
+  ]) {
+    assert.equal(validDispatchedEngineeringFailure(changed, e), false);
+    assert.throws(() => engineeringStopRemainder({ ...args, descriptor: f.descriptor, candidate: changed }));
+  }
 
   assert.throws(() =>
     terminalPacket({ ...params, witness: envelope({ ...record, safeRemainder: false }, authority.privateKey) }),
