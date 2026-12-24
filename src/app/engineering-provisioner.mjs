@@ -529,7 +529,7 @@ function preRegistrationTombstoned(migration, c) {
   if (!lstatSync(path, { throwIfNoEntry: false })) return false;
   rootMigrationDirectory(join(root, 'pre-registration-retirements'));
   if ((lstatSync(path).mode & 0o7777) !== 0o400) deny();
-  const envelope = readConfig(path),
+  const envelope = decode(readRootMigrationFile(path, 1048576)),
     old = migration.records().find((p) => p.seed.queueId === c.request.queueId)?.seed;
   if (!old || !same(envelope.record?.candidate, c)) deny();
   validatePreRegistrationRetirement(

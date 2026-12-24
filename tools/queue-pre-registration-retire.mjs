@@ -22,6 +22,8 @@ import { createTaskServiceQueueReader } from '../task-service-client.mjs';
 const ROOT = '/var/lib/ocw-supervised',
   DIR = join(ROOT, 'pre-registration-retirements'),
   poolKeyPath = '/etc/ocw-supervised/pool-signing.pub';
+const serverEvidenceDir = join(ROOT, 'pre-registration-abort-evidence');
+const serverEvidence = (id) => join(serverEvidenceDir, id + '.server.json');
 const check = (x) => {
   if (!x) throw Error('Pre-registration retirement held');
 };
@@ -120,6 +122,8 @@ export async function readPreRegistrationEvidence(old, descriptor, { origin, ref
       same(decode(raw), r.candidate) &&
       json('/etc/ocw/engineering-provisioner.json').source.url === origin,
   );
+  rootMigrationDirectory(serverEvidenceDir);
+  check(same(json(serverEvidence(r.id), 0o400, 32768), r.serverAbsence));
   verifyPreRegistrationPhysical(r.candidate, evidence.poolPublicKey);
   check(same(await registryAbsence(r.candidate, r.registryAbsent.positiveControlAdmissionId), r.registryAbsent));
   verifyPreRegistrationPhysical(r.candidate, evidence.poolPublicKey);
@@ -239,6 +243,8 @@ async function seal(specPath, devId, id, controlId, absencePath, nextCommit) {
     ref = history.active.refPrefix + devId;
   const canonicalQueued = await reader.get(ref);
   check(originMatches({ ...canonicalQueued, id: devId, status: canonicalQueued.state }, p));
+  rootMigrationDirectory(serverEvidenceDir);
+  check(absencePath === serverEvidence(id));
   const serverAbsence = json(absencePath, 0o400, 32768);
   check(Date.now() - serverAbsence.verifiedAt < 30 * 60 * 1000);
   verifyPreRegistrationPhysical(c, key);
