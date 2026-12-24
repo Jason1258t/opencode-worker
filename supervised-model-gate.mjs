@@ -1,15 +1,20 @@
 import { openAICompatibleEndpoints } from './src/providers/index.mjs';
-import { validSybilRoute } from './src/common/index.mjs';
+import { ENGINEERING_PROFILE, validSybilRoute } from './src/common/index.mjs';
 import { readRegistration, registrationContext } from './supervised-registration.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { boundedCallBudget, boundedCallLimits, boundedCallBudgetEncoding } from './bounded-call-budget.mjs';
+import {
+  boundedCallBudget,
+  boundedCallLimits,
+  boundedCallBudgetEncoding,
+  ENGINEERING_CALL_DURATION_MS,
+} from './bounded-call-budget.mjs';
 import { boundedUnitExecutionConfig } from './bounded-model-profile.mjs';
 import { quotaJournal } from './quota-journal.mjs';
-import { createQuotaRelay } from './quota-opencode.mjs';
+import { createQuotaRelay, protectedInferenceRetry } from './quota-opencode.mjs';
 import { publishProtectedSocket } from './protected-socket-publication.mjs';
 import { dispatchScopeHash, loadDispatchEnrollment } from './supervised-broker.mjs';
 const deny = () => {
@@ -70,6 +75,9 @@ function gateIdentity({ scopeHash, descriptor, policy, sessionHash, credential }
   return { identity, model, provider, free, sybil };
 }
 
+const durationFor = (descriptor) =>
+  descriptor.profileId === ENGINEERING_PROFILE ? ENGINEERING_CALL_DURATION_MS : boundedCallLimits.durationMs;
+
 function routeBinding(route, model) {
   if (
     route?.profile !== model ||
@@ -93,7 +101,10 @@ export function enrollModelGate(db, options, route) {
     if (db.prepare("select 1 from sqlite_master where type='table'").get()) deny();
     db.exec('CREATE TABLE model_gate(id INTEGER PRIMARY KEY CHECK(id=1),identity TEXT NOT NULL,route TEXT)');
     db.prepare('INSERT INTO model_gate VALUES(1,?,?)').run(identity, binding);
-    boundedCallBudget(db, model, Date.now, { deferUntilVerifiedDispatch: true });
+    boundedCallBudget(db, model, Date.now, {
+      deferUntilVerifiedDispatch: true,
+      durationMs: durationFor(options.descriptor),
+    });
     quotaJournal(db);
     db.exec('COMMIT');
   } catch (error) {
@@ -114,7 +125,10 @@ export function modelGateRelay(options) {
   if (!db.prepare('select 1 from bounded_call_budget where id=1').get()) deny();
   const pinned = db.prepare('select identity from model_gate where id=1').get();
   if (pinned?.identity !== identity) deny();
-  const budget = boundedCallBudget(db, model, Date.now, { deferUntilVerifiedDispatch: true });
+  const budget = boundedCallBudget(db, model, Date.now, {
+    deferUntilVerifiedDispatch: true,
+    durationMs: durationFor(options.descriptor),
+  });
   const absoluteDeadline = () => Math.min(policy.expiresAt, sybil ? policy.providerRoute.freeUntil : Infinity);
   const currentDeadline = () => Math.min(budget.deadline || absoluteDeadline(), absoluteDeadline());
   const baseURL = free
@@ -125,7 +139,8 @@ export function modelGateRelay(options) {
   const target = new URL(openAICompatibleEndpoints(baseURL, { allowLoopback: free }).chat);
   const gate = {
     // Bound body read while the per-attempt model clock is still unarmed.
-    preflightDeadline: () => Math.min(currentDeadline(), Date.now() + boundedCallLimits.durationMs),
+    preflightDeadline: () => Math.min(currentDeadline(), Date.now() + budget.durationMs),
+    ...(options.descriptor.profileId === ENGINEERING_PROFILE && !free && { networkRetry: protectedInferenceRetry }),
     authorization: 'Bearer ' + credential,
     beforeDispatch() {
       if (budget.deadline <= 0 || Date.now() >= currentDeadline() || verifyLive(scopeHash) !== true) deny();
@@ -284,7 +299,10 @@ export async function publishModelGate(id, { runnerGid, ...options }) {
         options.policy.expiresAt <= Date.now() ||
         !Number.isSafeInteger(saved.expires_at) ||
         saved.expires_at < 0 ||
-        (saved.expires_at === 0 && saved.limits_json !== boundedCallBudgetEncoding(true)) ||
+        (saved.expires_at === 0 &&
+          ![boundedCallBudgetEncoding(true), boundedCallBudgetEncoding(true, durationFor(options.descriptor))].includes(
+            saved.limits_json,
+          )) ||
         (saved.expires_at !== 0 && saved.expires_at <= Date.now())
       )
         deny();
