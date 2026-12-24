@@ -16,6 +16,7 @@ import {
   originDigest,
   originFilename,
   validateOriginProof,
+  existingOriginKind,
   validateSuccessorProof,
   successorOpenQueuedAt,
   validateOriginRecord,
@@ -110,12 +111,13 @@ async function scan(spec) {
       queuedObservedAt = Date.now();
     const proof = {
       schema: 1,
-      kind: 'task-service-direct-new-origin-v1',
+      kind: saved.authorization ? existingOriginKind : 'task-service-direct-new-origin-v1',
       origin: saved.origin,
       openObservedAt: saved.openObservedAt,
       queuedObservedAt,
       open: saved.open,
       queued,
+      ...(saved.authorization && { authorization: saved.authorization }),
     };
     try {
       validateOriginProof(proof, gate, parsed);

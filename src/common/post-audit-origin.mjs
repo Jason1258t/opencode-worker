@@ -39,17 +39,88 @@ export function validateOriginPolicy(policy, gate, digest) {
   check(key.asymmetricKeyType === 'ed25519' && new URL(url).protocol === 'https:' && typeof refPrefix === 'string');
   return { policy, key, refPrefix, origin: new URL(url).origin };
 }
+// One explicit, root-signed authorization for an existing *unstarted* open
+// task. This never changes the historical cut or authorizes another old card.
+export const existingOriginKind = 'task-service-direct-existing-origin-v1';
+export function validateExistingOpenAuthorization(record, gate, parsed, open, observedAt) {
+  check(
+    exact(record, 'payload,signature') &&
+      typeof record.signature === 'string' &&
+      /^[A-Za-z0-9_-]{86}$/.test(record.signature),
+  );
+  const a = record.payload;
+  check(
+    exact(
+      a,
+      'schema,kind,gateSha256,policySha256,devId,ref,project,createdAt,rev,openSha256,profileId,checklistSha256,authorizedAt,expiresAt',
+    ) &&
+      a.schema === 1 &&
+      a.kind === 'existing-open-authorization-v1' &&
+      a.gateSha256 === parsed.policy.gateSha256 &&
+      a.policySha256 === originDigest(JSON.stringify(parsed.policy)) &&
+      pos(a.devId) &&
+      a.ref === parsed.refPrefix + a.devId &&
+      parsed.policy.projects.includes(a.project) &&
+      pos(a.createdAt) &&
+      a.createdAt <= gate.createdAt &&
+      pos(a.rev) &&
+      pos(a.authorizedAt) &&
+      a.authorizedAt === observedAt &&
+      a.expiresAt === a.authorizedAt + 30 * 60 * 1000 &&
+      !gate.heldDevIds.includes(a.devId) &&
+      !gate.canonical.some((c) => c.devId === a.devId) &&
+      !gate.seed.some((s) => s.devId === a.devId) &&
+      typeof a.profileId === 'string' &&
+      /^[a-z][a-z0-9-]{0,62}$/.test(a.profileId) &&
+      verify(null, Buffer.from(JSON.stringify(a)), parsed.key, Buffer.from(record.signature, 'base64url')),
+  );
+  check(
+    open?.apiVersion === 'task-service/v1' &&
+      open.id === a.ref &&
+      open._externalDevId === a.devId &&
+      open.project === a.project &&
+      open.createdAt === a.createdAt &&
+      open.rev === a.rev &&
+      open.state === 'open' &&
+      open.executor === null &&
+      open.workerMayTake === true &&
+      (open.queueGeneration === 0 || open.queueGeneration === null) &&
+      open.queuedAt === null &&
+      ['claimId', 'claimHolder', 'claimTtl', 'claimExpiresAt', 'doneAt', 'result'].every((k) => open[k] === null) &&
+      !open.blockedReason &&
+      a.openSha256 === originDigest(JSON.stringify(open)) &&
+      typeof open.body === 'string' &&
+      same(
+        open.body.split(/\r?\n/).filter((line) => /^OCW profile:/.test(line)),
+        ['OCW profile: ' + a.profileId],
+      ) &&
+      Array.isArray(open.checklist) &&
+      open.checklist.length === 1 &&
+      open.checklist[0]?.done === false &&
+      typeof open.checklist[0]?.text === 'string' &&
+      open.checklist[0].text.trim().length > 0 &&
+      a.checklistSha256 === originDigest(JSON.stringify(open.checklist)),
+  );
+  return a;
+}
 export function validateOriginProof(proof, gate, parsed) {
   const { policy, refPrefix, origin } = parsed;
+  const existing = proof?.kind === existingOriginKind;
   check(
-    exact(proof, 'schema,kind,origin,openObservedAt,queuedObservedAt,open,queued') &&
+    exact(
+      proof,
+      'schema,kind,origin,openObservedAt,queuedObservedAt,open,queued' + (existing ? ',authorization' : ''),
+    ) &&
       proof.schema === 1 &&
-      proof.kind === 'task-service-direct-new-origin-v1' &&
+      (existing || proof.kind === 'task-service-direct-new-origin-v1') &&
       proof.origin === origin &&
       pos(proof.openObservedAt) &&
       pos(proof.queuedObservedAt),
   );
   const { open, queued } = proof;
+  const authorization = existing
+    ? validateExistingOpenAuthorization(proof.authorization, gate, parsed, open, proof.openObservedAt)
+    : null;
   const id = queued?._externalDevId;
   const clean = (r) =>
     r?.apiVersion === 'task-service/v1' &&
@@ -68,11 +139,11 @@ export function validateOriginProof(proof, gate, parsed) {
       clean(queued) &&
       open.state === 'open' &&
       open.executor === null &&
-      open.rev === 1 &&
+      (existing ? open.rev === authorization.rev : open.rev === 1) &&
       (open.queueGeneration === null || open.queueGeneration === 0) &&
       open.queuedAt === null &&
       pos(open.createdAt) &&
-      open.createdAt > gate.createdAt &&
+      (existing ? open.createdAt === authorization.createdAt : open.createdAt > gate.createdAt) &&
       open.createdAt <= proof.openObservedAt &&
       queued.createdAt === open.createdAt &&
       queued.state === 'queued' &&
@@ -80,10 +151,11 @@ export function validateOriginProof(proof, gate, parsed) {
       queued.executor.length > 0 &&
       queued.queueGeneration === 1 &&
       pos(queued.rev) &&
-      queued.rev > 1 &&
+      (existing ? queued.rev === open.rev + 1 : queued.rev > 1) &&
       pos(queued.queuedAt) &&
       proof.openObservedAt <= queued.queuedAt &&
       queued.queuedAt <= proof.queuedObservedAt &&
+      (!existing || (proof.queuedObservedAt <= authorization.expiresAt && same(open.checklist, queued.checklist))) &&
       typeof queued.title === 'string' &&
       queued.title.length > 0 &&
       queued.title.length <= 1000 &&
@@ -253,6 +325,7 @@ export function validateOriginRecord(record, gate, digest, parsed, priorSeeds = 
   check(
     p.issuedAt >= p.proof.queuedObservedAt &&
       p.issuedAt - p.proof.queuedObservedAt <= 60000 &&
+      (p.proof.kind !== existingOriginKind || p.issuedAt <= p.proof.authorization.payload.expiresAt) &&
       exact(
         s,
         'source,queueId,devId,generation,project,queuedAt,rowSha256,taskSha256,origin,proofSha256,createdAt,rev',
@@ -506,6 +579,7 @@ export const originMatches = (row, p) => {
     row.body === q.body &&
     same(row.kind, q.kind) &&
     same(row.area, q.area) &&
+    (!Object.hasOwn(q, 'checklist') || same(row.checklist, q.checklist)) &&
     !row.blockedReason
   );
 };

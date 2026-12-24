@@ -1,8 +1,15 @@
 #!/usr/bin/env node
 // Root-only active issuance pointer. Does not mutate tracker tasks or any prior grant.
 import { join } from 'node:path';
+import { sign } from 'node:crypto';
+import { createTaskServiceQueueReader } from '../task-service-client.mjs';
+import { readAuditManifest } from './queue-route-audit.mjs';
+import { readRootMigrationFile, rootMigrationDirectory } from '../src/common/engineering-migration.mjs';
 import {
   originDigest,
+  originFilename,
+  readPostAuditOrigins,
+  validateExistingOpenAuthorization,
   validateOriginPolicy,
   policyEpochFilename,
   policyActivationFilename,
@@ -75,6 +82,82 @@ async function change(spec, op, args) {
       activeOriginSigner(spec, history, target);
       const event = nextPolicyActivation(history, target, 'rollback', digest);
       publishOrigin(join(dir, policyActivationFilename(event.revision)), event, spec.observationDir, spec.gid);
+    } else if (op === 'authorize-existing') {
+      // Explicit operator authorization of one exact pre-cut unstarted
+      // canonical record. This method only reads TaskService and signs the
+      // verified open incarnation; it cannot edit, enqueue, or release it.
+      const [idArg, project, revArg, createdArg, profileId, expectedRevision, expectedDigest] = args;
+      require(args.length === 7 && [idArg, revArg, createdArg].every((v) => /^[1-9][0-9]*$/.test(v)));
+      expect(history, expectedRevision, expectedDigest);
+      const devId = Number(idArg),
+        rev = Number(revArg),
+        createdAt = Number(createdArg);
+      require([devId, rev, createdAt].every(Number.isSafeInteger) && history.active.policy.projects.includes(project));
+      const audit = readAuditManifest(spec.auditPath);
+      require(
+        audit.report.manifestSha256 === gate.auditManifestSha256 &&
+          audit.report.reportSha256 === gate.auditReportSha256 &&
+          !audit.report.conflicts.includes(devId) &&
+          !audit.report.queued.some((r) => r.devId === devId) &&
+          !audit.report.inventory.some((r) => r.devId === devId || r.jsonDevId === devId) &&
+          !audit.report.diagnostics.some((d) =>
+            [String(devId), devId].some((v) => d.evidenceIdSha256 === originDigest(JSON.stringify([v]))),
+          ),
+      );
+      const records = readPostAuditOrigins(dir, gate, digest, { readRootMigrationFile, rootMigrationDirectory });
+      require(!records.some((r) => r.seed.devId === devId));
+      const parsed = history.active,
+        ref = parsed.refPrefix + devId;
+      const reader = createTaskServiceQueueReader({
+        url: parsed.origin,
+        token: privateOriginFile(spec.readerTokenFile).toString().trim(),
+        readRetries: 2,
+      });
+      const open = await reader.get(ref),
+        verified = await reader.get(ref),
+        authorizedAt = Date.now();
+      require(JSON.stringify(open) === JSON.stringify(verified));
+      const payload = {
+        schema: 1,
+        kind: 'existing-open-authorization-v1',
+        gateSha256: digest,
+        policySha256: history.activeDigest,
+        devId,
+        ref,
+        project,
+        createdAt,
+        rev,
+        openSha256: originDigest(JSON.stringify(open)),
+        profileId,
+        checklistSha256: originDigest(JSON.stringify(open.checklist)),
+        authorizedAt,
+        expiresAt: authorizedAt + 30 * 60 * 1000,
+      };
+      const key = activeOriginSigner(spec, history);
+      const authorization = {
+        payload,
+        signature: sign(null, Buffer.from(JSON.stringify(payload)), key).toString('base64url'),
+      };
+      validateExistingOpenAuthorization(authorization, gate, parsed, open, authorizedAt);
+      publishOrigin(
+        join(spec.observationDir, originFilename(ref)),
+        { origin: parsed.origin, openObservedAt: authorizedAt, open, authorization },
+        spec.observationDir,
+      );
+      return {
+        ...summary(history),
+        authorized: {
+          devId,
+          project,
+          rev,
+          createdAt,
+          profileId,
+          authorizedAt,
+          expiresAt: payload.expiresAt,
+          openSha256: payload.openSha256,
+          checklistSha256: payload.checklistSha256,
+        },
+      };
     } else if (op === 'successors') {
       const [expectedRevision, expectedDigest] = args;
       require(args.length === 2);
