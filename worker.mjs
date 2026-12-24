@@ -1,4 +1,4 @@
-import { supervisedExecutionPhase } from './src/common/index.mjs';
+import { canonicalQueueObservation, canonicalQueueVisibility, supervisedExecutionPhase } from './src/common/index.mjs';
 import { weeklySnapshotJob } from './weekly-workspace-audit.mjs';
 import { workspaceTelemetry } from './workspace-telemetry.mjs';
 import { randomUUID } from 'node:crypto';
@@ -462,6 +462,9 @@ export class Worker {
       error: this.error,
       running: tasks.find((t) => t.status === 'running') ?? null,
       waiting: tasks.filter((t) => ['pending', 'blocked'].includes(t.status)).length,
+      ...(this.config.ordinaryTaskService?.engineering && {
+        canonicalQueueObservation: canonicalQueueVisibility(tasks, this.engineeringQueueObservation).summary,
+      }),
       ...(this.engineeringMigration && { migrationQueue: this.engineeringMigration.inspect() }),
       stopping: this.stopping,
       model: this.modelState(),
@@ -1399,25 +1402,27 @@ export class Worker {
       if (id && Object.hasOwn(currentByExecutor, id) && !currentByExecutor[id])
         currentByExecutor[id] = task === running ? current : describeCurrent(task);
     }
-    const waiting = tasks
-      .filter((task) => ['pending', 'blocked'].includes(task.status))
-      .map((task) => {
-        const fit = this.waitingFit(task);
-        const assignment = queueAssignmentState(task);
-        return {
-          requestedExecutorId: assignment.executorId,
-          queueAssignmentRev: assignment.revision,
-          queueGeneration: task.queueGeneration ?? null,
-          ...entry(task),
-          project: task.project,
-          status: task.status,
-          reason: task.blockedReason ?? task.error ?? null,
-          provider: fit.provider,
-          providerReason: fit.reason,
-          executorId: null,
-          eligibleExecutorIds: fit.eligibleExecutorIds,
-        };
-      });
+    const visibility = this.config.ordinaryTaskService?.engineering
+      ? canonicalQueueVisibility(tasks, this.engineeringQueueObservation)
+      : null;
+    const visibleWaiting = visibility?.waiting ?? tasks.filter((task) => ['pending', 'blocked'].includes(task.status));
+    const waiting = visibleWaiting.map((task) => {
+      const fit = this.waitingFit(task);
+      const assignment = queueAssignmentState(task);
+      return {
+        requestedExecutorId: assignment.executorId,
+        queueAssignmentRev: assignment.revision,
+        queueGeneration: task.queueGeneration ?? null,
+        ...entry(task),
+        project: task.project,
+        status: task.status,
+        reason: task.blockedReason ?? task.error ?? null,
+        provider: fit.provider,
+        providerReason: fit.reason,
+        executorId: null,
+        eligibleExecutorIds: fit.eligibleExecutorIds,
+      };
+    });
     const instances = descriptors.map((descriptor) => {
       const paused = this.executorPaused(descriptor.id);
       const active = currentByExecutor[descriptor.id];
@@ -1499,7 +1504,7 @@ export class Worker {
       if (globalCount >= 30 && [...executorHistory.values()].every((count) => count >= 15)) break;
     }
     // Оценка целиком — для текущей задачи, иначе для первой ждущей: её тир и бюджет видны сразу.
-    const evaluated = running ?? tasks.find((t) => ['pending', 'blocked'].includes(t.status)) ?? null;
+    const evaluated = running ?? visibleWaiting[0] ?? null;
     if (evaluated) this.rememberEvaluation(evaluated);
     const activeByProvider = this.activeByProvider(tasks);
     const activeByExecutor = tasks.some((t) => t.status === 'running' && t.attempts.at(-1)?.supervisedId)
@@ -1545,6 +1550,7 @@ export class Worker {
       speedProbe: this.speedProbeStatus(),
       evaluation: this.lastEvaluation ?? null,
       waiting,
+      ...(visibility && { canonicalQueueObservation: visibility.summary }),
       ...(this.engineeringMigration && { migrationQueue: this.engineeringMigration.inspect() }),
       opencode: this.opencodeUpdateState(),
       ...(statisticsProtocol
@@ -2048,25 +2054,36 @@ export class Worker {
         queued = await this.tracker.queued();
       } catch (e) {
         this.syncError = `Очередь трекера недоступна: ${e.message}`;
-        if (this.config?.ordinaryTaskService?.observeOnly) this.observationQueueError = this.syncError;
+        if (this.config?.ordinaryTaskService?.observeOnly || this.config?.ordinaryTaskService?.engineering)
+          this.observationQueueError = this.syncError;
+        if (this.config?.ordinaryTaskService?.engineering) {
+          this.engineeringQueueObservation = null;
+          this.engineeringQueueCheckedAt = null;
+        }
         this.engineeringMigration?.invalidate();
         return;
       }
       if (this.config?.ordinaryTaskService?.observeOnly || this.config?.ordinaryTaskService?.engineering) {
         try {
           await this.adoptTrackerQueue(queued);
-          if (this.config.ordinaryTaskService.engineering && !this.syncError)
-            this.engineeringQueueCheckedAt = Date.now();
           this.observationQueueError = this.syncError;
         } catch (e) {
           this.syncError = `Очередь трекера не подтверждена: ${e.message}`;
           this.observationQueueError = this.syncError;
+          if (this.config.ordinaryTaskService.engineering) {
+            this.engineeringQueueObservation = null;
+            this.engineeringQueueCheckedAt = null;
+            this.engineeringMigration?.invalidate();
+          }
         }
       } else await this.adoptTrackerQueue(queued);
     });
   }
   /** Применяет полный серверный порядок, включая добавленные зависимости, без повторного входа в serial. */
   async adoptTrackerQueue(queued) {
+    // Engineering visibility must reflect the complete validated canonical
+    // response, not a filtered list that could falsely look empty.
+    const canonicalRows = queued;
     queued = queued.filter((t) => t.workerMayTake !== false);
     const trackerRows = new Map(queued.map((t) => [t.id, t]));
     if (this.config?.ordinaryTaskService?.observeOnly) {
@@ -2095,7 +2112,13 @@ export class Worker {
     if (this.config?.ordinaryTaskService?.engineering) {
       // Only a root-approved, fresh migration cut may supply engineering
       // identities. Never recreate a held historical generation with a new UUID.
+      // Separate a fresh complete queue read from authorization. Neither
+      // empty nor held is a network error, and neither grants admission.
+      this.engineeringQueueObservation = null;
+      this.engineeringQueueCheckedAt = null;
+      const observation = canonicalQueueObservation(canonicalRows, false);
       const permitted = this.engineeringMigration?.observe(queued, this.store.list()) === true;
+      if (permitted && observation.state !== 'empty') observation.state = 'ready';
       if (permitted) {
         const candidates = this.engineeringMigration.adoptable?.() ?? [];
         // Ledger-created queue IDs are immutable and transactionally bound to their proof.
@@ -2108,8 +2131,9 @@ export class Worker {
           }
         }
       }
-      this.syncError = permitted ? null : 'Инженерная очередь удержана до сверки миграции';
-      if (!permitted) this.engineeringQueueCheckedAt = null;
+      this.engineeringQueueObservation = observation;
+      this.syncError = null;
+      if (permitted) this.engineeringQueueCheckedAt = observation.updatedAt;
       return;
     }
     this.syncError = null;

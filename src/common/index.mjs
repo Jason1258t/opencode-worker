@@ -8,3 +8,4 @@ export * from './pool-membership.mjs';
 
 export * from './registered-origin-retirement.mjs';
 export * from './execution-phase.mjs';
+export * from './canonical-queue-observation.mjs';
