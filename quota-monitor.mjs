@@ -78,6 +78,14 @@ export function monitorCall(provider, model, transport, origin = 'probe', journa
         }
         chunks.push(Buffer.from(bytes));
       },
+      terminalEvidence() {
+        try {
+          return physical.terminalEvidence() === true;
+        } catch {
+          missed();
+          return false;
+        }
+      },
       finish(response, usage) {
         try {
           if (usage === undefined) {

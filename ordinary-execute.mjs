@@ -5,6 +5,7 @@ import {
   engineeringArtifactHash,
   ENGINEERING_DOCUMENT_BYTES,
   ENGINEERING_TOTAL_BYTES,
+  ENGINEERING_TASK_DURATION_MS,
 } from './src/common/index.mjs';
 import path from 'node:path';
 import { createReviewedWorkspace, verifyPilotArtifact } from './pilot-workspace.mjs';
@@ -128,7 +129,12 @@ export async function executeOrdinaryBrief({
         promptFile,
         'Выполни правку из подготовленной постановки.',
       ],
-      { cwd: snapshot.workspace, env: session.env, timeout: 140000, allowFailure: true },
+      {
+        cwd: snapshot.workspace,
+        env: session.env,
+        timeout: isBoundedEngineering(profile) ? ENGINEERING_TASK_DURATION_MS : 140000,
+        allowFailure: true,
+      },
     );
     await session.finish();
     if (

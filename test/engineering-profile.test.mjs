@@ -477,6 +477,12 @@ test('mixed NVIDIA / Sybil pool pins provider route to exact second task, no exp
   assert.equal(plans.find((x) => x.grant.devId === 1).policy.budgetBasis, 'owner-unlimited');
   assert.equal(plans.find((x) => x.grant.devId === 2).policy.budgetBasis, 'owner-sybil-free');
   assert.deepEqual(plans.find((x) => x.grant.devId === 2).policy.providerRoute, route);
+  assert.equal(plans.find((x) => x.grant.devId === 1).policy.taskBudget.timeMs, 720000);
+  const custom = planPool({ ...input, config: { ...config, engineeringRequestTimeoutMs: 60000 } });
+  assert.equal(custom.length, 2);
+  assert.ok(custom.every((x) => x.policy.requestTimeoutMs === 60000));
+  assert.equal(planPool({ ...input, config: { ...config, engineeringRequestTimeoutMs: 120001 } }).length, 0);
+
   for (const changed of [
     { ...input, now: freeUntil, expiresAt: freeUntil + 60000 },
     { ...input, ready: [input.ready[0], { ...input.ready[1], model: 'sybil/deepseek-ai/DeepSeek-V4.1-Flash-1017' }] },

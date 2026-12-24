@@ -18,6 +18,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { catalogUrl, chatUrl } from './model.mjs';
 import { VERSION_PATTERN } from './version.mjs';
+import { validEngineeringRequestTimeout } from './src/common/index.mjs';
 
 export const PILOT_MODEL = 'auto:ocworker-free';
 export const isPilotRoute = (value) => value === PILOT_MODEL;
@@ -441,6 +442,8 @@ export function loadConfig(file = defaultConfigPath()) {
   config.trustedScreenshotCanary = validateScreenshotCanaryLimits(config.trustedScreenshotCanary);
   if (config.trackerPrivateRoute !== undefined) validateTrackerPrivateRoute(config.trackerPrivateRoute);
   validateQuotaSources(config.trustedQuotaSources);
+  if (!validEngineeringRequestTimeout(config.engineeringRequestTimeoutMs))
+    throw Error('engineeringRequestTimeoutMs: root-approved integer 15000–120000');
   validateNvidiaUnlimitedAdmission(config.nvidiaUnlimitedAdmission);
   validateSybilFreeAdmission(config.sybilFreeAdmission);
   validateFreellmapiTaskBudgetAdmission(config.freellmapiTaskBudgetAdmission);

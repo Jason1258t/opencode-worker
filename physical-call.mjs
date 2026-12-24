@@ -50,7 +50,9 @@ export function physicalCall(db, id, lineage = {}, clock = () => performance.now
     done = false,
     protocolError = false,
     recognized = false,
-    initialText = true;
+    initialText = true,
+    nativeInvalid = false,
+    nativeTerminal = false;
   const choices = new Set(),
     finished = new Set();
   const finishReasons = new Set();
@@ -63,7 +65,10 @@ export function physicalCall(db, id, lineage = {}, clock = () => performance.now
       protocolError = true;
       return;
     }
-    if (!Array.isArray(data.choices)) return;
+    if (!Array.isArray(data.choices)) {
+      nativeInvalid = true;
+      return;
+    }
     recognized = true;
     row.firstEventMs ??= at;
     for (const choice of data.choices) {
@@ -111,8 +116,14 @@ export function physicalCall(db, id, lineage = {}, clock = () => performance.now
         }
         const frame = pending.slice(0, match.index);
         pending = pending.slice(match.index + match[0].length);
-        const data = frame
-          .split(/\r\n|\n|\r/)
+        const lines = frame.split(/\r\n|\n|\r/);
+        if (
+          lines.some(
+            (l) => l && !l.startsWith('data:') && !l.startsWith(':') && !l.startsWith('id:') && l !== 'event: message',
+          )
+        )
+          nativeInvalid = true;
+        const data = lines
           .filter((l) => l.startsWith('data:'))
           .map((l) => l.slice(5).replace(/^ /, ''))
           .join('\n');
@@ -190,11 +201,26 @@ export function physicalCall(db, id, lineage = {}, clock = () => performance.now
               [...choices].every((i) => finished.has(i))
             ? 'complete'
             : 'incomplete';
+      // Separate native delivery acceptance from historical raw SSE telemetry:
+      // some approved providers close cleanly after all choices finish without
+      // sending [DONE]. Never accept malformed/truncated or error frames.
+      nativeTerminal =
+        termination === 'eof' &&
+        !invalid &&
+        !nativeInvalid &&
+        !protocolError &&
+        recognized &&
+        choices.size > 0 &&
+        [...choices].every((i) => finished.has(i)) &&
+        (!sse || !pending.trim());
       row.finishReason = finishReasons.size === 1 ? [...finishReasons][0] : null;
       row.usageState = usageState === 'reported' ? 'reported' : 'unknown';
       persist();
       pending = '';
       decoder = null;
+    },
+    terminalEvidence() {
+      return nativeTerminal;
     },
   };
 }

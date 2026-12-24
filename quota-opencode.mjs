@@ -1,9 +1,11 @@
 import http from 'node:http';
 import https from 'node:https';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
+import { setTimeout as wait } from 'node:timers/promises';
+import { ENGINEERING_REQUEST_TIMEOUT_MS } from './src/common/index.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, readFileSync, openSync, writeFileSync, fsyncSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
@@ -104,12 +106,227 @@ export async function openQuotaSession({ provider, dir, config }, env) {
   };
 }
 
+// Protected engineering only. Each new physical inference reserves its own
+// call/tokens/provider quota; a lost upstream result never refunds a charge.
+// The local harness receives at most one response, and once ANY bytes are
+// observed/forwarded we do not retry an interrupted partial generation.
+export const protectedInferenceRetry = Object.freeze({
+  maxAttempts: 4,
+  noHeadersMs: ENGINEERING_REQUEST_TIMEOUT_MS,
+  firstByteMs: ENGINEERING_REQUEST_TIMEOUT_MS,
+  backoffsMs: Object.freeze([5000, 15000, 30000]),
+  minRemainingMs: 5000,
+});
+const transportCodes = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EPIPE',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+function retryableTransport(error) {
+  return [error?.name, error?.code, error?.cause?.name, error?.cause?.code].some(
+    (c) => c === 'TimeoutError' || transportCodes.has(c),
+  );
+}
+function providerRetryAfter(value, now = Date.now()) {
+  if (typeof value !== 'string' || value.trim() === '') return 0;
+  const seconds = Number(value);
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - now;
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, Number.MAX_SAFE_INTEGER - now) : 0;
+}
+function validatedRetry(policy) {
+  if (
+    !policy ||
+    !Number.isSafeInteger(policy.maxAttempts) ||
+    policy.maxAttempts < 1 ||
+    policy.maxAttempts > 4 ||
+    !Array.isArray(policy.backoffsMs) ||
+    policy.backoffsMs.length !== policy.maxAttempts - 1 ||
+    ![policy.noHeadersMs, policy.firstByteMs, policy.minRemainingMs, ...policy.backoffsMs].every(
+      (x) => Number.isSafeInteger(x) && x > 0 && x <= 120000,
+    )
+  )
+    throw Error('Неверная политика сетевого повтора');
+  return policy;
+}
+
+async function relayProtectedInference({
+  client,
+  agent,
+  target,
+  provider,
+  headers,
+  input,
+  journal,
+  budget,
+  gate,
+  abort,
+  res,
+  cutoff,
+  policy,
+}) {
+  const logicalRequestId = randomUUID();
+  const delayFor = (index, response) =>
+    Math.max(policy.backoffsMs[index] ?? 0, providerRetryAfter(response?.headers?.['retry-after']));
+  for (let retryIndex = 0; retryIndex < policy.maxAttempts; retryIndex++) {
+    if (abort.signal.aborted || Date.now() >= cutoff) budget.refuse('deadline', 504);
+    // Exact route/live admission checked each time; armVerifiedDispatch is CAS
+    // and cannot restart the overall deadline. Every physical retry reserves
+    // another full quota allocation even if the previous charge is unknown.
+    const nextCutoff = gate.allow(input);
+    if (!Number.isSafeInteger(nextCutoff)) budget.refuse('scope', 403);
+    cutoff = Math.min(cutoff, nextCutoff);
+    const body = budget.admit(input, cutoff);
+    gate.beforeDispatch?.();
+    const model = eventModel(body.toString('utf8'));
+    const call = monitorCall(provider, model, 'opencode', 'live', journal, { logicalRequestId, retryIndex });
+    if (!call) throw Error('Нет журнала ограниченного вызова');
+    const physicalAbort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, physicalAbort.signal]);
+    const firstResponseDeadline = Math.min(cutoff, Date.now() + Math.max(policy.noHeadersMs, policy.firstByteMs));
+    let timer,
+      timeoutReason,
+      upstream,
+      response,
+      firstByteSeen = false,
+      forwarded = false,
+      transientStatus = false;
+    const arm = (ms, label) => {
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => {
+          timeoutReason = new DOMException(label, 'TimeoutError');
+          physicalAbort.abort(timeoutReason);
+        },
+        Math.max(1, Math.min(ms, firstResponseDeadline - Date.now())),
+      );
+    };
+    try {
+      arm(policy.noHeadersMs, 'Provider response headers timeout');
+      upstream = client.request(target, {
+        method: 'POST',
+        agent,
+        headers: { ...headers, 'content-length': String(body.length) },
+        signal,
+      });
+      upstream.once('finish', () => call.dispatch());
+      upstream.on('error', () => {}); // once(response) observes pre-header errors; stream iterator observes later errors.
+      const received = once(upstream, 'response').then(([r]) => r);
+      upstream.end(body);
+      response = await received;
+      clearTimeout(timer);
+      call.headers(response);
+      gate.response?.(response);
+      // A known temporary gateway rejection may also be retried before any
+      // bytes reach the harness. Account-wide 429 is never locally bypassed.
+      const canStatusRetry =
+        [502, 503, 504].includes(response.statusCode) &&
+        retryIndex + 1 < policy.maxAttempts &&
+        cutoff - Date.now() > delayFor(retryIndex, response) + policy.minRemainingMs;
+      if (canStatusRetry) {
+        transientStatus = true;
+        throw Object.assign(Error('Temporary provider gateway status'), { code: 'PROVIDER_TEMPORARY_STATUS' });
+      }
+      const accepted = response.statusCode >= 200 && response.statusCode < 300;
+      let first = null,
+        iterator;
+      if (accepted) {
+        // Do not forward even headers until the first body byte exists.
+        // This is the safe boundary for a retry of the interrupted inference.
+        arm(policy.firstByteMs, 'Provider response first-byte timeout');
+        iterator = response[Symbol.asyncIterator]();
+        const value = await iterator.next();
+        clearTimeout(timer);
+        if (!value.done && value.value?.length) {
+          first = value.value;
+          firstByteSeen = true;
+        } else
+          throw Object.assign(Error('Provider returned empty successful response'), {
+            code: 'ERR_STREAM_PREMATURE_CLOSE',
+          });
+      }
+      const visible = {};
+      for (const k of [
+        'content-type',
+        'content-encoding',
+        'cache-control',
+        'retry-after',
+        'x-request-id',
+        'x-routed-via',
+      ])
+        if (response.headers[k]) visible[k] = response.headers[k];
+      gate.beginDelivery(logicalRequestId, retryIndex);
+      forwarded = true;
+      res.writeHead(response.statusCode, visible);
+      let responseBytes = 0;
+      const tap = new Transform({
+        transform(chunk, _, cb) {
+          firstByteSeen = true;
+          call.chunk(chunk);
+          responseBytes += chunk.length;
+          if (responseBytes > budget.responseBytes) {
+            cb(Object.assign(Error('Bounded response limit'), { name: 'AbortError', code: 'BOUNDED_RESPONSE_LIMIT' }));
+            return;
+          }
+          cb(null, chunk);
+        },
+        flush(cb) {
+          call.finish({ status: response.statusCode, headers: response.headers });
+          cb();
+        },
+      });
+      const source = accepted
+        ? (async function* () {
+            if (first) yield first;
+            if (iterator) yield* { [Symbol.asyncIterator]: () => iterator };
+          })()
+        : response;
+      await pipeline(source, tap, res);
+      call.delivery('complete');
+      if (accepted && !call.terminalEvidence()) gate.holdDelivery(logicalRequestId, retryIndex);
+      else gate.completeDelivery(logicalRequestId, retryIndex);
+      return;
+    } catch (error) {
+      clearTimeout(timer);
+      const reason = timeoutReason ?? error;
+      call.delivery('failed');
+      call.failure(reason);
+      response?.destroy();
+      upstream?.destroy();
+      if (forwarded) gate.holdDelivery(logicalRequestId, retryIndex);
+      const delay = delayFor(retryIndex, response);
+      if (
+        forwarded ||
+        firstByteSeen ||
+        abort.signal.aborted ||
+        retryIndex + 1 >= policy.maxAttempts ||
+        !(transientStatus || retryableTransport(reason)) ||
+        cutoff - Date.now() <= delay + policy.minRemainingMs
+      )
+        throw reason;
+      await wait(delay, undefined, { signal: abort.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
 // Один транспорт для локального наблюдения и доверенного выхода через model.sock.
 export function createQuotaRelay({ target, provider, prefix, env, journal, budget, gate }) {
   const local = ['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname);
   const client = target.protocol === 'https:' ? https : http;
   const agent = new client.Agent({ keepAlive: true, maxSockets: 32, ...(!local && { proxyEnv: env }) });
   const active = new Set();
+  let protectedBusy = false;
   const server = http.createServer((req, res) => {
     if (
       req.method !== 'POST' ||
@@ -175,6 +392,33 @@ export function createQuotaRelay({ target, provider, prefix, env, journal, budge
           headers['content-type'] = 'application/json';
           headers['accept-encoding'] = 'identity';
           headers.authorization = gate.authorization;
+        }
+        if (gate?.networkRetry) {
+          const policy = validatedRetry(gate.networkRetry);
+          if (!['beginDelivery', 'completeDelivery', 'holdDelivery'].every((k) => typeof gate[k] === 'function'))
+            budget.refuse('delivery-fence', 403);
+          if (protectedBusy) budget.refuse('concurrent-protected-inference', 429);
+          protectedBusy = true;
+          try {
+            await relayProtectedInference({
+              client,
+              agent,
+              target,
+              provider,
+              headers,
+              input,
+              journal,
+              budget,
+              gate,
+              abort,
+              res,
+              cutoff,
+              policy,
+            });
+          } finally {
+            protectedBusy = false;
+          }
+          return;
         }
         const body = budget.admit(input, cutoff);
         chunks = [body];

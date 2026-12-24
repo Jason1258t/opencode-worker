@@ -449,6 +449,7 @@ test('Фиксированные службы отделяют UID и сокет
   assert.match(runner, /User=203\nGroup=503/);
   assert.match(runner, /PrivateNetwork=yes/);
   assert.match(runner, /RemainAfterExit=yes/);
+  assert.match(runner, /RuntimeMaxSec=180\n/);
   assert.match(runner, /LoadCredential=inference:/);
   assert.doesNotMatch(runner, /ExecStartPre|upstream|pair-key|admission-token|SupplementaryGroups|controller-token/);
   assert.match(get('gate'), /User=207/);

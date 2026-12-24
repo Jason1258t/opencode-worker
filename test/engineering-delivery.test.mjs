@@ -112,6 +112,7 @@ test('independent exact route readiness binds adapter revision, manifest, semant
     assert.throws(() => verifyEngineeringRouteManifest(bad));
   const unitInput = { id, e, spec, roles, pairGid: 1107, readyGid: 1108, port: 12345, engineeringManifest: manifest };
   const units = supervisedUnits(unitInput);
+  assert.match(units['ocw-supervised-' + id + '.service'], /RuntimeMaxSec=750\n/);
   assert.match(units['ocw-engineering-semantic-' + id + '.service'], /User=0\n/);
   assert.doesNotMatch(
     units['ocw-engineering-semantic-' + id + '.service'],
@@ -331,4 +332,18 @@ with tarfile.open(path,'w') as t:
     execFileSync('/usr/bin/python3', ['-I', '-c', create, sourceArchive, kind, before]);
     await assert.rejects(materializeEngineeringCandidate({ workspace, sourceArchive, artifact, descriptor }));
   }
+});
+
+test('engineering witness tracks longer bounded runner but never extends physical authorization', async () => {
+  const { supervisedWitnessDeadline } = await import('../supervised-watch.mjs');
+  const now = 1000000,
+    auth = { validUntil: now + 90000 };
+  const e = { admission: { expiresAt: now + 900000 }, request: { profileId: 'bounded-engineering-v1' } };
+  assert.equal(supervisedWitnessDeadline(e, auth), now + 840000);
+  assert.equal(supervisedWitnessDeadline({ ...e, admission: { expiresAt: now + 180000 } }, auth), now + 240000);
+  assert.equal(
+    supervisedWitnessDeadline({ ...e, request: { profileId: 'bounded-docs-review-v1' } }, auth),
+    now + 270000,
+  );
+  assert.equal(supervisedWitnessDeadline(e, null), now + 960000);
 });

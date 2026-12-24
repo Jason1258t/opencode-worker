@@ -184,6 +184,33 @@ test('Физический процесс должен одновременно 
   assert.equal(match({}, undefined, '/other'), false);
 });
 
+test('explicit engineering request timeout is bounded and pinned to enrolled route identity', async () => {
+  const db = new DatabaseSync(':memory:'),
+    model = 'nvidia/nvidia/synthetic-model';
+  const descriptor = { executorId: 'main', profileId: 'bounded-engineering-v1', model, transport: 'opencode' };
+  const options = {
+    scopeHash: 'a'.repeat(64),
+    descriptor,
+    credential: 'test-upstream-secret-123',
+    sessionHash: createHash('sha256').update('test-runner-secret-123').digest('hex'),
+    policy: {
+      ...descriptor,
+      scopeDigest: 'b'.repeat(64),
+      ok: true,
+      reserveTokens: 15000,
+      budgetBasis: 'owner-unlimited',
+      expiresAt: Date.now() + 100000,
+      requestTimeoutMs: 15000,
+    },
+    verifyLive: () => true,
+  };
+  enrollModelGate(db, options, null);
+  const relay = modelGateRelay({ ...options, db });
+  assert.throws(() => modelGateRelay({ ...options, db, policy: { ...options.policy, requestTimeoutMs: 16000 } }));
+  assert.throws(() => modelGateRelay({ ...options, db, policy: { ...options.policy, requestTimeoutMs: 14999 } }));
+  await relay.close();
+  db.close();
+});
 test('Sybil direct account budget is global, durable, capped and never silently falls back', async (t) => {
   const { sybilAccountLedger, SYBIL_FREE_UNTIL } = await import('../src/common/index.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'sybil-account-'));
@@ -253,9 +280,9 @@ test('Sybil direct account budget is global, durable, capped and never silently 
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(
-      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_x","type":"function","function":{"name":"edit","arguments":"{}"}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_x","type":"function","function":{"name":"edit","arguments":"{}"}}]},"finish_reason":null}]}\n\n',
     );
-    res.end('data: [DONE]\n\n');
+    res.end('data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n');
   });
   fixture.listen(0, '127.0.0.1');
   await once(fixture, 'listening');

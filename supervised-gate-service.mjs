@@ -74,7 +74,7 @@ export function gateReport(db, scopeHash, request) {
     const events = db
       .prepare(
         observed
-          ? 'select id physicalCallId,started,ended,status,dispatchMs,headersMs,firstByteMs,firstEventMs,firstVisibleTextMs,firstTokenMs,endMs,termination,errorClass,dispatchEvidence,protocolCompletion,usageState from quota_http_calls left join physical_call_observations on physicalCallId=id order by started,id'
+          ? 'select id physicalCallId,started,ended,status,logicalRequestId,retryIndex,dispatchMs,headersMs,firstByteMs,firstEventMs,firstVisibleTextMs,firstTokenMs,endMs,termination,errorClass,dispatchEvidence,protocolCompletion,usageState from quota_http_calls left join physical_call_observations on physicalCallId=id order by started,id'
           : 'select id physicalCallId,started,ended,status from quota_http_calls order by started,id',
       )
       .all();
@@ -83,7 +83,30 @@ export function gateReport(db, scopeHash, request) {
       events.length > budget.calls
     )
       deny();
-    return { scopeHash, executorId, queueId, attempt, generation, budget, events, summary, upstreamAttempts: null };
+    const has = (name) => db.prepare('select type from sqlite_schema where name=?').get(name)?.type === 'table';
+    const delivery = has('model_delivery_fence')
+      ? db
+          .prepare("select count(*) n from model_delivery_fence where scope_hash<>? or state<>'complete'")
+          .get(scopeHash).n
+      : null;
+    const throttle = has('model_route_throttle')
+      ? db.prepare('select scope_hash,blocked_until from model_route_throttle where id=1').get()
+      : null;
+    if (throttle && throttle.scope_hash !== scopeHash) deny();
+    return {
+      scopeHash,
+      executorId,
+      queueId,
+      attempt,
+      generation,
+      budget,
+      events,
+      summary,
+      upstreamAttempts: null,
+      ...(delivery !== null && {
+        transport: { deliveryHeld: delivery > 0, blockedUntil: throttle?.blocked_until ?? null },
+      }),
+    };
   } finally {
     db.exec('ROLLBACK');
   }
