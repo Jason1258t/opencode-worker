@@ -603,7 +603,7 @@ test('audited successor needs exact retired predecessor, next canonical generati
   assert.equal(remaining.priorQueueId, old.queueId);
   assert.equal(originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, undefined), false);
   assert.equal(originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, remaining), true);
-  assert.equal(originBudgetMatches([{ seed: old }], old.queueId, undefined), true);
+  assert.equal(originBudgetMatches([], old.queueId, undefined), true);
   assert.equal(
     originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, { ...remaining, remainingCalls: 12 }),
     false,
