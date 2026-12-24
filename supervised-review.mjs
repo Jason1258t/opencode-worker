@@ -2,6 +2,7 @@ import { verifyTrustedEngineeringReceipt } from './src/delivery/index.mjs';
 import {
   ENGINEERING_PROFILE,
   engineeringDescriptor,
+  engineeringArtifactHash,
   readEngineeringCandidate,
   validateEngineeringEffect,
   readEngineeringRoute,
@@ -182,9 +183,11 @@ export function neverDispatchedArtifact(observation, scopeHash, sourceCommit) {
   };
 }
 
-export function engineeringStopRemainder({ e, p, candidate, decision, fence, binding }) {
+export function engineeringStopRemainder({ e, p, candidate, decision, fence, binding, descriptor }) {
   const r = e.request,
     artifact = candidate.artifact;
+  const dispatched = candidate.dispatchedNoEffect === true;
+  if (dispatched) engineeringArtifactHash(descriptor, artifact);
   const expectedStart = {
     schema: 1,
     state: 'current',
@@ -200,10 +203,11 @@ export function engineeringStopRemainder({ e, p, candidate, decision, fence, bin
   if (
     r.profileId !== ENGINEERING_PROFILE ||
     !same(p[18], r.engineeringScope) ||
-    !same(artifact, { sourceCommit: r.engineeringScope.sourceCommit, changes: [] }) ||
+    (!dispatched && !same(artifact, { sourceCommit: r.engineeringScope.sourceCommit, changes: [] })) ||
     candidate.action !== 'collect-stop' ||
-    candidate.invocation !== null ||
-    candidate.pid !== null ||
+    (dispatched
+      ? !/^[a-f0-9]{32}$/.test(candidate.invocation ?? '') || !/^[1-9]\d*$/.test(String(candidate.pid))
+      : candidate.invocation !== null || candidate.pid !== null) ||
     decision.scopeHash !== candidate.scopeHash ||
     decision.approvedDigest !== hash(bytes(artifact)) ||
     decision.deliveryVerified !== true ||
@@ -235,8 +239,15 @@ export function engineeringStopRemainder({ e, p, candidate, decision, fence, bin
   };
 }
 
-function assertNoEngineeringIntent(root, e) {
-  for (const name of ['artifact', 'engineering-prepared', 'engineering-receipt', 'effect', 'approval', 'check']) {
+function assertNoEngineeringIntent(root, e, allowCollected = false) {
+  for (const name of [
+    ...(allowCollected ? [] : ['artifact']),
+    'engineering-prepared',
+    'engineering-receipt',
+    'effect',
+    'approval',
+    'check',
+  ]) {
     if (lstatSync(join(root, 'operator', name + '.json'), { throwIfNoEntry: false })) deny();
   }
   const intents = join(root, 'engineering-writer', 'intents');
@@ -455,7 +466,8 @@ async function run(action, id) {
       deny();
     if (engineering && stopped) {
       if (stopReviewRoute(root) !== 'remainder') deny();
-      assertNoEngineeringIntent(root, e);
+      const dispatched = before.purpose === 'terminal-or-revocation';
+      assertNoEngineeringIntent(root, e, dispatched);
       const { recovery } = readEngineeringRecoveryManifest({
         root,
         scopeHash,
@@ -463,9 +475,30 @@ async function run(action, id) {
         pins,
         roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
       });
-      const candidate = { ...neverDispatchedArtifact(before, scopeHash, descriptor.sourceCommit), recovery };
+      let candidate;
+      if (dispatched) {
+        const original = read('operator/artifact'),
+          request = read('operator/dispatched-stop-request');
+        if (
+          before.saved.state !== 'drained-held' ||
+          before.managerInvocation === null ||
+          before.saved.pid === null ||
+          original.action !== 'collect' ||
+          original.scopeHash !== scopeHash ||
+          original.boot !== before.boot ||
+          original.invocation !== before.managerInvocation ||
+          original.pid !== before.saved.pid ||
+          request.scopeHash !== scopeHash ||
+          request.managerInvocation !== original.invocation ||
+          request.pid !== original.pid ||
+          request.artifactSha256 !== engineeringArtifactHash(descriptor, original.artifact) ||
+          !same(await inspect(), original.artifact)
+        )
+          deny();
+        candidate = { ...original, action: 'collect-stop', dispatchedNoEffect: true, recovery };
+      } else candidate = { ...neverDispatchedArtifact(before, scopeHash, descriptor.sourceCommit), recovery };
       if (!same(before, readSupervisedReleaseObservation(id))) deny();
-      assertNoEngineeringIntent(root, e);
+      assertNoEngineeringIntent(root, e, dispatched);
       readEngineeringRecoveryManifest({
         root,
         scopeHash,
@@ -510,6 +543,7 @@ async function run(action, id) {
       decision: read('operator/stop-decision'),
       fence: read('operator/stop-fence'),
       binding: read('activation/stop-completion', e.controllerUid),
+      descriptor,
     });
     const issuedAt = Date.now(),
       ticket = { ...expected, issuedAt, validUntil: issuedAt + 45000 };

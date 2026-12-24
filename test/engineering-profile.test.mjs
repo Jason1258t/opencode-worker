@@ -528,6 +528,46 @@ test('engineering consumed never-dispatched stop binds exact empty artifact and 
     engineering: { request: r, devId: e.devId, descriptor: f.descriptor },
   };
   assert.ok(terminalPacket({ ...params, witness: envelope(record, authority.privateKey) }).controller.signature);
+  // Retain genuine nonempty generated artifact only for explicit root dispatched-no-effect recovery.
+  const file = f.spec.documents.files[0],
+    content = 'export const n = 2;\n';
+  const artifact = {
+    sourceCommit: candidate.artifact.sourceCommit,
+    changes: [{ file: file.path, before: file.sha256, after: hash(content), content }],
+  };
+  const dispatched = { ...candidate, dispatchedNoEffect: true, invocation: 'c'.repeat(32), pid: '123', artifact };
+  const dispatchedExpected = engineeringStopRemainder({
+    ...args,
+    descriptor: f.descriptor,
+    candidate: dispatched,
+    decision: { ...decision, approvedDigest: hash(JSON.stringify(artifact)) },
+  });
+  const dispatchedTicket = { ...dispatchedExpected, issuedAt, validUntil: ticket.validUntil };
+  const dispatchedSignature = sign(null, counterData(p, dispatchedTicket), operator.privateKey).toString('base64');
+  const retained = {
+    ...record,
+    artifact,
+    remainder: dispatchedExpected.remainder,
+    remainderSignature: dispatchedSignature,
+  };
+  assert.throws(() => terminalPacket({ ...params, witness: envelope(retained, authority.privateKey) }));
+  assert.ok(
+    terminalPacket({
+      ...params,
+      engineering: { ...params.engineering, dispatchedNoEffect: true },
+      witness: envelope(retained, authority.privateKey),
+    }).controller.signature,
+  );
+  assert.throws(() =>
+    engineeringStopRemainder({
+      ...args,
+      descriptor: f.descriptor,
+      candidate: { ...dispatched, pid: null },
+      decision: { ...decision, approvedDigest: hash(JSON.stringify(artifact)) },
+    }),
+  );
+  assert.throws(() => engineeringStopRemainder({ ...args, descriptor: f.descriptor, candidate: dispatched }));
+
   assert.throws(() =>
     terminalPacket({ ...params, witness: envelope({ ...record, safeRemainder: false }, authority.privateKey) }),
   );
@@ -556,6 +596,27 @@ test('root collected no-dispatch artifact is the only engineering stop request i
   const cancellation = { schema: 1, scopeHash, boot: currentBoot, managerInvocation: null };
   const args = { candidate, cancellation, e, scopeHash, currentBoot };
   assert.equal(engineeringStopRequested(args), true);
+  const file = f.spec.documents.files[0],
+    content = 'export const n=2;\n',
+    artifact = {
+      sourceCommit: e.request.engineeringScope.sourceCommit,
+      changes: [{ file: file.path, before: file.sha256, after: hash(content), content }],
+    };
+  const dispatched = { ...candidate, dispatchedNoEffect: true, invocation: 'f'.repeat(32), pid: '123', artifact };
+  const dispatchedArgs = {
+    ...args,
+    descriptor: f.descriptor,
+    candidate: dispatched,
+    cancellation: { ...cancellation, managerInvocation: dispatched.invocation },
+  };
+  assert.equal(engineeringStopRequested(dispatchedArgs), true);
+  assert.throws(() => engineeringStopRequested({ ...dispatchedArgs, cancellation }));
+  assert.throws(() =>
+    engineeringStopRequested({
+      ...dispatchedArgs,
+      candidate: { ...dispatched, artifact: { ...artifact, changes: [] } },
+    }),
+  );
   for (const bad of [
     { ...args, candidate: { ...candidate, scopeHash: 'f'.repeat(64) } },
     { ...args, candidate: { ...candidate, pid: '123' } },
