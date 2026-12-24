@@ -347,3 +347,24 @@ test('engineering witness tracks longer bounded runner but never extends physica
   );
   assert.equal(supervisedWitnessDeadline(e, null), now + 960000);
 });
+
+test('root approved public Git registry supports another exact repository and rejects duplicate or substituted pins', async () => {
+  const { matchEngineeringGitAccess, validateEngineeringGitRegistry, GITHUB_ENGINEERING_HOST_SHA256 } =
+    await import('../src/common/index.mjs');
+  const pin = {
+    mode: 'ssh-deploy-public-read-v1',
+    repository: 'Jason1258t/opencode-worker',
+    deployKeyId: 174332006,
+    keyFingerprint: 'sKF1nK8FBk/19Yv6GCCrBAX5kcalEIY34WW35KQlJGQ',
+    knownHostsSha256: GITHUB_ENGINEERING_HOST_SHA256,
+  };
+  const registry = { schema: 1, revision: 1, entries: [pin] };
+  assert.deepEqual(matchEngineeringGitAccess(pin, pin.repository, registry), pin);
+  assert.throws(() => matchEngineeringGitAccess(pin, pin.repository));
+  assert.throws(() => matchEngineeringGitAccess({ ...pin, deployKeyId: 1 }, pin.repository, registry));
+  assert.throws(() => matchEngineeringGitAccess(pin, 'Jason1258t/unknown', registry));
+  assert.throws(() =>
+    validateEngineeringGitRegistry({ ...registry, entries: [pin, { ...pin, repository: 'Jason1258t/other' }] }),
+  );
+  assert.throws(() => validateEngineeringGitRegistry({ ...registry, entries: [{ ...pin, privateKey: 'no' }] }));
+});

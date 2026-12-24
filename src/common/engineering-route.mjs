@@ -3,6 +3,7 @@ import { constants, openSync, fstatSync, readFileSync, closeSync, lstatSync, rea
 import { join, dirname } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { validateEngineeringScope, engineeringSourcePath } from './engineering-scope.mjs';
+import { readRootMigrationFile } from './engineering-migration.mjs';
 const deny = () => {
   throw Error('Не подтверждён инженерный delivery checker');
 };
@@ -11,8 +12,8 @@ const hash = (v) => createHash('sha256').update(v).digest('hex');
 const hex = (v) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const uid = (v) => Number.isSafeInteger(v) && v > 0;
 export const ENGINEERING_ADAPTER = '/opt/opencode-worker/src/app/engineering-delivery.mjs';
-// The alternate transport is explicitly root-pinned and limited to the two
-// already-authorized public repositories. No model or task may choose Git auth.
+// Alternate transport is always pinned by protected root policy; the two
+// historical pins remain a compatibility default when no registry exists.
 export const GITHUB_ENGINEERING_HOST_LINE =
   'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n';
 export const GITHUB_ENGINEERING_HOST_SHA256 = hash(GITHUB_ENGINEERING_HOST_LINE);
@@ -20,18 +21,61 @@ const deployment = Object.freeze({
   'Jason1258t/tfc-scripts': [173084881, 'oKIl+FypBDxFsO/xJWZ8gVw6J97Ls5CXSeswqdqxetw'],
   'Jason1258t/tfc-server': [173084875, 'o94VICt1qnWXtrRX6CSNL91e/pBH5ZNZiUOXXPB26SU'],
 });
-export function validateEngineeringGitAccess(access, repository) {
-  if (access === undefined) return null;
+const gitRegistryPath = '/etc/ocw/engineering-git-registry.json';
+function checkGitAccess(access) {
+  return (
+    exact(access, ['mode', 'repository', 'deployKeyId', 'keyFingerprint', 'knownHostsSha256']) &&
+    access.mode === 'ssh-deploy-public-read-v1' &&
+    typeof access.repository === 'string' &&
+    /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$/.test(access.repository) &&
+    !access.repository.includes('..') &&
+    !access.repository.endsWith('.git') &&
+    uid(access.deployKeyId) &&
+    typeof access.keyFingerprint === 'string' &&
+    /^[A-Za-z0-9+/]{43}$/.test(access.keyFingerprint) &&
+    Buffer.from(access.keyFingerprint + '=', 'base64')
+      .toString('base64')
+      .replace(/=+$/, '') === access.keyFingerprint &&
+    access.knownHostsSha256 === GITHUB_ENGINEERING_HOST_SHA256
+  );
+}
+export function validateEngineeringGitRegistry(value) {
   if (
-    !exact(access, ['mode', 'repository', 'deployKeyId', 'keyFingerprint', 'knownHostsSha256']) ||
-    access.mode !== 'ssh-deploy-public-read-v1' ||
-    repository !== access.repository ||
+    !exact(value, ['schema', 'revision', 'entries']) ||
+    value.schema !== 1 ||
+    !uid(value.revision) ||
+    !Array.isArray(value.entries) ||
+    !value.entries.length ||
+    value.entries.length > 128 ||
+    !value.entries.every(checkGitAccess)
+  )
+    deny();
+  for (const field of ['repository', 'deployKeyId', 'keyFingerprint'])
+    if (new Set(value.entries.map((e) => e[field])).size !== value.entries.length) deny();
+  return structuredClone(value);
+}
+// Pure selector used only after independently loading protected root policy.
+export function matchEngineeringGitAccess(access, repository, registry) {
+  if (!checkGitAccess(access) || repository !== access.repository) deny();
+  if (registry !== undefined) {
+    const pin = validateEngineeringGitRegistry(registry).entries.find((e) => e.repository === repository);
+    if (!same(pin, access)) deny();
+  } else if (
     deployment[repository]?.[0] !== access.deployKeyId ||
-    deployment[repository]?.[1] !== access.keyFingerprint ||
-    access.knownHostsSha256 !== GITHUB_ENGINEERING_HOST_SHA256
+    deployment[repository]?.[1] !== access.keyFingerprint
   )
     deny();
   return access;
+}
+export function validateEngineeringGitAccess(access, repository) {
+  if (access === undefined) return null;
+  const st = lstatSync(gitRegistryPath, { throwIfNoEntry: false });
+  if (!st) return matchEngineeringGitAccess(access, repository);
+  if ((st.mode & 0o7777) !== 0o444) deny();
+  const registry = JSON.parse(
+    new TextDecoder('utf-8', { fatal: true }).decode(readRootMigrationFile(gitRegistryPath, 65536)),
+  );
+  return matchEngineeringGitAccess(access, repository, registry);
 }
 export function validateEngineeringManifest({ manifest, scopeHash, e, roles, pins }) {
   const s = validateEngineeringScope(e.request, e.devId);
