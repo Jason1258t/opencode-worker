@@ -407,6 +407,33 @@ export function demandProbeKey({ task, row, route, registrySha256 }) {
     .digest('hex');
 }
 
+// A reservation is a single winner even when two root invocations have
+// byte-identical timestamps. A partial write is permanently held; the caller
+// may start the unit only after the new directory entry is durable.
+export function claimDemandProbe(path, value) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    writeFileSync(fd, JSON.stringify(value));
+    fchmodSync(fd, 0o444);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  const parent = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    fsyncSync(parent);
+  } finally {
+    closeSync(parent);
+  }
+  return true;
+}
+
 async function refreshDemandedRoute(demand, registrySha256, guard) {
   const key = demandProbeKey({ ...demand, registrySha256 });
   if (!key || Date.now() >= demand.route.freeUntil || !(await guard())) return false;
@@ -453,16 +480,19 @@ async function refreshDemandedRoute(demand, registrySha256, guard) {
   // Persist the attempt BEFORE any paid/free network side effect. A crash or
   // unknown response holds this exact queue generation instead of repeating.
   const startedAt = Date.now();
-  immutableWrite(stamp, {
-    schema: 1,
-    key,
-    queueId: demand.task.id,
-    devId: demand.row.id,
-    generation: demand.row.queueGeneration,
-    registrySha256,
-    modelId: demand.route.modelId,
-    startedAt,
-  });
+  if (
+    !claimDemandProbe(stamp, {
+      schema: 1,
+      key,
+      queueId: demand.task.id,
+      devId: demand.row.id,
+      generation: demand.row.queueGeneration,
+      registrySha256,
+      modelId: demand.route.modelId,
+      startedAt,
+    })
+  )
+    return false;
   await systemctl(['start', unit], 55000);
   if ((await systemctl(['show', '--value', '-p', 'Result', unit])) !== 'success') return false;
   const output = '/run/ocw-' + provider + '-route-probe.json',

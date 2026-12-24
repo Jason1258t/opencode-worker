@@ -226,6 +226,22 @@ test('native selector respects canonical order, active/held/paused executor and 
   );
 });
 
+test('demand probe reservation admits only the exclusive file creator even with identical bytes', async (t) => {
+  const { claimDemandProbe } = await import('../src/app/engineering-provisioner.mjs');
+  const { mkdtempSync, readFileSync, rmSync, lstatSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'demand-probe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'stamp.json'),
+    value = { schema: 1, startedAt: now };
+  assert.equal(claimDemandProbe(path, value), true);
+  assert.equal(claimDemandProbe(path, value), false);
+  assert.equal(claimDemandProbe(path, { ...value, startedAt: now + 1 }), false);
+  assert.deepEqual(JSON.parse(readFileSync(path)), value);
+  assert.equal(lstatSync(path).mode & 0o777, 0o444);
+});
+
 test('native renderer produces fixed draft and validates exact manager fingerprint before seal', async () => {
   const { renderEngineeringNative } = await import('../src/app/engineering-native-layout.mjs');
   const { createHash, generateKeyPairSync } = await import('node:crypto');
