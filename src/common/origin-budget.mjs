@@ -8,13 +8,14 @@ const check = (v) => {
   if (!v) throw Error('Origin cumulative budget held');
 };
 export function priorOriginBudget(seed, records = []) {
-  if (seed.origin === 'new-origin' || seed.origin === 'post-audit-new-origin') return { calls: 0, outputReserved: 0 };
+  if (seed.origin === 'new-origin' || seed.origin === 'post-audit-new-origin')
+    return { calls: 0, outputReserved: 0, carried: false };
   check(seed.origin === 'post-audit-successor');
   const matches = records.filter((p) => same(p.seed, seed));
   check(matches.length === 1);
   const predecessor = matches[0].proof.predecessor,
     b = predecessor?.budget;
-  if (b) return { calls: b.usedCalls, outputReserved: b.usedOutputReserved };
+  if (b) return { calls: b.usedCalls, outputReserved: b.usedOutputReserved, carried: true };
   // Older valid signed records could only follow no-dispatch (or no native
   // enrollment) closures. They never authorized a nonnull manager/PID.
   check(
@@ -24,7 +25,7 @@ export function priorOriginBudget(seed, records = []) {
         predecessor.physical.managerInvocation === null &&
         predecessor.physical.pid === null),
   );
-  return { calls: 0, outputReserved: 0 };
+  return { calls: 0, outputReserved: 0, carried: false };
 }
 export function makeOriginBudget(seed, records, physical, ledger = null) {
   const prior = priorOriginBudget(seed, records),
@@ -53,7 +54,7 @@ export function validateOriginBudget(b, seed, records, physical) {
   const prior = priorOriginBudget(seed, records),
     dispatched = physical?.managerInvocation != null;
   if (!b) {
-    check(!dispatched && prior.calls === 0 && prior.outputReserved === 0);
+    check(!dispatched && !prior.carried && prior.calls === 0 && prior.outputReserved === 0);
     return null;
   }
   check(
@@ -102,7 +103,7 @@ export function remainingOriginBudget(records, queueId) {
   const record = matches[0],
     predecessor = record.proof.predecessor,
     budget = predecessor?.budget;
-  if (!budget || budget.usedCalls === 0) return null;
+  if (!budget) return null;
   const prior = predecessor.retirement ?? predecessor.registrationOnly?.finalEnvelope.record.candidate.request;
   check(prior && prior.generation + 1 === record.seed.generation && prior.queueId !== queueId);
   const closureSha256 =

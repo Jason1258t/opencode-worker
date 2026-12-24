@@ -311,7 +311,11 @@ export async function readSuccessorEvidence(seed, retirement, { origin, refPrefi
     check(
       same(physical, readReleasedReservation(retirement.id)) && same(dispatchedStop, readDispatchedStop(ctx, physical)),
     );
-  } else if (prior.calls > 0) budget = makeOriginBudget(seed, priorRecords, physical);
+  } else if (
+    prior.carried ||
+    (retirement.kind === 'stopped' && lstatSync(join(root, 'candidate.json'), { throwIfNoEntry: false }))
+  )
+    budget = makeOriginBudget(seed, priorRecords, physical);
   return {
     seedSha256: originDigest(JSON.stringify(seed)),
     retirement,

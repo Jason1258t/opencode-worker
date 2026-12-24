@@ -213,6 +213,6 @@ export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin
   return {
     seedSha256: originDigest(JSON.stringify(seed)),
     registrationOnly: evidence,
-    ...(prior.calls > 0 && { budget: makeOriginBudget(seed, priorRecords, null) }),
+    ...(prior.carried && { budget: makeOriginBudget(seed, priorRecords, null) }),
   };
 }
