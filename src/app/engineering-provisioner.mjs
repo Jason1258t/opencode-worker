@@ -369,17 +369,33 @@ export function freshRouteEvidence(evidence, route, registrySha256, now) {
   );
 }
 
-// Only the already owner-approved independent synthetic Sybil tool probe is
+// Only the already owner-approved independent synthetic tool probes are
 // eligible. No generic arbitrary command, secret scope, or provider fallback.
+function approvedProbeRoute(route) {
+  if (route.freeUntil !== 1798711200000) return null;
+  if (
+    route.executorId === 'freellmapi' &&
+    route.providerId === 'sybil' &&
+    route.gatewayId === 'sybil-api' &&
+    route.modelId === 'sybil-1214' &&
+    route.networkProfile === 'direct-sybil' &&
+    route.upstreamModel === 'deepseek-ai/DeepSeek-V4.1-Flash-1214'
+  )
+    return 'sybil';
+  if (
+    route.executorId === 'main' &&
+    route.providerId === 'nvidia' &&
+    route.gatewayId === 'nvidia-api' &&
+    route.modelId === 'nvidia-nemotron-super' &&
+    route.networkProfile === 'nvidia-tunnel' &&
+    route.upstreamModel === 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+  )
+    return 'nvidia';
+  return null;
+}
 export function demandProbeKey({ task, row, route, registrySha256 }) {
   if (
-    route.executorId !== 'freellmapi' ||
-    route.providerId !== 'sybil' ||
-    route.gatewayId !== 'sybil-api' ||
-    route.modelId !== 'sybil-1214' ||
-    route.networkProfile !== 'direct-sybil' ||
-    route.upstreamModel !== 'deepseek-ai/DeepSeek-V4.1-Flash-1214' ||
-    route.freeUntil !== 1798711200000 ||
+    !approvedProbeRoute(route) ||
     !/^[a-f0-9]{64}$/.test(registrySha256) ||
     task.id === undefined ||
     row.id !== task.devId ||
@@ -398,14 +414,26 @@ async function refreshDemandedRoute(demand, registrySha256, guard) {
   rootMigrationDirectory(dir);
   const stamp = join(dir, '.demand-' + key + '.json');
   if (lstatSync(stamp, { throwIfNoEntry: false })) return false;
-  const probeUnit = '/etc/systemd/system/ocw-sybil-route-probe.service';
-  const probeProgram = '/opt/ocw-route-probe/sybil-probe.mjs';
-  for (const [path, expected] of [
-    [probeUnit, '5129b41e4b6f61b11041b9656dd6d454f58c442594511769751fcdad56aea84f'],
-    [probeProgram, 'e806c642a7fd31a0a955e4d38ef40244a4cbf7c1ee28d337f92dfa592d614e51'],
-  ]) {
-    if (createHash('sha256').update(readRootMigrationFile(path, 65536)).digest('hex') !== expected) deny();
-  }
+  const provider = approvedProbeRoute(demand.route),
+    unit = 'ocw-' + provider + '-route-probe.service';
+  const probeUnit = '/etc/systemd/system/' + unit;
+  if (provider === 'sybil') {
+    const probeProgram = '/opt/ocw-route-probe/sybil-probe.mjs';
+    for (const [path, expected] of [
+      [probeUnit, '5129b41e4b6f61b11041b9656dd6d454f58c442594511769751fcdad56aea84f'],
+      [probeProgram, 'e806c642a7fd31a0a955e4d38ef40244a4cbf7c1ee28d337f92dfa592d614e51'],
+    ]) {
+      if (createHash('sha256').update(readRootMigrationFile(path, 65536)).digest('hex') !== expected) deny();
+    }
+  } else if (provider === 'nvidia') {
+    if (
+      !readRootMigrationFile(probeUnit, 65536).equals(
+        readRootMigrationFile('/opt/opencode-worker/deploy/engineering-provisioner/' + unit, 65536),
+      )
+    )
+      deny();
+    readRootMigrationFile('/opt/opencode-worker/tools/nvidia-route-probe.mjs', 65536);
+  } else deny();
   const systemctl = async (args, timeout = 10000) => {
     const r = await run('/usr/bin/systemctl', args, {
       env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
@@ -415,7 +443,6 @@ async function refreshDemandedRoute(demand, registrySha256, guard) {
     if (r.code !== 0 || r.timedOut) deny();
     return r.stdout.trim();
   };
-  const unit = 'ocw-sybil-route-probe.service';
   if (
     (await systemctl(['show', '--value', '-p', 'FragmentPath', unit])) !== probeUnit ||
     (await systemctl(['show', '--value', '-p', 'DropInPaths', unit])) !== '' ||
@@ -438,7 +465,7 @@ async function refreshDemandedRoute(demand, registrySha256, guard) {
   });
   await systemctl(['start', unit], 55000);
   if ((await systemctl(['show', '--value', '-p', 'Result', unit])) !== 'success') return false;
-  const output = '/run/ocw-sybil-route-probe.json',
+  const output = '/run/ocw-' + provider + '-route-probe.json',
     st = lstatSync(output);
   if (st.uid !== 0 || (st.mode & 0o7777) !== 0o600) return false;
   const evidence = decode(readRootMigrationFile(output, 16384));
