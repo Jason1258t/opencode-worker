@@ -51,7 +51,11 @@ export function validateEngineeringGitRegistry(value) {
   )
     deny();
   for (const field of ['repository', 'deployKeyId', 'keyFingerprint'])
-    if (new Set(value.entries.map((e) => e[field])).size !== value.entries.length) deny();
+    if (
+      new Set(value.entries.map((e) => (field === 'repository' ? e[field].toLowerCase() : e[field]))).size !==
+      value.entries.length
+    )
+      deny();
   return structuredClone(value);
 }
 // Pure selector used only after independently loading protected root policy.
