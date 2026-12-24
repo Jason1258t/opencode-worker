@@ -10,13 +10,14 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { registrationArchive, readRegistrationFile } from '../../supervised-registration.mjs';
 import { checkLaunchRoles } from '../../supervised-launcher.mjs';
 import { engineeringStopRemainder, checkCounter, envelope } from '../../supervised-review.mjs';
-import { pairSigningKey } from '../../supervised-pair.mjs';
+import { pairSigningKey, acceptedRecoveryScope } from '../../supervised-pair.mjs';
 import { brokerCommand } from '../../supervised-broker-cli.mjs';
 import { readSupervisedReleaseObservation } from '../../supervised-broker.mjs';
 import { createTaskServiceClient } from '../../task-service-client.mjs';
 import { publishProtectedSocket } from '../../protected-socket-publication.mjs';
 import {
   ENGINEERING_PROFILE,
+  canonicalEngineeringJson,
   ENGINEERING_EVIDENCE_BYTES,
   engineeringDescriptor,
   engineeringArtifactHash,
@@ -30,6 +31,8 @@ import {
   prepareTrustedEngineering,
   executeTrustedEngineering,
   attestTrustedEngineeringEffect,
+  readHistoricalEngineeringEffect,
+  verifyTrustedEngineeringReceipt,
 } from '../delivery/index.mjs';
 const deny = () => {
   throw Error('Engineering delivery held');
@@ -65,7 +68,9 @@ function context(id, recovering = false) {
     readRegistrationFile(
       join(root, name + '.json'),
       0,
-      ['operator/artifact', 'operator/stop-artifact'].includes(name) ? ENGINEERING_EVIDENCE_BYTES : 65536,
+      ['operator/artifact', 'operator/stop-artifact', 'operator/witness'].includes(name)
+        ? ENGINEERING_EVIDENCE_BYTES
+        : 65536,
     ).data;
   const pins = read('execution-pins'),
     roles = checkLaunchRoles(read('launch-roles'), ctx);
@@ -76,7 +81,9 @@ function context(id, recovering = false) {
     request: e.request,
     files: spec.documents.files.map((f) => f.path),
   });
-  const candidate = recovering ? read('operator/stop-artifact') : undefined;
+  const candidate = recovering
+    ? read(recovering === 'accepted' ? 'operator/accepted-recovery-request' : 'operator/stop-artifact')
+    : undefined;
   if (recovering && !candidate.recovery) deny();
   const { manifest, manifestSha256 } = recovering
     ? readEngineeringRecoveryManifest({ root, scopeHash, e, roles: fullRoles, pins, recovery: candidate.recovery })
@@ -614,10 +621,67 @@ async function semanticServer(ctx) {
   });
 }
 async function main(action, id) {
-  const ctx = context(id, action === 'no-effect'),
+  const accepted = ['accepted-recovery-operator', 'accepted-recovery-reader'].includes(action);
+  const ctx = context(id, accepted ? 'accepted' : action === 'no-effect'),
     { root, e, roles, pins, manifestSha256 } = ctx,
     uid = process.getuid();
   const readiness = () => readEngineeringRoute({ root, scopeHash: ctx.scopeHash, e, roles, pins, fresh: false });
+  if (accepted) {
+    const operator = action === 'accepted-recovery-operator';
+    if (uid !== (operator ? roles.operatorUid : roles.effectUid)) deny();
+    const request = ctx.read('operator/accepted-recovery-request'),
+      scope = acceptedRecoveryScope({
+        scope: ctx.read('operator/accepted-recovery-scope'),
+        witness: ctx.read('operator/witness'),
+        p: pins,
+        e,
+      }),
+      candidate = ctx.read('operator/artifact'),
+      decision = ctx.read('operator/decision'),
+      prepared = ctx.read('operator/engineering-prepared'),
+      approval = ctx.read('operator/approval'),
+      receipt = ctx.read('operator/engineering-receipt');
+    if (
+      request.scopeHash !== ctx.scopeHash ||
+      request.reportId !== scope.binding.reportId ||
+      request.completionId !== scope.binding.completionId ||
+      request.artifactSha256 !== scope.artifactSha256 ||
+      candidate.scopeHash !== ctx.scopeHash ||
+      decision.reportId !== scope.binding.reportId ||
+      decision.completionId !== scope.binding.completionId ||
+      !same(scope.binding, readRegistrationFile(join(root, 'activation/completion.json'), e.controllerUid, 16384).data)
+    )
+      deny();
+    const c = {
+      request: e.request,
+      devId: e.devId,
+      taskRef: e.ref,
+      files: ctx.descriptor.files,
+      scopeHash: ctx.scopeHash,
+      pairScope: pins.pairScope,
+      reportId: decision.reportId,
+      requiredChecks: ctx.manifest.requiredChecks,
+    };
+    const params = { context: c, artifact: candidate.artifact, prepared, approval, receipt };
+    const effect = operator
+      ? verifyTrustedEngineeringReceipt(params)
+      : await readHistoricalEngineeringEffect({ ...params, readOnly: (await route(ctx, true)).adapter });
+    if (
+      !same(effect, scope.effect) ||
+      !same(request, ctx.read('operator/accepted-recovery-request')) ||
+      !same(scope, ctx.read('operator/accepted-recovery-scope'))
+    )
+      deny();
+    acceptedRecoveryScope({ scope, witness: ctx.read('operator/witness'), p: pins, e });
+    return {
+      scope,
+      signature: sign(
+        null,
+        Buffer.from(canonicalEngineeringJson(scope)),
+        pairSigningKey(pins, operator ? 14 : 16),
+      ).toString('base64'),
+    };
+  }
   if (action === 'serve-semantic') return semanticServer(ctx);
   if (action === 'no-effect') {
     // Separate effect-authority identity, read-only canonical Git route. No

@@ -1,4 +1,10 @@
-import { ENGINEERING_PROFILE, validateEngineeringScope, ENGINEERING_DOCUMENT_BYTES } from './src/common/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  validateEngineeringScope,
+  ENGINEERING_DOCUMENT_BYTES,
+  canonicalEngineeringJson,
+  ENGINEERING_EVIDENCE_BYTES,
+} from './src/common/index.mjs';
 import { createPrivateKey, createPublicKey, createHash, sign, verify, X509Certificate } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { createServer as httpsServer } from 'node:https';
@@ -49,7 +55,7 @@ export function pairRequest(request, p, e) {
       !same(scope, p.pairScope) ||
       !Number.isSafeInteger(issued) ||
       issued > Date.now() ||
-      Date.now() - issued > 5000
+      Date.now() - issued > (stage === 'terminal' && e.request.profileId === ENGINEERING_PROFILE ? 10000 : 5000)
     )
       deny();
     phase = stage;
@@ -187,6 +193,80 @@ function handler(route) {
   };
 }
 
+// The only stopped-controller signature exception: freshly co-signed recovery of the
+// exact original accepted effect. No start, consume, stop remainder or new fence.
+export function acceptedRecoveryScope({ scope, witness, p, e, now = Date.now() }) {
+  const old = JSON.parse(witness.payload);
+  const record = old.record;
+  if (
+    e.request.profileId !== ENGINEERING_PROFILE ||
+    old.protocol !== 'ocw-ordinary-v1' ||
+    old.source !== 'witness' ||
+    !verify(null, Buffer.from(witness.payload), publicKey(p.pairScope[16]), Buffer.from(witness.signature, 'base64')) ||
+    record.outcome !== 'success' ||
+    record.acceptance !== 'verified' ||
+    record.requiredDelivery !== 'verified' ||
+    record.noIrreversibleEffect !== false ||
+    !record.effect ||
+    record.invocation !== e.request.invocation ||
+    record.binding?.start?.claimIdentity !== e.request.claimIdentity ||
+    !same(scope, {
+      schema: 1,
+      kind: 'engineering-accepted-recovery-v1',
+      binding: record.binding,
+      invocation: record.invocation,
+      artifactSha256: record.effect.artifactSha256,
+      effect: record.effect,
+      issuedAt: scope.issuedAt,
+      validUntil: scope.validUntil,
+    }) ||
+    !Number.isSafeInteger(scope.issuedAt) ||
+    !Number.isSafeInteger(scope.validUntil) ||
+    scope.issuedAt <= record.issuedAt ||
+    scope.issuedAt > now ||
+    scope.validUntil <= now ||
+    scope.validUntil - scope.issuedAt > 90000
+  )
+    deny();
+  return scope;
+}
+export function acceptedRecoveryPair({ proof, witness, p, e, binding, now = Date.now() }) {
+  const scope = acceptedRecoveryScope({ scope: proof.scope, witness, p, e, now });
+  if (
+    !same(Object.keys(proof).sort(), ['effectSignature', 'operatorSignature', 'scope']) ||
+    !same(scope.binding.start, binding.start) ||
+    scope.binding.principal !== binding.principal ||
+    scope.binding.completionId !== binding.completionId ||
+    scope.binding.fence !== binding.fence
+  )
+    deny();
+  const data = Buffer.from(canonicalEngineeringJson(scope));
+  for (const [name, index] of [
+    ['operatorSignature', 14],
+    ['effectSignature', 16],
+  ]) {
+    const sig = Buffer.from(proof[name] ?? '', 'base64');
+    if (
+      sig.length !== 64 ||
+      sig.toString('base64') !== proof[name] ||
+      !verify(null, data, publicKey(p.pairScope[index]), sig)
+    )
+      deny();
+  }
+  return true;
+}
+function stoppedAcceptedRecovery(id, p, e, binding) {
+  const { root } = loadDispatchEnrollment(id);
+  const read = (name, limit) => readRegistrationFile(join(root, 'operator', name + '.json'), 0, limit).data;
+  return acceptedRecoveryPair({
+    proof: read('accepted-recovery-proof', 65536),
+    witness: read('witness', ENGINEERING_EVIDENCE_BYTES),
+    p,
+    e,
+    binding,
+  });
+}
+
 export async function publishControllerSigner(id, intent) {
   const initial = context(id, false),
     { p, e, path, gid } = initial;
@@ -205,7 +285,7 @@ export async function publishControllerSigner(id, intent) {
         operation !== 'attest' ||
         row?.id !== id ||
         row.scope_hash !== p.target.rootScopeHash ||
-        row.stop ||
+        (row.stop && !(phase === 'terminal' && stoppedAcceptedRecovery(id, p, e, binding))) ||
         row.phase !== { start: 'start-intent', consume: 'consume-intent', terminal: 'registered' }[phase] ||
         (phase !== 'start' && !same(intent.receipt(), binding.start))
       )

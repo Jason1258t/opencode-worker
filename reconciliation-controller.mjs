@@ -327,7 +327,10 @@ export function openReconciliationController({
     if (!row?.intent) return;
     const intent = intentFor(row);
     outbox.enqueue(intent);
-    if (row.state === 'committed') outbox.settle(intent, JSON.parse(row.outcome));
+    if (row.state === 'committed') {
+      if (row.reason === 'historical-accepted-recovery') outbox.recoverAccepted(intent, JSON.parse(row.outcome));
+      else outbox.settle(intent, JSON.parse(row.outcome));
+    }
     if (row.state === 'held') outbox.hold(intent, token[row.reason] ?? token.proofHold);
   }
 
@@ -336,6 +339,29 @@ export function openReconciliationController({
     // acknowledgement. Only Pack can order the stop against an in-flight terminal POST.
     beginStop.run(reason);
     let row = get();
+    // A previous fail-closed revoke can later acquire a verified historical
+    // accepted-effect receipt. Read-only recovery is exact (same immutable intent),
+    // never a new arm/send. No legacy or no-effect held intent is reopened.
+    if (
+      scope.profileId === ENGINEERING_PROFILE &&
+      row?.intent &&
+      row.expected === 'review' &&
+      ['stopping', 'held'].includes(row.state)
+    ) {
+      const intent = intentFor(row);
+      let receipt;
+      try {
+        receipt = validateTerminalReconciliationReceipt(await tracker.readReceipt(intent), intent);
+      } catch {}
+      if (receipt?.status === 'review') {
+        db.prepare(
+          "update canary set state='committed',reason='historical-accepted-recovery',outcome=?,lease=null,lease_until=null where id=1 and state in ('stopping','held') and intent=? and expected='review'",
+        ).run(JSON.stringify(receipt), row.intent);
+        row = get();
+        flush(row);
+        return summary(row);
+      }
+    }
     if (row?.state !== 'stopping') return summary(row);
     let control;
     try {

@@ -418,7 +418,8 @@ export function openTerminalReconciliationOutbox(filename) {
   const db = new DatabaseSync(filename);
   db.exec(`pragma journal_mode=wal;
     create table if not exists completion_intents (
-      claim_identity text primary key, completion_id text not null unique, payload text not null, settled text)`);
+      claim_identity text primary key, completion_id text not null unique, payload text not null, settled text);
+    create table if not exists completion_recoveries (claim_identity text primary key, completion_id text not null unique, receipt text not null)`);
   const select = db.prepare('select * from completion_intents where claim_identity=?');
   const append = db.prepare(
     'insert into completion_intents values (?,?,?,NULL) on conflict(claim_identity) do nothing',
@@ -456,6 +457,32 @@ export function openTerminalReconciliationOutbox(filename) {
       if (!validIntent(intent) || !terminalReceipt({ receipt }, intent))
         throw new TypeError('Invalid terminal receipt');
       closeIntent(intent, JSON.stringify(terminalReceipt({ receipt }, intent)));
+    },
+    recoverAccepted(intent, receipt) {
+      const verified = terminalReceipt({ receipt }, intent);
+      if (!validIntent(intent) || verified?.status !== 'review')
+        throw new TypeError('Invalid historical accepted receipt');
+      const row = select.get(intent.claimIdentity),
+        encoded = JSON.stringify(verified);
+      if (
+        row?.completion_id !== intent.completionId ||
+        !INTENT_KEYS.split(',').every((key) => JSON.parse(row.payload)[key] === intent[key])
+      )
+        throw Error('Recovery is not for original intent');
+      const old = row.settled === null ? null : JSON.parse(row.settled);
+      if (old && old.state !== 'held' && row.settled !== encoded)
+        throw Error('Recovery conflicts with terminal result');
+      db.prepare('insert into completion_recoveries values (?,?,?) on conflict(claim_identity) do nothing').run(
+        intent.claimIdentity,
+        intent.completionId,
+        encoded,
+      );
+      const recovery = db
+        .prepare('select * from completion_recoveries where claim_identity=?')
+        .get(intent.claimIdentity);
+      if (recovery?.completion_id !== intent.completionId || recovery.receipt !== encoded)
+        throw Error('Recovery differs from prior receipt');
+      if (row.settled === null) settle.run(encoded, intent.claimIdentity, intent.completionId);
     },
     hold(intent, reason) {
       if (!['conflict', 'held', 'rejected', 'attempt-budget-exhausted'].includes(reason))

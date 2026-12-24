@@ -305,6 +305,27 @@ export function publishProtectedPool(configFile, ids) {
 // Proof-only retirement of a registered native scope not yet admitted into
 // membership. Match the root candidate, registration, native documents and
 // exclusive local incarnation; never add/remove a slot in this branch.
+export function exactWithdrawnLocalIntent(intents, e, scope, row) {
+  if (intents.length === 0) return true;
+  if (intents.length !== 1 || !row) return false;
+  const i = intents[0],
+    t = JSON.parse(row.data),
+    r = e.request;
+  return (
+    i.id === scope &&
+    i.scope_hash === dispatchScopeHash(e) &&
+    i.queue === r.queueId &&
+    i.generation === r.generation &&
+    i.claim === r.claimIdentity &&
+    i.invocation === r.invocation &&
+    i.phase === 'withdrawn' &&
+    i.stop === 1 &&
+    i.receipt === null &&
+    row.status === 'pending' &&
+    t.trackerQueueHold === true &&
+    t.attempts.length === 0
+  );
+}
 function registeredNeverReserved(db, config, scope, uid) {
   const { root, enrollment: e } = loadDispatchEnrollment(scope);
   if (
@@ -367,16 +388,15 @@ function registeredNeverReserved(db, config, scope, uid) {
     )
       deny();
   }
-  if (
-    db.prepare("select 1 from sqlite_master where type='table' and name='supervised_intent'").get() &&
-    db
-      .prepare('select 1 from supervised_intent where id=? or claim=? or invocation=? or (queue=? and generation=?)')
-      .get(scope, e.request.claimIdentity, e.request.invocation, e.request.queueId, e.request.generation)
-  )
-    deny();
+  const intents = db.prepare("select 1 from sqlite_master where type='table' and name='supervised_intent'").get()
+    ? db
+        .prepare('select * from supervised_intent where id=? or claim=? or invocation=? or (queue=? and generation=?)')
+        .all(scope, e.request.claimIdentity, e.request.invocation, e.request.queueId, e.request.generation)
+    : [];
+  if (!exactWithdrawnLocalIntent(intents, e, scope, row)) deny();
   const permit = readRegistrationFile(join(root, 'supervisor/release-permit.json'), 0, 65536).data;
   if (permit.purpose !== 'never-reserved-withdrawal') deny();
-  return { local: row ?? null, withdrawal: readWithdrawnReservation(scope) };
+  return { local: row ?? null, intent: intents[0] ?? null, withdrawal: readWithdrawnReservation(scope) };
 }
 export function collectPoolRetirement(configFile, scope) {
   if (
