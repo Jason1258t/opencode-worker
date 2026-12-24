@@ -1,4 +1,9 @@
-import { makeOriginBudget, remainingOriginBudget, validateOriginBudget } from '../src/common/origin-budget.mjs';
+import {
+  makeOriginBudget,
+  remainingOriginBudget,
+  validateOriginBudget,
+  originBudgetMatches,
+} from '../src/common/origin-budget.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
@@ -596,6 +601,13 @@ test('audited successor needs exact retired predecessor, next canonical generati
   assert.equal(remaining.remainingCalls, 11);
   assert.equal(remaining.remainingOutputTokens, 13750);
   assert.equal(remaining.priorQueueId, old.queueId);
+  assert.equal(originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, undefined), false);
+  assert.equal(originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, remaining), true);
+  assert.equal(originBudgetMatches([{ seed: old }], old.queueId, undefined), true);
+  assert.equal(
+    originBudgetMatches([{ seed: old }, charged], charged.seed.queueId, { ...remaining, remainingCalls: 12 }),
+    false,
+  );
   assert.equal(remaining.proofSha256, charged.seed.proofSha256);
   const carried = makeOriginBudget(charged.seed, [charged], physical);
   assert.equal(carried.usedCalls, 1);

@@ -122,3 +122,9 @@ export function remainingOriginBudget(records, queueId) {
     remainingOutputTokens: budget.remainingOutputTokens,
   };
 }
+
+// Static/legacy lanes have no protected dynamic retry budget. They must not
+// admit a successor carrying an explicit remainder, even an explicit zero charge.
+export function originBudgetMatches(records, queueId, retryBudget) {
+  return same(retryBudget, remainingOriginBudget(records, queueId) ?? undefined);
+}
