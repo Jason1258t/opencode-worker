@@ -17,6 +17,7 @@ import { createTaskServiceClient } from '../../task-service-client.mjs';
 import { publishProtectedSocket } from '../../protected-socket-publication.mjs';
 import {
   ENGINEERING_PROFILE,
+  ENGINEERING_EVIDENCE_BYTES,
   engineeringDescriptor,
   engineeringArtifactHash,
   readEngineeringManifest,
@@ -60,7 +61,12 @@ function context(id, recovering = false) {
   const ctx = registrationArchive(id),
     { root, e, spec, scopeHash } = ctx;
   if (e.request.profileId !== ENGINEERING_PROFILE) deny();
-  const read = (name) => readRegistrationFile(join(root, name + '.json'), 0, 65536).data;
+  const read = (name) =>
+    readRegistrationFile(
+      join(root, name + '.json'),
+      0,
+      ['operator/artifact', 'operator/stop-artifact'].includes(name) ? ENGINEERING_EVIDENCE_BYTES : 65536,
+    ).data;
   const pins = read('execution-pins'),
     roles = checkLaunchRoles(read('launch-roles'), ctx);
   const fullRoles = { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid };

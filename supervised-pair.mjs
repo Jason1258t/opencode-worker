@@ -1,4 +1,4 @@
-import { ENGINEERING_PROFILE, validateEngineeringScope } from './src/common/index.mjs';
+import { ENGINEERING_PROFILE, validateEngineeringScope, ENGINEERING_DOCUMENT_BYTES } from './src/common/index.mjs';
 import { createPrivateKey, createPublicKey, createHash, sign, verify, X509Certificate } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { createServer as httpsServer } from 'node:https';
@@ -96,7 +96,11 @@ function context(id, observer) {
   const scopeHash = dispatchScopeHash(e);
   const read = (name) => readRegistrationFile(join(root, name + '.json'), 0, 65536).data;
   const p = read('execution-pins'),
-    spec = read('documents');
+    spec = readRegistrationFile(
+      join(root, 'documents.json'),
+      0,
+      e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_DOCUMENT_BYTES : 65536,
+    ).data;
   const roles = checkLaunchRoles(read('launch-roles'), { scopeHash, e, spec });
   const t = p.target,
     r = e.request;

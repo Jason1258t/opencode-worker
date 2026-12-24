@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { ENGINEERING_PROFILE, ENGINEERING_DOCUMENT_BYTES } from './src/common/index.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import * as fs from 'node:fs';
@@ -29,7 +30,11 @@ export function readRegistrationFile(path, uid, limit) {
 export function registrationArchive(id) {
   const { root, enrollment: e } = loadDispatchEnrollment(id);
   const scopeHash = dispatchScopeHash(e);
-  const { data: spec, hash: documentsHash } = readRegistrationFile(join(root, 'documents.json'), 0, 65536);
+  const { data: spec, hash: documentsHash } = readRegistrationFile(
+    join(root, 'documents.json'),
+    0,
+    e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_DOCUMENT_BYTES : 65536,
+  );
   validateSupervisedDocuments(spec, e);
   const directory = join(root, 'activation'),
     st = fs.lstatSync(directory);

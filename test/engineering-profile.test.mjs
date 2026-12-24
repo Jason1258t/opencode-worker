@@ -17,6 +17,7 @@ import { boundedUnitExecutionConfig, boundedOpenCodeEnvironment } from '../bound
 import { planPool } from '../supervised-plan.mjs';
 import { ordinaryContract } from '../ordinary-execution.mjs';
 import { terminalPacket, engineeringStopRequested } from '../supervised-runtime.mjs';
+import { createTerminalReconciliation } from '../terminal-reconciliation.mjs';
 import {
   reviewScope,
   neverDispatchedArtifact,
@@ -249,13 +250,48 @@ test('two independently pinned projects direct NVIDIA, no FreeLLM fallback, no s
   assert.equal(planPool({ ...input, ready: ready.map((x) => ({ ...x, model: 'freellmapi/auto:other' })) }).length, 0);
 });
 
+test('engineering native source and retained artifact accept a 52 KiB code file, reject over 64 KiB', async (t) => {
+  const f = fixture(),
+    dir = await mkdtemp('/tmp/ocw-eng-sized-');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = 'lib/public.mjs',
+    content = '//' + 'x'.repeat(52 * 1024 - 2),
+    before = '// old';
+  f.spec.documents.files = [{ path: file, text: content, sha256: hash(content) }];
+  const validated = validateSupervisedDocuments(f.spec, f.e);
+  assert.equal(validated.files[0].text.length, 52 * 1024);
+  const work = join(dir, 'runner');
+  await mkdir(join(work, 'review', 'lib'), { recursive: true, mode: 0o700 });
+  await writeFile(join(work, 'review', file), content, { mode: 0o600 });
+  const artifact = {
+    sourceCommit: f.descriptor.sourceCommit,
+    changes: [{ file, before: hash(before), after: hash(content), content }],
+  };
+  await writeFile(join(work, 'ordinary-review.json'), JSON.stringify(artifact), { mode: 0o600 });
+  const docs = {
+    ...f.spec.documents,
+    runnerUid: process.getuid(),
+    files: [{ path: file, text: before, sha256: hash(before) }],
+  };
+  assert.deepEqual(await readEngineeringCandidate(work, docs, f.descriptor), artifact);
+  const oversize = 'x'.repeat(64 * 1024 + 1);
+  f.spec.documents.files = [{ path: file, text: oversize, sha256: hash(oversize) }];
+  assert.throws(() => validateSupervisedDocuments(f.spec, f.e));
+  assert.throws(() =>
+    engineeringArtifactHash(f.descriptor, {
+      ...artifact,
+      changes: [{ ...artifact.changes[0], content: oversize, after: hash(oversize) }],
+    }),
+  );
+});
+
 test('actual code candidate reconstructs edits and terminal packet requires exact signed effect', async (t) => {
   const f = fixture();
   const dir = await mkdtemp('/tmp/ocw-eng-candidate-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const work = join(dir, 'runner');
   await mkdir(join(work, 'review', 'lib'), { recursive: true, mode: 0o700 });
-  const content = 'export const n = 2;\n';
+  const content = 'export const n = 2;\n//' + 'x'.repeat(52 * 1024);
   await writeFile(join(work, 'review/lib/public.mjs'), content, { mode: 0o600 });
   const artifact = {
     sourceCommit: f.descriptor.sourceCommit,
@@ -298,7 +334,21 @@ test('actual code candidate reconstructs edits and terminal packet requires exac
     f.request.engineeringScope,
   ];
   const acceptedCheck = reviewScope(pairScope, f.request, artifact, 1, { descriptor: f.descriptor, effect });
-  const binding = { fixture: 'terminal' };
+  const binding = {
+    fixture: 'terminal',
+    start: {
+      schema: 1,
+      state: 'current',
+      devId: f.e.devId,
+      queueId: f.request.queueId,
+      generation: f.request.generation,
+      attempt: f.request.attempt,
+      project: f.request.project,
+      claimIdentity: f.request.claimIdentity,
+      holder: 'ocworker',
+      committedRev: 4,
+    },
+  };
   const issuedAt = Date.now();
   const record = {
     binding,
@@ -326,6 +376,37 @@ test('actual code candidate reconstructs edits and terminal packet requires exac
     engineering: { request: f.request, devId: f.e.devId, descriptor: f.descriptor },
   };
   assert.ok(terminalPacket({ ...params, witness: witness(record) }).controller.signature);
+  const large = witness(record),
+    calls = [];
+  assert.ok(Buffer.byteLength(large.payload) > 52 * 1024);
+  const send = async (method, path, body) => {
+    calls.push({ method, path });
+    if (method === 'GET')
+      return {
+        status: 200,
+        body: {
+          reconciliation: {
+            version: 3,
+            controlFence: 'server-cas-v1',
+            launchFence: 'consume-once-v1',
+            exactStartReceipt: true,
+            terminalReceipt: true,
+            evidence: 'signed-pair-v1',
+          },
+        },
+      };
+    assert.equal(body.payload, large.payload);
+    return { status: 200, body: { binding } };
+  };
+  const transport = { enabled: true, orderedControl: true, exclusiveLaunch: true, signedEvidence: true, send };
+  await assert.rejects(createTerminalReconciliation(transport).publishEvidence(binding, 'witness', large));
+  assert.equal(calls.length, 0);
+  const eng = createTerminalReconciliation({ ...transport, engineeringEvidence: true });
+  assert.deepEqual(await eng.publishEvidence(binding, 'witness', large), { binding });
+  assert.equal(calls.length, 2);
+  await assert.rejects(eng.publishEvidence(binding, 'controller', large));
+  assert.equal(calls.length, 2);
+
   for (const bad of [
     { ...record, effect: undefined },
     { ...record, effect: { ...effect, resultCommit: f.descriptor.sourceCommit } },

@@ -232,6 +232,7 @@ export function createOrdinaryTaskServiceReconciliation({
     orderedControl: true,
     exclusiveLaunch: true,
     signedEvidence: true,
+    engineeringEvidence: engineering,
     send,
   });
   function params(x, branch, invocation) {

@@ -1,6 +1,11 @@
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { verifyOrdinaryEdits, engineeringArtifactHash } from './src/common/index.mjs';
+import {
+  verifyOrdinaryEdits,
+  engineeringArtifactHash,
+  ENGINEERING_DOCUMENT_BYTES,
+  ENGINEERING_TOTAL_BYTES,
+} from './src/common/index.mjs';
 import path from 'node:path';
 import { createReviewedWorkspace, verifyPilotArtifact } from './pilot-workspace.mjs';
 import { ordinarySourcePath, isBoundedDocs, isBoundedEngineering } from './ordinary-execution.mjs';
@@ -17,7 +22,11 @@ export const ordinaryWorkspace = ({ project, attempt, profile }) =>
     accepts: ordinarySourcePath,
     expectedCommit: profile.sourceCommit,
     maxFiles: isBoundedDocs(profile) ? 6 : 32,
-    totalLimit: isBoundedDocs(profile) ? 32 * 1024 : 96 * 1024,
+    totalLimit: isBoundedDocs(profile)
+      ? 32 * 1024
+      : isBoundedEngineering(profile)
+        ? ENGINEERING_TOTAL_BYTES
+        : 96 * 1024,
     prefix: 'ordinary-review-',
   });
 
@@ -148,10 +157,11 @@ export async function executeOrdinaryBrief({
       ordinaryDocsArtifact: artifact,
     };
   }
-  const review = await verifyOrdinaryEdits(snapshot);
+  const review = await verifyOrdinaryEdits({ ...snapshot, engineering: isBoundedEngineering(profile) });
   if (isBoundedEngineering(profile)) {
     engineeringArtifactHash({ sourceCommit: snapshot.commit, files: [...snapshot.inputs.keys()] }, review);
-    if (Buffer.byteLength(JSON.stringify(review)) > 12288) throw Error('Превышен размер инженерного результата');
+    if (Buffer.byteLength(JSON.stringify(review, null, 2)) > ENGINEERING_DOCUMENT_BYTES)
+      throw Error('Превышен размер инженерного результата');
   }
   const filename = 'ordinary-review.json';
   await fs.writeFile(path.join(attemptDir, filename), JSON.stringify(review, null, 2), { flag: 'wx', mode: 0o600 });

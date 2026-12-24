@@ -7,7 +7,14 @@ import { createServer, createConnection } from 'node:net';
 import { join, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { pilotDocPath, pilotArtifactName } from './pilot-workspace.mjs';
-import { ENGINEERING_PROFILE, engineeringDescriptor, engineeringSourcePath } from './src/common/index.mjs';
+import {
+  ENGINEERING_PROFILE,
+  engineeringDescriptor,
+  engineeringSourcePath,
+  ENGINEERING_FILE_BYTES,
+  ENGINEERING_TOTAL_BYTES,
+  ENGINEERING_DOCUMENT_BYTES,
+} from './src/common/index.mjs';
 import { BOUNDED_DOCS_PROFILE } from './ordinary-execution.mjs';
 import { boundedUnitExecutionConfig } from './bounded-model-profile.mjs';
 import { executeOrdinaryBrief } from './ordinary-execute.mjs';
@@ -92,14 +99,14 @@ function validateDocuments(value, id, engineering = false) {
       !(engineering ? engineeringSourcePath(f.path) : pilotDocPath(f.path)) ||
       f.path === value.expectedFile ||
       names.has(f.path) ||
-      !utf(f.text, 32 * 1024) ||
+      !utf(f.text, engineering ? ENGINEERING_FILE_BYTES : 32 * 1024) ||
       !hex.test(f.sha256 ?? '') ||
       hash(f.text) !== f.sha256
     )
       reject();
     names.add(f.path);
     total += Buffer.byteLength(f.text);
-    if (total > 32 * 1024) reject();
+    if (total > (engineering ? ENGINEERING_TOTAL_BYTES : 32 * 1024)) reject();
   }
   return value;
 }
@@ -321,7 +328,12 @@ export async function runSupervisedDocuments(id) {
   if (process.platform !== 'linux' || !invocationPattern.test(id)) reject();
   const { loadDispatchEnrollment, dispatchScopeHash } = await import('./supervised-broker.mjs');
   const { root, enrollment } = loadDispatchEnrollment(id);
-  const bytes = await boundedFile(join(root, 'documents.json'), 0, [0o444], MAX);
+  const bytes = await boundedFile(
+    join(root, 'documents.json'),
+    0,
+    [0o444],
+    enrollment.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_DOCUMENT_BYTES : MAX,
+  );
   const spec = json(bytes),
     a = validateSupervisedDocuments(spec, enrollment);
   if (

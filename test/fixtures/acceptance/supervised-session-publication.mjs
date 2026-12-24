@@ -4,12 +4,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
-import { SessionChannel } from '../session.mjs';
+import { SessionChannel } from '../../../session.mjs';
 
 // Exercise the exact production closure with only its surrounding IO replaced.
 // This does not start a privileged broker or a real tracker, and neither the
 // fixture nor its objective names should be editable by the task admission.
-const source = await readFile(new URL('../supervised-runtime.mjs', import.meta.url), 'utf8');
+const source = await readFile(new URL('../../../supervised-runtime.mjs', import.meta.url), 'utf8');
 const start = source.indexOf('  async function settle(task, stopped = null) {');
 const end = source.indexOf('\n  async function withdraw(task)', start);
 assert.ok(start > 0 && end > start);

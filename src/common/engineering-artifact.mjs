@@ -3,9 +3,14 @@ import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { engineeringArtifactHash } from './engineering-scope.mjs';
+import {
+  engineeringArtifactHash,
+  ENGINEERING_FILE_BYTES,
+  ENGINEERING_TOTAL_BYTES,
+  ENGINEERING_DOCUMENT_BYTES,
+} from './engineering-scope.mjs';
 
-export async function verifyOrdinaryEdits({ workspace, commit, inputs }) {
+export async function verifyOrdinaryEdits({ workspace, commit, inputs, engineering = false }) {
   const dirs = new Set(['']);
   for (const file of inputs.keys()) {
     let dir = path.posix.dirname(file);
@@ -32,7 +37,12 @@ export async function verifyOrdinaryEdits({ workspace, commit, inputs }) {
       );
       try {
         const stat = await fd.stat();
-        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 96 * 1024 || total + stat.size > 128 * 1024)
+        if (
+          !stat.isFile() ||
+          stat.nlink !== 1 ||
+          stat.size > (engineering ? ENGINEERING_FILE_BYTES : 96 * 1024) ||
+          total + stat.size > (engineering ? ENGINEERING_TOTAL_BYTES : 128 * 1024)
+        )
           throw new Error('ordinaryFree: результат превысил лимит или не является обычным файлом');
         const buf = Buffer.alloc(stat.size + 1);
         let size = 0;
@@ -69,6 +79,7 @@ export async function readEngineeringCandidate(work, documents, descriptor) {
     throw Error('Неверная рабочая область');
   const artifact = await verifyOrdinaryEdits({
     workspace: path.join(work, 'review'),
+    engineering: true,
     commit: documents.sourceCommit,
     inputs: new Map(documents.files.map((f) => [f.path, f.sha256])),
   });
@@ -84,7 +95,7 @@ export async function readEngineeringCandidate(work, documents, descriptor) {
       st.uid !== documents.runnerUid ||
       st.nlink !== 1 ||
       (st.mode & 0o7777) !== 0o600 ||
-      st.size > 65536
+      st.size > ENGINEERING_DOCUMENT_BYTES
     )
       throw Error('Неверная квитанция кандидата');
     const data = await fd.readFile();

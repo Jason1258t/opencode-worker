@@ -1,5 +1,7 @@
 import {
   ENGINEERING_PROFILE,
+  ENGINEERING_DOCUMENT_BYTES,
+  ENGINEERING_EVIDENCE_BYTES,
   engineeringDescriptor,
   engineeringArtifactHash,
   validateEngineeringEffect,
@@ -40,13 +42,13 @@ const deny = () => {
 };
 const exists = (path) => Boolean(lstatSync(path, { throwIfNoEntry: false }));
 const checkerId = 'document-effect';
-function immutable(directory, name, value, uid) {
+function immutable(directory, name, value, uid, limit = 32768) {
   try {
     writeOnce(directory, name, value);
   } catch (err) {
     if (err.code !== 'EEXIST') throw err;
   }
-  if (!same(readRegistrationFile(join(directory, name), uid, 32768).data, value)) deny();
+  if (!same(readRegistrationFile(join(directory, name), uid, limit).data, value)) deny();
 }
 
 // A claimed task correctly disappears from the canonical queued list. The
@@ -264,7 +266,11 @@ function terminalPreparation({ id, pins, e, root, protocol, intent, key, checker
     };
     const activation = join(root, 'activation');
     immutable(activation, 'completion.json', binding, e.controllerUid);
-    const witness = readRegistrationFile(join(root, 'operator', 'witness.json'), 0, 32768).data;
+    const witness = readRegistrationFile(
+      join(root, 'operator', 'witness.json'),
+      0,
+      e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_EVIDENCE_BYTES : 32768,
+    ).data;
     const engineering =
       e.request.profileId === ENGINEERING_PROFILE
         ? {
@@ -274,9 +280,11 @@ function terminalPreparation({ id, pins, e, root, protocol, intent, key, checker
               taskRef: e.ref,
               devId: e.devId,
               request: e.request,
-              files: readRegistrationFile(join(root, 'documents.json'), 0, 65536).data.documents.files.map(
-                (f) => f.path,
-              ),
+              files: readRegistrationFile(
+                join(root, 'documents.json'),
+                0,
+                e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_DOCUMENT_BYTES : 65536,
+              ).data.documents.files.map((f) => f.path),
             }),
           }
         : undefined;
@@ -289,7 +297,13 @@ function terminalPreparation({ id, pins, e, root, protocol, intent, key, checker
       success,
       engineering,
     });
-    immutable(activation, 'signed-pair.json', packet, e.controllerUid);
+    immutable(
+      activation,
+      'signed-pair.json',
+      packet,
+      e.controllerUid,
+      e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_EVIDENCE_BYTES : 32768,
+    );
     return publishTerminalPair({
       protocol,
       intent: sealed,
@@ -356,7 +370,11 @@ export function readDynamicSlotScope(slot, config, candidatePolicyFresh) {
     slot,
   });
   const candidate = readRegistrationFile(join(root, 'candidate.json'), 0, 1048576).data;
-  const spec = readRegistrationFile(join(root, 'documents.json'), 0, 65536).data;
+  const spec = readRegistrationFile(
+    join(root, 'documents.json'),
+    0,
+    e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_DOCUMENT_BYTES : 65536,
+  ).data;
   const i = candidate.input;
   if (
     candidate.schema !== 1 ||
@@ -500,7 +518,11 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
   )
     deny();
   const pins = readRegistrationFile(join(root, 'execution-pins.json'), 0, 65536).data;
-  const spec = readRegistrationFile(join(root, 'documents.json'), 0, 65536).data;
+  const spec = readRegistrationFile(
+    join(root, 'documents.json'),
+    0,
+    e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_DOCUMENT_BYTES : 65536,
+  ).data;
   if (engineering) {
     const descriptor = engineeringDescriptor({
       taskRef: e.ref,
@@ -790,7 +812,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
     const dispatchedNoEffect =
       engineering &&
       exists(stopCandidateFile) &&
-      readRegistrationFile(stopCandidateFile, 0, 32768).data.dispatchedNoEffect === true;
+      readRegistrationFile(stopCandidateFile, 0, ENGINEERING_DOCUMENT_BYTES).data.dispatchedNoEffect === true;
     // The dispatched route is allowed only with a Root collected exact local
     // artifact and a separate independent no-external-effect witness.
     if (
@@ -851,7 +873,11 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
       immutable(activation, name, binding, e.controllerUid);
       const path = join(root, 'operator', prior ? 'witness.json' : 'stop.json');
       if (!exists(path)) return;
-      const witness = readRegistrationFile(path, 0, 32768).data;
+      const witness = readRegistrationFile(
+        path,
+        0,
+        e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_EVIDENCE_BYTES : 32768,
+      ).data;
       const success =
         prior && readRegistrationFile(join(root, 'operator', 'effect.json'), 0, 8192).data.kind === 'accepted';
       if (route === 'checked' && !success) deny();
@@ -876,7 +902,13 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
           },
         }),
       });
-      immutable(activation, 'signed-pair.json', packet, e.controllerUid);
+      immutable(
+        activation,
+        'signed-pair.json',
+        packet,
+        e.controllerUid,
+        e.request.profileId === ENGINEERING_PROFILE ? ENGINEERING_EVIDENCE_BYTES : 32768,
+      );
       for (const source of ['controller', 'witness']) {
         outcome = await api.publishStopEvidence(packet.binding, source, packet[source]);
         if (outcome.state === 'stopped') break;
@@ -956,7 +988,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
       let rootStop = false;
       const stopArtifact = join(root, 'operator', 'stop-artifact.json');
       if (engineering && exists(stopArtifact)) {
-        const candidate = readRegistrationFile(stopArtifact, 0, 32768).data;
+        const candidate = readRegistrationFile(stopArtifact, 0, ENGINEERING_DOCUMENT_BYTES).data;
         rootStop = engineeringStopRequested({
           candidate,
           e,

@@ -23,6 +23,9 @@ import { run } from '../../process.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   canonicalEngineeringJson,
+  ENGINEERING_FILE_BYTES,
+  ENGINEERING_TOTAL_BYTES,
+  ENGINEERING_DOCUMENT_BYTES,
   readRootMigrationFile,
   rootMigrationDirectory,
   loadEngineeringMigration,
@@ -248,7 +251,7 @@ async function verifySource(p, proxy) {
         } finally {
           closeSync(fd);
         }
-        if (lstatSync(out).size > 32768) deny();
+        if (lstatSync(out).size > ENGINEERING_FILE_BYTES) deny();
         const raw = readFileSync(out),
           text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
         if (!Buffer.from(text).equals(raw)) deny();
@@ -258,6 +261,11 @@ async function verifySource(p, proxy) {
       }
     }
   }
+  if (
+    documents.reduce((n, f) => n + Buffer.byteLength(f.text), 0) > ENGINEERING_TOTAL_BYTES ||
+    Buffer.byteLength(JSON.stringify(documents)) > ENGINEERING_DOCUMENT_BYTES - 16384
+  )
+    deny();
   return { source: { repository: p.repository, ref: p.sourceRef, commit, verifiedAt: Date.now() }, documents };
 }
 
@@ -478,7 +486,7 @@ function outstandingCandidates(migration) {
       const registration = readConfig(join(state, 'provisioner-registration.json'), 16384);
       const release = verifyRegistrationReceipt(readConfig(releasePath, 16384), c, registration.profileSha256);
       const actors = readConfig(actorsPath, 16384),
-        spec = readConfig(join(state, 'documents.json'), 65536);
+        spec = readConfig(join(state, 'documents.json'), ENGINEERING_DOCUMENT_BYTES);
       if (
         release.state !== 'released' ||
         actors.id !== id ||
@@ -548,7 +556,7 @@ async function releaseRetiredCandidate(id, retirement) {
   if (
     !same(e.request, candidate.request) ||
     retirement.id !== id ||
-    retirement.scopeHash !== readConfig(join(state, 'documents.json'), 65536).scopeHash
+    retirement.scopeHash !== readConfig(join(state, 'documents.json'), ENGINEERING_DOCUMENT_BYTES).scopeHash
   )
     deny();
   const cfg = validateProvisionerConfig(readConfig(configPath));
