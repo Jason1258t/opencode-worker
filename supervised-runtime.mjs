@@ -1,5 +1,6 @@
 import {
   ENGINEERING_PROFILE,
+  validDispatchedEngineeringFailure,
   ENGINEERING_DOCUMENT_BYTES,
   ENGINEERING_EVIDENCE_BYTES,
   supervisedExecutionPhase,
@@ -169,7 +170,11 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
   if ((pins.pairScope.length === 19) !== Boolean(engineering)) deny();
   if (engineering) {
     const { request, devId, descriptor } = engineering;
-    if (!same(pins.pairScope[18], request.engineeringScope)) deny();
+    if (
+      !same(pins.pairScope[18], request.engineeringScope) ||
+      (engineering.dispatchedFailureNoResult === true && (success || engineering.dispatchedNoEffect !== true))
+    )
+      deny();
     if (success) {
       const effect = validateEngineeringEffect(request, devId, descriptor, record.artifact, record.effect);
       if (
@@ -187,7 +192,7 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
       record.safeRemainder !== true ||
       record.requiredDelivery !== 'none-pending' ||
       record.acceptance !== 'incomplete' ||
-      (engineering.dispatchedNoEffect !== true &&
+      ((engineering.dispatchedNoEffect !== true || engineering.dispatchedFailureNoResult === true) &&
         !same(record.artifact, { sourceCommit: request.engineeringScope.sourceCommit, changes: [] })) ||
       !same(record.remainder, {
         num: 1,
@@ -196,7 +201,8 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
       })
     )
       deny();
-    if (!success && engineering.dispatchedNoEffect === true) engineeringArtifactHash(descriptor, record.artifact);
+    if (!success && engineering.dispatchedNoEffect === true && engineering.dispatchedFailureNoResult !== true)
+      engineeringArtifactHash(descriptor, record.artifact);
   }
   const text = JSON.stringify({
     protocol: 'ocw-ordinary-v1',
@@ -217,7 +223,10 @@ export function terminalPacket({ binding, witness, pins, key, expectedInvocation
 // the broker repeats the stop fence before control revocation.
 export function engineeringStopRequested({ candidate, cancellation, e, scopeHash, currentBoot, descriptor }) {
   const dispatched = candidate.dispatchedNoEffect === true;
-  if (dispatched) engineeringArtifactHash(descriptor, candidate.artifact);
+  const failure = candidate.dispatchedFailureNoResult === true;
+  if (failure) {
+    if (!validDispatchedEngineeringFailure(candidate, e)) deny();
+  } else if (dispatched) engineeringArtifactHash(descriptor, candidate.artifact);
   if (
     e.request.profileId !== ENGINEERING_PROFILE ||
     candidate.action !== 'collect-stop' ||
@@ -838,10 +847,13 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
     }
     if (controller.committedReceipt()) return settle(task);
     const stopCandidateFile = join(root, 'operator', 'stop-artifact.json');
-    const dispatchedNoEffect =
-      engineering &&
-      exists(stopCandidateFile) &&
-      readRegistrationFile(stopCandidateFile, 0, ENGINEERING_DOCUMENT_BYTES).data.dispatchedNoEffect === true;
+    const stopCandidate =
+      engineering && exists(stopCandidateFile)
+        ? readRegistrationFile(stopCandidateFile, 0, ENGINEERING_DOCUMENT_BYTES).data
+        : null;
+    const dispatchedNoEffect = stopCandidate?.dispatchedNoEffect === true;
+    const dispatchedFailureNoResult = stopCandidate?.dispatchedFailureNoResult === true;
+    if (dispatchedFailureNoResult && !validDispatchedEngineeringFailure(stopCandidate, e)) deny();
     // The dispatched route is allowed only with a Root collected exact local
     // artifact and a separate independent no-external-effect witness.
     if (
@@ -922,6 +934,7 @@ async function openLane(worker, id, controllerToken, slot, candidatePolicyFresh)
             request: r,
             devId: e.devId,
             dispatchedNoEffect,
+            dispatchedFailureNoResult,
             descriptor: engineeringDescriptor({
               taskRef: e.ref,
               devId: e.devId,

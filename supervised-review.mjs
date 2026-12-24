@@ -1,6 +1,7 @@
 import { verifyTrustedEngineeringReceipt } from './src/delivery/index.mjs';
 import {
   ENGINEERING_PROFILE,
+  validDispatchedEngineeringFailure,
   ENGINEERING_EVIDENCE_BYTES,
   engineeringDescriptor,
   engineeringArtifactHash,
@@ -188,7 +189,10 @@ export function engineeringStopRemainder({ e, p, candidate, decision, fence, bin
   const r = e.request,
     artifact = candidate.artifact;
   const dispatched = candidate.dispatchedNoEffect === true;
-  if (dispatched) engineeringArtifactHash(descriptor, artifact);
+  const failure = candidate.dispatchedFailureNoResult === true;
+  if (failure) {
+    if (!validDispatchedEngineeringFailure(candidate, e)) deny();
+  } else if (dispatched) engineeringArtifactHash(descriptor, artifact);
   const expectedStart = {
     schema: 1,
     state: 'current',
@@ -475,7 +479,11 @@ async function run(action, id) {
     if (engineering && stopped) {
       if (stopReviewRoute(root) !== 'remainder') deny();
       const dispatched = before.purpose === 'terminal-or-revocation';
-      assertNoEngineeringIntent(root, e, dispatched);
+      const failure =
+        dispatched &&
+        lstatSync(join(root, 'operator', 'dispatched-failure-stop-request.json'), { throwIfNoEntry: false }) !==
+          undefined;
+      assertNoEngineeringIntent(root, e, dispatched && !failure);
       const { recovery } = readEngineeringRecoveryManifest({
         root,
         scopeHash,
@@ -484,7 +492,38 @@ async function run(action, id) {
         roles: { ...roles, gateUid: spec.gateUid, runnerGid: spec.documents.runnerGid },
       });
       let candidate;
-      if (dispatched) {
+      if (failure) {
+        const request = read('operator/dispatched-failure-stop-request'),
+          artifact = { sourceCommit: descriptor.sourceCommit, changes: [] };
+        candidate = {
+          action: 'collect-stop',
+          scopeHash,
+          invocation: before.managerInvocation,
+          pid: before.saved.pid,
+          boot: before.boot,
+          artifact,
+          dispatchedNoEffect: true,
+          dispatchedFailureNoResult: true,
+          failureEvidence: request.failureEvidence,
+          recovery,
+        };
+        if (
+          before.saved.state !== 'drained-held' ||
+          request.schema !== 1 ||
+          request.id !== id ||
+          request.scopeHash !== scopeHash ||
+          request.claimIdentity !== r.claimIdentity ||
+          request.invocation !== r.invocation ||
+          request.managerInvocation !== candidate.invocation ||
+          request.pid !== candidate.pid ||
+          request.boot !== candidate.boot ||
+          request.artifactSha256 !== hash(bytes(artifact)) ||
+          !validDispatchedEngineeringFailure(candidate, e) ||
+          lstatSync(join(root, 'runner', 'ordinary-review.json'), { throwIfNoEntry: false }) ||
+          lstatSync(join(root, 'operator', 'dispatched-stop-request.json'), { throwIfNoEntry: false })
+        )
+          deny();
+      } else if (dispatched) {
         const original = read('operator/artifact'),
           request = read('operator/dispatched-stop-request');
         if (
@@ -506,7 +545,8 @@ async function run(action, id) {
         candidate = { ...original, action: 'collect-stop', dispatchedNoEffect: true, recovery };
       } else candidate = { ...neverDispatchedArtifact(before, scopeHash, descriptor.sourceCommit), recovery };
       if (!same(before, readSupervisedReleaseObservation(id))) deny();
-      assertNoEngineeringIntent(root, e, dispatched);
+      assertNoEngineeringIntent(root, e, dispatched && !failure);
+      if (failure && lstatSync(join(root, 'runner', 'ordinary-review.json'), { throwIfNoEntry: false })) deny();
       readEngineeringRecoveryManifest({
         root,
         scopeHash,
