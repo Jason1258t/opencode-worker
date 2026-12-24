@@ -568,7 +568,7 @@ export class Store {
         const registered = proof?.predecessor?.registrationOnly;
         let old = null;
         if (registered) {
-          const oldId = registered.finalEnvelope.record.readback.queueId;
+          const oldId = registered.finalEnvelope.record.candidate.request.queueId;
           const row = this.db.prepare('select status,data from tasks where id=?').get(oldId);
           old = row && JSON.parse(row.data);
           if (!registeredPreviousReady(old, registered) || row.status !== old.status)

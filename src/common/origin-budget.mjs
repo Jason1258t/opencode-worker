@@ -108,7 +108,7 @@ export function remainingOriginBudget(records, queueId) {
   check(prior && prior.generation + 1 === record.seed.generation && prior.queueId !== queueId);
   const closureSha256 =
     predecessor.receipt?.canonicalClosureReceiptSha256 ??
-    predecessor.registrationOnly?.finalEnvelope.record.canonicalClosure.canonicalClosureReceiptSha256;
+    predecessor.registrationOnly?.finalEnvelope.record.canonicalClosure?.canonicalClosureReceiptSha256;
   check(hex(closureSha256) && hex(record.seed.proofSha256));
   return {
     schema: 1,

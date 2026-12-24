@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { preRegistrationRepinMatches } from '../src/common/registered-origin-retirement.mjs';
 // Run as a root-owned periodic oneshot with the pinned config. Read-only canonical
 // GETs; only root-private observation files and signed immutable ledger are written.
 import { randomUUID, sign } from 'node:crypto';
@@ -180,6 +181,11 @@ async function scan(spec) {
             !successorOpenQueuedAt(old, matches[0].kind, open.queuedAt) ||
             open.rev < old.rev + (matches[0].kind === 'stopped' ? 2 : 1) ||
             !['claimId', 'claimHolder', 'claimTtl', 'claimExpiresAt', 'doneAt', 'result'].every((k) => open[k] === null)
+          )
+            continue;
+          if (
+            matches[0].preRegistration &&
+            !preRegistrationRepinMatches(predecessor.registrationOnly.finalEnvelope.record, open)
           )
             continue;
           publish(path, { origin: parsed.origin, openObservedAt: Date.now(), open, predecessor }, spec.observationDir);

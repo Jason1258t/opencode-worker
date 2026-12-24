@@ -30,6 +30,7 @@ import {
   rootMigrationDirectory,
   loadEngineeringMigration,
   releasedRegistrationCandidate,
+  validatePreRegistrationRetirement,
   remainingOriginBudget,
   validEngineeringRetryBudget,
 } from '../common/index.mjs';
@@ -523,6 +524,27 @@ async function refreshDemandedRoute(demand, registrySha256, guard) {
   return true;
 }
 
+function preRegistrationTombstoned(migration, c) {
+  const path = join(root, 'pre-registration-retirements', c.admission.id + '.signed.json');
+  if (!lstatSync(path, { throwIfNoEntry: false })) return false;
+  rootMigrationDirectory(join(root, 'pre-registration-retirements'));
+  if ((lstatSync(path).mode & 0o7777) !== 0o400) deny();
+  const envelope = readConfig(path),
+    old = migration.records().find((p) => p.seed.queueId === c.request.queueId)?.seed;
+  if (!old || !same(envelope.record?.candidate, c)) deny();
+  validatePreRegistrationRetirement(
+    {
+      schema: 1,
+      kind: 'pre-registration-cancelled-v1',
+      priorTaskSha256: old.taskSha256,
+      finalEnvelope: envelope,
+      poolPublicKey: readRootMigrationFile('/etc/ocw-supervised/pool-signing.pub', 8192).toString('utf8'),
+    },
+    old,
+    c.input.taskRef.slice(0, c.input.taskRef.lastIndexOf(':') + 1),
+  );
+  return true;
+}
 function outstandingCandidates(migration) {
   const registeredRetirements = migration.records();
   const dir = join(root, 'candidates');
@@ -756,6 +778,7 @@ export async function provisionEngineeringCandidate() {
   const readEvidence = (route) => readConfig(join(root, 'route-evidence', route.modelId + '.json'), 16384);
   const outstanding = outstandingCandidates(migration);
   for (const candidate of outstanding) {
+    if (preRegistrationTombstoned(migration, candidate)) continue;
     const id = candidate.admission.id;
     if (candidate.admission.expiresAt <= Date.now()) continue;
     if (lstatSync(join(root, id, 'provisioner-ready.json'), { throwIfNoEntry: false })) {
@@ -817,6 +840,7 @@ export async function provisionEngineeringCandidate() {
   }
   let chosen = null;
   for (const candidate of outstanding) {
+    if (preRegistrationTombstoned(migration, candidate)) continue;
     if (
       candidate.admission.expiresAt <= Date.now() ||
       lstatSync(join(root, 'native-plans', candidate.admission.id + '.json'), { throwIfNoEntry: false })

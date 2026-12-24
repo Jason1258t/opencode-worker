@@ -12,6 +12,7 @@ import { priorOriginBudget, makeOriginBudget } from '../src/common/origin-budget
 import { originDigest } from '../src/common/post-audit-origin.mjs';
 import { validateRegisteredOriginRetirement } from '../src/common/registered-origin-retirement.mjs';
 import { engineeringRegistrationClient } from '../src/app/engineering-registration.mjs';
+import { preRegistrationRetirementCandidates, readPreRegistrationEvidence } from './queue-pre-registration-retire.mjs';
 import { verifyPoolMembership } from '../src/common/pool-membership.mjs';
 const ROOT = '/var/lib/ocw-supervised',
   ABORT = join(ROOT, 'native-abort-receipts');
@@ -21,32 +22,35 @@ const check = (x) => {
 const rootJSON = (path, limit = 1048576) => JSON.parse(readRootMigrationFile(path, limit));
 const finalPath = (id) => join(ABORT, id + '.released.signed.json');
 export function registeredRetirementCandidates() {
-  if (!lstatSync(ABORT, { throwIfNoEntry: false })) return [];
+  if (!lstatSync(ABORT, { throwIfNoEntry: false })) return preRegistrationRetirementCandidates();
   rootMigrationDirectory(ABORT);
-  return readdirSync(ABORT)
-    .filter((n) => /^[a-f0-9]{32}\.released\.signed\.json$/.test(n))
-    .map((name) => {
-      const envelope = decode(readOwned(join(ABORT, name), 0o400, 1024 * 1024)),
-        r = envelope?.record;
-      check(
-        r?.schema === 1 &&
-          ['registered-never-native-released-v1', 'registered-native-withdrawn-released-v1'].includes(r.kind) &&
-          name === r.id + '.released.signed.json',
-      );
-      return {
-        schema: 1,
-        registeredOnly: true,
-        withdrawn: r.kind === 'registered-native-withdrawn-released-v1',
-        id: r.id,
-        kind: 'never-admitted',
-        queueId: r.readback.queueId,
-        devId: r.canonicalClosure.taskId,
-        generation: r.readback.generation,
-        attempt: r.readback.attempt,
-      };
-    });
+  return [
+    ...preRegistrationRetirementCandidates(),
+    ...readdirSync(ABORT)
+      .filter((n) => /^[a-f0-9]{32}\.released\.signed\.json$/.test(n))
+      .map((name) => {
+        const envelope = decode(readOwned(join(ABORT, name), 0o400, 1024 * 1024)),
+          r = envelope?.record;
+        check(
+          r?.schema === 1 &&
+            ['registered-never-native-released-v1', 'registered-native-withdrawn-released-v1'].includes(r.kind) &&
+            name === r.id + '.released.signed.json',
+        );
+        return {
+          schema: 1,
+          registeredOnly: true,
+          withdrawn: r.kind === 'registered-native-withdrawn-released-v1',
+          id: r.id,
+          kind: 'never-admitted',
+          queueId: r.readback.queueId,
+          devId: r.canonicalClosure.taskId,
+          generation: r.readback.generation,
+          attempt: r.readback.attempt,
+        };
+      }),
+  ];
 }
-function verifyNoNativeNow(id, claim, invocation, poolKey) {
+export function verifyNoNativeNow(id, claim, invocation, poolKey) {
   for (const path of [
     join(ROOT, id),
     join(ROOT, 'native-staging', id),
@@ -125,6 +129,8 @@ async function verifyWithdrawnNow(p, r, poolKey) {
   check(!pool.record.slots.some((s) => s.id === p.id));
 }
 export async function readRegisteredSuccessorEvidence(seed, descriptor, { origin, refPrefix, priorRecords = [] }) {
+  if (descriptor.preRegistration)
+    return readPreRegistrationEvidence(seed, descriptor, { origin, refPrefix, priorRecords });
   check(
     process.platform === 'linux' &&
       process.getuid() === 0 &&

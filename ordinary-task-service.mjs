@@ -199,7 +199,7 @@ export function preflightOrdinaryObservation(config, migrationPath) {
         const t = JSON.parse(row.data);
         if (t.migrationRegistrationClosure) {
           const successor = postAudit.find(
-            (p) => p.proof.predecessor?.registrationOnly?.finalEnvelope.record.readback.queueId === t.id,
+            (p) => p.proof.predecessor?.registrationOnly?.finalEnvelope.record.candidate.request.queueId === t.id,
           );
           if (
             !successor ||
@@ -211,7 +211,7 @@ export function preflightOrdinaryObservation(config, migrationPath) {
         }
         if (post?.proof.predecessor?.registrationOnly) {
           const old = sql.find(
-            (r) => r.id === post.proof.predecessor.registrationOnly.finalEnvelope.record.readback.queueId,
+            (r) => r.id === post.proof.predecessor.registrationOnly.finalEnvelope.record.candidate.request.queueId,
           );
           if (
             !old ||

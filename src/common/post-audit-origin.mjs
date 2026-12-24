@@ -3,7 +3,7 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { validateOriginBudget } from './origin-budget.mjs';
-import { validateRegisteredOriginRetirement } from './registered-origin-retirement.mjs';
+import { preRegistrationRepinMatches, validateRegisteredOriginRetirement } from './registered-origin-retirement.mjs';
 
 export const originDigest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const pos = (v) => Number.isSafeInteger(v) && v > 0;
@@ -209,6 +209,10 @@ export function validateSuccessorProof(proof, gate, parsed, priorSeeds, priorRec
   if (p.registrationOnly) {
     const registered = validateRegisteredOriginRetirement(p.registrationOnly, old, parsed.refPrefix);
     check(registered.verifiedAt <= proof.openObservedAt);
+    if (registered.kind === 'pre-registration-cancelled-v1') {
+      check(preRegistrationRepinMatches(registered, open));
+      minimumOpenRev = old.rev + 2;
+    }
     validateOriginBudget(p.budget, old, priorRecords, null);
   } else {
     const r = p.retirement,

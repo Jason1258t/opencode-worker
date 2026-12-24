@@ -9,6 +9,7 @@ import {
   linkSync,
   unlinkSync,
 } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
@@ -16,6 +17,7 @@ import {
   readRootMigrationFile,
   remainingOriginBudget,
   validEngineeringRetryBudget,
+  validatePreRegistrationRetirement,
 } from '../common/index.mjs';
 import {
   validateEngineeringProjectPolicy,
@@ -61,6 +63,30 @@ export async function prepareProtectedEngineeringCandidate({ readVerified, migra
   const { registry, sha256 } = readProtectedGatewayRegistry();
   if (policy.registrySha256 !== sha256) reject();
   const data = await readVerified();
+  const retired = '/var/lib/ocw-supervised/pre-registration-retirements';
+  if (lstatSync(retired, { throwIfNoEntry: false })) {
+    rootMigrationDirectory(retired);
+    for (const n of readdirSync(retired).filter((n) => /^[a-f0-9]{32}\.signed\.json$/.test(n))) {
+      const p = join(retired, n);
+      if ((lstatSync(p).mode & 0o7777) !== 0o400) reject();
+      const envelope = JSON.parse(readRootMigrationFile(p, 1048576));
+      if (envelope.record?.candidate?.request?.queueId !== data.task.id) continue;
+      const old = migrationGate.records().find((p) => p.seed.queueId === data.task.id)?.seed;
+      if (!old) reject();
+      validatePreRegistrationRetirement(
+        {
+          schema: 1,
+          kind: 'pre-registration-cancelled-v1',
+          priorTaskSha256: old.taskSha256,
+          finalEnvelope: envelope,
+          poolPublicKey: readRootMigrationFile('/etc/ocw-supervised/pool-signing.pub', 8192).toString('utf8'),
+        },
+        old,
+        data.taskRef.slice(0, data.taskRef.lastIndexOf(':') + 1),
+      );
+      reject();
+    }
+  }
   const now = Date.now();
   const route = configuredModelRoute(registry, data.executorId, data.modelId, now);
   const retryBudget = remainingOriginBudget(migrationGate.records(), data.task.id);

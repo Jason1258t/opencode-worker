@@ -27,7 +27,135 @@ function signedEnvelope(envelope, key) {
   return envelope.record;
 }
 const brokerKeys = 'broker_profile,broker_grant,broker_dispatch,broker_lane,broker_journal';
+// Distinct root-authenticated absence: no server registration or physical
+// enrollment ever existed. No canonical no-start/release receipt fabricated.
+export function validatePreRegistrationRetirement(evidence, old, refPrefix) {
+  check(
+    exact(evidence, 'schema,kind,priorTaskSha256,finalEnvelope,poolPublicKey') &&
+      evidence.schema === 1 &&
+      evidence.kind === 'pre-registration-cancelled-v1' &&
+      evidence.priorTaskSha256 === old.taskSha256,
+  );
+  const r = signedEnvelope(evidence.finalEnvelope, evidence.poolPublicKey),
+    c = r.candidate,
+    q = c?.request,
+    a = c?.admission,
+    input = c?.input,
+    t = r.canonicalQueued,
+    p = r.physical,
+    server = r.serverAbsence;
+  check(
+    exact(
+      r,
+      'schema,kind,id,candidate,candidateJournalSha256,canonicalQueued,registryAbsent,physical,serverAbsence,nextSourceCommit,verifiedAt',
+    ) &&
+      r.schema === 1 &&
+      r.kind === 'pre-registration-cancelled-v1' &&
+      /^[a-f0-9]{32}$/.test(r.id) &&
+      pos(r.verifiedAt) &&
+      hex(r.candidateJournalSha256) &&
+      r.candidateJournalSha256 === hash(JSON.stringify(c)) &&
+      c.schema === 1 &&
+      a.id === r.id &&
+      a.devId === old.devId &&
+      a.project === old.project &&
+      a.generation === old.generation &&
+      a.attempt === 1 &&
+      q.queueId === old.queueId &&
+      q.generation === old.generation &&
+      q.expectedRev === old.rev &&
+      q.attempt === 1 &&
+      q.project === old.project &&
+      q.profileId === 'bounded-engineering-v1' &&
+      uuid(q.claimIdentity) &&
+      uuid(q.invocation) &&
+      input.devId === old.devId &&
+      input.taskRef === refPrefix + old.devId &&
+      input.queueId === old.queueId &&
+      input.generation === old.generation &&
+      input.expectedRev === old.rev &&
+      input.project === old.project &&
+      input.sourceCommit === q.engineeringScope?.sourceCommit &&
+      /^[a-f0-9]{40}$/.test(r.nextSourceCommit) &&
+      r.nextSourceCommit !== input.sourceCommit,
+  );
+  check(
+    t?.id === refPrefix + old.devId &&
+      t._externalDevId === old.devId &&
+      t.project === old.project &&
+      t.rev === old.rev &&
+      t.queueGeneration === old.generation &&
+      t.createdAt === old.createdAt &&
+      t.queuedAt === old.queuedAt &&
+      t.state === 'queued' &&
+      t.workerMayTake === true &&
+      typeof t.executor === 'string' &&
+      ['claimId', 'claimHolder', 'claimTtl', 'claimExpiresAt', 'doneAt', 'result'].every((k) => t[k] === null) &&
+      !t.blockedReason &&
+      typeof t.body === 'string' &&
+      t.body.split(input.sourceCommit).length === 2,
+  );
+  check(
+    exact(r.registryAbsent, 'schema,admissionId,state,positiveControlAdmissionId,positiveControlReceiptSha256') &&
+      r.registryAbsent.schema === 1 &&
+      r.registryAbsent.admissionId === r.id &&
+      r.registryAbsent.state === 'absent' &&
+      /^[a-f0-9]{32}$/.test(r.registryAbsent.positiveControlAdmissionId) &&
+      r.registryAbsent.positiveControlAdmissionId !== r.id &&
+      hex(r.registryAbsent.positiveControlReceiptSha256),
+  );
+  check(
+    exact(
+      p,
+      'schema,poolSha256,controlStateVersion,controlEpoch,localTaskSha256,localTaskStatus,attempts,nativePathsAbsent,brokerAbsent,poolAbsent',
+    ) &&
+      p.schema === 1 &&
+      hex(p.poolSha256) &&
+      pos(p.controlStateVersion) &&
+      pos(p.controlEpoch) &&
+      p.localTaskSha256 === old.taskSha256 &&
+      p.localTaskStatus === 'pending' &&
+      p.attempts === 0 &&
+      p.nativePathsAbsent === true &&
+      p.brokerAbsent === true &&
+      p.poolAbsent === true,
+  );
+  check(
+    exact(server, 'schema,admissionId,taskRef,queueId,generation,rev,claimIdentity,invocation,counts,verifiedAt') &&
+      server.schema === 1 &&
+      server.admissionId === r.id &&
+      server.taskRef === t.id &&
+      server.queueId === q.queueId &&
+      server.generation === q.generation &&
+      server.rev === q.expectedRev &&
+      server.claimIdentity === q.claimIdentity &&
+      server.invocation === q.invocation &&
+      exact(
+        server.counts,
+        'engineering_registration,task_admissions,ordinary_launch,ordinary_evidence,worker_reconcile_control,worker_reconcile_receipt,ordinary_pair_receipt,ordinary_check_policy,engineering_lifecycle_report,ordinary_no_start_fence,ordinary_engineering_stopped_return',
+      ) &&
+      Object.values(server.counts).every((n) => n === 0) &&
+      pos(server.verifiedAt) &&
+      server.verifiedAt <= r.verifiedAt,
+  );
+  return r;
+}
+export function registrationPreviousQueueId(evidence) {
+  return evidence.finalEnvelope.record.candidate.request.queueId;
+}
+export function preRegistrationRepinMatches(r, open) {
+  const old = r.canonicalQueued,
+    source = r.candidate.input.sourceCommit;
+  return (
+    open.rev === old.rev + 2 &&
+    open.workerMayTake === true &&
+    open.body === old.body.replace(source, r.nextSourceCommit) &&
+    ['title', 'kind', 'area', 'priority', 'checklist'].every((k) => same(open[k], old[k]))
+  );
+}
 export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
+  if (evidence?.kind === 'pre-registration-cancelled-v1')
+    return validatePreRegistrationRetirement(evidence, old, refPrefix);
   check(
     exact(
       evidence,
@@ -240,6 +368,15 @@ export function validateRegisteredOriginRetirement(evidence, old, refPrefix) {
 }
 export function registrationClosureMarker(evidence) {
   const r = evidence.finalEnvelope.record;
+  if (r.kind === 'pre-registration-cancelled-v1')
+    return {
+      kind: r.kind,
+      admissionId: r.id,
+      claimIdentity: r.candidate.request.claimIdentity,
+      invocation: r.candidate.request.invocation,
+      tombstoneSha256: hash(canonicalEngineeringJson(r)),
+      verifiedAt: r.verifiedAt,
+    };
   return {
     kind: r.kind,
     admissionId: r.id,
@@ -255,10 +392,10 @@ export function registeredPreviousReady(task, evidence) {
   const r = evidence.finalEnvelope.record;
   if (
     !task ||
-    task.id !== r.readback.queueId ||
-    task.devId !== r.canonicalClosure.taskId ||
-    task.project !== r.canonicalClosure.verifiedRequest.project ||
-    task.queueGeneration !== r.readback.generation ||
+    task.id !== r.candidate.request.queueId ||
+    task.devId !== r.candidate.input.devId ||
+    task.project !== r.candidate.request.project ||
+    task.queueGeneration !== r.candidate.request.generation ||
     !Array.isArray(task.attempts) ||
     task.attempts.length !== 0
   )

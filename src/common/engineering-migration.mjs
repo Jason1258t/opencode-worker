@@ -367,7 +367,7 @@ export function engineeringMigrationGate(
           const registered = p.proof.predecessor?.registrationOnly;
           let registeredOldId = null;
           if (registered) {
-            registeredOldId = registered.finalEnvelope.record.readback.queueId;
+            registeredOldId = registered.finalEnvelope.record.candidate.request.queueId;
             const old = localTasks.find((t) => t.id === registeredOldId);
             if (!registeredPreviousReady(old, registered)) continue;
           }
