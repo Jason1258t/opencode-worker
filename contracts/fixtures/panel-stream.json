@@ -1,0 +1,26 @@
+[
+  {
+    "type": "subscribe",
+    "scope": {
+      "projectId": "site"
+    },
+    "after": "p4"
+  },
+  {
+    "type": "ready",
+    "scope": {
+      "projectId": "site"
+    },
+    "after": "p4"
+  },
+  {
+    "type": "task.changed",
+    "scope": {
+      "projectId": "site"
+    },
+    "cursor": "p5",
+    "taskId": "t7",
+    "revision": "5",
+    "change": "upsert"
+  }
+]

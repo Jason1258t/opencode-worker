@@ -1,0 +1,62 @@
+[
+  {
+    "type": "open",
+    "workerId": "w1",
+    "epoch": "boot7",
+    "connectionId": "conn1"
+  },
+  {
+    "type": "resume",
+    "after": "0"
+  },
+  {
+    "type": "snapshot.begin",
+    "seq": "1"
+  },
+  {
+    "type": "attempt.upsert",
+    "seq": "2",
+    "value": {
+      "workerId": "w1",
+      "attemptId": "a1",
+      "projectId": "site",
+      "taskId": "t7",
+      "taskRevision": "5",
+      "generation": 1,
+      "status": "running",
+      "sessionIds": [
+        "s1"
+      ],
+      "reportId": null
+    }
+  },
+  {
+    "type": "session.upsert",
+    "seq": "3",
+    "value": {
+      "sessionId": "s1",
+      "attemptId": "a1",
+      "resumable": null,
+      "truncated": false,
+      "lines": [
+        {
+          "eventId": "ev1",
+          "revision": "1",
+          "phase": "complete",
+          "position": "1",
+          "kind": "status",
+          "at": "2026-01-01T10:00:00Z",
+          "text": "Chromium ready"
+        }
+      ]
+    }
+  },
+  {
+    "type": "snapshot.end",
+    "seq": "4"
+  },
+  {
+    "type": "ack",
+    "through": "4"
+  }
+]

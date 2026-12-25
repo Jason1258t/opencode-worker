@@ -1,0 +1,56 @@
+[
+  {
+    "type": "subscribe",
+    "scope": {
+      "workerId": "w1",
+      "sessionId": "s1"
+    },
+    "after": "s10"
+  },
+  {
+    "type": "ready",
+    "scope": {
+      "workerId": "w1",
+      "sessionId": "s1"
+    },
+    "after": "s10"
+  },
+  {
+    "type": "session.line",
+    "scope": {
+      "workerId": "w1",
+      "sessionId": "s1"
+    },
+    "cursor": "s11",
+    "line": {
+      "eventId": "ev2",
+      "position": "2",
+      "revision": "1",
+      "kind": "message",
+      "phase": "streaming",
+      "at": "2026-01-01T10:00:00Z",
+      "text": "Готовлю",
+      "model": "demo",
+      "agent": "review"
+    }
+  },
+  {
+    "type": "session.line",
+    "scope": {
+      "workerId": "w1",
+      "sessionId": "s1"
+    },
+    "cursor": "s12",
+    "line": {
+      "eventId": "ev2",
+      "position": "2",
+      "revision": "2",
+      "kind": "message",
+      "phase": "complete",
+      "at": "2026-01-01T10:00:00Z",
+      "text": "Готовлю отчёт",
+      "model": "demo",
+      "agent": "review"
+    }
+  }
+]

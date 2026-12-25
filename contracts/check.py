@@ -1,0 +1,101 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["openapi-spec-validator==0.7.2", "jsonschema[format]==4.25.1", "protobuf==6.33.5", "pyyaml==6.0.3"]
+# ///
+"""Check wire examples and cross-boundary invariants without running any service."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+import yaml
+from google.protobuf import descriptor_pb2
+from jsonschema import Draft202012Validator as Validator, FormatChecker
+from openapi_spec_validator import validate
+
+root = Path(__file__).resolve().parent
+
+
+def read(name):
+    return json.loads((root / name).read_text())
+
+
+def check(schema, value, valid=True):
+    errors = list(Validator(schema, format_checker=FormatChecker()).iter_errors(value))
+    if bool(errors) == valid:
+        raise ValueError((errors[0].message if errors else "unexpectedly valid", value))
+
+
+api = yaml.safe_load((root / "panel/v1/openapi.yaml").read_text())
+validate(api)
+models = api["components"]["schemas"]
+example = read("fixtures/panel.json")
+
+
+def model(name):
+    return {"components": api["components"], "$ref": "#/components/schemas/" + name}
+
+
+for name, value in example.items():
+    check(model(name), value)
+for field in ("workerId", "adapter", "connectionString"):
+    check(model("Task"), {**example["Task"], field: "hidden"}, False)
+check(model("TaskFields"), {**example["TaskFields"], "status": "done"}, False)
+check(model("CommandRequest"), {"action": "cancelAttempt", "expectedEpoch": "boot7"}, False)
+check(model("CommandRequest"), {"action": "resume"}, False)
+for path, operations in api["paths"].items():
+    if "/tasks" in path:
+        assert path.startswith("/projects/{projectId}/tasks")
+    for verb, spec in operations.items():
+        headers = {p["name"] for p in spec["parameters"] if p["in"] == "header" and p["required"]}
+        if verb != "get":
+            assert "Idempotency-Key" in headers
+        if verb in ("put", "delete"):
+            assert "If-Match" in headers
+
+panel = read("panel/v1/stream.schema.json")
+worker = read("worker/v1/events.schema.json")
+for schema in (panel, worker):
+    Validator.check_schema(schema)
+
+
+def stream(schema, name, sides):
+    frames = read("fixtures/" + name + ".json")
+    for frame, side in zip(frames, sides, strict=True):
+        check(schema, frame)
+        check({"$defs": schema["$defs"], "$ref": "#/$defs/" + side}, frame)
+    return frames
+
+
+tasks = stream(panel, "panel-stream", ["client", "server", "server"])
+live = stream(panel, "live-stream", ["client"] + ["server"] * 3)
+ingest = stream(worker, "worker-stream", ["worker", "backend"] + ["worker"] * 4 + ["backend"])
+assert tasks[0]["after"] == example["TaskPage"]["cursor"]
+assert live[0]["after"] == example["Session"]["cursor"]
+assert tasks[2]["revision"] == example["Task"]["revision"]
+assert [int(f["seq"]) for f in ingest if "seq" in f] == [1, 2, 3, 4]
+assert ingest[-1]["through"] == ingest[-2]["seq"]
+assert live[2]["line"]["eventId"] == live[3]["line"]["eventId"]
+assert int(live[3]["line"]["revision"]) > int(live[2]["line"]["revision"])
+check(panel, {**tasks[-1], "scope": {"workerId": "w1"}}, False)
+check(worker, {**ingest[3], "seq": 0}, False)
+check(worker, {**ingest[3], "type": "task.upsert"}, False)
+check(worker, {**ingest[4], "value": example["Session"]}, False)
+for title in ("SessionLine", "Attempt", "Module", "Metrics"):
+    key = "session.line" if title == "SessionLine" else title.lower() + ".upsert"
+    field = "line" if title == "SessionLine" else "value"
+    assert worker["$defs"][key]["properties"][field] == models[title]
+assert panel["$defs"]["session.line"]["properties"]["line"] == models["SessionLine"]
+
+with tempfile.TemporaryDirectory() as tmp:
+    out = Path(tmp) / "control.pb"
+    subprocess.run(["protoc", "-I", str(root), "--descriptor_set_out=" + str(out),
+                    "worker/v1/control.proto"], check=True, cwd=root)
+    proto = descriptor_pb2.FileDescriptorSet.FromString(out.read_bytes()).file[0]
+    hello = next(m for m in proto.message_type if m.name == "Hello")
+    assert any(f.name == "task_authority_id" and f.number == 6 for f in hello.field)
+    rpc = proto.service[0].method[0]
+    assert rpc.name == "Connect" and rpc.client_streaming and rpc.server_streaming
+    phases = {v.name.removeprefix("PHASE_").lower() for v in proto.enum_type[0].value[1:]}
+    assert phases | {"pending"} == set(models["Command"]["properties"]["status"]["enum"])
+print("OK: OpenAPI, panel and worker streams, protobuf, fixtures and negative examples")

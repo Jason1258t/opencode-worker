@@ -1,0 +1,191 @@
+{
+  "ProjectPage": {
+    "items": [
+      {
+        "name": "Website",
+        "projectId": "site"
+      }
+    ],
+    "nextCursor": null
+  },
+  "TaskPage": {
+    "items": [
+      {
+        "projectId": "site",
+        "taskId": "t7",
+        "revision": "4",
+        "generation": 0,
+        "status": "pending",
+        "fields": {
+          "title": "Мобильная вёрстка",
+          "description": "Устранить горизонтальную прокрутку",
+          "criteria": [
+            "Проверить при ширине 360 px"
+          ],
+          "dependsOn": []
+        }
+      }
+    ],
+    "nextCursor": null,
+    "cursor": "p4"
+  },
+  "Task": {
+    "projectId": "site",
+    "taskId": "t7",
+    "revision": "5",
+    "generation": 1,
+    "status": "queued",
+    "fields": {
+      "title": "Мобильная вёрстка",
+      "description": "Устранить горизонтальную прокрутку",
+      "criteria": [
+        "Проверить при ширине 360 px"
+      ],
+      "dependsOn": []
+    }
+  },
+  "TaskFields": {
+    "title": "Мобильная вёрстка",
+    "description": "Устранить горизонтальную прокрутку",
+    "criteria": [
+      "Проверить при ширине 360 px"
+    ],
+    "dependsOn": []
+  },
+  "QueueRequest": {
+    "expectedRevision": "4"
+  },
+  "WorkerPage": {
+    "items": [
+      {
+        "workerId": "w1",
+        "name": "Home",
+        "epoch": "boot7",
+        "revision": "11",
+        "observedAt": "2026-01-01T10:00:00Z",
+        "controlOnline": true,
+        "eventsOnline": true,
+        "paused": false,
+        "active": 1,
+        "queued": 0,
+        "actions": [
+          "pause",
+          "cancelAttempt"
+        ],
+        "features": [
+          "sessions"
+        ]
+      }
+    ],
+    "nextCursor": null
+  },
+  "Snapshot": {
+    "worker": {
+      "workerId": "w1",
+      "name": "Home",
+      "epoch": "boot7",
+      "revision": "11",
+      "observedAt": "2026-01-01T10:00:00Z",
+      "controlOnline": true,
+      "eventsOnline": true,
+      "paused": false,
+      "active": 1,
+      "queued": 0,
+      "actions": [
+        "pause",
+        "cancelAttempt"
+      ],
+      "features": [
+        "sessions"
+      ]
+    },
+    "cursor": "w10",
+    "modules": [],
+    "metrics": null
+  },
+  "CommandRequest": {
+    "action": "pause",
+    "expectedEpoch": "boot7"
+  },
+  "Command": {
+    "commandId": "c42",
+    "workerId": "w1",
+    "request": {
+      "action": "pause",
+      "expectedEpoch": "boot7"
+    },
+    "status": "pending",
+    "expiresAt": "2026-01-01T10:00:30Z",
+    "updatedAt": "2026-01-01T10:00:00Z"
+  },
+  "Attempt": {
+    "workerId": "w1",
+    "attemptId": "a1",
+    "projectId": "site",
+    "taskId": "t7",
+    "taskRevision": "5",
+    "generation": 1,
+    "status": "running",
+    "sessionIds": [
+      "s1"
+    ],
+    "reportId": null
+  },
+  "AttemptPage": {
+    "items": [
+      {
+        "workerId": "w1",
+        "attemptId": "a1",
+        "projectId": "site",
+        "taskId": "t7",
+        "taskRevision": "5",
+        "generation": 1,
+        "status": "running",
+        "sessionIds": [
+          "s1"
+        ],
+        "reportId": null
+      }
+    ],
+    "nextCursor": null
+  },
+  "Session": {
+    "cursor": "s10",
+    "sessionId": "s1",
+    "attemptId": "a1",
+    "resumable": null,
+    "truncated": false,
+    "lines": [
+      {
+        "eventId": "ev1",
+        "revision": "1",
+        "phase": "complete",
+        "position": "1",
+        "kind": "status",
+        "at": "2026-01-01T10:00:00Z",
+        "text": "Chromium ready"
+      }
+    ]
+  },
+  "Report": {
+    "reportId": "r1",
+    "attemptId": "a1",
+    "summary": "Проверка пройдена",
+    "packageId": "pkg1",
+    "verification": "passed",
+    "receipts": [
+      {
+        "operationId": "op1",
+        "kind": "branch",
+        "status": "unknown"
+      }
+    ],
+    "artifacts": []
+  },
+  "Problem": {
+    "code": "revision_conflict",
+    "message": "Карточка изменилась",
+    "requestId": "req1",
+    "retryable": false
+  }
+}

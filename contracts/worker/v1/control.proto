@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+package forge.worker.v1;
+
+option go_package = "forge.local/contracts/gen/worker/v1;workerv1";
+
+import "google/protobuf/timestamp.proto";
+
+// Worker dials the backend. A stream begins with Hello -> Welcome.
+// Only one live generation is allowed per enrolled worker.
+service WorkerControl {
+  rpc Connect(stream WorkerFrame) returns (stream BackendFrame);
+}
+
+message WorkerFrame {
+  oneof body {
+    Hello hello = 1;
+    CommandStatus status = 2;
+    State state = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+message BackendFrame {
+  oneof body {
+    Welcome welcome = 1;
+    Command command = 2;
+    Lookup lookup = 3;
+    RequestState request_state = 4;
+  }
+}
+
+message Hello {
+  string worker_id = 1;
+  string epoch = 2; // random at process start, stable on reconnect
+  string version = 3;
+  repeated string capabilities = 4;
+  State initial = 5;
+  string task_authority_id = 6; // from the canonical store, never a DSN
+}
+
+message Welcome {
+  string connection_id = 1; // fences superseded streams, not a credential
+  uint32 heartbeat_seconds = 2;
+  repeated string enabled_capabilities = 3;
+}
+
+message Heartbeat {
+  uint64 revision = 1;
+}
+
+message State {
+  uint64 revision = 1; // positive, monotonic within epoch
+  bool paused = 2;
+  uint32 active = 3;
+  uint32 queued = 4;
+  google.protobuf.Timestamp observed_at = 5;
+}
+
+message RequestState {}
+
+message Command {
+  string command_id = 1;
+  string expected_epoch = 2;
+  google.protobuf.Timestamp expires_at = 3; // latest time to start
+  string actor_id = 4; // for audit, never grants local privileges
+  oneof action {
+    SetPaused set_paused = 5;
+    CancelAttempt cancel_attempt = 6;
+  }
+}
+
+message SetPaused { bool paused = 1; }
+message CancelAttempt { string attempt_id = 1; }
+
+// Read-only, including after process restart. Never replays an action.
+message Lookup { string command_id = 1; }
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  PHASE_ACCEPTED = 1;
+  PHASE_APPLIED = 2;
+  PHASE_REJECTED = 3;
+  PHASE_FAILED = 4;
+  PHASE_UNKNOWN = 5;
+  PHASE_EXPIRED = 6;
+}
+
+message CommandStatus {
+  string command_id = 1;
+  string command_epoch = 2; // original expected epoch, including on lookup
+  Phase phase = 3;
+  string reason_code = 4;
+  State resulting_state = 5; // state of command_epoch, required for APPLIED
+  google.protobuf.Timestamp recorded_at = 6;
+}

@@ -1,0 +1,1152 @@
+openapi: 3.1.0
+info:
+  title: Forge Spirits Panel
+  version: 1.0.0
+  description: Proposed v1. Project tasks via TaskService, execution projections and worker commands.
+    See README for stream and failure semantics.
+servers:
+- url: /api/v1
+security:
+- SessionCookie: []
+paths:
+  /workers:
+    get:
+      operationId: listWorkers
+      parameters:
+      - name: cursor
+        in: query
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 50
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerPage'
+        default:
+          $ref: '#/components/responses/Error'
+  /workers/{workerId}/snapshot:
+    get:
+      operationId: getSnapshot
+      parameters:
+      - name: workerId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snapshot'
+        default:
+          $ref: '#/components/responses/Error'
+      description: Atomic projection plus opaque cursor for panel WebSocket replay.
+  /workers/{workerId}/commands:
+    post:
+      operationId: submitCommand
+      parameters:
+      - name: workerId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '202':
+          description: Durably submitted or replayed. Read status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Command'
+        default:
+          $ref: '#/components/responses/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommandRequest'
+  /workers/{workerId}/commands/{commandId}:
+    get:
+      operationId: getCommand
+      parameters:
+      - name: workerId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: commandId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Command'
+        default:
+          $ref: '#/components/responses/Error'
+  /projects:
+    get:
+      operationId: listProjects
+      parameters:
+      - name: cursor
+        in: query
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 50
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectPage'
+        default:
+          $ref: '#/components/responses/Error'
+  /projects/{projectId}/tasks:
+    get:
+      operationId: listTasks
+      parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: cursor
+        in: query
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 50
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskPage'
+        default:
+          $ref: '#/components/responses/Error'
+      description: TaskService view. First page fixes a project snapshot cursor shared by all pages.
+    post:
+      operationId: createTask
+      parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '201':
+          description: TaskService result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        default:
+          $ref: '#/components/responses/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskFields'
+  /projects/{projectId}/tasks/{taskId}:
+    get:
+      operationId: getTask
+      parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: taskId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        default:
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: replaceTaskFields
+      parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: taskId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+          pattern: ^"[1-9][0-9]{0,19}"$
+      responses:
+        '200':
+          description: TaskService result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        default:
+          $ref: '#/components/responses/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskFields'
+    delete:
+      operationId: deleteTask
+      parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: taskId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+          pattern: ^"[1-9][0-9]{0,19}"$
+      responses:
+        '204':
+          description: TaskService result
+        default:
+          $ref: '#/components/responses/Error'
+  /projects/{projectId}/tasks/{taskId}/attempts:
+    get:
+      operationId: listTaskAttempts
+      parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: taskId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: cursor
+        in: query
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 50
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttemptPage'
+        default:
+          $ref: '#/components/responses/Error'
+      description: Separate execution projection. Absence of worker data never hides a task.
+  /projects/{projectId}/tasks/{taskId}/queue:
+    post:
+      operationId: enqueueTask
+      parameters:
+      - name: projectId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: taskId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '200':
+          description: TaskService result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        default:
+          $ref: '#/components/responses/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueueRequest'
+  /workers/{workerId}/attempts/{attemptId}:
+    get:
+      operationId: getAttempt
+      parameters:
+      - name: workerId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: attemptId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Attempt'
+        default:
+          $ref: '#/components/responses/Error'
+  /workers/{workerId}/sessions/{sessionId}:
+    get:
+      operationId: getSession
+      parameters:
+      - name: workerId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: sessionId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        default:
+          $ref: '#/components/responses/Error'
+      description: Last 100 redacted lines in ascending position order. Refetch on session change.
+  /workers/{workerId}/reports/{reportId}:
+    get:
+      operationId: getReport
+      parameters:
+      - name: workerId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: reportId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+        default:
+          $ref: '#/components/responses/Error'
+  /workers/{workerId}/artifacts/{artifactId}/content:
+    get:
+      operationId: downloadArtifact
+      parameters:
+      - name: workerId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - name: artifactId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      responses:
+        '200':
+          description: OK
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          $ref: '#/components/responses/Error'
+      description: Authorized download through backend. Never expose a storage key.
+components:
+  securitySchemes:
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-forge
+  responses:
+    Error:
+      description: Problem. See status table in README.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Problem:
+      type: object
+      additionalProperties: false
+      required:
+      - code
+      - message
+      - requestId
+      - retryable
+      properties:
+        code:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        message:
+          type: string
+          minLength: 1
+          maxLength: 512
+        requestId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        retryable:
+          type: boolean
+    Worker:
+      type: object
+      additionalProperties: false
+      required:
+      - workerId
+      - name
+      - epoch
+      - revision
+      - observedAt
+      - controlOnline
+      - eventsOnline
+      - paused
+      - active
+      - queued
+      - actions
+      - features
+      properties:
+        workerId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        epoch:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        revision:
+          type: string
+          pattern: ^[1-9][0-9]{0,19}$
+        observedAt:
+          type: string
+          format: date-time
+        controlOnline:
+          type: boolean
+        eventsOnline:
+          type: boolean
+        paused:
+          type: boolean
+        active:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        queued:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        actions:
+          type: array
+          items:
+            type: string
+            enum:
+            - pause
+            - resume
+            - cancelAttempt
+        features:
+          type: array
+          items:
+            type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+    Module:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - name
+      - version
+      - health
+      properties:
+        id:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        version:
+          type: string
+          minLength: 1
+          maxLength: 200
+        health:
+          type: string
+          enum:
+          - ready
+          - degraded
+          - unavailable
+          - unknown
+        detail:
+          type: string
+          minLength: 1
+          maxLength: 512
+    Project:
+      type: object
+      additionalProperties: false
+      required:
+      - projectId
+      - name
+      properties:
+        projectId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+    TaskFields:
+      type: object
+      additionalProperties: false
+      required:
+      - title
+      - description
+      - criteria
+      - dependsOn
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 512
+        description:
+          type: string
+          maxLength: 16384
+        criteria:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 1024
+        dependsOn:
+          type: array
+          items:
+            type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+    Task:
+      type: object
+      additionalProperties: false
+      required:
+      - taskId
+      - projectId
+      - revision
+      - generation
+      - status
+      - fields
+      properties:
+        taskId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        projectId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        revision:
+          type: string
+          pattern: ^[1-9][0-9]{0,19}$
+        generation:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        status:
+          type: string
+          enum:
+          - pending
+          - queued
+          - running
+          - blocked
+          - review
+          - done
+          - failed
+          - cancelled
+          - unknown
+        fields:
+          $ref: '#/components/schemas/TaskFields'
+    QueueRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - expectedRevision
+      properties:
+        expectedRevision:
+          type: string
+          pattern: ^[1-9][0-9]{0,19}$
+    Attempt:
+      type: object
+      additionalProperties: false
+      required:
+      - workerId
+      - projectId
+      - generation
+      - attemptId
+      - taskId
+      - taskRevision
+      - status
+      - sessionIds
+      - reportId
+      properties:
+        workerId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        projectId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        generation:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        attemptId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        taskId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        taskRevision:
+          type: string
+          pattern: ^[1-9][0-9]{0,19}$
+        status:
+          type: string
+          enum:
+          - preparing
+          - running
+          - waiting
+          - verifying
+          - delivering
+          - completed
+          - failed
+          - cancelled
+          - unknown
+        sessionIds:
+          type: array
+          items:
+            type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        reportId:
+          anyOf:
+          - type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+          - type: 'null'
+    Receipt:
+      type: object
+      additionalProperties: false
+      required:
+      - operationId
+      - kind
+      - status
+      properties:
+        operationId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        kind:
+          type: string
+          enum:
+          - branch
+          - pr
+          - merge
+          - release
+          - deploy
+          - terminal
+          - other
+        status:
+          type: string
+          enum:
+          - pending
+          - confirmed
+          - failed
+          - unknown
+        evidence:
+          type: string
+          minLength: 1
+          maxLength: 512
+    Report:
+      type: object
+      additionalProperties: false
+      required:
+      - reportId
+      - attemptId
+      - summary
+      - packageId
+      - verification
+      - receipts
+      - artifacts
+      properties:
+        reportId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        attemptId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 4096
+        packageId:
+          anyOf:
+          - type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+          - type: 'null'
+        verification:
+          type: string
+          enum:
+          - pending
+          - passed
+          - failed
+          - blocked
+          - unknown
+        receipts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Receipt'
+        artifacts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Artifact'
+    Artifact:
+      type: object
+      additionalProperties: false
+      required:
+      - artifactId
+      - name
+      - sizeBytes
+      - sha256
+      - available
+      properties:
+        artifactId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        sizeBytes:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        available:
+          type: boolean
+    SessionLine:
+      type: object
+      additionalProperties: false
+      required:
+      - eventId
+      - position
+      - revision
+      - at
+      - kind
+      - text
+      - phase
+      properties:
+        eventId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        position:
+          type: string
+          pattern: ^[1-9][0-9]{0,19}$
+        revision:
+          type: string
+          pattern: ^[1-9][0-9]{0,19}$
+        at:
+          type: string
+          format: date-time
+        kind:
+          type: string
+          enum:
+          - message
+          - tool
+          - error
+          - status
+          - usage
+          - unknown
+        text:
+          type: string
+          minLength: 1
+          maxLength: 8192
+        phase:
+          type: string
+          enum:
+          - streaming
+          - complete
+          - failed
+        model:
+          type: string
+          minLength: 1
+          maxLength: 200
+        agent:
+          type: string
+          minLength: 1
+          maxLength: 200
+        inputTokens:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 9007199254740991
+          - type: 'null'
+        outputTokens:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 9007199254740991
+          - type: 'null'
+    Session:
+      type: object
+      additionalProperties: false
+      required:
+      - cursor
+      - sessionId
+      - attemptId
+      - resumable
+      - truncated
+      - lines
+      properties:
+        cursor:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        sessionId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        attemptId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        resumable:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+        truncated:
+          type: boolean
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/SessionLine'
+    Metrics:
+      type: object
+      additionalProperties: false
+      required:
+      - windowStart
+      - windowEnd
+      - completedAttempts
+      - verifiedAttempts
+      - logicalRequests
+      - observedPhysicalCalls
+      - inputTokens
+      - outputTokens
+      - complete
+      properties:
+        windowStart:
+          type: string
+          format: date-time
+        windowEnd:
+          type: string
+          format: date-time
+        completedAttempts:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        verifiedAttempts:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        logicalRequests:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        observedPhysicalCalls:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 9007199254740991
+          - type: 'null'
+        inputTokens:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 9007199254740991
+          - type: 'null'
+        outputTokens:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 9007199254740991
+          - type: 'null'
+        complete:
+          type: boolean
+    Snapshot:
+      type: object
+      additionalProperties: false
+      required:
+      - worker
+      - cursor
+      - modules
+      - metrics
+      properties:
+        worker:
+          $ref: '#/components/schemas/Worker'
+        cursor:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        modules:
+          type: array
+          items:
+            $ref: '#/components/schemas/Module'
+        metrics:
+          anyOf:
+          - $ref: '#/components/schemas/Metrics'
+          - type: 'null'
+    CommandRequest:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        required:
+        - action
+        - expectedEpoch
+        properties:
+          action:
+            type: string
+            enum:
+            - pause
+            - resume
+          expectedEpoch:
+            type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+      - type: object
+        additionalProperties: false
+        required:
+        - action
+        - expectedEpoch
+        - attemptId
+        properties:
+          action:
+            type: string
+            enum:
+            - cancelAttempt
+          expectedEpoch:
+            type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+          attemptId:
+            type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+    Command:
+      type: object
+      additionalProperties: false
+      required:
+      - commandId
+      - workerId
+      - request
+      - status
+      - expiresAt
+      - updatedAt
+      properties:
+        commandId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        workerId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+        request:
+          $ref: '#/components/schemas/CommandRequest'
+        status:
+          type: string
+          enum:
+          - pending
+          - accepted
+          - applied
+          - rejected
+          - failed
+          - expired
+          - unknown
+        expiresAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        reasonCode:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+    WorkerPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Worker'
+        nextCursor:
+          anyOf:
+          - type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+          - type: 'null'
+    ProjectPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Project'
+        nextCursor:
+          anyOf:
+          - type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+          - type: 'null'
+    TaskPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      - cursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Task'
+        nextCursor:
+          anyOf:
+          - type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+          - type: 'null'
+        cursor:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+    AttemptPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Attempt'
+        nextCursor:
+          anyOf:
+          - type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+          - type: 'null'
