@@ -26,6 +26,18 @@ def check(schema, value, valid=True):
         raise ValueError((errors[0].message if errors else "unexpectedly valid", value))
 
 
+config = read("worker/v1/config.schema.json")
+Validator.check_schema(config)
+local = yaml.safe_load((root / "worker/v1/local.yaml").read_text())
+connected = yaml.safe_load((root / "worker/v1/connected.yaml").read_text())
+check(config, local)
+check(config, connected)
+assert "backend" not in local
+check(config, {**local, "tasks": {"driver": "postgres", "dsnRef": "postgres://plain"}}, False)
+check(config, {**local, "worker": {**local["worker"], "maxContractors": 0}}, False)
+check(config, {**connected, "backend": {**connected["backend"], "events": "ws://example.org"}}, False)
+check(config, {**local, "unknown": True}, False)
+
 api = yaml.safe_load((root / "panel/v1/openapi.yaml").read_text())
 validate(api)
 models = api["components"]["schemas"]
@@ -98,4 +110,4 @@ with tempfile.TemporaryDirectory() as tmp:
     assert rpc.name == "Connect" and rpc.client_streaming and rpc.server_streaming
     phases = {v.name.removeprefix("PHASE_").lower() for v in proto.enum_type[0].value[1:]}
     assert phases | {"pending"} == set(models["Command"]["properties"]["status"]["enum"])
-print("OK: OpenAPI, panel and worker streams, protobuf, fixtures and negative examples")
+print("OK: YAML profiles, OpenAPI, panel and worker streams, protobuf, fixtures and negative examples")

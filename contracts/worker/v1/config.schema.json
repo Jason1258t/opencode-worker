@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Forge Spirits Worker configuration v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "worker", "tasks", "history", "artifacts"],
+  "properties": {
+    "apiVersion": { "const": "forge.spirits/v1" },
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "dataDir", "maxContractors"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "dataDir": { "$ref": "#/$defs/path" },
+        "maxContractors": { "type": "integer", "minimum": 1, "maximum": 1024 },
+        "initiallyPaused": { "type": "boolean", "default": false }
+      }
+    },
+    "tasks": {
+      "oneOf": [
+        { "$ref": "#/$defs/sqlite" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["driver", "dsnRef"],
+          "properties": {
+            "driver": { "const": "postgres" },
+            "dsnRef": { "$ref": "#/$defs/secret" }
+          }
+        }
+      ]
+    },
+    "history": { "$ref": "#/$defs/sqlite" },
+    "artifacts": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["driver", "directory"],
+          "properties": {
+            "driver": { "const": "local" },
+            "directory": { "$ref": "#/$defs/path" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["driver", "bucket", "endpoint", "accessRef"],
+          "properties": {
+            "driver": { "enum": ["s3", "supabase-storage"] },
+            "bucket": { "$ref": "#/$defs/id" },
+            "endpoint": { "$ref": "#/$defs/https" },
+            "accessRef": { "$ref": "#/$defs/secret" }
+          }
+        }
+      ]
+    },
+    "backend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["grpc", "events", "caFile", "certFile", "keyRef"],
+      "properties": {
+        "grpc": { "type": "string", "pattern": "^[a-zA-Z0-9.-]+:[0-9]{1,5}$" },
+        "events": { "type": "string", "format": "uri", "pattern": "^wss://[a-zA-Z0-9.-]+(:[0-9]+)?/internal/worker/v1/events$" },
+        "caFile": { "$ref": "#/$defs/path" },
+        "certFile": { "$ref": "#/$defs/path" },
+        "keyRef": { "$ref": "#/$defs/secret" }
+      }
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "enabled", "configFile"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "enabled": { "type": "boolean" },
+          "configFile": { "$ref": "#/$defs/path" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+    "path": { "type": "string", "minLength": 1, "pattern": "^[^\\r\\n]+$" },
+    "secret": { "type": "string", "pattern": "^(env:[A-Za-z_][A-Za-z_0-9]*|file:/[^\\r\\n]+)$" },
+    "https": { "type": "string", "format": "uri", "pattern": "^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._/-]*)?$" },
+    "sqlite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["driver", "path"],
+      "properties": { "driver": { "const": "sqlite" }, "path": { "$ref": "#/$defs/path" } }
+    }
+  }
+}

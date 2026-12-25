@@ -10,6 +10,7 @@
 | Панель ↔ Backend | [WebSocket](panel/v1/stream.schema.json), /api/v1/events | одна подписка на соединение |
 | Worker ↔ Backend | [WorkerControl.Connect](worker/v1/control.proto) | Worker открывает двусторонний gRPC-поток |
 | Worker ↔ Backend | [WebSocket](worker/v1/events.schema.json), /internal/worker/v1/events | события исполнения и подтверждения |
+| Настройки и локальная работа | [YAML v1](worker/v1/config.schema.json), [CLI](../docs/worker-cli.md) | Worker и CLI |
 | Задачи | [TaskService](taskservice/v1/service.go) | единая каноническая служба |
 | История и файлы | [порты хранения](storage/v1/store.go) | реализации выбираются независимо |
 

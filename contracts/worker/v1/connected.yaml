@@ -1,0 +1,24 @@
+# Пример формы настроек. Адреса и ссылки фиктивные.
+apiVersion: forge.spirits/v1
+worker:
+  id: home
+  dataDir: ./data
+  maxContractors: 2
+tasks:
+  driver: postgres
+  dsnRef: env:FS_WORKER_DB
+history:
+  driver: sqlite
+  path: history.db
+artifacts:
+  driver: s3
+  endpoint: https://objects.example.org
+  bucket: reports
+  accessRef: env:FS_REPORT_WRITER
+backend:
+  grpc: control.example.org:443
+  events: wss://control.example.org/internal/worker/v1/events
+  caFile: ./pki/ca.pem
+  certFile: ./pki/worker.pem
+  keyRef: file:/run/secrets/worker_key
+modules: []
