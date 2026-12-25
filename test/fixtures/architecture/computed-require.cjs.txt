@@ -1,3 +1,0 @@
-exports.loadComputed = function loadComputed(name) {
-  return require(name);
-};

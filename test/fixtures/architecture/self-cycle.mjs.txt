@@ -1,3 +1,0 @@
-import './architecture-fixture-self-cycle.mjs';
-
-export const selfCycle = true;

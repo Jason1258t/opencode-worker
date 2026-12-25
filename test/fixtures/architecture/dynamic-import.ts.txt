@@ -1,3 +1,0 @@
-export async function loadDynamic(name: string) {
-  return import(name);
-}

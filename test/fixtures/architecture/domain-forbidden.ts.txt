@@ -1,6 +1,0 @@
-import { app } from '../app/index.js';
-import { provider } from '../providers/index.js';
-import 'node:http';
-import 'node:sqlite';
-
-export const domainViolations = [app, provider, process.env.OCW_ARCH_FIXTURE];

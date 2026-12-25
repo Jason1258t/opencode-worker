@@ -1,3 +1,0 @@
-{
-  "packages": ["htop", { "package": "fd-find", "command": "fdfind" }, { "package": "ripgrep", "command": "rg" }]
-}

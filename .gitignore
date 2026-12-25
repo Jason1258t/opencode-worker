@@ -1,5 +1,0 @@
-node_modules/
-
-# Тестовый репозиторий бенча AgentArena (внутри case): свой .git не отслеживается,
-# адаптер при необходимости инициализирует git в временной копии.
-bench/cases/agentarena/repo/.git/

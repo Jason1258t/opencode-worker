@@ -1,3 +1,0 @@
-import { secret } from '../scheduling/internal/secret.js';
-
-export const taskValue = secret;
