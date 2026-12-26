@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueries, useQuery, useQueryClient, queryOptions } from '@tanstack/react-query'
 import { ChevronRight, Cpu, ListOrdered, Pause, Play, Square, Radio, Waypoints } from 'lucide-react'
-import { api, commandSlot } from './api'
+import { api } from './api'
+import { commandIds, pendingTarget, target, unresolved } from './commands'
 import { useStream } from './stream'
 import { active, Badge, clock, Connection, ErrorBox, Loading, Modal, Online, Spirit } from './ui'
 import { Problem, type Attempt, type S, type Task, type Worker } from './types'
@@ -42,37 +43,45 @@ const statusText = {
   expired: 'Срок истёк',
   rejected: 'Отклонено',
 }
-const unresolved = (state?: string) => !state || ['pending', 'accepted', 'unknown'].includes(state)
 function Commands({ w, a }: { w: Worker; a?: Attempt }) {
   const qc = useQueryClient()
-  const id = w.workerId,
-    slot = commandSlot(id)
-  const [cmd, set] = useState(localStorage.getItem(slot))
+  const id = w.workerId
+  const [ids, set] = useState(() => commandIds(id))
+  useEffect(() => {
+    const refresh = () => set(commandIds(id))
+    window.addEventListener('storage', refresh)
+    window.addEventListener('forge-intents', refresh)
+    return () => {
+      window.removeEventListener('storage', refresh)
+      window.removeEventListener('forge-intents', refresh)
+    }
+  }, [id])
   const [cancel, ask] = useState<{ attempt: string; epoch: string }>()
-  const result = useQuery({
-    queryKey: ['command', id, cmd],
-    enabled: !!cmd,
-    queryFn: async () => {
-      const c = await api.command(id, cmd!)
-      if (c.workerId !== id || c.commandId !== cmd) throw new Error('Ответ другой команды')
-      if (!unresolved(c.status))
-        for (const k of ['snapshot', 'workers', 'tasks', 'task', 'attempts', 'attempt'])
-          void qc.invalidateQueries({ queryKey: [k] })
-      return c
-    },
-    refetchInterval: (q) =>
-      q.state.error || !unresolved(q.state.data?.status)
-        ? false
-        : q.state.data?.status === 'unknown'
-          ? 8000
-          : 1000,
-    staleTime: Infinity,
+  const results = useQueries({
+    queries: ids.map((cmd) =>
+      queryOptions({
+        queryKey: ['command', id, cmd],
+        queryFn: async () => {
+          const c = await api.command(id, cmd)
+          if (!unresolved(c.status))
+            for (const k of ['snapshot', 'workers', 'tasks', 'task', 'attempts', 'attempt'])
+              void qc.invalidateQueries({ queryKey: [k] })
+          return c
+        },
+        refetchInterval: (q) =>
+          q.state.error || !unresolved(q.state.data?.status)
+            ? false
+            : q.state.data?.status === 'unknown'
+              ? 8000
+              : 1000,
+        staleTime: Infinity,
+      }),
+    ),
   })
   const action = useMutation({
     mutationFn: (body: S['CommandRequest']) => api.submit(id, body),
     onSuccess: (c) => {
       qc.setQueryData(['command', id, c.commandId], c)
-      set(c.commandId)
       ask(undefined)
       void qc.invalidateQueries({ queryKey: ['command', id, c.commandId] })
     },
@@ -81,14 +90,21 @@ function Commands({ w, a }: { w: Worker; a?: Attempt }) {
       void qc.invalidateQueries({ queryKey: ['snapshot', id] })
     },
   })
-  const c = result.data
-  const disabled = !w.controlOnline || action.isPending || (!!cmd && unresolved(c?.status))
+  const disabled = (scope: string) =>
+    !w.controlOnline ||
+    action.isPending ||
+    results.some(({ data }, i) => {
+      if (data) return unresolved(data.status) && target(data.request) === scope
+      // Legacy profiles have only the receipt ID. Wait for the first successful GET.
+      const saved = pendingTarget(id, ids[i])
+      return !saved || saved === scope
+    })
   const toggle = w.paused ? 'resume' : 'pause'
   return (
     <>
       {w.actions.includes(toggle) && (
         <button
-          disabled={disabled}
+          disabled={disabled('queue')}
           className={s.outline}
           title="Текущие процессы продолжат работу"
           onClick={() => action.mutate({ action: toggle, expectedEpoch: w.epoch })}
@@ -100,7 +116,7 @@ function Commands({ w, a }: { w: Worker; a?: Attempt }) {
       {a && active(a.status) && w.actions.includes('cancelAttempt') && (
         <button
           className={s.stop}
-          disabled={disabled}
+          disabled={disabled('cancel/' + a.attemptId)}
           onClick={() => ask({ attempt: a.attemptId, epoch: w.epoch })}
         >
           <Square size={13} />
@@ -115,7 +131,7 @@ function Commands({ w, a }: { w: Worker; a?: Attempt }) {
           <div className={s.end}>
             <button onClick={() => ask(undefined)}>Назад</button>
             <button
-              disabled={disabled}
+              disabled={disabled('cancel/' + a.attemptId)}
               className={s.danger}
               onClick={() =>
                 action.mutate({
@@ -132,16 +148,22 @@ function Commands({ w, a }: { w: Worker; a?: Attempt }) {
       )}
       {action.isPending && <small>Отправка запроса…</small>}
       {action.error && <ErrorBox error={action.error} />}
-      {result.error ? (
-        <ErrorBox error={result.error} retry={result.refetch} />
-      ) : (
-        c && (
-          <div role="status" className={s.notice}>
-            {statusText[c.status]} · {c.commandId} · {actionText[c.request.action]} ·{' '}
-            {clock(c.updatedAt)} {c.reasonCode}
-            {c.request.expectedEpoch !== w.epoch && ' · Прежнее поколение'}
+      {results.map(({ error, refetch, data: c }, i) =>
+        error ? (
+          <div key={ids[i]}>
+            <small>Команда {ids[i]} · требуется сверка</small>
+            <ErrorBox error={error} retry={refetch} />
           </div>
-        )
+        ) : (
+          c && (
+            <div key={c.commandId} role="status" className={s.notice}>
+              {statusText[c.status]} · {c.commandId} · {actionText[c.request.action]}
+              {c.request.action === 'cancelAttempt' && ' ' + c.request.attemptId} · {clock(c.updatedAt)}{' '}
+              {c.reasonCode}
+              {c.request.expectedEpoch !== w.epoch && ' · Прежнее поколение'}
+            </div>
+          )
+        ),
       )}
     </>
   )
