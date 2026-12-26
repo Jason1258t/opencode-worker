@@ -126,7 +126,12 @@ func (q *request) modules() (any, error) {
 		out = object{"items": visible}
 	case "listConnections":
 		items, e := m.Library.List(q)
-		err = e
+		if e != nil {
+			return nil, ts.ErrUnavailable
+		}
+		items = slices.DeleteFunc(items, func(c gateway.Connection) bool {
+			return !q.allowed(Access{Operation: q.Operation, Connection: c.ID})
+		})
 		out = object{"items": items}
 	case "testConnection":
 		out, err = m.Library.Test(q, q.Connection, int64(q.body["revision"].(float64)))

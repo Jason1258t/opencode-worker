@@ -159,7 +159,8 @@ BEGIN
    IF op NOT IN ('renew','finish') AND rev IS DISTINCT FROM (arg->>'rev')::bigint THEN
      RAISE SQLSTATE 'P1006';
    END IF;
-   IF NOT execution AND phase='running' THEN RAISE SQLSTATE 'P1004'; END IF;
+   IF (NOT execution AND phase='running') OR (op='replace' AND phase='done')
+   THEN RAISE SQLSTATE 'P1004'; END IF;
 
    CASE
    WHEN op IN ('create','replace') THEN
