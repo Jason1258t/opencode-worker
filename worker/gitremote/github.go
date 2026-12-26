@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"forge.local/worker/projectprofile"
 	"forge.local/worker/strictjson"
 )
 
@@ -463,12 +464,12 @@ func (p publication) pull(ctx context.Context, commit string, create bool) (stri
 // The registrar records a second copy of the immutable destination when
 // creating the project. Changing only the delivery binding must not redirect
 // an already approved package.
-func (b Binding) registered(dir string) bool {
+func (b Binding) registered(snapshot projectprofile.Snapshot) bool {
 	var record struct {
 		Profile     map[string]json.RawMessage
 		Key, Intent string
 	}
-	if strictjson.Read(filepath.Join(dir, "receipt.json"), &record) != nil {
+	if snapshot.Decode("receipt.json", &record) != nil {
 		return false
 	}
 	for k, expected := range map[string]string{"projectId": b.Project, "accessId": b.AccessID, "repository": b.Repository, "branch": b.Base, "remoteBranch": b.Head, "commit": b.Initial} {
@@ -485,8 +486,11 @@ func Run(ctx context.Context, action, project, repo, head, base, commit string, 
 	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 	var b Binding
-	if !filepath.IsAbs(repo) || filepath.Base(repo) != "work.git" || filepath.Base(filepath.Dir(repo)) != project || !name.MatchString(project) || !sha.MatchString(base) || !sha.MatchString(commit) ||
-		strictjson.Read(filepath.Join(filepath.Dir(repo), "github.json"), &b) != nil || b.Project != project || b.Head != head || !ValidTarget(b.Base, head) || !sha.MatchString(b.Initial) || !b.registered(filepath.Dir(repo)) {
+	if !filepath.IsAbs(repo) || filepath.Base(repo) != "work.git" || filepath.Base(filepath.Dir(repo)) != project || !name.MatchString(project) || !sha.MatchString(base) || !sha.MatchString(commit) {
+		return "", ErrConflict
+	}
+	snapshot, err := projectprofile.Open(filepath.Dir(repo))
+	if err != nil || snapshot.Decode("github.json", &b) != nil || b.Project != project || b.Head != head || !ValidTarget(b.Base, head) || !sha.MatchString(b.Initial) || !b.registered(snapshot) || !snapshot.Current() {
 		return "", ErrConflict
 	}
 	a, e := Lookup(b.AccessID, b.Repository)

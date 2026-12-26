@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"forge.local/worker/projectprofile"
 )
 
 func TestScopeAndRef(t *testing.T) {
@@ -149,11 +151,18 @@ func TestDeliveryPinnedToOriginalRegistration(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "receipt.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if !b.registered(dir) {
+	if err := os.WriteFile(filepath.Join(dir, "READY"), []byte("v1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := projectprofile.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.registered(snapshot) {
 		t.Fatal("original destination not recognized")
 	}
 	b.Repository = "https://github.com/acme/other.git"
-	if b.registered(dir) {
+	if b.registered(snapshot) {
 		t.Fatal("substituted destination")
 	}
 }

@@ -2,24 +2,38 @@ package config
 
 import (
 	"encoding/json"
-	"forge.local/worker/strictjson"
 	"os"
-	"path/filepath"
+
+	"forge.local/worker/projectprofile"
+	"forge.local/worker/strictjson"
 )
 
-// ActiveProfile is replaced by a single rename. Registration contains the
-// operator-visible settings of exactly the contractor the Worker will use.
+// ActiveProfile is the legacy v1 edit envelope. ReadActive also presents
+// the selected v2 documents through the same API.
 type ActiveProfile struct {
 	Contractor   json.RawMessage `json:"contractor"`
 	Registration json.RawMessage `json:"registration"`
 }
 
 func ReadActive(dir string) (ActiveProfile, error) {
+	snapshot, err := projectprofile.Open(dir)
+	if err != nil {
+		return ActiveProfile{}, err
+	}
+	return ActiveAt(snapshot)
+}
+
+func ActiveAt(snapshot projectprofile.Snapshot) (ActiveProfile, error) {
 	var p ActiveProfile
-	if _, err := os.Lstat(filepath.Join(dir, "active.json")); err != nil {
+	if !snapshot.Legacy() {
+		var err error
+		p.Contractor, err = snapshot.Read("contractor.json")
+		if err == nil {
+			p.Registration, err = snapshot.Read("receipt.json")
+		}
 		return p, err
 	}
-	raw, _, err := projectFile(filepath.Join(dir, "active.json"))
+	raw, err := snapshot.Read("active.json")
 	if err != nil {
 		return p, err
 	}
@@ -28,11 +42,10 @@ func ReadActive(dir string) (ActiveProfile, error) {
 	}
 	return p, nil
 }
-func activeContractor(dir string) ([]byte, error) {
-	p, e := ReadActive(dir)
-	if os.IsNotExist(e) {
-		raw, _, e := projectFile(filepath.Join(dir, "contractor.json"))
-		return raw, e
+func activeContractor(snapshot projectprofile.Snapshot) ([]byte, error) {
+	p, e := ActiveAt(snapshot)
+	if os.IsNotExist(e) && snapshot.Legacy() {
+		return snapshot.Read("contractor.json")
 	}
 	return p.Contractor, e
 }
