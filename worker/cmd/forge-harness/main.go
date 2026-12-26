@@ -197,7 +197,16 @@ func run() error {
 		return err
 	}
 	cfg := harness.Config{Isolate: *isolate, ID: *id, Binary: *binary, Dir: *dir, Model: c.Model, Format: c.Format, BaseURL: relay.BaseURL, APIKey: relay.Token}
+	if cfg.Isolate {
+		if err := adoptSandboxHelpers(); err != nil {
+			relay.Close()
+			return err
+		}
+	}
 	err = harness.Run(ctx, cfg, prompt, os.Stdout, os.Stderr)
+	if cfg.Isolate {
+		err = errors.Join(err, collectSandboxHelpers())
+	}
 	relay.Close()
 	if err == nil {
 		err = ctx.Err()
