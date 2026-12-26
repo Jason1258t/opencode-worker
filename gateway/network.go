@@ -114,6 +114,7 @@ type Observation struct {
 	revision                                        int64
 	target                                          [32]byte
 	observed                                        time.Time
+	reason                                          string
 	delay                                           time.Duration
 }
 type Relay struct {
@@ -239,6 +240,23 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		defer cancel()
 		var res *http.Response
 		var obs Observation
+		report := func(target Connection, retryHeader string) {
+			if observe == nil {
+				return
+			}
+			obs.complete(target, retryHeader)
+			// Only the relay's own context establishes timeout or cancellation.
+			// No diagnosis from status text, provider bodies or elapsed time.
+			if obs.Outcome == "unknown" {
+				switch callCtx.Err() {
+				case context.DeadlineExceeded:
+					obs.reason = "deadline_exceeded"
+				case context.Canceled:
+					obs.reason = "canceled"
+				}
+			}
+			observe(obs)
+		}
 		defer func() { blocked = obs.Outcome != "success" }()
 		var started time.Time
 		for {
@@ -274,10 +292,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 			req.GetBody = nil // Never replay an inference body on a stale connection.
 			res, e = clients[current].Do(req)
 			if e != nil {
-				if observe != nil {
-					obs.complete(target, "")
-					observe(obs)
-				}
+				report(target, "")
 				deny(502)
 				return
 			}
@@ -294,10 +309,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 				}
 			}
 			res.Body.Close()
-			if observe != nil {
-				obs.complete(target, res.Header.Get("Retry-After"))
-				observe(obs)
-			}
+			report(target, res.Header.Get("Retry-After"))
 			if res.StatusCode == 429 && obs.Outcome == "error" && portable && current+1 < len(routes) && budget.Load() > 0 && callCtx.Err() == nil {
 				current++
 				continue
@@ -310,12 +322,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 			return
 		}
 		defer res.Body.Close()
-		if observe != nil {
-			defer func() {
-				obs.complete(routes[current], "")
-				observe(obs)
-			}()
-		}
+		defer report(routes[current], "")
 		if res.StatusCode == http.StatusPartialContent {
 			deny(502)
 			return

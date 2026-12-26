@@ -4,7 +4,7 @@ import { Check, FlaskConical, Minus, RefreshCw, Search, Table2 } from 'lucide-re
 import { api } from './api'
 import { harnessName, harnessNames, type Connection } from './library'
 import { HarnessSelect, ModuleError, useCatalogProbe } from './libraryUi'
-import { catalogStates, inferenceStates, routeView, type ModelEntry } from './matrix'
+import { catalogStates, inferenceReasons, inferenceStates, routeView, type ModelEntry } from './matrix'
 import { demo, Problem } from './types'
 import { ErrorBox, Loading, Select } from './ui'
 import s from './style.module.css'
@@ -58,6 +58,10 @@ function Calls({ calls }: Pick<ReturnType<typeof routeView>, 'calls'>) {
           <b>{harnessName(call.harness)}</b> <strong data-color={color}>{label}</strong>
         </div>
         <LocalTime value={call.observedAt} />
+        {call.reason && <p>{inferenceReasons[call.reason]}</p>}
+        {call.status === 'unknown' && (
+          <p>Перед повтором сверьте сессию, изменения файлов и внешние действия инструментов.</p>
+        )}
         {call.retryAfter && (
           <div className={c.retry} data-color={call.excluded ? 'orange' : 'muted'}>
             {call.excluded ? 'Исключён до' : 'Срок исключения истёк'}{' '}
@@ -212,7 +216,8 @@ export function ModelMatrix() {
         <>
           <p className={c.legend}>
             Сначала идут подключения с успешным вызовом выбранного CLI, от новых к старым. Исключённые и
-            выключенные — в конце. Сортировка не меняет маршруты. Время местное.
+            выключенные — в конце. Сортировка не меняет маршруты. Время местное. Последний вызов
+            относится к подключению и CLI без привязки к задаче.
           </p>
           {library.error && <ErrorBox error={library.error} retry={library.refetch} />}
           <div className={c.matrix}>

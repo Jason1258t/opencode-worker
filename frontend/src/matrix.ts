@@ -5,14 +5,14 @@ export const inferenceStates = {
   unknown: ['Исход неизвестен', 'orange'],
 } as const
 
-// Keep the additive field optional for panels built with the previous v1 schema.
-type Inference = {
-  harness: string
-  status: keyof typeof inferenceStates
-  observedAt: string
-  retryAfter: string | null
-}
-export type ModelEntry = components['schemas']['ModelMatrixItem'] & { inference?: Inference[] }
+type Inference = components['schemas']['InferenceObservation']
+export type ModelEntry = components['schemas']['ModelMatrixItem']
+
+export const inferenceReasons = {
+  http_429: 'HTTP 429 · Запрос отклонён. Остаток квоты неизвестен.',
+  deadline_exceeded: 'Истекло время ожидания вызова на шлюзе.',
+  canceled: 'Ожидание вызова отменено.',
+} satisfies Record<NonNullable<Inference['reason']>, string>
 
 export const catalogStates = {
   listed: ['В каталоге', 'green'],
@@ -46,6 +46,10 @@ function validInference(calls: Inference[] | undefined) {
           text(call.harness) &&
           typeof call.status === 'string' &&
           Object.hasOwn(inferenceStates, call.status) &&
+          (call.reason === undefined ||
+            (typeof call.reason === 'string' &&
+              Object.hasOwn(inferenceReasons, call.reason) &&
+              call.status === (call.reason === 'http_429' ? 'error' : 'unknown'))) &&
           call.observedAt !== null &&
           timestamp(call.observedAt) &&
           timestamp(call.retryAfter),

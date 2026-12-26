@@ -131,6 +131,8 @@ func Open(path string) (*Library, error) {
  create table if not exists fs_inference (
    id text not null, harness text not null, revision integer not null, target blob not null,
    observed integer not null, status text not null, delay integer not null, primary key(id,harness));
+ create table if not exists fs_inference_reason (
+   id text not null, harness text not null, observed integer not null, reason text not null, primary key(id,harness));
  create table if not exists fs_health (id text primary key, revision integer, observed integer, result blob);`)
 	if e != nil {
 		db.Close()
