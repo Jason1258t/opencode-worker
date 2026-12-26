@@ -1,6 +1,27 @@
 # Forge Spirits Backend
 
-Модуль `forge.local/backend` реализует 16 операций [OpenAPI v1](../contracts/panel/v1/openapi.yaml), публичный [поток панели](../contracts/panel/v1/stream.schema.json), двусторонний [WorkerControl.Connect](../contracts/worker/v1/control.proto) и [приём событий Worker](../contracts/worker/v1/events.schema.json). Нужны Go 1.26 и соседний каталог `contracts/`. Модуль Worker не импортируется.
+Модуль `forge.local/backend` реализует 16 операций [OpenAPI v1](../contracts/panel/v1/openapi.yaml), публичный [поток панели](../contracts/panel/v1/stream.schema.json), двусторонний [WorkerControl.Connect](../contracts/worker/v1/control.proto) и [приём событий Worker](../contracts/worker/v1/events.schema.json). Для полной сборки нужны Go 1.26 и соседние каталоги `contracts/`, `taskpg/` и `worker/`. Библиотека Backend использует порты контрактов. Отдельная команда общей установки подключает tasksqlite и localstore без транспорта Worker.
+
+## Общий профиль с постоянным хранилищем
+
+Из `backend/` выполните
+
+```sh
+profile=$(mktemp -d /tmp/forge.XXXXXXXX)
+go run ./cmd/forge-backend-shared -local-user -data-dir "$profile/data" -tasks sqlite -init-project site
+```
+
+Укажите этот же приватный каталог 0700 как dataDir Worker. Для повторного запуска используйте прежний путь. В нём находятся tasks.db, backend.db и artifacts/. При уже зарегистрированном проекте опустите -init-project или передайте прежний -project-root. Доступ к панели открыт только на loopback с явным флагом -local-user для доверенной однопользовательской машины. Не публикуйте порт в сеть. За локальным прокси укажите -origin с фактическим origin браузера.
+
+Для управления и истории добавьте `-worker home -ca ca.pem -cert server.pem -key server.key -client-cert worker.pem`. В профиле Worker укажите gRPC на `127.0.0.1:8443`, WSS на `wss://127.0.0.1:8444/internal/worker/v1/events`, тот же CA и пару ключей Worker. Необходим IP SAN сервера. Для полностью изолированной проверки выполните `python3 cmd/forge-backend-shared/smoke.py`. Скрипт собирает обе программы, выпускает временные сертификаты через openssl, ставит задачу дважды, перезапускает Backend и проверяет одну попытку и SHA-256 скачанного файла.
+
+Для PostgreSQL сначала выполните [миграцию и настройку ролей](../taskpg/README.md). Укажите через секрет FS_PANEL_DB DSN редактора. Пример для новой установки с разрешением регистрировать site
+
+```sh
+go run ./cmd/forge-backend-shared -local-user -data-dir "$profile/data" -tasks postgres -init-project site
+```
+
+В этом режиме каталог задач принадлежит PostgreSQL. Локальная backend.db хранит проекции и команды. Для общего доступа к файлам нужен тот же каталог artifacts/. Не переключайте существующий профиль Worker на другой набор задач. При недоступности PostgreSQL автоматического перехода на SQLite нет. Проверка `go test -v -count=1 -run TestSharedProfile ./cmd/forge-backend-shared` использует настоящий Worker через Ports в тестовом процессе и HTTP-запросы панели. Драйвер PostgreSQL проверяется на локальном временном кластере с отдельными логинами для Backend и Worker.
 
 ## Локальный запуск без Worker и Frontend
 
