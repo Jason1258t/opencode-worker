@@ -1,4 +1,4 @@
-import { test, expect, type Page, type WebSocketRoute } from '@playwright/test'
+import { test, expect, type Page, type Route, type WebSocketRoute } from '@playwright/test'
 import fixture from '../../contracts/fixtures/panel.json' with { type: 'json' }
 import frames from '../../contracts/fixtures/live-stream.json' with { type: 'json' }
 const host = 'http://127.0.0.1:5189'
@@ -263,4 +263,158 @@ test('first task · Worker projection arrives after project event, then report a
   const download = page.waitForEvent('download')
   await page.getByRole('button', { name: /fixture.json/ }).click()
   expect((await download).suggestedFilename()).toBe('fixture.json')
+})
+
+test('report · local and terminal receipts cannot confirm external actions', async ({ page }) => {
+  await mock(page)
+  const attempt = { ...fixture.Attempt, status: 'completed', reportId: 'r1' }
+  await page.route('**/tasks/t7/attempts', (r) =>
+    r.fulfill({ json: { ...fixture.AttemptPage, items: [attempt] } }),
+  )
+  await page.route('**/workers/w1/attempts/a1', (r) => r.fulfill({ json: attempt }))
+  await page.route('**/reports/r1', (r) =>
+    r.fulfill({
+      json: {
+        ...fixture.Report,
+        receipts: [
+          { kind: 'other', operationId: 'store-a1', status: 'confirmed' },
+          { kind: 'terminal', operationId: 'close-a1', status: 'confirmed' },
+        ],
+      },
+    }),
+  )
+  await page.routeWebSocket('**/api/v1/events', (ws) =>
+    ws.onMessage((m) => ws.send(JSON.stringify({ ...JSON.parse(String(m)), type: 'ready' }))),
+  )
+  await page.goto(host)
+  await page.getByRole('button', { name: 'Отчёт', exact: true }).click()
+  const external = page.getByRole('region', { name: 'Внешние действия' })
+  await expect(external).toContainText('Нет внешних квитанций')
+  await expect(external).toContainText('Доставка не подтверждена')
+  await expect(external.getByText('Подтверждено')).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'Прочие квитанции' })).toContainText('store-a1')
+  const task = page.getByRole('region', { name: 'Состояние задачи' })
+  await expect(task).toContainText('close-a1')
+  await expect(task).toContainText('К выполнению')
+  await expect(task).toContainText('другого поколения')
+})
+
+test('report · reconnect replaces a preliminary report on a narrow screen, late replies cannot roll it back', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 780 })
+  await mock(page)
+  const draft = { ...fixture.Attempt, status: 'delivering', reportId: 'z-draft' }
+  const final = { ...draft, status: 'completed', reportId: 'a-final' }
+  const file = {
+    artifactId: 'patch',
+    name: 'package.patch',
+    sha256: 'a'.repeat(64),
+    sizeBytes: 128,
+    available: false,
+  }
+  const report = { ...fixture.Report, reportId: draft.reportId, artifacts: [file] }
+  const task = { ...fixture.Task, status: 'review', revision: '9' }
+  let current = draft
+  let card = task
+  let lateAttempt: Route | undefined, lateReport: Route | undefined
+  let reads = 0
+  let worker: WebSocketRoute
+  const cursors: string[] = []
+  await page.routeWebSocket('**/api/v1/events', (ws) =>
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw))
+      ws.send(JSON.stringify({ ...msg, type: 'ready' }))
+      if (msg.scope.workerId && !msg.scope.sessionId) {
+        worker = ws
+        cursors.push(msg.after)
+      }
+    }),
+  )
+  await page.route('**/projects/site/tasks', (r) =>
+    r.fulfill({ json: { ...fixture.TaskPage, items: [card] } }),
+  )
+  await page.route('**/tasks/t7', (r) => r.fulfill({ json: card }))
+  await page.route('**/tasks/t7/attempts', (r) =>
+    r.fulfill({ json: { ...fixture.AttemptPage, items: [current] } }),
+  )
+  await page.route('**/workers/w1/attempts/a1', (r) => {
+    if (current === final && !lateAttempt) {
+      lateAttempt = r
+      return
+    }
+    return r.fulfill({ json: draft })
+  })
+  await page.route('**/reports/z-draft', (r) => {
+    if (current === final) {
+      lateReport = r
+      return
+    }
+    return r.fulfill({ json: report })
+  })
+  await page.route('**/reports/a-final', (r) => {
+    if (++reads === 1) return r.abort('failed')
+    return r.fulfill({
+      json: {
+        ...report,
+        reportId: final.reportId,
+        receipts: [
+          {
+            kind: 'branch',
+            operationId: 'op1',
+            status: 'confirmed',
+            evidence: 'commit-' + 'b'.repeat(64),
+          },
+          { kind: 'deploy', operationId: 'x'.repeat(128), status: 'pending' },
+          { kind: 'terminal', operationId: 'close', status: 'unknown' },
+        ],
+      },
+    })
+  })
+  await page.goto(host)
+  await page.getByRole('button', { name: /Мобильная вёрстка/ }).click()
+  await page.getByRole('button', { name: 'Отчёт', exact: true }).click()
+  const external = page.getByRole('region', { name: 'Внешние действия' })
+  const state = page.getByRole('region', { name: 'Состояние задачи' })
+  const files = page.getByRole('region', { name: 'Файлы' })
+  await expect(page.getByText('Предварительный отчёт · z-draft')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Проверка пакета' })).toContainText('Пройдена')
+  await expect(external).toContainText('исход неизвестен')
+  await expect(external.getByText('Подтверждено', { exact: true })).toHaveCount(0)
+  await expect(state).toContainText('На проверке')
+  await expect(state).toContainText('Нет квитанции')
+  await expect(files).toContainText(file.sha256)
+  await expect.poll(() => cursors).toEqual(['w10'])
+
+  current = final
+  card = { ...task, status: 'done', revision: '10' }
+  await worker!.close({ code: 1012, reason: 'restart' })
+  await expect.poll(() => cursors).toEqual(['w10', 'w10'])
+  await expect(page.getByText('Отчёт · a-final')).toBeVisible()
+  expect(reads).toBe(2)
+  await expect(external).toContainText('Подтверждено')
+  await expect(external).toContainText('Ожидание')
+  await expect(external).not.toContainText('исход неизвестен')
+  await expect(state).toContainText('Готово')
+  await expect(state).toContainText('исход неизвестен')
+  await expect(files).toContainText(file.sha256)
+  await expect(files.getByRole('button', { name: /package.patch/ })).toBeDisabled()
+  await lateAttempt!.fulfill({ json: draft })
+  await lateReport!.fulfill({ json: report })
+
+  // A stale snapshot after reset must not replace the completed attempt or task.
+  current = draft
+  card = task
+  worker!.send(JSON.stringify({ type: 'reset', scope: { workerId: 'w1' }, reason: 'gap' }))
+  await expect.poll(() => reads).toBeGreaterThan(2)
+  await expect(page.getByText('Отчёт · a-final')).toBeVisible()
+  await expect(page.getByLabel('Попытка', { exact: true }).locator('option:checked')).toContainText(
+    'Завершена',
+  )
+  await expect(state).toContainText('Ревизия 10')
+  await expect(external).toContainText('commit-')
+  await expect(page.getByText(/z-draft/)).toHaveCount(0)
+  for (const element of [page.locator('article'), external.locator('..'), external, files]) {
+    expect(await element.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2)
+  }
 })
