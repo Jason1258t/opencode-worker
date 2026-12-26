@@ -79,3 +79,31 @@ python3 deploy/linux/check-chain.py "$BARE" "$BASE_COMMIT" "$FIRST_ID" "$SECOND_
 ```
 
 Проверяются зависимость, Git, два финальных отчёта, содержимое файлов, квитанции и скачанные пакеты. Проверка не переводит карточки между состояниями. Если попытка оборвалась, до нового запуска проверьте рабочую копию, историю инструментов, состояние получателя и журнал доставки. Не удаляйте неопределённые операции.
+
+## Размер контекста локальной модели
+
+На стенде с установленной qwen3:8b создали отдельное имя в локальной Ollama. Следующий пример требует свободного имени и меняет библиотеку локального сервера. Исходная модель остаётся доступной.
+
+```sh
+cat > Modelfile.forge <<'MODEL'
+FROM qwen3:8b
+PARAMETER num_ctx 12288
+PARAMETER temperature 0.1
+PARAMETER num_predict 1024
+MODEL
+ollama create forge-spirits-tools:8b -f Modelfile.forge
+curl -fsS --max-time 360 http://127.0.0.1:11434/api/generate \
+  -d '{"model":"forge-spirits-tools:8b","stream":false,"keep_alive":"15m"}'
+curl -fsS --max-time 5 http://127.0.0.1:11434/api/ps
+```
+
+Команда без промпта загружает модель. Проверьте context_length после реального обращения через /v1. При разовом переопределении размера контекста на этапе загрузки следующая сессия может снова получить значение по умолчанию. На стенде имя forge-spirits-tools:8b привязано к OpenAI Chat на http://127.0.0.1:11434/v1. Сессия OpenCode ограничена шестью вызовами и 420 секундами. Время доверенного Contractor составляет 480 секунд. На другой машине подберите бюджет под доступную память и время обработки системного промпта. Бюджет на один вызов шлюза составляет пять минут.
+
+Сначала создайте пустой проект со своей историей и отдельным bare-репозиторием. Используйте проверяющую программу вне проекта. В кабинете задайте две задачи по очереди, заполнив название и критерии. Для второй выберите зависимость от первой.
+
+| Название | Критерии |
+| --- | --- |
+| Create hourly.json for a one hour schedule | Create hourly.json only. Use the write tool in the assigned checkout. File must contain only a JSON object with one key everySeconds and an integer value computed from the requested interval in hours. No other changes. Finish after writing. |
+| Add daily.json for a 24 hour schedule | Preserve hourly.json. Create daily.json only. Use the write tool in the assigned checkout. File must contain only a JSON object with one key everySeconds and an integer value computed from the requested interval in hours. No other changes. Finish after writing. |
+
+Нажмите «В очередь» на каждой карточке. После первой подтверждённой доставки проверьте, что вторая задача стартовала без вмешательства. Для проверки используйте команду check-chain.py выше. Не повторяйте испытание на уже изменённой ветке с прежним базовым коммитом.
