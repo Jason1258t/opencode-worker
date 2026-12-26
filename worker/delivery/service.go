@@ -101,6 +101,13 @@ type Adapter interface {
 	Apply(context.Context, Request, []byte) error
 }
 
+// This private capability belongs to adapters that can distinguish their
+// own preflight failure from an ambiguous publication. A negative readback
+// or a failed Apply from an ordinary adapter is never sufficient.
+type preSendProof interface {
+	notSent(error) bool
+}
+
 type Service struct {
 	StateDir string
 	Adapters map[string]Adapter
@@ -396,7 +403,8 @@ func advance(ctx context.Context, a Adapter, req Request, receipt *st.Receipt, d
 		if !time.Now().Before(expires) {
 			return ErrDenied
 		}
-		// A crash from here on must never lead to a second Apply.
+		// A crash from here on leaves an unknown until we observe the
+		// effect or durably record proof from this call that it never sent.
 		receipt.Status = "unknown"
 		if err = save(); err != nil {
 			return err
@@ -407,6 +415,15 @@ func advance(ctx context.Context, a Adapter, req Request, receipt *st.Receipt, d
 		writeCtx, cancel := context.WithDeadline(ctx, expires)
 		writeErr := a.Apply(writeCtx, req, slices.Clone(data))
 		cancel()
+		if proof, ok := a.(preSendProof); ok && writeErr != nil && proof.notSent(writeErr) {
+			// Only the direct result of this invocation can undo its intent.
+			// A crash or failed save must leave older unknowns untouched.
+			receipt.Status = "pending"
+			if err = save(); err != nil {
+				return errors.Join(ErrUnknown, err)
+			}
+			return writeErr
+		}
 		evidence, err = a.Inspect(ctx, req)
 		// A 422 can also mean the PR already exists. Only record a
 		// rejection after a successful, empty readback on the pinned refs.

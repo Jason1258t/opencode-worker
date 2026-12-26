@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -245,5 +246,116 @@ func TestRejectedPRReadback(t *testing.T) {
 				t.Fatal("replayed create")
 			}
 		})
+	}
+}
+
+// Exercise the real publication guard with a registered destination and
+// no access policy. This must stop locally before any network request.
+func refusedPublication(t *testing.T, step string) error {
+	t.Helper()
+	t.Setenv("FS_GITHUB_POLICY", "")
+	b := gitremote.Binding{Project: "site", AccessID: "selected", Repository: "https://github.com/acme/demo.git", Base: "main", Head: "forge/issue-5", Initial: strings.Repeat("a", 40)}
+	dir := filepath.Join(t.TempDir(), b.Project)
+	must(t, os.Mkdir(dir, 0700))
+	profile := map[string]string{"projectId": b.Project, "accessId": b.AccessID, "repository": b.Repository, "branch": b.Base, "remoteBranch": b.Head, "commit": b.Initial}
+	for name, value := range map[string]any{"github.json": b, "receipt.json": map[string]any{"Profile": profile}} {
+		raw, err := json.Marshal(value)
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(dir, name), raw, 0600))
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "READY"), []byte("v1\n"), 0600))
+	_, err := gitremote.Run(t.Context(), step, b.Project, filepath.Join(dir, "work.git"), b.Head, b.Initial, strings.Repeat("b", 40), true)
+	if !gitremote.NotSent(err) {
+		t.Fatal("missing preflight refusal", err)
+	}
+	return err
+}
+
+// A token request and the publication it was meant to authorize are different
+// effects. Only the adapter executing this very call can prove no publication
+// was attempted. A prior unknown must never be downgraded by a later read.
+func TestRemotePreSendFailure(t *testing.T) {
+	for _, step := range []string{"branch", "pull_request"} {
+		for _, before := range []bool{true, false} {
+			name := "lost"
+			if before {
+				name = "not-sent"
+			}
+			t.Run(step+"/"+name, func(t *testing.T) {
+				f, g := remoteFixture(t)
+				run := chainCandidate(t, f, f.profile.Chain.BaseCommit, "run1")
+				run.accept(t)
+				attempts, writes := 0, 0
+				refused := refusedPublication(t, step)
+				adapter := remoteGit{func(_ context.Context, action, project, repo, head, parent, commit string, apply bool) (string, error) {
+					if action == step {
+						if apply {
+							attempts++
+							if attempts == 1 {
+								if before {
+									return "", refused
+								}
+								return "", gitremote.ErrAppTokenUnknown
+							}
+							writes++
+						}
+						if writes == 0 {
+							return "", nil
+						}
+					}
+					if action == "branch" {
+						return "refs/heads/" + head + " " + commit, nil
+					}
+					return "https://github.com/test/project/pull/42 " + commit, nil
+				}}
+
+				run.Adapters["branch"], run.Adapters["pull_request"] = adapter, adapter
+				r, err := run.deliver()
+				i := 1
+				if step == "pull_request" {
+					i = 2
+				}
+				expected := "unknown"
+				if before {
+					expected = "pending"
+					want(t, err, refused)
+				} else {
+					want(t, err, ErrUnknown)
+				}
+				if r.Receipts[i].Status != expected || attempts != 1 || writes != 0 {
+					t.Fatal(r)
+				}
+				for _, rec := range r.Receipts[:i] {
+					if rec.Status != "confirmed" {
+						t.Fatal("lost confirmed prefix")
+					}
+				}
+				run.checkGate(t, g, Record{})
+				run.Service = Service{StateDir: f.StateDir, Adapters: ChainAdapters(f.profile)}
+				run.Adapters["branch"], run.Adapters["pull_request"] = adapter, adapter
+				// Reconcile cannot publish, even if authorization has since recovered.
+				rr, err := run.Reconcile(t.Context(), run.profile, run.order, "ops")
+				if before {
+					must(t, err)
+				} else {
+					want(t, err, ErrUnknown)
+				}
+				if !equal(r.Receipts, rr.Receipts) || attempts != 1 {
+					t.Fatal("readback changed publication")
+				}
+				rr, err = run.deliver()
+				if before {
+					must(t, err)
+					if attempts != 2 || writes != 1 || rr.Receipts[i].Status != "confirmed" || r.Receipts[i].OperationID != rr.Receipts[i].OperationID {
+						t.Fatal(rr)
+					}
+				} else {
+					want(t, err, ErrUnknown)
+					if !equal(r.Receipts, rr.Receipts) || attempts != 1 {
+						t.Fatal("replayed uncertain write")
+					}
+				}
+			})
+		}
 	}
 }

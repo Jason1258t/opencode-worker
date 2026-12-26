@@ -75,3 +75,7 @@ func (a remoteGit) Apply(ctx context.Context, r Request, data []byte) error {
 	_, err := a.call(ctx, r, true)
 	return err
 }
+
+// A token issuance may still be unknown, even when publication was not
+// attempted. Its independent barrier remains with the GitHub App adapter.
+func (remoteGit) notSent(err error) bool { return gitremote.NotSent(err) }
