@@ -124,3 +124,107 @@ class GroupTests(unittest.TestCase):
                 group.recover()
         self.assertEqual(g["selected"](self.root), g["release"](self.root, self.after))
         self.assertIsNone(group.runtime)
+
+    def installed(self):
+        for name in ("data/state.db", "data/tasks.db", "data/history.db", "data/backend.db", "profiles.db"):
+            db = sqlite3.connect(self.root / "state" / name)
+            db.execute("create table fixture(id integer)")
+            db.close()
+        for name in ("ca.pem", "worker.pem", "worker.key", "server.pem", "server.key", "repositories.json", "providers.json"):
+            (self.root / "config" / name).write_text("{}")
+        self.group.save("ready", initialized=True, knownProjects=[])
+
+    def test_retirement_requires_private_idle_owner_and_disconnected_app(self):
+        self.installed()
+        group = self.group
+        with patch.object(group, "inspect", return_value={"paused": False}):
+            with self.assertRaisesRegex(RuntimeError, "pause"):
+                group.retire()
+        for name in ("config/github.json", "github-issuance/issuance-1-2.pending",
+                     "github-issuance/issuance-1-2.pending.revoked-123",
+                     "state/projects/site/.profile-local/github.json"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("test-only")
+            with self.assertRaisesRegex(RuntimeError, "GitHub"):
+                group.retire()
+            self.assertEqual(path.read_text(), "test-only")
+            path.unlink()
+        self.assertEqual(group.j["phase"], "ready")
+        key = self.root / "config/worker.key"
+        key.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "private"):
+            group.retire()
+        key.chmod(0o600)
+        write(group.request, {})
+        with self.assertRaisesRegex(RuntimeError, "pending"):
+            group.retire()
+        self.assertEqual(group.j["phase"], "ready")
+
+    def test_incomplete_retired_copy_never_starts(self):
+        self.installed()
+        group = self.group
+        work = self.root / "state/projects/example/repo/draft"
+        work.parent.mkdir(parents=True)
+        (work.parent.parent / "work.git").mkdir()
+        group.save("ready", knownProjects=["example"])
+        work.write_text("unique local data")
+        with patch.object(Group, "inspect", return_value={"paused": True}), patch.object(Group, "offices"):
+            proof = group.retire()
+            group = Group(self.root, 10, self.verify)
+            with self.assertRaisesRegex(RuntimeError, "retired"):
+                group.recover()
+            with self.assertRaisesRegex(RuntimeError, "proof"):
+                group.restore("0"*64)
+            for path in (work, self.root / "state/data/tasks.db", self.root / "config/server.key"):
+                hold = path.rename(self.root / "missing")
+                with self.assertRaises((FileNotFoundError, RuntimeError)):
+                    group.restore(proof)
+                hold.rename(path)
+                self.assertEqual(g["read"](group.journal)["phase"], "retired")
+                self.assertIsNone(group.runtime)
+            group.restore(proof)
+            group = Group(self.root, 10, self.verify)
+            work.write_text("different")
+            with self.assertRaisesRegex(RuntimeError, "proof"):
+                group.recover()
+            self.assertIsNone(group.runtime)
+            work.write_text("unique local data")
+            with patch.object(g["Runtime"], "start"), patch.object(g["Runtime"], "expose"):
+                group.recover()
+            self.assertEqual(group.j["phase"], "ready")
+            self.assertEqual(group.j["lastRestore"], proof)
+
+    def test_group_rejects_exposed_database(self):
+        self.installed()
+        (self.root / "state/data/tasks.db").chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "private"):
+            self.group.recover()
+        self.assertIsNone(self.group.runtime)
+
+    def test_missing_registered_project_rejected_before_start(self):
+        self.installed()
+        self.group.save("ready", knownProjects=["example"])
+        with self.assertRaisesRegex(RuntimeError, "registered project files missing"):
+            self.group.recover()
+        self.assertIsNone(self.group.runtime)
+        self.assertFalse((self.root / "state/projects/example").exists())
+
+    def test_retire_requires_closed_catalog_evidence(self):
+        self.installed()
+        # A previous group.py did not persist its catalog on shutdown.
+        del self.group.j["knownProjects"]
+        write(self.group.journal, self.group.j)
+        with self.assertRaisesRegex(RuntimeError, "clean registry stop"):
+            self.group.retire()
+        self.assertEqual(self.group.j["phase"], "ready")
+
+    def test_retirement_rejects_another_uid_and_linked_data(self):
+        self.installed()
+        with patch.object(os, "geteuid", return_value=os.geteuid()+1):
+            with self.assertRaisesRegex(RuntimeError, "private"):
+                self.group.retire()
+        os.link(self.root / "state/data/history.db", self.root / "alias")
+        with self.assertRaisesRegex(RuntimeError, "private"):
+            self.group.retire()
+        self.assertEqual(self.group.j["phase"], "ready")
