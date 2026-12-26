@@ -17,7 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"forge.local/worker/delivery"
 	"forge.local/worker/internal/runner"
+	"forge.local/worker/internal/strictjson"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 	"go.yaml.in/yaml/v3"
@@ -53,6 +55,7 @@ type Demo struct {
 type Execution struct {
 	Demo
 	Contractor *runner.Profile
+	Delivery   *delivery.Gate
 }
 type Module struct {
 	ID      string `json:"id"`
@@ -84,6 +87,11 @@ func (c Config) Registry() []Module {
 	for _, m := range c.Modules {
 		if m.ID == "contractor" && m.Enabled {
 			modules[3] = Module{"contractor", "Git Contractor", "1", "ready", "Pinned Git copy, supervised argv and independent patch verification"}
+			for _, plan := range c.Modules {
+				if plan.ID == "delivery" && plan.Enabled {
+					modules = append(modules, Module{"delivery", "Delivery verification", "1", "ready", "Local receipts required before task completion"})
+				}
+			}
 			return modules
 		}
 	}
@@ -432,6 +440,10 @@ func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
 			profile.Contractor = p
 			continue
 		}
+		if m.ID == "delivery" {
+			// Validate after the Contractor regardless of module order.
+			continue
+		}
 		if m.ID != "demo" {
 			problems = append(problems, fmt.Errorf("unregistered module %s", m.ID))
 			continue
@@ -448,6 +460,33 @@ func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
 		if d.Decode(demo) != nil || demo.Version != 1 || demo.DurationMS < 10 || demo.DurationMS > 30000 {
 			problems = append(problems, errors.New("demo requires version 1 and durationMs 10..30000"))
 		}
+	}
+	for _, m := range c.Modules {
+		if m.ID != "delivery" || !m.Enabled {
+			continue
+		}
+		var plan delivery.Profile
+		if err := strictjson.Read(m.ConfigFile, &plan); err != nil {
+			problems = append(problems, errors.New("invalid delivery profile"))
+			continue
+		}
+		contractor := profile.Contractor
+		if contractor == nil || plan.ProjectID != contractor.ProjectID ||
+			plan.Patch != nil && plan.Patch.BaseCommit != contractor.Commit {
+			problems = append(problems, errors.New("delivery requires a matching Git Contractor project and revision"))
+			continue
+		}
+		journal := filepath.Join(c.Worker.DataDir, "delivery")
+		if inside(contractor.Repository, m.ConfigFile) || inside(contractor.Repository, journal) {
+			problems = append(problems, errors.New("delivery profile and journal must be outside the source checkout"))
+			continue
+		}
+		gate, err := delivery.NewGate(journal, plan)
+		if err != nil {
+			problems = append(problems, fmt.Errorf("invalid local delivery plan: %w", err))
+			continue
+		}
+		profile.Delivery = gate
 	}
 	var tc *tls.Config
 	if c.Backend != nil {

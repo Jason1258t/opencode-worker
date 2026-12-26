@@ -17,7 +17,7 @@ forge-spirits config validate
 forge-spirits config doctor
 ```
 
-Команда `forge-spirits serve` запускает локальный демон. Для повторного запуска сохраните путь к профилю. Подробный [пример с CLI](worker/README.md) включает создание задачи, скачивание пакета и остановку. По умолчанию действует синтетический исполнитель. Для работы с кодом подключите [Git Contractor](worker/contractor.md) и [свою модель](gateway/README.md).
+Команда `forge-spirits serve` запускает локальный демон. Для повторного запуска сохраните путь к профилю. Подробный [пример с CLI](worker/README.md) включает создание задачи, скачивание пакета и остановку. По умолчанию действует синтетический исполнитель. Для работы с кодом подключите [Git Contractor](worker/contractor.md) и [свою модель](gateway/README.md). Если зависимые задачи должны ждать публикации, включите [обязательную доставку](worker/contractor.md#завершение-после-доставки).
 
 ### Проверить библиотеку в браузере
 
@@ -50,6 +50,8 @@ FORGE_PROXY=http://127.0.0.1:8080 npm run dev:api -- --port 5187 --strictPort
 | Обмен между службами | [JetStream](exchange/README.md), [архив ордеров](exchange/cmd/forge-order-archive/README.md) |
 | Наблюдения и хранение | [События, бенчмарки и аналитика](analytics/README.md), [Supabase Storage](blobhttp/README.md) |
 | Проверка системы | [Сценарии](integration/README.md), [покрытие и оставшиеся работы](docs/iteration-3.md) |
+
+[Четвёртая итерация](docs/iteration-4.md) описывает проверку пакета, подтверждение доставки после перезапуска и оставшиеся ограничения.
 
 ## Контрольная сборка
 

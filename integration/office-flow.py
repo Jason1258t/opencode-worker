@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -51,7 +50,8 @@ def run(root):
         return result.stdout
 
     def git(directory, *args):
-        check(directory.resolve().parent == root, "non-fixture Git directory")
+        check(directory.resolve().parent == (destination if directory == bare else root),
+              "non-fixture Git directory")
         return call("git", "-C", directory, "-c", "core.hooksPath=/dev/null", *args)
 
     def office(actor, action, order_id, code=0, **kwargs):
@@ -68,7 +68,7 @@ def run(root):
         request = root / "order.json"
         request.write_text(json.dumps(order))
         result = call(tools / "forge-delivery", action, "-actor", actor,
-                      "-state", root / "journal", "-profile", root / "profile.json",
+                      "-state", journal, "-profile", profile_path,
                       "-order", request, *extra, **options)
         return json.loads(result) if result and not options.get("code") else None
 
@@ -77,7 +77,11 @@ def run(root):
         return dict(id=order["id"], projectId=order["project"], owner=order["target"],
                     expiresAt=order["deadline"], sha256=order["subject"])
 
-    source, qa, bare, stage = (root / part for part in ("source", "qa", "bare.git", "stage"))
+    destination = folder if storage else root
+    journal = folder / "data" / "delivery" if storage else root / "journal"
+    profile_path = folder / "delivery.json" if storage else root / "profile.json"
+    source, qa = root / "source", root / "qa"
+    bare, stage = destination / "bare.git", destination / "stage"
     for d in (source, qa, bare, stage):
         d.mkdir(mode=0o700)
     check(len(sys.argv) in (1, 5), "expected patch, task, attempt and digest")
@@ -106,7 +110,10 @@ def run(root):
         dict(kind="deploy", target=str(stage)),
     ]
     profile = dict(version=1, projectId="site", reviewer="qa", publisher="release", steps=steps)
-    (root / "profile.json").write_text(json.dumps(profile))
+    if external:
+        check(json.loads(profile_path.read_text()) == profile, "unexpected worker delivery policy")
+    else:
+        profile_path.write_text(json.dumps(profile))
 
     # Acceptance includes an independent criterion check, beyond checking the digest.
     office("coder", "issue", "verify", kind="acceptance", target="qa",
@@ -114,6 +121,8 @@ def run(root):
     acceptance = office("qa", "start", "verify")["order"]
     review = dict(translate(acceptance), taskId=acceptance["task"],
                   attemptId=acceptance["attempt"])
+    # The office keeps its own order ID. The journal binds acceptance to the Worker attempt.
+    review["id"] = attempt
     git(qa, "apply", "--check", "--index", patch)
     git(qa, "apply", "--index", patch)
     check(git(qa, "ls-files") == (expected + "\n").encode() and git(qa, "show", ":" + expected) == after,
@@ -135,7 +144,9 @@ def run(root):
     request_delivery()
     order = office("release", "start", "ship")["order"]
     check(order["destination"] == "staging" and order["subject"] == package, "unexpected target")
-    publication = dict(translate(order), acceptanceId=order["parent"],
+    check(order["parent"] == acceptance["id"] and order["attempt"] == review["attemptId"]
+          and order["task"] == review["taskId"], "delivery not bound to accepted attempt")
+    publication = dict(translate(order), acceptanceId=review["id"],
                        actions=[step["kind"] for step in steps])
     print("PASS independent patch check, acceptance SHA-256, approval and destination policy")
 
@@ -180,8 +191,7 @@ def run(root):
           and final["history"][-2]["evidence"] == proof, "incorrect order history")
     check(delivery("reconcile", "release", publication)["receipts"] == receipts, "unstable receipts")
     if external:
-        helper = Path(__file__).with_name("office-stats.py")
-        runpy.run_path(str(helper))["record_approved"](call, check, folder, task, attempt, package, proof)
+        (folder / "verified.json").write_text(json.dumps(dict(receipts=receipts, proof=proof)))
     print(f"PASS lost reply, three receipts, exact branch + tag + deploy, replay, Git {commit}, patch {package}")
 
 

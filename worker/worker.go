@@ -81,6 +81,12 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 	if e != nil {
 		return nil, fmt.Errorf("%w: %v", ErrConfig, e)
 	}
+	if profile.Delivery != nil {
+		if ports.Delivery != nil {
+			return nil, fmt.Errorf("%w: duplicate delivery gate", ErrConfig)
+		}
+		ports.Delivery = profile.Delivery
+	}
 	dir := c.Worker.DataDir
 	if e = os.MkdirAll(dir, 0700); e != nil {
 		return nil, e

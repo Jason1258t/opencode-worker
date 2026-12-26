@@ -73,6 +73,15 @@ async function browserRun(page) {
     execFileSync('git', ['-C', dir + '/project', ...args], {
       encoding: 'utf8',
     }).trim()
+  const root = fs.realpathSync(dir)
+  fs.writeFileSync(dir + '/delivery.json', JSON.stringify({
+    version: 1, projectId: 'site', reviewer: 'qa', publisher: 'release',
+    steps: [
+      { kind: 'branch', target: root + '/bare.git', ref: 'results/task1' },
+      { kind: 'release', target: root + '/bare.git', ref: 'v1' },
+      { kind: 'deploy', target: root + '/stage' },
+    ],
+  }))
   const cfg = dir + '/worker.yaml'
   fs.writeFileSync(
     cfg,
@@ -89,6 +98,7 @@ backend:
   keyRef: file:${dir}/worker.key
 modules:
   - {id: contractor, enabled: true, configFile: contractor.yaml}
+  - {id: delivery, enabled: true, configFile: delivery.json}
 `,
   )
   const argv = [
@@ -114,7 +124,7 @@ projectId: site
 repository: ./project
 commit: "${git('rev-parse', 'HEAD')}"
 isolation: trusted
-timeoutMs: ${long ? 110000 : 35000}
+timeoutMs: ${long ? 150000 : 90000}
 paths: [answer.txt]
 argv: ${JSON.stringify(argv)}
 verifyArgv: ["/usr/bin/grep", "-qx", "ACCEPT", "answer.txt"]
@@ -122,8 +132,9 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
 `,
   )
   const env = { ...process.env, FS_CONFIG: cfg }
-  const worker = spawn(dir + '/forge', ['serve'], { env, stdio: 'inherit' })
-  const stopped = once(worker, 'exit')
+  const start = () => spawn(dir + '/forge', ['serve'], { env, stdio: 'inherit' })
+  let worker = start()
+  let stopped = once(worker, 'exit')
   try {
     const get = async (path) => {
       const r = await fetch(origin + '/api/v1' + path, {
@@ -160,10 +171,43 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
       'PASS PostgreSQL TaskService, Worker, OpenCode tool call, independent Git verification, patch SHA-256',
     )
     assert.ok(task.taskId && attempt.attemptId)
+    const taskPath = tasks + '/' + task.taskId
+    assert.equal(attempt.status, 'delivering')
+    assert.equal((await get(taskPath)).status, 'running')
+    assert.ok(report.receipts.every((r) => r.kind === 'other'))
+    // No Worker observes the response. Only the durable journal and actual
+    // destinations will be available when this attempt resumes.
+    worker.kill('SIGTERM')
+    assert.equal((await stopped)[0], 0)
     fs.writeFileSync(dir + '/worker.patch', patch)
     execFileSync('./office-delivery.sh', [
       dir + '/worker.patch', task.taskId, attempt.attemptId, file.sha256,
     ], { cwd: __dirname, stdio: 'inherit' })
+    assert.equal((await get(taskPath)).status, 'running')
+    worker = start()
+    stopped = once(worker, 'exit')
+    let final
+    await expect.poll(async () => {
+      const { items } = await get(taskPath + '/attempts')
+      if (!items.length) return null
+      assert.equal(items.length, 1)
+      final = items[0]
+      assert.equal(final.attemptId, attempt.attemptId)
+      return final.status
+    }, { timeout: 20000 }).toBe('completed')
+    assert.notEqual(final.reportId, attempt.reportId)
+    assert.equal((await get(taskPath)).status, 'done')
+    const confirmed = await get('/workers/home/reports/' + final.reportId)
+    assert.equal(confirmed.packageId, file.sha256)
+    assert.deepEqual(confirmed.artifacts, report.artifacts)
+    const download = await fetch(origin + '/api/v1/workers/home/artifacts/' + file.artifactId + '/content')
+    assert.equal(download.status, 200)
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), patch)
+    const proof = JSON.parse(fs.readFileSync(dir + '/verified.json', 'utf8'))
+    assert.deepEqual(confirmed.receipts.filter(r => r.kind !== 'other'), proof.receipts)
+    console.log('PASS delivery required before Finish, same attempt after restart, exact receipts')
+    execFileSync('python3', ['-I', 'office-stats.py', dir, task.taskId, attempt.attemptId, file.sha256],
+      { cwd: __dirname, stdio: 'inherit', env: { PATH: process.env.PATH, HOME: dir } })
     const overview = await get('/operations')
     assert.equal(overview.projectId, 'site')
     assert.deepEqual(overview.orders.map((o) => [o.id, o.state]), [['ship', 'approved'], ['verify', 'approved']])

@@ -74,3 +74,24 @@ def record_approved(call, check, folder, task, attempt, package, proof):
           "unexpected supervisor evidence or recommendation")
     print(f"PASS approved patch → Supervisor demo, 1 attempt ({duration} ms), "
           "limited → fixture, cost unknown, replay stable, no proposals")
+
+
+if __name__ == "__main__":
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    def check(condition, message):
+        if not condition:
+            raise RuntimeError(message)
+
+    def call(*args, stdin=b""):
+        return subprocess.check_output(args, input=stdin, timeout=30)
+
+    folder = Path(sys.argv[1]).resolve()
+    check(folder.parent == Path("/tmp").resolve() and folder.name.startswith("forgeproject.") and
+          folder.stat().st_uid == os.getuid() and folder.stat().st_mode & 0o077 == 0,
+          "expected private project test directory")
+    verified = json.loads((folder / "verified.json").read_text())
+    record_approved(call, check, folder, *sys.argv[2:], verified["proof"])
