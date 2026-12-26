@@ -34,7 +34,21 @@ type Frame struct {
 func taskView(v t.Task) Object {
 	return Object{"taskId": v.TaskID, "projectId": v.ProjectID, "revision": fmt.Sprint(v.Revision), "generation": v.Generation, "status": v.Status, "fields": Object{"title": v.Fields.Title, "description": v.Fields.Description, "criteria": append([]string{}, v.Fields.Criteria...), "dependsOn": append([]string{}, v.Fields.DependsOn...)}}
 }
-func (a *attempt) view() Object {
+
+// Keep only value fields. A shallow copy of an attempt still aliases live Git
+// and recovery state that the supervisor can change while storage is busy.
+type historyRef struct {
+	Claim                       t.Claim
+	Status, SessionID, ReportID string
+	git                         bool
+}
+
+func (a *attempt) historyRef() historyRef {
+	return historyRef{Claim: a.Claim, Status: a.Status, SessionID: a.SessionID, ReportID: a.ReportID, git: a.Git != nil}
+}
+func (a *attempt) view() Object { return a.historyRef().view() }
+
+func (a historyRef) view() Object {
 	sessions := []string{}
 	if a.SessionID != "" {
 		sessions = append(sessions, a.SessionID)
@@ -46,12 +60,12 @@ func (a *attempt) view() Object {
 	c := a.Claim
 	return Object{"attemptId": c.AttemptID, "taskId": c.TaskID, "projectId": c.ProjectID, "workerId": c.WorkerID, "taskRevision": fmt.Sprint(c.ExpectedRevision), "generation": c.Generation, "status": a.Status, "sessionIds": sessions, "reportId": report}
 }
-func (w *Worker) session(ctx context.Context, a *attempt) (Object, error) {
+func (w *Worker) session(ctx context.Context, a historyRef) (Object, error) {
 	s, tail, e := w.ports.Sessions.Tail(ctx, a.Claim.ProjectID, a.SessionID, 1001)
 	if e != nil {
 		return nil, e
 	}
-	if s.AttemptID != a.Claim.AttemptID || s.WorkerID != a.Claim.WorkerID {
+	if s.ProjectID != a.Claim.ProjectID || s.SessionID != a.SessionID || s.AttemptID != a.Claim.AttemptID || s.WorkerID != a.Claim.WorkerID {
 		return nil, ErrForbidden
 	}
 	lines := []Object{}
@@ -60,13 +74,21 @@ func (w *Worker) session(ctx context.Context, a *attempt) (Object, error) {
 	}
 	return Object{"sessionId": s.SessionID, "attemptId": s.AttemptID, "resumable": s.Resumable, "lines": lines, "truncated": len(tail) > 1000}, nil
 }
-func (w *Worker) report(ctx context.Context, a *attempt, id string) (Object, error) {
+func (w *Worker) readReport(ctx context.Context, a historyRef, id string) (st.Report, error) {
 	r, e := w.ports.Reports.Get(ctx, a.Claim.ProjectID, id)
 	if e != nil {
-		return nil, e
+		return st.Report{}, e
 	}
 	if r.ProjectID != a.Claim.ProjectID || r.ReportID != id || r.AttemptID != a.Claim.AttemptID {
-		return nil, ErrForbidden
+		return st.Report{}, ErrForbidden
+	}
+	return r, nil
+}
+
+func (w *Worker) report(ctx context.Context, a historyRef, id string) (Object, error) {
+	r, e := w.readReport(ctx, a, id)
+	if e != nil {
+		return nil, e
 	}
 	receipts := []Object{}
 	artifacts := []Object{}
@@ -81,9 +103,12 @@ func (w *Worker) report(ctx context.Context, a *attempt, id string) (Object, err
 		// This flag is a necessary condition, not authorization. Backend
 		// independently checks permissions and Stat on its own store.
 		obj, err := w.ports.Blobs.Stat(ctx, a.Claim.ProjectID, v.ArtifactID)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		available := err == nil && obj == v && v.ProjectID == a.Claim.ProjectID
 		name := "fixture.json"
-		if a.Git != nil {
+		if a.git {
 			name = "result.patch"
 		}
 		artifacts = append(artifacts, Object{"artifactId": v.ArtifactID, "name": name, "sha256": v.SHA256, "sizeBytes": v.SizeBytes, "available": available})
@@ -95,43 +120,118 @@ func (w *Worker) report(ctx context.Context, a *attempt, id string) (Object, err
 	return Object{"reportId": r.ReportID, "attemptId": r.AttemptID, "packageId": pkg, "verification": r.Verification, "summary": r.Summary, "receipts": receipts, "artifacts": artifacts}, nil
 }
 
+// Copy the selection and revision together. Only snapshot and artifact
+// lookup need more than one attempt. No port calls under the supervisor lock.
+func (w *Worker) historyRefs(op, id string) ([]historyRef, uint64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.fault != nil {
+		return nil, 0, t.ErrUnknown
+	}
+	var refs []historyRef
+	for _, a := range w.durable.Attempts {
+		switch op {
+		case "snapshot":
+			if a.Stage == "absent" || a.Stage == "claim" {
+				continue
+			}
+		case "artifact get":
+			if a.ReportID == "" {
+				continue
+			}
+		case "session tail":
+			if a.SessionID != id {
+				continue
+			}
+		case "report show":
+			if a.ReportID != id && (a.Git == nil || a.Git.PreliminaryID != id) {
+				continue
+			}
+		case "logs":
+			if a.Claim.AttemptID != id {
+				continue
+			}
+		default:
+			return nil, 0, ErrInvalid
+		}
+		refs = append(refs, a.historyRef())
+		if op != "snapshot" && op != "artifact get" {
+			break
+		}
+	}
+	return refs, w.revision, nil
+}
+
+// Discard mixed revisions. A single refresh absorbs a concurrent checkpoint
+// without allowing continuous writes to cause an unbounded series of reads.
+func readHistory[T any](ctx context.Context, w *Worker, op, id string, read func([]historyRef) (T, error)) (T, error) {
+	var zero T
+	for range 2 {
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		refs, rev, err := w.historyRefs(op, id)
+		if err != nil {
+			return zero, err
+		}
+		out, err := read(refs)
+		w.mu.Lock()
+		fault, current := w.fault, w.revision
+		w.mu.Unlock()
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		if fault != nil {
+			return zero, t.ErrUnknown
+		}
+		if err != nil {
+			return zero, err
+		}
+		if rev == current {
+			return out, nil
+		}
+	}
+	return zero, t.ErrConflict
+}
+
 // Snapshot returns only contract projections. It never includes tasks, private
 // harness references, paths, command parameters or grant material.
 func (w *Worker) Snapshot(ctx context.Context) ([]Frame, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	var frames []Frame
-	for _, m := range w.cfg.Registry() {
-		frames = append(frames, Frame{"module.upsert", m})
-	}
-	for _, a := range w.durable.Attempts {
-		if a.Stage == "absent" || a.Stage == "claim" {
-			continue
+	return readHistory(ctx, w, "snapshot", "", func(refs []historyRef) ([]Frame, error) {
+		var frames []Frame
+		for _, m := range w.cfg.Registry() {
+			frames = append(frames, Frame{"module.upsert", m})
 		}
-		frames = append(frames, Frame{"attempt.upsert", a.view()})
-		if a.SessionID != "" {
-			s, e := w.session(ctx, a)
-			if e != nil {
-				return nil, e
+		for _, a := range refs {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			frames = append(frames, Frame{"session.upsert", s})
-		}
-		if a.ReportID != "" {
-			r, e := w.report(ctx, a, a.ReportID)
-			if e != nil {
-				return nil, e
+			frames = append(frames, Frame{"attempt.upsert", a.view()})
+			if a.SessionID != "" {
+				s, e := w.session(ctx, a)
+				if e != nil {
+					return nil, e
+				}
+				frames = append(frames, Frame{"session.upsert", s})
 			}
-			frames = append(frames, Frame{"report.upsert", r})
+			if a.ReportID != "" {
+				r, e := w.report(ctx, a, a.ReportID)
+				if e != nil {
+					return nil, e
+				}
+				frames = append(frames, Frame{"report.upsert", r})
+			}
 		}
-	}
-	return frames, nil
+		return frames, nil
+	})
 }
-func (w *Worker) file(ctx context.Context, id string) (File, error) {
-	for _, a := range w.durable.Attempts {
-		if a.ReportID == "" {
-			continue
+
+func (w *Worker) file(ctx context.Context, refs []historyRef, id string) (File, error) {
+	for _, a := range refs {
+		if ctx.Err() != nil {
+			return File{}, ctx.Err()
 		}
-		r, e := w.ports.Reports.Get(ctx, a.Claim.ProjectID, a.ReportID)
+		r, e := w.readReport(ctx, a, a.ReportID)
 		if e != nil {
 			return File{}, e
 		}
@@ -161,6 +261,27 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 		second = q.Args[1]
 	}
 	switch q.Op {
+	case "session tail", "logs", "report show", "artifact get":
+		if first == "" {
+			return nil, ErrInvalid
+		}
+		return readHistory(ctx, w, q.Op, first, func(refs []historyRef) (any, error) {
+			if len(refs) == 0 {
+				return nil, t.ErrNotFound
+			}
+			a := refs[0]
+			switch q.Op {
+			case "session tail":
+				return w.session(ctx, a)
+			case "report show":
+				return w.report(ctx, a, first)
+			case "logs":
+				events, _, err := w.ports.Logs.Read(ctx, a.Claim.ProjectID, first, "", 1000)
+				return events, err
+			default:
+				return w.file(ctx, refs, first)
+			}
+		})
 	case "delivery pending":
 		if len(q.Args) != 1 || first == "" {
 			return nil, ErrInvalid
@@ -283,25 +404,6 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 			}
 		}
 		return out, nil
-	case "session tail", "logs", "report show":
-		if first == "" {
-			return nil, ErrInvalid
-		}
-		for _, a := range w.durable.Attempts {
-			if q.Op == "session tail" && first == a.SessionID {
-				return w.session(ctx, a)
-			}
-			if q.Op == "report show" && (first == a.ReportID || a.Git != nil && first == a.Git.PreliminaryID) {
-				return w.report(ctx, a, first)
-			}
-			if q.Op == "logs" && first == a.Claim.AttemptID {
-				events, _, e := w.ports.Logs.Read(ctx, a.Claim.ProjectID, first, "", 1000)
-				return events, e
-			}
-		}
-		return nil, t.ErrNotFound
-	case "artifact get":
-		return w.file(ctx, first)
 	default:
 		return nil, ErrInvalid
 	}
