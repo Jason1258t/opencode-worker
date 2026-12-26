@@ -24,6 +24,7 @@ import (
 
 	"forge.local/backend"
 	"forge.local/backend/operations"
+	"forge.local/backend/repositories"
 	"forge.local/blobhttp"
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/gateway"
@@ -243,6 +244,16 @@ func (o settings) run(ctx context.Context) error {
 		e := cfg.Workers[o.worker]
 		e.AuthorityID = authority
 		cfg.Workers[o.worker] = e
+	}
+	if root, policy := os.Getenv("FS_PROJECTS_DIR"), os.Getenv("FS_REPOSITORY_POLICY"); root != "" || policy != "" {
+		local, ok := svc.(*tasksqlite.Store)
+		if !ok || root == "" || policy == "" || o.worker == "" || !o.activated {
+			return errors.New("repository profiles require local SQLite, private systemd sockets and an enrolled Worker")
+		}
+		cfg.Modules.RepositoryProfiles, err = repositories.Open(root, policy, o.connections, local, cfg.Modules.Library)
+		if err != nil {
+			return errors.New("invalid repository profile configuration")
+		}
 	}
 	app, err := backend.New(cfg, svc, svc)
 	if err != nil {
