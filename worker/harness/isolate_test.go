@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -15,7 +16,20 @@ import (
 	"time"
 )
 
+// Ordinary unit tests may run in locked-down build containers. Explicit
+// isolation acceptance must always fail when the required sandbox is missing.
+func requireSandbox(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" || os.Getenv("FORGE_TEST_ISOLATE") == "1" {
+		return
+	}
+	cmd := exec.Command("/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--proc", "/proc", "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64", "--", "/usr/bin/true")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("bubblewrap unavailable: %v %s", err, out)
+	}
+}
 func TestIsolation(t *testing.T) {
+	requireSandbox(t)
 	for _, id := range []string{"claude-code", "codex", "deepseek"} {
 		t.Run(id, func(t *testing.T) { checkIsolation(t, id) })
 	}
@@ -66,7 +80,7 @@ echo SAFE
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, c, "test", &out, &out)
-	if runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		if err == nil || !strings.Contains(err.Error(), "macOS") || out.Len() != 0 {
 			t.Fatal("unexpected fallback")
 		}
