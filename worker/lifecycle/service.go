@@ -52,6 +52,16 @@ func Run(ctx context.Context, q Request) (Status, error) {
 	if err != nil {
 		return result, err
 	}
+	guard, err := maintenanceLock(c)
+	if err != nil {
+		return result, err
+	}
+	defer guard.Close()
+	if q.Action != "init" {
+		if err := noPending(filepath.Join(c.Worker.DataDir, "lifecycle")); err != nil {
+			return result, err
+		}
+	}
 	lock, err := lockProfile(c)
 	if err != nil {
 		return result, err
@@ -201,28 +211,14 @@ func install(ctx context.Context, profile, root, source string, next slot, pin t
 			return err
 		}
 	}
-	dir, err := os.MkdirTemp(root, "release-")
+	name, err := prepare(ctx, profile, root, source, next, pin)
 	if err != nil {
 		return err
 	}
-	keep := false
-	defer func() {
-		if !keep {
-			os.RemoveAll(dir)
-		}
-	}()
-	if err := stage(dir, source, next); err != nil {
-		return err
-	}
-	name := filepath.Base(dir)
-	if err := syncDir(root); err != nil {
-		return err
-	}
-	if err := confirm(ctx, profile, root, name, next, pin.Key); err != nil {
-		return err
-	}
 	err = switchTo(root, name)
-	keep = err == nil || errors.Is(err, ErrUncertain)
+	if err != nil && !errors.Is(err, ErrUncertain) {
+		os.RemoveAll(filepath.Join(root, name))
+	}
 	if err == nil && root != final {
 		return publish(root, final)
 	}
@@ -274,4 +270,29 @@ func (o *limitedOutput) Write(p []byte) (int, error) {
 		return 0, errors.New("probe output too large")
 	}
 	return o.buf.Write(p)
+}
+
+func prepare(ctx context.Context, profile, root, source string, next slot, pin trust) (string, error) {
+	dir, err := os.MkdirTemp(root, "release-")
+	if err != nil {
+		return "", err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			os.RemoveAll(dir)
+		}
+	}()
+	if err := stage(dir, source, next); err != nil {
+		return "", err
+	}
+	name := filepath.Base(dir)
+	if err := syncDir(root); err != nil {
+		return "", err
+	}
+	if err := confirm(ctx, profile, root, name, next, pin.Key); err != nil {
+		return "", err
+	}
+	keep = true
+	return name, nil
 }

@@ -39,7 +39,11 @@ func must(t *testing.T, err error) {
 
 func setup(t *testing.T, paused bool) *fixture {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "worker.yaml")
+	return setupIn(t, paused, t.TempDir())
+}
+func setupIn(t *testing.T, paused bool, dir string) *fixture {
+	t.Helper()
+	path := filepath.Join(dir, "worker.yaml")
 	must(t, config.Init(path))
 	c, err := config.Load(path)
 	must(t, err)
