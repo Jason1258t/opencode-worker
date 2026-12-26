@@ -70,9 +70,22 @@ func catalogStatus(now time.Time, observed int64, data []byte) (string, string, 
 	if observed == 0 && len(data) == 0 {
 		return "unknown", "not_checked", nil
 	}
-	var p Probe
-	if observed <= 0 || observed > now.Unix() || json.Unmarshal(data, &p) != nil || p.OK != (p.Detail == "model_listed") {
+	p, status, ok := decodeCatalog(data)
+	if observed <= 0 || observed > now.Unix() || !ok {
 		return "unknown", "invalid_observation", nil
+	}
+	at := time.Unix(observed, 0).UTC()
+	if now.Sub(at) >= catalogFreshness {
+		status = "stale"
+	}
+	return status, p.Detail, &at
+}
+
+// Accept only recognized catalog results, including when returning a receipt.
+func decodeCatalog(data []byte) (Probe, string, bool) {
+	var p Probe
+	if json.Unmarshal(data, &p) != nil || p.LatencyMS < 0 || p.OK != (p.Detail == "model_listed") {
+		return Probe{}, "", false
 	}
 	status := "unknown"
 	switch p.Detail {
@@ -84,11 +97,7 @@ func catalogStatus(now time.Time, observed int64, data []byte) (string, string, 
 		// Inconclusive catalog or local probe setup. The execution process
 		// independently checks its own credential binding before dispatch.
 	default:
-		return "unknown", "invalid_observation", nil
+		return Probe{}, "", false
 	}
-	at := time.Unix(observed, 0).UTC()
-	if now.Sub(at) >= catalogFreshness {
-		status = "stale"
-	}
-	return status, p.Detail, &at
+	return p, status, true
 }

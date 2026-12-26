@@ -134,7 +134,7 @@ func (q *request) modules() (any, error) {
 		})
 		out = object{"items": items}
 	case "testConnection":
-		out, err = m.Library.Test(q, q.Connection, int64(q.body["revision"].(float64)))
+		out, err = m.Library.TestOnce(q, q.actor, q.key, q.Connection, int64(q.body["revision"].(float64)))
 	case "saveConnection", "deleteConnection":
 		in := gateway.Fields{Revision: int64(q.rev)}
 		if q.Operation == "saveConnection" {
@@ -151,6 +151,8 @@ func (q *request) modules() (any, error) {
 		return nil, ts.ErrConflict
 	case errors.Is(err, gateway.ErrMissing), errors.Is(err, gateway.ErrRouteMissing):
 		return nil, ts.ErrNotFound
+	case errors.Is(err, gateway.ErrProbeUnknown):
+		return nil, ts.ErrUnknown
 	case errors.Is(err, gateway.ErrReuse):
 		return nil, ts.ErrKeyReuse
 	case errors.Is(err, gateway.ErrInvalid), errors.Is(err, gateway.ErrRoute):

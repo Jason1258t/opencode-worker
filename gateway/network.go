@@ -30,14 +30,7 @@ func auth(r *http.Request, c Connection, k string) {
 		r.Header.Set("Authorization", "Bearer "+k)
 	}
 }
-func (l *Library) Test(ctx context.Context, id string, revision int64) (Probe, error) {
-	c, e := l.Get(ctx, id)
-	if e != nil {
-		return Probe{}, e
-	}
-	if revision != c.Revision {
-		return Probe{}, ErrConflict
-	}
+func (c Connection) checkCatalog(ctx context.Context) Probe {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -47,9 +40,7 @@ func (l *Library) Test(ctx context.Context, id string, revision int64) (Probe, e
 		p.OK = p.Detail == "model_listed"
 	}
 	p.LatencyMS = time.Since(start).Milliseconds()
-	b, _ := json.Marshal(p)
-	_, e = l.db.ExecContext(ctx, "INSERT OR REPLACE INTO fs_health VALUES(?,?,?,?)", id, c.Revision, time.Now().Unix(), b)
-	return p, e
+	return p
 }
 func (c Connection) probe(ctx context.Context, key string) string {
 	cl, err := NewEgressClient(c.BaseURL)

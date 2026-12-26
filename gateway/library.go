@@ -168,8 +168,12 @@ func (l *Library) List(ctx context.Context) ([]Connection, error) {
 	return items, rows.Err()
 }
 func (l *Library) Get(ctx context.Context, id string) (Connection, error) {
+	return getConnection(ctx, l.db, id)
+}
+
+func getConnection(ctx context.Context, db querier, id string) (Connection, error) {
 	var data []byte
-	e := l.db.QueryRowContext(ctx, "SELECT data FROM fs_connections WHERE id=? AND data IS NOT NULL", id).Scan(&data)
+	e := db.QueryRowContext(ctx, "SELECT data FROM fs_connections WHERE id=? AND data IS NOT NULL", id).Scan(&data)
 	if e == sql.ErrNoRows {
 		return Connection{}, ErrMissing
 	}
