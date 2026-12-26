@@ -15,7 +15,6 @@ import (
 	fs "forge.local/worker"
 	"forge.local/worker/config"
 	"forge.local/worker/internal/bridge"
-	"forge.local/worker/tasksqlite"
 )
 
 type problem struct {
@@ -65,10 +64,10 @@ func response(q fs.Request, v any, e error) reply {
 	case errors.Is(e, fs.ErrConfig):
 		p.Code = "configuration"
 		p.Message = e.Error()
-	case errors.Is(e, fs.ErrInvalid), errors.Is(e, tasksqlite.ErrInvalid):
+	case errors.Is(e, fs.ErrInvalid), errors.Is(e, t.ErrInvalidRequest):
 		p.Code = "invalid_request"
 		p.Message = e.Error()
-	case errors.Is(e, tasksqlite.ErrDependency):
+	case errors.Is(e, t.ErrInvalidDependency):
 		p.Code = "invalid_dependency"
 		p.Message = "invalid task dependency"
 	case errors.Is(e, fs.ErrForbidden), errors.Is(e, os.ErrPermission):

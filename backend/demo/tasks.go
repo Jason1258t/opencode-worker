@@ -118,12 +118,7 @@ func (m *Tasks) valid(t ts.Task) bool {
 	return true
 }
 
-type dependencyError struct{}
-
-func (dependencyError) Error() string           { return "invalid_dependency" }
-func (dependencyError) InvalidDependency() bool { return true }
-
-var ErrDependency = dependencyError{}
+var ErrDependency = ts.ErrInvalidDependency
 
 func (m *Tasks) apply(w ts.Write, in intent) (ts.Task, error) {
 	m.mu.Lock()
@@ -161,6 +156,14 @@ func (m *Tasks) apply(w ts.Write, in intent) (ts.Task, error) {
 			}
 		}
 	case "create", "replace":
+		if strings.TrimSpace(in.Fields.Title) == "" {
+			return zero, ts.ErrInvalidRequest
+		}
+		for _, c := range in.Fields.Criteria {
+			if strings.TrimSpace(c) == "" {
+				return zero, ts.ErrInvalidRequest
+			}
+		}
 		t.Fields = in.Fields
 		if !m.valid(t) {
 			return zero, ErrDependency

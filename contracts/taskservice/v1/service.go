@@ -9,13 +9,15 @@ import (
 )
 
 var (
-	ErrConflict    = errors.New("revision_conflict")
-	ErrKeyReuse    = errors.New("idempotency_conflict")
-	ErrState       = errors.New("state_conflict")
-	ErrNotFound    = errors.New("not_found")
-	ErrExpired     = errors.New("cursor_expired")
-	ErrUnavailable = errors.New("unavailable")
-	ErrUnknown     = errors.New("outcome_unknown")
+	ErrConflict          = errors.New("revision_conflict")
+	ErrKeyReuse          = errors.New("idempotency_conflict")
+	ErrState             = errors.New("state_conflict")
+	ErrInvalidRequest    = errors.New("invalid_request")
+	ErrInvalidDependency = errors.New("invalid_dependency")
+	ErrNotFound          = errors.New("not_found")
+	ErrExpired           = errors.New("cursor_expired")
+	ErrUnavailable       = errors.New("unavailable")
+	ErrUnknown           = errors.New("outcome_unknown")
 )
 
 type Key struct{ ProjectID, TaskID string }

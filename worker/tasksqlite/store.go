@@ -30,8 +30,10 @@ type Store struct {
 
 var _ t.TaskService = (*Store)(nil)
 var id = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-var ErrDependency = fmt.Errorf("invalid_dependency: %w", t.ErrState)
-var ErrInvalid = errors.New("invalid_request")
+
+// Retain the package names for existing callers.
+var ErrDependency = t.ErrInvalidDependency
+var ErrInvalid = t.ErrInvalidRequest
 
 func Open(path string) (*Store, error) {
 	dsn := ":memory:"

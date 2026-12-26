@@ -168,6 +168,7 @@ func TestTasksNoWorkers(t *testing.T) {
 	}
 	b := p.create("B", a)
 	p.post(tasks, "bad", fields("bad", "absent"), 422, "")
+	p.post(tasks, "blank", fields("  "), 400, "")
 	path := tasks + "/" + a
 	p.do("PUT", path, "cycle", `"1"`, fields("a", b), 422, "")
 	p.do("PUT", path, "self", `"1"`, fields("a", a), 422, "")

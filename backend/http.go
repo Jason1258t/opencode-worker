@@ -31,11 +31,12 @@ var (
 func fail(w http.ResponseWriter, err error) {
 	p := problem{503, "unavailable"}
 	var specific problem
-	var dep interface{ InvalidDependency() bool }
 	switch {
 	case errors.As(err, &specific):
 		p = specific
-	case errors.As(err, &dep) && dep.InvalidDependency():
+	case errors.Is(err, ts.ErrInvalidRequest):
+		p = problem{400, "invalid_request"}
+	case errors.Is(err, ts.ErrInvalidDependency):
 		p = problem{422, "invalid_dependency"}
 	case errors.Is(err, ts.ErrConflict):
 		p = problem{412, "revision_conflict"}
