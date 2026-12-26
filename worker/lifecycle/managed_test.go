@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -139,6 +140,14 @@ func TestManagedWorker(t *testing.T) {
 			t.Cleanup(func() { os.RemoveAll(dir) })
 			paused := scenario == "paused" || scenario == "recover-stop-paused"
 			f := setupIn(t, paused, dir)
+			if scenario == "active" {
+				t.Setenv("FS_PROJECTS_DIR", "")
+				profile, err := os.ReadFile(f.path)
+				must(t, err)
+				must(t, os.WriteFile(filepath.Join(dir, "demo.yaml"), []byte("version: 1\ndurationMs: 30000\n"), 0600))
+				const modules = "modules: [{id: demo, enabled: true, configFile: demo.yaml}]"
+				must(t, os.WriteFile(f.path, []byte(strings.Replace(string(profile), "modules: []", modules, 1)), 0600))
+			}
 			first := f.ok("init", f.bundle("1.0.0", old))
 			bundle := f.bundle("1.1.0", next)
 			child := &childService{path: f.path, exe: first.Executable, failHealth: scenario == "health-failure", loseStop: scenario == "recover-stop" || scenario == "recover-stop-paused"}
@@ -192,13 +201,18 @@ func TestManagedWorker(t *testing.T) {
 				run("project", "init", "p", "--root", dir)
 				data := run("task", "create", "p", "--title", "busy")
 				run("task", "queue", "p", data["taskId"].(string), "--revision", "1")
+				busy := false
 				for range 100 {
 					s, err := m.state(ctx)
 					must(t, err)
 					if s.Reserved > 0 {
+						busy = true
 						break
 					}
 					time.Sleep(10 * time.Millisecond)
+				}
+				if !busy {
+					t.Fatal("no reservation before update")
 				}
 			}
 			j, err := Manage(ctx, f.path, child, "update", bundle)
