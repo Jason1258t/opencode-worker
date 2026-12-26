@@ -71,6 +71,9 @@ jobs:
         run: |
           python3 -B -m unittest discover -s deploy/linux
           python3 -IB -m unittest discover -s scripts
+          if [ "$RUNNER_OS" = Linux ]; then
+            python3 -ISB -m unittest discover -s integration/ocw-transition
+          fi
           for mod in */go.mod; do
             (cd "$(dirname "$mod")" && go mod verify && go vet ./... && go test -race -p 2 -count=1 -v ./...)
           done
@@ -89,6 +92,17 @@ jobs:
           tar --no-same-owner -xzf "$out/$name.tar.gz" -C "$out"
           python3 -IB deploy/linux/verify-preview.py "$out/$name" --source "$GITHUB_SHA" --manifest-sha256 "$pin"
           grep -Fx "tree=$(git rev-parse 'HEAD^{tree}')" "$out/$name/BUILD"
+          python3 -IBu "$out/$name/integration/upgrade/registry.py" --bundle "$out/$name" --pin "$pin" --nats "$FS_TEST_NATS_SERVER"
+      - name: Verify the macOS preview and its internal manifest
+        if: runner.os == 'macOS'
+        run: |
+          out="$RUNNER_TEMP/preview"
+          scripts/preview.sh darwin-arm64 "$out"
+          name="forge-spirits-preview-$GITHUB_SHA-darwin-arm64"
+          (cd "$out" && shasum -a 256 -c SHA256SUMS && tar -xzf "$name.tar.gz")
+          (cd "$out/$name" && shasum -a 256 -c SHA256SUMS >/dev/null && bin/forge-spirits --help)
+          grep -Fx "tree=$(git rev-parse 'HEAD^{tree}')" "$out/$name/BUILD"
+          grep -Fx "source=$GITHUB_SHA" "$out/$name/BUILD"
 
   browser:
     runs-on: ubuntu-24.04
