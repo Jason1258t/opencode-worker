@@ -34,6 +34,18 @@ class BootstrapTests(unittest.TestCase):
                          ["FS_WRITER_BASE_URL", "FS_WRITER_FILE"])
         self.assertEqual(self.inputs()["providers.json"], {})
 
+    def test_independent_suites(self):
+        opts = ["--suite", "schedule", "tests/test_slots.py"]
+        repos = self.inputs(*opts, "--suite", "schedule", "test_clock.py")["repositories.json"]
+        env = repos["environments"][0]
+        self.assertEqual(env["suites"], {"schedule": ["tests/test_slots.py", "test_clock.py"]})
+        self.assertEqual(env["checks"].count("schedule"), 1)
+        for extra in (opts, ["--suite", "python-unittest", "test_first.py"],
+                      ["--suite", "ok", "../test_escape.py"], ["--suite", "ok", "impl.py"],
+                      ["--suite", "ok", ".git/test_bad.py"], ["--suite", "ok", "/test_root.py"]):
+            with self.assertRaises(ValueError):
+                self.inputs(*opts, *extra)
+
     def test_reject_ambiguous_endpoint_or_secret(self):
         for args in (["--events", "19101"], ["--route", "coding"], ["--slots", "0"],
                      ["--provider", "FS_KEY", "https://user@example.com", str(self.key)],

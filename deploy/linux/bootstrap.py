@@ -32,6 +32,16 @@ def parameters(args):
     require(args.route and len(set(args.route)) == len(args.route)
             and all(re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", r) for r in args.route), "invalid route")
     require(1 <= args.slots <= 64, "invalid contractor limit")
+    checks = ["python-unittest", "python-syntax", "json", "text"]
+    suites = {}
+    for name, test in args.suite:
+        require(re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", name) and name not in checks
+                and len(test) <= 300
+                and re.fullmatch(r"(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/)*test_[a-zA-Z0-9_-]+\.py", test),
+                "expected a named suite and a relative test_*.py path")
+        paths = suites.setdefault(name, [])
+        require(test not in paths and len(paths) < 64, "duplicate or excessive suite entries")
+        paths.append(test)
     aliases = {}
     for name, mirror in args.mirror:
         path = Path(mirror)
@@ -73,7 +83,7 @@ def parameters(args):
                  environments=[dict(id="linux", name="Linux · OpenCode", binary=executable(args.opencode),
                                     instructions=str(root / "current/worker/skills/contractor/SKILL.md"),
                                     envAllow=sorted(providers), routes=args.route,
-                                    checks=["python-unittest", "python-syntax", "json", "text"])])
+                                    checks=checks + list(suites), suites=suites)])
     return {"group.json": dict(panelPort=args.panel, projects=True), "worker.yaml": worker,
             "repositories.json": repos, "providers.json": providers}
 
@@ -133,6 +143,7 @@ def parser():
     p.add_argument("--nats", type=Path, required=True)
     p.add_argument("--opencode", type=Path, required=True)
     p.add_argument("--route", action="append", required=True)
+    p.add_argument("--suite", action="append", nargs=2, default=[], metavar=("NAME", "TEST_PATH"))
     p.add_argument("--mirror", action="append", nargs=2, default=[], metavar=("NAME", "PATH"))
     p.add_argument("--provider", action="append", nargs=3, default=[], metavar=("ENV", "URL", "KEYFILE"))
     p.add_argument("--egress", type=Path)
