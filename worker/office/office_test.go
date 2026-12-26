@@ -428,3 +428,23 @@ func TestAssignmentOmitsUnrelatedData(t *testing.T) {
 	ok(t, s, "alice", edit(unsafe.ID, "start"))
 	fails(t, s, "alice", Request{Action: "assignment", ID: "bad"}, ErrDenied)
 }
+
+func TestExpiredAcceptanceCannotBeApproved(t *testing.T) {
+	s := fixture(t, filepath.Join(t.TempDir(), "office"), roster(t))
+	a := issue("verify", "acceptance", "qa", strings.Repeat("b", 64))
+	a.Attempt = "attempt-3"
+	ok(t, s, "coder", a)
+	ok(t, s, "qa", edit("verify", "start"))
+	send := edit("verify", "submit")
+	send.Text, send.Evidence, send.Verdict = "passed", a.Attempt, "pass"
+	ok(t, s, "qa", send)
+	cancel := edit("verify", "cancel")
+	cancel.Text = "expired"
+	fails(t, s, "coder", cancel, ErrConflict)
+	s.now = func() time.Time { return a.Deadline }
+	fails(t, s, "coder", edit("verify", "approve"), ErrExpired)
+	ok(t, s, "coder", cancel)
+	if got := ok(t, s, "coder", cancel); !got.Replay || got.Order.State != "cancelled" || len(got.Order.History) != 4 {
+		t.Fatal(got)
+	}
+}

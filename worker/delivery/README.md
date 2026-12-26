@@ -206,3 +206,16 @@ go test -p 1 -count=1 -run '^TestForAttempt|^TestGateIndependent|^TestChain' ./d
 go test -p 1 -race -count=1 -cover ./delivery ./cmd/forge-delivery
 go vet -p 1 ./delivery ./cmd/forge-delivery
 ```
+
+## Закрытие приёмки без доставки
+
+При ручной приёмке в режиме `chain` запись `decision` подтверждает техническую проверку пакета. Решение Office о прекращении приёмки сохраняется отдельно в `closure` с идентификатором ордера `verify-…`, действием `rejected`, `cancelled` или `denied`, исполнителем и временем. Повтор той же сверки не меняет запись. Диспетчер проверяет проект, участников, профиль, задачу, попытку, срок и SHA-256 по самому ордеру. Под блокировкой журнала Delivery сверяет исходное решение и отсутствие как ордера доставки, так и любых квитанций.
+
+Закрытую попытку нельзя отправить или принять повторно. При проверке истории она не продвигает ветку. Если доставка уже начата или её результат неизвестен, закрытие таким способом запрещено. Требуется сверка доставки. Само истечение срока или исчезновение попытки из очереди недостаточно для освобождения ветки.
+
+Воспроизводимая проверка с локальной веткой, отказом, истечением срока и новым решением выполняется из корня проекта.
+
+```sh
+(cd worker && go test -race -count=1 -run 'Test(CloseReviewRequiresExactUnstartedDecision|ExpiredAcceptanceCannotBeApproved|ClosedReviewFailsWithoutPublication)' . ./delivery ./office)
+(cd dispatch && go test -race -count=1 -run TestCloseManualChainReview .)
+```

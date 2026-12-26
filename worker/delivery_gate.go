@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"reflect"
 	"regexp"
 	"slices"
 	"time"
@@ -158,4 +159,128 @@ func (s *Supervisor) pollDelivery(ctx context.Context, w *Worker, a *attempt) er
 		}
 		return nil
 	}
+}
+
+// A terminal review is distinct from a missing receipt. Only the bound gate
+// can prove the exact package was closed before a delivery intent existed.
+type closedReviewSource interface {
+	ClosedReview(ctx context.Context, project, task, attempt, sha, base, tree string, due time.Time) (orderID, state string, err error)
+}
+
+// Some TaskService adapters can authenticate an expired grant without
+// reviving it. An ordinary unknown Lookup is never enough to release a slot.
+type expiredReviewService interface {
+	InterruptedOutcome(context.Context, t.Claim, string) (*t.Outcome, error)
+	FailInterrupted(context.Context, t.Write, t.Claim, string) (t.Task, error)
+}
+
+// The dispatcher's cancellation can arrive after the delivery timer. Keep
+// the reservation until both the terminal event and original grant match.
+func (a *attempt) recoverClosedReview(ctx context.Context, w *Worker) error {
+	g, c := a.Git, a.Claim
+	if !g.Chain || g.Fence == "" || g.Result.Reason != "passed" || g.Result.SHA256 == "" ||
+		a.ReportID == "" || a.ReportID != g.PreliminaryID || a.ReportID != a.Outcome.ReportID ||
+		len(g.Receipts) != 0 || a.Cancel || a.UnknownDelivery || time.Now().Before(a.NextCheck) || a.Rechecks >= 8 {
+		return nil
+	}
+	// Expiry can interrupt the supervisor before the cancelled grant
+	// renewal and read goroutines exit. Drain them before checking ownership.
+	if wait := w.supervisor.deliveries[c.AttemptID]; wait != nil {
+		select {
+		case receipts := <-wait.done:
+			delete(w.supervisor.deliveries, c.AttemptID)
+			if len(receipts) > 0 {
+				a.UnknownDelivery = true
+				return w.save()
+			}
+		default:
+			return nil
+		}
+	}
+	b, ok := a.binding(ctx, w)
+	if !ok {
+		return a.hold(w)
+	}
+	source, ok := b.gate.(closedReviewSource)
+	if !ok {
+		return nil
+	}
+	id, state, err := source.ClosedReview(ctx, c.ProjectID, c.TaskID, c.AttemptID, g.Result.SHA256, g.Commit, g.Result.Tree, a.Due)
+	if err == nil && id == "" {
+		// A delayed dispatcher can still close the review after this tick.
+		a.NextCheck = time.Now().Add(5 * time.Second)
+		return nil
+	}
+	if err != nil || !operationID.MatchString(id) || (state != "rejected" && state != "denied" && state != "cancelled") {
+		return a.hold(w)
+	}
+	if !a.matchesPreliminary(ctx, w) {
+		return a.hold(w)
+	}
+	report := a.gitReport()
+	report.ReportID = "final-" + c.AttemptID
+	report.Verification = "blocked"
+	report.Summary += ". Acceptance " + state + " before delivery."
+	report.Receipts = append(report.Receipts, st.Receipt{OperationID: id, Kind: "other", Status: "failed", Evidence: "Acceptance " + state + " before delivery"})
+	outcome := t.Outcome{Status: "failed", ReportID: report.ReportID}
+	exec := w.provisioner.execution
+	r, err := exec.Lookup(ctx, c.Key, c.Generation, c.AttemptID)
+	if err != nil {
+		return a.hold(w)
+	}
+	expired, canExpire := exec.(expiredReviewService)
+	done := false
+	switch r.Status {
+	case "finished":
+		if r.Outcome == nil || *r.Outcome != outcome {
+			return a.hold(w)
+		}
+		done = true
+	case "active":
+		if r.Outcome != nil || r.Grant == nil || r.Grant.Claim != c || r.Grant.Fence != g.Fence || !r.Grant.ValidUntil.After(time.Now()) {
+			return a.hold(w)
+		}
+	case "unknown":
+		if !canExpire || r.Outcome != nil || r.Grant != nil {
+			return a.hold(w)
+		}
+		actual, e := expired.InterruptedOutcome(ctx, c, g.Fence)
+		if e != nil || actual != nil && *actual != outcome {
+			return a.hold(w)
+		}
+		done = actual != nil
+	default:
+		return a.hold(w)
+	}
+	// Save is immutable. A lost TaskService reply must find this exact report.
+	if !done && a.Stage != "closing-review" {
+		_ = w.ports.Reports.Save(ctx, report)
+	}
+	saved, err := w.ports.Reports.Get(ctx, c.ProjectID, report.ReportID)
+	if err != nil || !reflect.DeepEqual(saved, report) {
+		return a.hold(w)
+	}
+	if done {
+		if a.Stage != "closing-review" {
+			return a.hold(w)
+		}
+		a.Outcome = outcome
+		a.ReportID = report.ReportID
+		return a.close(w)
+	}
+	if a.Stage != "closing-review" {
+		a.Stage = "closing-review"
+		a.Rechecks = 0
+		return w.save()
+	}
+	// Each subsequent tick begins with Lookup, including after a lost reply.
+	if r.Status == "active" {
+		_, err = exec.Finish(ctx, a.write("finish"), *r.Grant, outcome)
+	} else {
+		_, err = expired.FailInterrupted(ctx, t.Write{ActorID: c.WorkerID, IdempotencyKey: report.ReportID}, c, g.Fence)
+	}
+	if err != nil {
+		return a.hold(w)
+	}
+	return nil
 }

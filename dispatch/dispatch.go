@@ -76,7 +76,7 @@ func validDigest(s string) bool {
 func hash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 func ids(attempt string) (string, string) {
 	suffix := hash([]byte(attempt))[:40]
-	return "verify-" + suffix, "ship-" + suffix
+	return delivery.OfficeReviewID(attempt), "ship-" + suffix
 }
 func (d *Dispatcher) step(ctx context.Context, actor, id, action string, r office.Request) (*office.Order, error) {
 	r.Project = d.policy.Project
@@ -124,6 +124,13 @@ func (d *Dispatcher) prepare(ctx context.Context, c worker.DeliveryCandidate, di
 	if err != nil {
 		return err
 	}
+	review := delivery.AcceptanceOrder{Order: delivery.Order{ID: c.AttemptID, ProjectID: c.ProjectID, Owner: p.Reviewer, ExpiresAt: links.Deadline, SHA256: c.SHA256}, TaskID: c.TaskID, AttemptID: c.AttemptID}
+	if !d.matchesAcceptance(a, review) {
+		return delivery.ErrDenied
+	}
+	if a.State == "rejected" || a.State == "cancelled" || a.State == "denied" {
+		return errReviewClosed
+	}
 	if a.State == "issued" {
 		a, err = d.step(ctx, p.Reviewer, verify, "start", office.Request{})
 		if err != nil {
@@ -135,7 +142,7 @@ func (d *Dispatcher) prepare(ctx context.Context, c worker.DeliveryCandidate, di
 		if err = d.snapshot(ctx, c, path); err != nil {
 			return err
 		}
-		review := delivery.AcceptanceOrder{Order: delivery.Order{ID: c.AttemptID, ProjectID: c.ProjectID, Owner: p.Reviewer, ExpiresAt: links.Deadline, SHA256: c.SHA256}, TaskID: c.TaskID, AttemptID: c.AttemptID}
+
 		reason := "Worker verification passed and package digest matched"
 		if d.profile.Chain != nil {
 			reason = "Pinned working branch base and independently verified Git tree matched"
@@ -215,7 +222,7 @@ func (d *Dispatcher) grant(ctx context.Context, id string) (orderbridge.Grant, e
 	if err != nil {
 		return zero, err
 	}
-	if a.Kind != "acceptance" || a.State != "approved" || a.Verdict != "pass" || a.Subject != o.Subject || a.Task != o.Task || a.Attempt != o.Attempt || a.Sender != d.policy.Contractor || a.Target != p.Reviewer || !a.Deadline.Equal(o.Deadline) || a.Expected != "Verify the Worker report and the pinned delivery policy "+d.identity {
+	if a.ID != verify || a.Project != p.ProjectID || a.Kind != "acceptance" || a.State != "approved" || a.Verdict != "pass" || a.Subject != o.Subject || a.Task != o.Task || a.Attempt != o.Attempt || a.Sender != d.policy.Contractor || a.Target != p.Reviewer || !a.Deadline.Equal(o.Deadline) || a.Expected != "Verify the Worker report and the pinned delivery policy "+d.identity {
 		return zero, delivery.ErrDenied
 	}
 	record, err := d.service.Status(o.Project, o.Attempt)
@@ -223,7 +230,7 @@ func (d *Dispatcher) grant(ctx context.Context, id string) (orderbridge.Grant, e
 		return zero, err
 	}
 	decision := record.Decision
-	if !decision.Accepted || decision.Order.ID != o.Attempt || decision.Order.TaskID != o.Task || decision.Order.AttemptID != o.Attempt ||
+	if record.Closure != nil || !decision.Accepted || decision.Order.ID != o.Attempt || decision.Order.TaskID != o.Task || decision.Order.AttemptID != o.Attempt ||
 		decision.Order.ProjectID != o.Project || decision.Order.SHA256 != o.Subject || !decision.Order.ExpiresAt.Equal(o.Deadline) {
 		return zero, delivery.ErrDenied
 	}
@@ -413,6 +420,7 @@ func (d *Dispatcher) sync(ctx context.Context, bus Broker, id string, active boo
 }
 
 func (d *Dispatcher) Poll(ctx context.Context, bus Broker) error {
+	closedErr := d.closeUnapproved(ctx)
 	active := make(map[string]bool)
 	list, err := d.source.Pending(ctx, d.policy.Project)
 	if err == nil && len(list) > 0 {
@@ -422,7 +430,9 @@ func (d *Dispatcher) Poll(ctx context.Context, bus Broker) error {
 		}
 		defer os.RemoveAll(dir)
 		for _, c := range list {
-			if e := d.prepare(ctx, c, dir); e != nil {
+			if e := d.prepare(ctx, c, dir); errors.Is(e, errReviewClosed) {
+				continue
+			} else if e != nil {
 				err = errors.Join(err, e)
 			} else {
 				_, id := ids(c.AttemptID)
@@ -430,6 +440,7 @@ func (d *Dispatcher) Poll(ctx context.Context, bus Broker) error {
 			}
 		}
 	}
+	err = errors.Join(closedErr, err)
 	ids, e := d.store.PendingDeliveries(ctx, d.policy.Project, d.profile.Publisher)
 	if e != nil {
 		return errors.Join(err, e)

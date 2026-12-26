@@ -151,6 +151,12 @@ func (g *Gate) verifyChain(ctx context.Context, records map[string]Record, curre
 		if err != nil {
 			return "", err
 		}
+		if r.Closure != nil {
+			if key == current {
+				return "", ErrDenied
+			}
+			continue
+		}
 		link := chainLink{*r.Decision.Proof, o.SHA256}
 		if n > 0 && r.Receipts[0].Evidence != link.proof.evidence("refs/heads/"+step.Ref, link.sha) {
 			return "", ErrConflict
