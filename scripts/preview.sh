@@ -25,16 +25,6 @@ cd "$tmp/src"
 name=forge-spirits-preview-$commit-$target
 bundle=$tmp/$name
 mkdir "$bundle"
-(
-  cd frontend
-  npm ci --no-audit --no-fund --ignore-scripts
-  npm run build
-  mv dist "$bundle/ui"
-  mkdir "$bundle/licenses"
-  cp node_modules/@fontsource-variable/manrope/LICENSE "$bundle/licenses/manrope"
-  cp node_modules/@fontsource/ibm-plex-mono/LICENSE "$bundle/licenses/ibm-plex-mono"
-  rm -rf node_modules
-)
 # Never bundle untracked operator profiles or the host's data directory.
 cp -R deploy "$bundle/"
 mkdir -p "$bundle/docs/github-app"
@@ -46,6 +36,12 @@ while IFS= read -r guide; do
   mkdir -p "$bundle/$(dirname "$guide")"
   cp "$guide" "$bundle/$guide"
 done <"$tmp/guides"
+(
+  cd frontend
+  npm ci --no-audit --no-fund --ignore-scripts
+  npm run build
+  mv dist "$bundle/ui"
+)
 export GOOS=${target%-*} GOARCH=${target#*-} CGO_ENABLED=0 GOWORK=off
 export GOFLAGS="-p=1 -ldflags=-s"
 scripts/build.sh "$bundle/bin"
@@ -62,6 +58,8 @@ test -s "$bundle/ui/index.html"
   echo "node=$(node --version)"
   echo "npm=$(npm --version)"
 } >"$bundle/BUILD"
+python3 -IB scripts/inventory.py "$bundle"
+rm -rf frontend/node_modules
 digest() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
