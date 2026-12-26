@@ -263,14 +263,12 @@ func eligible(ctx context.Context, db querier, c Connection, harness string) (bo
 	if _, e := c.key(); e != nil {
 		return false, nil
 	}
+	var observed int64
 	var data []byte
-	e := db.QueryRowContext(ctx, "SELECT result FROM fs_health WHERE id=? AND revision=? AND observed>?", c.ID, c.Revision, time.Now().Add(-time.Minute).Unix()).Scan(&data)
-	if e != nil && e != sql.ErrNoRows {
-		return false, e
+	err := db.QueryRowContext(ctx, "SELECT CAST(coalesce(observed, 0) AS INTEGER), result FROM fs_health WHERE id=? AND revision=?", c.ID, c.Revision).Scan(&observed, &data)
+	if err != nil && err != sql.ErrNoRows {
+		return false, err
 	}
-	var status Probe
-	if e == nil && json.Unmarshal(data, &status) == nil && slices.Contains([]string{"denied", "rate_limited", "unreachable"}, status.Detail) {
-		return false, nil
-	}
-	return true, nil
+	status, _, _ := catalogStatus(time.Now(), observed, data)
+	return status != "unavailable", nil
 }

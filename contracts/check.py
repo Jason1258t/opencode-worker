@@ -55,6 +55,15 @@ for field in ("workerId", "adapter", "connectionString"):
 check(model("TaskFields"), {**example["TaskFields"], "status": "done"}, False)
 check(model("CommandRequest"), {"action": "cancelAttempt", "expectedEpoch": "boot7"}, False)
 check(model("CommandRequest"), {"action": "resume"}, False)
+matrix = api["paths"]["/model-matrix"]
+assert set(matrix) == {"get"} and matrix["get"]["operationId"] == "getModelMatrix"
+item = example["ModelMatrix"]["items"][0]
+check(model("ModelMatrixItem"), {**item, "status": "unknown", "observedAt": None})
+for field in item:
+    check(model("ModelMatrixItem"), {k: v for k, v in item.items() if k != field}, False)
+for extra in ({"keyRef": "env:TEST"}, {"baseUrl": "hidden"}, {"status": "running"},
+              {"observedAt": "yesterday"}, {"detail": ""}):
+    check(model("ModelMatrixItem"), {**item, **extra}, False)
 route_fields = example["RouteFields"]
 route = {**route_fields, "id": "writer", "revision": 1}
 check(model("RoutePage"), {"items": [route]})
