@@ -76,7 +76,7 @@ func (s *Server) Panel() http.Handler {
 	mux.NotFound(func(w http.ResponseWriter, r *http.Request) { fail(w, ts.ErrNotFound) })
 	mux.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) { fail(w, invalid) })
 	route := func(method, path, op, model string, status int) {
-		mux.MethodFunc(method, "/api/v1"+path, func(w http.ResponseWriter, r *http.Request) {
+		serve := func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			actor := s.cfg.Authenticate(r)
@@ -157,7 +157,11 @@ func (s *Server) Panel() http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
 			w.Write(b)
-		})
+		}
+		if op == "subscribe" {
+			serve = s.socketHandler(serve)
+		}
+		mux.MethodFunc(method, "/api/v1"+path, serve)
 	}
 	route("GET", "/repository-profiles", "listRepositoryProfiles", "RepositoryProfilePage", 200)
 	route("POST", "/repository-profiles", "connectRepository", "RepositoryProfile", 200)

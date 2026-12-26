@@ -33,7 +33,7 @@ func first(ctx context.Context, c *websocket.Conn, model string) (object, error)
 
 func (s *Server) WorkerEvents() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /internal/worker/v1/events", s.ingest)
+	mux.HandleFunc("GET /internal/worker/v1/events", s.socketHandler(s.ingest))
 	return mux
 }
 
@@ -109,7 +109,10 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	if sendJSON(ctx, c, object{"type": "resume", "after": decimal(f.through)}) != nil {
 		return
 	}
+	pingDone := make(chan struct{})
+	defer func() { cancel(); <-pingDone }()
 	go func() {
+		defer close(pingDone)
 		ticker := time.NewTicker(time.Duration(s.cfg.HeartbeatSeconds) * time.Second)
 		defer ticker.Stop()
 		for {

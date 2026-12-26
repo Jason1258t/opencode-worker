@@ -50,6 +50,12 @@ type Server struct {
 	// The lock serializes changes to live connections with durable state transitions.
 	mu    sync.Mutex
 	links map[string]*link
+
+	// Upgraded connections outlive http.Server.Close. Admission and shutdown
+	// are serialized independently of commands and worker connection state.
+	socketMu sync.Mutex
+	sockets  map[*http.Request]context.CancelFunc
+	socketWG sync.WaitGroup
 }
 
 func New(cfg Config, catalog ts.Catalog, editor ts.Editor) (*Server, error) {
@@ -74,6 +80,7 @@ func New(cfg Config, catalog ts.Catalog, editor ts.Editor) (*Server, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Server{cfg: cfg, db: db, catalog: catalog, editor: editor, links: make(map[string]*link)}
+	s.sockets = make(map[*http.Request]context.CancelFunc)
 	if err = s.init(); err != nil {
 		db.Close()
 		return nil, err
@@ -81,7 +88,47 @@ func New(cfg Config, catalog ts.Catalog, editor ts.Editor) (*Server, error) {
 	return s, nil
 }
 
+// Track both endpoints before upgrade, including a peer that never sends
+// its first frame. Preserve request values such as the private access grant.
+func (s *Server) socketHandler(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		r = r.WithContext(ctx)
+		s.socketMu.Lock()
+		if s.sockets == nil {
+			s.socketMu.Unlock()
+			cancel()
+			fail(w, ts.ErrUnavailable)
+			return
+		}
+		s.sockets[r] = cancel
+		s.socketWG.Add(1)
+		s.socketMu.Unlock()
+		defer func() {
+			cancel()
+			s.socketMu.Lock()
+			delete(s.sockets, r)
+			s.socketMu.Unlock()
+			s.socketWG.Done()
+		}()
+		next(w, r)
+	}
+}
+
+// Close stops WebSocket admission, cancels and drains existing handlers,
+// then releases the store. Callers still own HTTP and gRPC listeners.
 func (s *Server) Close() error {
+	s.socketMu.Lock()
+	active := s.sockets
+	s.sockets = nil
+	s.socketMu.Unlock()
+	// No new Add after detaching the map. Concurrent Close calls all wait.
+	// closeFeed needs mu, and project streams can still be writing a cursor.
+	for _, cancel := range active {
+		cancel()
+	}
+	s.socketWG.Wait()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, l := range s.links {
