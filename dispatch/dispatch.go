@@ -41,6 +41,7 @@ type Dispatcher struct {
 	policy   Policy
 	profile  delivery.Profile
 	identity string
+	gate     *delivery.Gate
 	source   Source
 	store    *office.Store
 	service  delivery.Service
@@ -59,7 +60,10 @@ func New(p Policy, roster office.Config, profile delivery.Profile, state string,
 	if p.ContractorProfile != "" && !validDigest(p.ContractorProfile) {
 		return nil, delivery.ErrDenied
 	}
-	return &Dispatcher{p, profile, gate.Identity(), source, store, delivery.Service{StateDir: state, Adapters: delivery.ChainAdapters(profile)}}, nil
+	return &Dispatcher{
+		policy: p, profile: profile, identity: gate.Identity(), gate: gate, source: source, store: store,
+		service: delivery.Service{StateDir: state, Adapters: delivery.ChainAdapters(profile)},
+	}, nil
 }
 
 // RemoteChain identifies plans that need a network budget for publication.
@@ -137,6 +141,13 @@ func (d *Dispatcher) prepare(ctx context.Context, c worker.DeliveryCandidate, di
 			reason = "Pinned working branch base and independently verified Git tree matched"
 		} else if p.Patch != nil {
 			reason = "Pinned base, changed paths and file digests verified"
+		}
+		// Submit follows a durable Review. Recreating a lost journal here
+		// would make an already executed order appear unstarted on recovery.
+		if a.State != "running" {
+			if _, err := d.service.Status(c.ProjectID, c.AttemptID); err != nil {
+				return err
+			}
 		}
 		record, err := d.service.Review(p, review, p.Reviewer, path, true, reason)
 		if err != nil {
@@ -314,6 +325,47 @@ func (d *Dispatcher) Run(ctx context.Context, o exchange.Order) (string, error) 
 	return b.Run(ctx, o)
 }
 
+// A broker reservation precedes Run. The original verified journal can
+// therefore have no delivery yet, or a confirmed prefix followed by pending
+// steps. Neither case authorizes a write by itself. Run rechecks the live
+// grant and artifact, and Service serializes competing deliveries under its
+// journal lock. An unknown step is for read-only reconciliation on redelivery.
+func (d *Dispatcher) resume(ctx context.Context, g orderbridge.Grant, o exchange.Order) error {
+	record, err := d.service.Status(g.Order.ProjectID, g.Order.AcceptanceID)
+	if err != nil {
+		return err
+	}
+	if record.Delivery == nil {
+		if len(record.Receipts) != 0 {
+			return delivery.ErrConflict
+		}
+	} else {
+		if record.Delivery.ID != o.ID || len(record.Receipts) != len(g.Profile.Steps) {
+			return delivery.ErrConflict
+		}
+		pending := false
+		for _, rec := range record.Receipts {
+			if rec.Status != "confirmed" {
+				pending = rec.Status == "pending"
+				break
+			}
+		}
+		if !pending {
+			return nil
+		}
+	}
+	// Use the journal owner's validation of the plan, operation IDs, and
+	// dependency order. A competing consumer may already have finished.
+	complete, err := d.gate.Check(ctx, g.Order.ProjectID, record.Decision.Order.TaskID, g.Order.AcceptanceID, o.Input)
+	if err != nil || complete != nil {
+		return err
+	}
+	work, cancel := context.WithDeadline(ctx, o.Deadline)
+	defer cancel()
+	_, err = d.Run(work, o)
+	return err
+}
+
 // The Office unknown transition is the durable outbox. A broker receipt is
 // insufficient by itself: reconcile the actual destinations before approval.
 func (d *Dispatcher) sync(ctx context.Context, bus Broker, id string, active bool) error {
@@ -331,30 +383,14 @@ func (d *Dispatcher) sync(ctx context.Context, bus Broker, id string, active boo
 	if err != nil {
 		return err
 	}
-	// A crash can separate a confirmed merge or push from an untouched
-	// next step. JetStream redelivery only calls Lookup. Continue the
-	// original grant here, and only when its journal proves a pending step.
-	if d.RemoteChain() && r.State == "unknown" && active && time.Now().Before(o.Deadline) {
-		if !r.Matches(o) {
+	if (r.State == "unknown" || r.State == "done") && !r.Matches(o) {
+		return exchange.ErrConflict
+	}
+	if r.State == "unknown" && active && time.Now().Before(o.Deadline) {
+		if r.Proof != "" {
 			return exchange.ErrConflict
 		}
-		record, e := d.service.Status(g.Order.ProjectID, g.Order.AcceptanceID)
-		if e != nil || record.Delivery == nil {
-			return e
-		}
-		for _, receipt := range record.Receipts {
-			if receipt.Status == "confirmed" {
-				continue
-			}
-			if receipt.Status == "pending" {
-				work, cancel := context.WithDeadline(ctx, o.Deadline)
-				defer cancel()
-				_, e = d.Run(work, o)
-				return e
-			}
-			// Unknown writes are inspected on redelivery, never repeated.
-			break
-		}
+		return d.resume(ctx, g, o)
 	}
 	if r.State != "done" {
 		return nil
