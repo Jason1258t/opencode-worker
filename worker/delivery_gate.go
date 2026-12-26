@@ -26,7 +26,7 @@ func (a *attempt) requiresDelivery() bool {
 
 func (a *attempt) sameProfile(w *Worker) bool {
 	p, gate := w.supervisor.contractor, w.ports.Delivery
-	return p != nil && p.Digest() == a.Git.ProfileID && gate != nil && gate.Identity() == a.Git.DeliveryID
+	return p != nil && p.Digest() == a.Git.ProfileID && gate != nil && gate.Identity() == a.Git.DeliveryID && chainEnabled(gate) == a.Git.Chain
 }
 
 func (a *attempt) interrupt(w *Worker) error {

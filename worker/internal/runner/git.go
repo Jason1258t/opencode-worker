@@ -77,7 +77,24 @@ var secretPattern = regexp.MustCompile(`(?i)(-----BEGIN [^-]*PRIVATE KEY|\b(auth
 
 // Execute freezes the proposed diff before testing it on an independent index
 // and working directory. No command runs with the original project as its cwd.
-func (p Profile) Execute(ctx context.Context, root string, task []byte) (r Result) {
+func (p Profile) Execute(ctx context.Context, root string, task []byte) Result {
+	return p.execute(ctx, root, task, nil)
+}
+
+// ExecuteChain clones a local bare repository and checks that its authorized
+// tip is still the pinned commit after checkout, before invoking the harness.
+func (p Profile) ExecuteChain(ctx context.Context, root string, task []byte, confirm func(context.Context) bool) Result {
+	if confirm == nil || !filepath.IsAbs(p.Repository) {
+		return Result{Reason: "base_changed"}
+	}
+	out, err := run(ctx, root, root, []string{"/usr/bin/git", "--git-dir=" + p.Repository, "rev-parse", "--is-bare-repository"}, nil, true)
+	if err != nil || string(out) != "true\n" {
+		return Result{Reason: "base_changed"}
+	}
+	return p.execute(ctx, root, task, confirm)
+}
+
+func (p Profile) execute(ctx context.Context, root string, task []byte, confirm func(context.Context) bool) (r Result) {
 	defer func() {
 		if ctx.Err() != nil {
 			r.Reason = "timeout_or_stop"
@@ -98,6 +115,10 @@ func (p Profile) Execute(ctx context.Context, root string, task []byte) (r Resul
 	}
 	work := checkout{root, filepath.Join(root, "work")}
 	if work.prepare(ctx, p.Commit) != nil {
+		return
+	}
+	if confirm != nil && !confirm(ctx) {
+		r.Reason = "base_changed"
 		return
 	}
 	r.Reason = "contractor_failed"

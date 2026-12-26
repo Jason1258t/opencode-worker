@@ -21,6 +21,8 @@ type gitJob struct {
 	ProfileID, Commit, Isolation, Fence string
 	Result                              runner.Result
 	DeliveryID, PreliminaryID           string
+	Chain                               bool
+	BaseID                              string
 	Receipts                            []st.Receipt
 }
 
@@ -51,9 +53,8 @@ type process struct {
 	done   chan runner.Result
 }
 
-func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.Grant) error {
-	p := s.contractor
-	if p == nil || a.Git.ProfileID != p.Digest() || !s.allows(ctx, w.ports.Tasks, a.Claim.ProjectID) {
+func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.Grant, p runner.Profile) error {
+	if s.contractor == nil || a.Git.ProfileID != s.contractor.Digest() || !s.allows(ctx, w.ports.Tasks, a.Claim.ProjectID) {
 		return a.hold(w)
 	}
 	card, e := w.ports.Tasks.Get(ctx, a.Claim.Key)
@@ -88,8 +89,21 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.
 		}
 		kept <- ok
 	}()
+	var confirm func(context.Context) bool
+	if a.Git.Chain {
+		original, gate, id := *s.contractor, w.ports.Delivery, a.Git.DeliveryID
+		confirm = func(ctx context.Context) bool {
+			current, ok := chainProfile(ctx, gate, original, "")
+			return ok && gate.Identity() == id && current.Digest() == p.Digest()
+		}
+	}
 	go func() {
-		result := p.Execute(op, root, []byte(prompt))
+		var result runner.Result
+		if confirm != nil {
+			result = p.ExecuteChain(op, root, []byte(prompt), confirm)
+		} else {
+			result = p.Execute(op, root, []byte(prompt))
+		}
 		cancel()
 		if !<-kept {
 			result.Reason = "lease_lost"
@@ -112,7 +126,7 @@ func (s *Supervisor) poll(w *Worker, a *attempt) error {
 		delete(s.jobs, a.Claim.AttemptID)
 		a.Git.Result = result
 		a.Ended = time.Now().UTC()
-		if result.Reason == "lease_lost" {
+		if result.Reason == "lease_lost" || result.Reason == "base_changed" {
 			return a.interrupt(w)
 		}
 		a.Outcome = t.Outcome{Status: "failed", ReportID: "r" + a.Claim.AttemptID}

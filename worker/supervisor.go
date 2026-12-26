@@ -59,6 +59,10 @@ func (s *Supervisor) reserve(w *Worker, v t.Task) *attempt {
 		a.Git = &gitJob{ProfileID: p.Digest(), Commit: p.Commit, Isolation: p.Isolation}
 		if gate := w.ports.Delivery; gate != nil {
 			a.Git.DeliveryID = gate.Identity()
+			a.Git.Chain = chainEnabled(gate)
+			if a.Git.Chain {
+				a.Git.Commit = "" // selected only under a live grant
+			}
 			if a.Git.DeliveryID == "" {
 				return nil
 			}
@@ -121,6 +125,12 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		if !a.sameProfile(w) || a.Git.Fence == "" || a.Git.Result.SHA256 == "" || !time.Now().Before(a.Due) {
 			return a.interrupt(w)
 		}
+		if !a.Git.matchesBase(s.contractor.Commit) {
+			return a.interrupt(w)
+		}
+		if a.Git.Chain && a.Stage != "verifying" && !a.matchesPreliminary(ctx, w) {
+			return a.hold(w)
+		}
 		if a.Stage == "delivering" {
 			s.startDelivery(w, a, *r.Grant)
 			return nil
@@ -152,12 +162,30 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		if a.Git != nil && w.durable.Paused {
 			return nil
 		}
+		var profile runner.Profile
+		if a.Git != nil {
+			var ok bool
+			profile, ok = a.executionProfile(ctx, w)
+			if !ok {
+				return a.interrupt(w)
+			}
+			if a.Git.Chain && a.Git.BaseID == "" {
+				if r.Grant.Fence == "" || time.Until(r.Grant.ValidUntil) <= 5*time.Second || !time.Now().Before(a.Due) {
+					return a.interrupt(w)
+				}
+				// Pin both the actual source and grant before writing session history.
+				a.Git.Commit, a.Git.BaseID, a.Git.Fence = profile.Commit, profile.Digest(), r.Grant.Fence
+				if e = w.save(); e != nil {
+					return e
+				}
+			}
+		}
 		if e = a.prepare(ctx, w); e != nil {
 			return a.hold(w)
 		}
 		a.SessionID = a.sessionID()
 		if a.Git != nil {
-			return s.launch(ctx, w, a, *r.Grant)
+			return s.launch(ctx, w, a, *r.Grant, profile)
 		}
 		a.Stage = "running"
 		a.Status = "running"

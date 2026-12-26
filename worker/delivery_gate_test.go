@@ -82,7 +82,7 @@ func (f *deliveryFixture) statuses(t *testing.T, parent, child string) {
 
 // Real local Git, runner, SQLite authority, history and blob store. Only the
 // independent delivery reader and loss of the Finish reply are simulated.
-func pendingDelivery(t *testing.T, gate testGate) *deliveryFixture {
+func queuedDelivery(t *testing.T) (*deliveryFixture, string) {
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	repo := filepath.Join(dir, "repo")
@@ -110,7 +110,7 @@ commit: "%s"
 isolation: trusted
 timeoutMs: 90000
 paths: [answer.txt]
-argv: [/usr/bin/tee, answer.txt]
+argv: [/usr/bin/tee, -a, answer.txt]
 verifyArgv: [/usr/bin/grep, ACCEPT, answer.txt]
 envAllow: []
 `
@@ -137,11 +137,17 @@ envAllow: []
 			f.w.Close()
 		}
 	})
+	return f, repo
+}
+
+func pendingDelivery(t *testing.T, gate testGate) *deliveryFixture {
+	t.Helper()
+	f, _ := queuedDelivery(t)
 	start := f.open(t, gate)
 	if start.Stage != "running" || start.Git.DeliveryID != gate.id {
 		t.Fatal("delivery profile was not pinned before launch")
 	}
-	_, err = f.w.Apply(Command{ID: "pause", Actor: "local", Action: "pause"}, true, nil)
+	_, err := f.w.Apply(Command{ID: "pause", Actor: "local", Action: "pause"}, true, nil)
 	must(t, err)
 	f.until(t, "delivering")
 	f.statuses(t, "running", "blocked")

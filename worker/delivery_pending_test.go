@@ -55,7 +55,7 @@ func TestDeliveryPending(t *testing.T) {
 	q := Request{Version: 1, WorkerID: "home", Op: "delivery pending", Args: []string{"site"}}
 	want := DeliveryCandidate{
 		ProjectID: "site", TaskID: f.parent.TaskID, AttemptID: a.Claim.AttemptID, SHA256: a.Git.Result.SHA256,
-		ArtifactID: "patch-" + a.Claim.AttemptID, ProfileID: a.Git.ProfileID, BaseCommit: a.Git.Commit, DeliveryID: gate.id, Due: a.Due,
+		ArtifactID: "patch-" + a.Claim.AttemptID, ProfileID: a.Git.ProfileID, BaseCommit: a.Git.Commit, Tree: a.Git.Result.Tree, DeliveryID: gate.id, Due: a.Due,
 	}
 	check := func(t *testing.T, expected ...DeliveryCandidate) {
 		t.Helper()
