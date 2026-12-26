@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
@@ -60,14 +61,43 @@ func (f *deliveryFixture) until(t *testing.T, stage string) *attempt {
 	if a.Stage == "running" {
 		deadline = a.Due
 	}
+	previous := a.Stage
+	hadJob := false
 	for a.Stage != stage {
+		// An interrupted pre-delivery attempt cannot reach delivering on its
+		// own. Capture the failed transition before later polls obscure it.
+		if stage == "delivering" && a.Stage == "interrupted" && a.Git.PreliminaryID == "" {
+			t.Fatalf("waiting for delivering, got %s -> interrupted: status=%s jobBeforePoll=%t stop=%q result=%q processReadback=%s",
+				previous, a.Status, hadJob, a.Git.Progress.Stop, a.Git.Result.Reason, f.processReadback(t, a))
+		}
 		if time.Now().After(deadline) {
 			t.Fatalf("waiting for %s, got %s (%s, %s)", stage, a.Stage, a.Status, a.Git.Result.Reason)
 		}
+		previous, hadJob = a.Stage, f.w.supervisor.jobs[a.Claim.AttemptID] != nil
 		must(t, f.w.tick(t.Context()))
 		time.Sleep(5 * time.Millisecond)
 	}
 	return a
+}
+
+// This is a new observation, never evidence to override the original stop
+// decision. Do not log group IDs, guard tokens, workspace paths or task data.
+func (f *deliveryFixture) processReadback(t *testing.T, a *attempt) string {
+	t.Helper()
+	var pgid int
+	err := f.w.state.QueryRowContext(t.Context(), "SELECT pgid FROM process_group WHERE attempt=?", a.Claim.AttemptID).Scan(&pgid)
+	switch {
+	case err == sql.ErrNoRows:
+		return "missing-journal"
+	case err != nil:
+		return "unreadable-journal"
+	case a.Git.Guard == nil:
+		return "missing-guard"
+	case !a.Git.Guard.Idle(a.Workspace, pgid):
+		return "unconfirmed"
+	default:
+		return "idle"
+	}
 }
 
 func (f *deliveryFixture) statuses(t *testing.T, parent, child string) {
@@ -382,15 +412,13 @@ func TestDeliveryLookupRecovery(t *testing.T) {
 	}
 }
 
-func TestStopRetainsVerifiedResultBeforePoll(t *testing.T) {
-	f, _ := queuedDelivery(t)
-	gate := testGate{id: "original"}
-	a := f.open(t, gate)
+func (f *deliveryFixture) waitVerifiedBeforePoll(t *testing.T, a *attempt) {
+	t.Helper()
 	job := f.w.supervisor.jobs[a.Claim.AttemptID]
 	if job == nil {
 		t.Fatal("missing process")
 	}
-	// Leave the completed result in the process channel just as the main loop stops.
+	// Leave the completed result in the process channel for the supervisor.
 	select {
 	case result := <-job.done:
 		if result.Reason != "passed" {
@@ -400,6 +428,13 @@ func TestStopRetainsVerifiedResultBeforePoll(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("no contractor result")
 	}
+}
+
+func TestStopRetainsVerifiedResultBeforePoll(t *testing.T) {
+	f, _ := queuedDelivery(t)
+	gate := testGate{id: "original"}
+	a := f.open(t, gate)
+	f.waitVerifiedBeforePoll(t, a)
 	_, err := f.w.Apply(Command{ID: "pause", Actor: "local", Action: "pause"}, true, nil)
 	must(t, err)
 	b := f.open(t, gate)
@@ -407,6 +442,32 @@ func TestStopRetainsVerifiedResultBeforePoll(t *testing.T) {
 		t.Fatal("lost verified result or replayed after stop", b.Stage)
 	}
 	f.statuses(t, "running", "blocked")
+}
+
+func TestDeliveryInterruptedBeforeReviewWithoutProcessEvidence(t *testing.T) {
+	f, gate := newChain(t)
+	a := f.open(t, gate)
+	f.waitVerifiedBeforePoll(t, a)
+	// Model a missing process journal in the isolated worker database after
+	// successful verification but before the supervisor accepts the result.
+	if got := f.processReadback(t, a); got != "idle" {
+		t.Fatal("unexpected initial process evidence", got)
+	}
+	_, err := f.w.state.Exec("DELETE FROM process_group WHERE attempt=?", a.Claim.AttemptID)
+	must(t, err)
+	must(t, f.w.tick(t.Context()))
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			a = f.open(t, gate)
+		}
+		if a.Stage != "interrupted" || a.Status != "unknown" || a.Git.Progress.Stop != "process" ||
+			a.Git.Result.Reason != "" || a.Git.PreliminaryID != "" || a.ReportID != "" ||
+			f.processReadback(t, a) != "missing-journal" || f.w.Status().Reserved != 1 ||
+			len(f.w.supervisor.jobs) != 0 || f.remote.calls != 0 {
+			t.Fatal("unconfirmed stop must block review, publication and relaunch")
+		}
+		f.statuses(t, "running", "blocked")
+	}
 }
 
 func TestClosedReviewFailsWithoutPublication(t *testing.T) {
