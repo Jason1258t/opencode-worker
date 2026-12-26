@@ -27,8 +27,9 @@ const text = (value: string) => typeof value === 'string' && !!value.trim()
 const unique = (values: string[]) =>
   Array.isArray(values) && values.every(text) && new Set(values).size === values.length
 const project = /^[a-z][a-z0-9_-]{0,40}$/
-const source = /^https:\/\/[a-zA-Z0-9.-]+\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\/?$/
-const alias = /^local:[a-zA-Z0-9][a-zA-Z0-9_.-]*$/
+const source =
+  /^https:\/\/[a-zA-Z0-9.-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$/
+const alias = /^local:[a-z][a-z0-9_-]{0,40}$/
 const relative = (path: string) => path.split('/').every((part) => part && part !== '.' && part !== '..')
 
 export function inputError(input: RepositoryInput, environments?: Environment[]) {
@@ -39,13 +40,15 @@ export function inputError(input: RepositoryInput, environments?: Environment[])
     !text(repository) ||
     !(
       alias.test(repository) ||
-      (source.test(repository) && relative(repository.slice(8).replace(/\/$/, '')))
+      (repository.length <= 512 && source.test(repository) && !repository.includes('..'))
     )
   )
     return 'Укажите HTTPS-адрес репозитория без логина, пароля и параметров или локальное имя вида local:demo.'
   if (
     !text(branch) ||
     !relative(branch) ||
+    !/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/.test(branch) ||
+    branch === 'HEAD' ||
     /^-|^refs\/|^@$|\.\.|@\{|[\s~^:?*\[\\\x00-\x1f\x7f]|\.$/.test(branch) ||
     branch.split('/').some((part) => part.startsWith('.') || part.endsWith('.lock'))
   )
@@ -62,9 +65,23 @@ export function inputError(input: RepositoryInput, environments?: Environment[])
     !unique(paths) ||
     !paths.length ||
     paths.length > 64 ||
-    paths.some((p) => !relative(p) || /[\\*?\[\]\x00-\x1f\x7f]|^[A-Za-z]:/.test(p))
+    paths.some(
+      (p) =>
+        !relative(p) ||
+        p.trim() !== p ||
+        p.length > 300 ||
+        /[{}:]/.test(p) ||
+        p.split('/').some((part) => part.toLowerCase() === '.git') ||
+        /[\\*?\[\]\x00-\x1f\x7f]|^[A-Za-z]:/.test(p),
+    )
   )
     return 'Укажите от 1 до 64 разных файлов относительно корня репозитория, без масок и переходов по «..».'
+  if (check === 'python-unittest' && paths.some((p) => !/(^|\/)test_[^/]*\.py$/.test(p)))
+    return 'Для python-unittest укажите файлы test_*.py.'
+  if (check === 'python-syntax' && paths.some((p) => !p.endsWith('.py')))
+    return 'Для проверки синтаксиса укажите файлы .py.'
+  if (check === 'json' && paths.some((p) => !p.endsWith('.json')))
+    return 'Для проверки JSON укажите файлы .json.'
 }
 
 export function profile(value: RepositoryProfile, expected?: RepositoryInput) {

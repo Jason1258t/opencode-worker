@@ -16,8 +16,10 @@ import (
 	"syscall"
 	"time"
 
+	"forge.local/backend/operations"
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/gateway"
+	"forge.local/worker/config"
 	"forge.local/worker/delivery"
 	"forge.local/worker/office"
 	"forge.local/worker/strictjson"
@@ -31,9 +33,10 @@ type environment struct {
 }
 type preset struct {
 	environment
-	Binary       string   `json:"binary"`
-	Instructions string   `json:"instructions"`
-	EnvAllow     []string `json:"envAllow"`
+	Binary       string              `json:"binary"`
+	Instructions string              `json:"instructions"`
+	Suites       map[string][]string `json:"suites"`
+	EnvAllow     []string            `json:"envAllow"`
 }
 type policy struct {
 	Hosts        []string          `json:"hosts"`
@@ -116,9 +119,15 @@ func Open(root, settings, db string, tasks registry, lib *gateway.Library) (*Sto
 		}
 		for _, check := range p.Checks {
 			switch check {
-			case "python-unittest", "python-syntax", "json":
+			case "python-unittest", "python-syntax", "json", "text":
+				if _, ok := p.Suites[check]; ok {
+					return nil, ts.ErrInvalidRequest
+				}
 			default:
-				return nil, ts.ErrInvalidRequest
+				tests := p.Suites[check]
+				if !id.MatchString(check) || !validFiles(tests, "python-unittest") {
+					return nil, ts.ErrInvalidRequest
+				}
 			}
 		}
 	}
@@ -270,6 +279,7 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 		if e = put(s.root, keyFile, []byte(intent)); e != nil {
 			return nil, e
 		}
+		prior = []byte(intent)
 		stage, e := os.MkdirTemp(s.root, ".prepare-")
 		if e != nil {
 			return nil, e
@@ -288,6 +298,12 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 		}
 	} else {
 		return nil, e
+	}
+	if !ready(dir) {
+		raw, err := os.ReadFile(filepath.Join(dir, "contractor.json"))
+		if err != nil || config.ValidateContractorJSON(raw, dir) != nil {
+			return nil, ts.ErrState
+		}
 	}
 	if prior == nil {
 		if e = put(s.root, keyFile, []byte(intent)); e != nil {
@@ -327,8 +343,18 @@ func (s *Store) writeProfiles(stage, dir string, p preset, rec registration) err
 	if s.cfg.Analytics != "" {
 		argv = append(argv, "-analytics", s.cfg.Analytics, "-summary", s.cfg.Summary)
 	}
-	verify := []string{s.cfg.Verify, "-check", in.Check}
-	for _, path := range in.Paths {
+	check, targets := in.Check, in.Paths
+	if tests, ok := p.Suites[check]; ok {
+		check, targets = "python-unittest", tests
+		for _, path := range tests {
+			info, e := os.Lstat(filepath.Join(stage, "repo", path))
+			if e != nil || !info.Mode().IsRegular() || slices.Contains(in.Paths, path) {
+				return ts.ErrInvalidRequest
+			}
+		}
+	}
+	verify := []string{s.cfg.Verify, "-check", check}
+	for _, path := range targets {
 		verify = append(verify, "-path", path)
 	}
 	contractor := map[string]any{"version": 1, "projectId": in.ProjectID, "repository": filepath.Join(dir, "repo"), "commit": in.Commit, "isolation": "trusted", "timeoutMs": in.Timeout * 1000, "paths": in.Paths, "argv": argv, "verifyArgv": verify, "envAllow": p.EnvAllow}
@@ -346,4 +372,30 @@ func (s *Store) writeProfiles(stage, dir string, p preset, rec registration) err
 		}
 	}
 	return nil
+}
+
+// Snapshot never falls back to another project's office. The dispatcher
+// owns creation of the ledger. Reads must wait until it has opened it.
+func (s *Store) Snapshot(ctx context.Context, project, workerProfile string) (any, error) {
+	if !id.MatchString(project) {
+		return nil, ts.ErrNotFound
+	}
+	dir := filepath.Join(s.root, project)
+	state := filepath.Join(dir, "office")
+	root, e := s.tasks.ProjectRoot(ctx, project)
+	if e != nil || root != filepath.Join(dir, "repo") || !privateDirectory(dir) || !ready(dir) || !privateDirectory(state) {
+		return nil, ts.ErrUnavailable
+	}
+	for _, name := range []string{"roster.json", "office/office.db"} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+			return nil, ts.ErrUnavailable
+		}
+	}
+	src, e := operations.Open(project, state, filepath.Join(dir, "roster.json"), workerProfile, s.library)
+	if e != nil {
+		return nil, e
+	}
+	defer src.Close()
+	return src.Snapshot(ctx)
 }

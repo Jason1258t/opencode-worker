@@ -215,7 +215,7 @@ function Workspace({
           <img src="/spirit.svg" alt="" width="34" height="34" />
           <span>Forge Spirits</span>
         </div>
-        {project && workspace && (
+        {project && (workspace || (!demo && section === 'office')) && (
           <Select
             label="Проект"
             value={p}
@@ -303,7 +303,7 @@ function Workspace({
       </header>
       <Pending />
       {section === 'office' ? (
-        <Office />
+        <Office projectId={demo ? '' : p} />
       ) : section === 'connections' ? (
         <Connections />
       ) : section === 'analytics' ? (

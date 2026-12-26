@@ -21,19 +21,25 @@ type Modules struct {
 		List(ctx context.Context) (any, error)
 		Connect(ctx context.Context, actor, key string, input map[string]any) (any, error)
 	}
-	Operations    func(context.Context) (any, error)
-	Library       *gateway.Library
-	AnalyticsFile string
+	ProjectOperations func(context.Context, string) (any, error)
+	Operations        func(context.Context) (any, error)
+	Library           *gateway.Library
+	AnalyticsFile     string
 }
 
 func OpenConnections(path string) (*gateway.Library, error) { return gateway.Open(path) }
 func (q *request) modules() (any, error) {
 	m := q.cfg.Modules
 	if q.Operation == "operationsSummary" {
-		if m.Operations == nil {
+		var snapshot any
+		var err error
+		if q.Project != "" && m.ProjectOperations != nil {
+			snapshot, err = m.ProjectOperations(q.Context, q.Project)
+		} else if m.Operations != nil {
+			snapshot, err = m.Operations(q.Context)
+		} else {
 			return nil, ts.ErrUnavailable
 		}
-		snapshot, err := m.Operations(q.Context)
 		if err != nil {
 			return nil, ts.ErrUnavailable
 		}
@@ -43,6 +49,9 @@ func (q *request) modules() (any, error) {
 		}
 		v, err := decode(raw, "OperationsSummary")
 		if err != nil {
+			return nil, ts.ErrUnavailable
+		}
+		if q.Project != "" && q.Project != field(v, "projectId") {
 			return nil, ts.ErrUnavailable
 		}
 		if !q.allowed(Access{Operation: q.Operation, Project: field(v, "projectId")}) {

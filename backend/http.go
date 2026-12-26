@@ -196,6 +196,12 @@ func (s *Server) Panel() http.Handler {
 
 func (q *request) parse(r *http.Request) error {
 	query := r.URL.Query()
+	if q.Operation == "operationsSummary" && query.Has("projectId") {
+		if len(query["projectId"]) != 1 || !idPattern.MatchString(query.Get("projectId")) {
+			return invalid
+		}
+		q.Project = query.Get("projectId")
+	}
 	q.page.Limit = 50
 	if query.Has("limit") {
 		n, err := strconv.Atoi(query.Get("limit"))

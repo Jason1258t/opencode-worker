@@ -31,3 +31,17 @@ class UnitsTest(unittest.TestCase):
         config = (dual / "forge-spirits-panel.service.d/10-access.conf").read_text()
         self.assertIn("Sockets=forge-spirits-panel.socket " + access, config)
         self.assertIn(f"-access-host {host} -access-node {node}", config)
+
+    def test_project_drop_ins(self):
+        pattern = "*.service.d/20-projects.conf"
+        self.assertEqual(list(self.render().glob(pattern)), [])
+        dual = self.render(FS_ENABLE_PROJECTS="1", FS_ACCESS_HOST="server.example.ts.net:9443",
+                           FS_ACCESS_NODE="nExampleDevice")
+        self.assertTrue((dual / "forge-spirits-panel.service.d/10-access.conf").is_file())
+        expected = {"forge-spirits-" + unit + ".service.d" for unit in ("worker", "panel", "office")}
+        self.assertEqual({p.parent.name for p in dual.glob(pattern)}, expected)
+        for path in dual.glob(pattern):
+            content = "[Service]\nEnvironment=FS_PROJECTS_DIR=/var/lib/forge-spirits/projects\n"
+            if "panel" in path.parent.name:
+                content += "Environment=FS_REPOSITORY_POLICY=/etc/forge-spirits/repositories.json\n"
+            self.assertEqual(path.read_text(), content)

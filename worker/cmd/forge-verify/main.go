@@ -54,8 +54,8 @@ func verify(ctx context.Context, args []string) error {
 		paths = append(paths, p)
 		return nil
 	})
-	if flags.Parse(args) != nil || flags.NArg() != 0 || len(paths) == 0 || (check != "python-syntax" && check != "json" && check != "python-unittest") {
-		return errors.New("usage: forge-verify -check python-syntax|json|python-unittest -path relfile [-path ...]")
+	if flags.Parse(args) != nil || flags.NArg() != 0 || len(paths) == 0 || (check != "python-syntax" && check != "text" && check != "json" && check != "python-unittest") {
+		return errors.New("usage: forge-verify -check text|python-syntax|json|python-unittest -path relfile [-path ...]")
 	}
 	if check == "python-unittest" {
 		for _, p := range paths {
@@ -74,7 +74,16 @@ func verify(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("input %d: require a bounded regular file without links", i+1)
 		}
-		if check == "json" {
+		if check == "text" {
+			if !utf8.Valid(data) || len(bytes.TrimSpace(data)) == 0 || bytes.ContainsRune(data, 0) || data[len(data)-1] != '\n' {
+				return fmt.Errorf("input %d: require nonempty UTF-8 text with a final newline", i+1)
+			}
+			for line := range bytes.Lines(data) {
+				if bytes.HasPrefix(line, []byte("<<<<<<< ")) || bytes.HasPrefix(line, []byte(">>>>>>> ")) {
+					return fmt.Errorf("input %d: merge marker", i+1)
+				}
+			}
+		} else if check == "json" {
 			if !validJSON(data) {
 				return fmt.Errorf("input %d: invalid JSON or duplicate key", i+1)
 			}

@@ -23,7 +23,7 @@ describe('repository profiles', () => {
         {
           ...saved,
           projectId: 'a'.repeat(41),
-          repository: 'https://git.example.org/team/repo.git',
+          repository: 'https://git.example.org/group/team/repo.git',
           timeoutSeconds: 900,
           paths: Array.from({ length: 64 }, (_, i) => 'src/' + i + '.txt'),
         },

@@ -4,6 +4,24 @@
  */
 
 export interface paths {
+    "/repository-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Server-approved choices and immutable repository profiles visible to the operator. */
+        get: operations["listRepositoryProfiles"];
+        put?: never;
+        /** @description Connect a new task project. After a lost response, read the list and retry with the same key and input. */
+        post: operations["connectRepository"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/model-matrix": {
         parameters: {
             query?: never;
@@ -353,6 +371,45 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        RepositoryInput: {
+            projectId: string;
+            /** @description Local alias or HTTPS Git source on an operator-approved DNS host. Nested namespaces are supported. */
+            repository: string;
+            /** @description Short source branch name. Delivery always targets work. */
+            branch: string;
+            environment: string;
+            check: string;
+            route: string;
+            paths: string[];
+            timeoutSeconds: number;
+        };
+        RepositoryProfile: {
+            projectId: string;
+            /** @description Local alias or HTTPS Git source on an operator-approved DNS host. Nested namespaces are supported. */
+            repository: string;
+            /** @description Short source branch name. Delivery always targets work. */
+            branch: string;
+            environment: string;
+            check: string;
+            route: string;
+            paths: string[];
+            timeoutSeconds: number;
+            commit: string;
+            /** @constant */
+            deliveryBranch: "work";
+            /** @constant */
+            state: "ready";
+        };
+        RepositoryEnvironment: {
+            id: string;
+            name: string;
+            checks: string[];
+            routes: string[];
+        };
+        RepositoryProfilePage: {
+            environments: components["schemas"]["RepositoryEnvironment"][];
+            items: components["schemas"]["RepositoryProfile"][];
+        };
         ModelMatrix: {
             items: components["schemas"]["ModelMatrixItem"][];
         };
@@ -673,6 +730,54 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    listRepositoryProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current configuration for selection and readback. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepositoryProfilePage"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    connectRepository: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepositoryInput"];
+            };
+        };
+        responses: {
+            /** @description Ready profile pinned to a source commit. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepositoryProfile"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     getModelMatrix: {
         parameters: {
             query?: never;
@@ -907,7 +1012,10 @@ export interface operations {
     };
     operationsSummary: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Select the registered project office. Omission retains the original operator office. */
+                projectId?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

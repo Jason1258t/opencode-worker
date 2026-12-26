@@ -25,13 +25,19 @@ func (in input) valid() bool {
 	if !id.MatchString(in.ProjectID) || !branchName.MatchString(in.Branch) || strings.Contains(in.Branch, "..") || len(in.Paths) < 1 || len(in.Paths) > 64 || in.Timeout < 30 || in.Timeout > 900 {
 		return false
 	}
+	return validFiles(in.Paths, in.Check)
+}
+func validFiles(paths []string, check string) bool {
+	if len(paths) == 0 || len(paths) > 64 {
+		return false
+	}
 	seen := map[string]bool{}
-	for _, p := range in.Paths {
+	for _, p := range paths {
 		if seen[p] || p == "." || len(p) > 300 || !filepath.IsLocal(p) || filepath.Clean(p) != p || unsafeFile.MatchString(p) || strings.ContainsAny(p, "\x00\r\n\\") {
 			return false
 		}
 		seen[p] = true
-		switch in.Check {
+		switch check {
 		case "python-unittest":
 			if !strings.HasPrefix(filepath.Base(p), "test_") || !strings.HasSuffix(p, ".py") {
 				return false
@@ -44,8 +50,6 @@ func (in input) valid() bool {
 			if !strings.HasSuffix(p, ".json") {
 				return false
 			}
-		default:
-			return false
 		}
 	}
 	return true

@@ -1,0 +1,40 @@
+{
+  "hosts": [
+    "github.com"
+  ],
+  "aliases": {
+    "example": "/srv/forge-mirrors/example.git"
+  },
+  "harness": "/opt/forge-spirits/bin/forge-harness",
+  "verify": "/opt/forge-spirits/bin/forge-verify",
+  "analytics": "/var/lib/forge-spirits/stats.db",
+  "summary": "/var/lib/forge-spirits/analytics.json",
+  "environments": [
+    {
+      "id": "local-linux",
+      "name": "Linux · OpenCode · Ollama",
+      "binary": "/opt/forge-spirits/bin/opencode",
+      "instructions": "/etc/forge-spirits/instructions.md",
+      "envAllow": [
+        "FS_EGRESS_FILE",
+        "FS_LOCAL",
+        "FS_LOCAL_BASE_URL"
+      ],
+      "checks": [
+        "python-unittest",
+        "python-syntax",
+        "json",
+        "text",
+        "linux-units"
+      ],
+      "routes": [
+        "coding"
+      ],
+      "suites": {
+        "linux-units": [
+          "deploy/linux/test_units.py"
+        ]
+      }
+    }
+  ]
+}

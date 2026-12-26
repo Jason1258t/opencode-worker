@@ -58,6 +58,13 @@ func TestOperationsBoundary(t *testing.T) {
 	defer app.Close()
 	p := panel(t, app)
 	p.get("/operations", "OperationsSummary")
+	p.get("/operations?projectId=site", "OperationsSummary")
+	p.do("GET", "/operations?projectId=other", "", "", nil, 403, "")
+	p.do("GET", "/operations?projectId=site&projectId=other", "", "", nil, 400, "")
+	app.cfg.Modules.ProjectOperations = func(ctx context.Context, id string) (any, error) {
+		return object{"projectId": "another", "generatedAt": "2026-12-26T01:00:00Z", "orders": []object{}, "modules": []object{}, "routes": []object{}, "policies": []object{}}, nil
+	}
+	p.do("GET", "/operations?projectId=site", "", "", nil, 503, "")
 	if code, _, _ := p.call("observer", origin, "GET", "/operations", "", "", nil); code != 403 {
 		t.Fatal(code)
 	}

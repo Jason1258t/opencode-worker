@@ -191,13 +191,14 @@ function RepositoryForm({
           <textarea
             name="paths"
             rows={3}
-            placeholder={'src/main.go\nsrc/main_test.go'}
+            placeholder={'tests/test_example.py'}
             required
             spellCheck={false}
             aria-describedby="paths-hint"
           />
           <small id="paths-hint">
-            От 1 до 64 точных путей от корня репозитория, по одному на строку.
+            От 1 до 64 точных путей от корня репозитория, по одному на строку. Изменения в других файлах
+            будут отклонены.
           </small>
         </label>
       </fieldset>

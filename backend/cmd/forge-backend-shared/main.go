@@ -250,9 +250,16 @@ func (o settings) run(ctx context.Context) error {
 		if !ok || root == "" || policy == "" || o.worker == "" || !o.activated {
 			return errors.New("repository profiles require local SQLite, private systemd sockets and an enrolled Worker")
 		}
-		cfg.Modules.RepositoryProfiles, err = repositories.Open(root, policy, o.connections, local, cfg.Modules.Library)
+		projects, err := repositories.Open(root, policy, o.connections, local, cfg.Modules.Library)
 		if err != nil {
 			return errors.New("invalid repository profile configuration")
+		}
+		cfg.Modules.RepositoryProfiles = projects
+		cfg.Modules.ProjectOperations = func(ctx context.Context, id string) (any, error) {
+			if id == o.officeProject && source != nil {
+				return source.Snapshot(ctx)
+			}
+			return projects.Snapshot(ctx, id, o.workerProfile)
 		}
 	}
 	app, err := backend.New(cfg, svc, svc)

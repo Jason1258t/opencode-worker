@@ -29,7 +29,7 @@ export const http: Transport = {
       credentials: 'same-origin',
       redirect: 'error',
       cache: 'no-store',
-      signal: AbortSignal.timeout(policy.timeout),
+      signal: AbortSignal.timeout(path === '/repository-profiles' && write ? 30000 : policy.timeout),
       method: write?.method,
       body: JSON.stringify(write?.body),
       headers: {
@@ -218,7 +218,13 @@ function connectRepository(body: RepositoryInput) {
 export const api = {
   listRepositoryProfiles,
   connectRepository,
-  operationsSummary: async () => operationsSnapshot(await read<Operations>('/operations')),
+  operationsSummary: async (project = '') => {
+    const data = operationsSnapshot(
+      await read<Operations>('/operations' + (project ? '?projectId=' + id(project) : '')),
+    )
+    if (project && data.projectId !== project) throw new Error('Сводка относится к другому проекту')
+    return data
+  },
   routes: async () => routePage(await read<S['RoutePage']>('/routes')),
   saveRoute: async (name: string, fields: RouteFields, revision: number) => {
     const body = routeFields(fields)

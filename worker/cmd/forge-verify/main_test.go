@@ -174,3 +174,14 @@ func TestSnapshotRefusesLinks(t *testing.T) {
 		t.Fatal("expected snapshot rejection", err)
 	}
 }
+
+func TestText(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, src := range []string{"", "no newline", "\x00\n", "<<<<<<< HEAD\n", "\xff\n", "\n", "hello\n"} {
+		put(t, "source.txt", src)
+		err := verify(t.Context(), []string{"-check", "text", "-path", "source.txt"})
+		if (err == nil) != (src == "hello\n") {
+			t.Fatal(src, err)
+		}
+	}
+}

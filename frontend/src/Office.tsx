@@ -296,8 +296,11 @@ function moduleLabel(state: string) {
   if (state === 'registered') return 'Зарегистрирован'
   return state === 'enabled' ? 'Включён' : state === 'disabled' ? 'Выключен' : state
 }
-export function Office() {
-  const query = useQuery({ queryKey: ['operations'], queryFn: api.operationsSummary })
+export function Office({ projectId }: { projectId: string }) {
+  const query = useQuery({
+    queryKey: ['operations', projectId],
+    queryFn: () => api.operationsSummary(projectId),
+  })
   const { data, error } = query
   return (
     <main className={c.page}>

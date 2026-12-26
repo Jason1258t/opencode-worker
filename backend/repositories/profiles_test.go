@@ -117,13 +117,40 @@ func TestRegistrationRecovery(t *testing.T) {
 		t.Fatal(e)
 	}
 	body["paths"] = []string{"a.json"}
+	// A named suite uses files pinned in the checkout, disjoint from all
+	// allowed outputs. The browser cannot supply the verifier argv.
+	p.Environments[0].Checks = append(p.Environments[0].Checks, "suite")
+	p.Environments[0].Suites = map[string][]string{"suite": {"test_accept.py"}}
+	must(put(base, "policy", p))
+	s = open()
+	body["check"] = "suite"
+	if _, e = connect("missing-test"); !errors.Is(e, ts.ErrInvalidRequest) {
+		t.Fatal(e)
+	}
+	must(os.WriteFile(filepath.Join(src, "test_accept.py"), []byte("# fixture"), 0600))
+	git(src, "add", "test_accept.py")
+	git(src, "-c", "user.name=operator", "-c", "user.email=local@invalid", "commit", "-m", "suite")
+	body["paths"] = []string{"test_accept.py"}
+	if _, e = connect("own-test"); !errors.Is(e, ts.ErrInvalidRequest) {
+		t.Fatal(e)
+	}
+	body["paths"] = []string{"a.json"}
+	if _, e = connect("approved-suite"); e != nil {
+		t.Fatal(e)
+	}
+	profileJSON, e := os.ReadFile(filepath.Join(root, "second", "contractor.json"))
+	must(e)
+	if !strings.Contains(string(profileJSON), `"verifyArgv":["/usr/bin/true","-check","python-unittest","-path","test_accept.py"]`) {
+		t.Fatal("wrong verification target")
+	}
+	body["projectId"], body["check"] = "third", "json"
 	must(os.Symlink("/tmp", filepath.Join(src, "link")))
 	git(src, "add", "link")
 	git(src, "-c", "user.name=operator", "-c", "user.email=local@invalid", "commit", "-m", "link")
 	if _, e = connect("linked"); !errors.Is(e, ts.ErrInvalidRequest) {
 		t.Fatal(e)
 	}
-	if ready(filepath.Join(root, "second")) || reg.writes != 1 {
+	if ready(filepath.Join(root, "third")) || reg.writes != 2 {
 		t.Fatal("unsafe profile admitted")
 	}
 }

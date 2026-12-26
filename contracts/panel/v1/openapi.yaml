@@ -257,7 +257,12 @@ paths:
   /operations:
     get:
       operationId: operationsSummary
-      parameters: []
+      parameters:
+        - name: projectId
+          in: query
+          required: false
+          description: Select the registered project office. Omission retains the original operator office.
+          schema: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'}
       responses:
         '200':
           description: OK

@@ -78,3 +78,17 @@ ExecStart=
 $start -access-host $FS_ACCESS_HOST -access-node $FS_ACCESS_NODE
 EOF
 fi
+
+if [[ ${FS_ENABLE_PROJECTS:-0} == 1 ]]; then
+  for component in panel worker office; do
+    dir=forge-spirits-$component.service.d
+    mkdir -p "$dir"
+    cat >"$dir/20-projects.conf" <<EOF
+[Service]
+Environment=FS_PROJECTS_DIR=$h/projects
+EOF
+    if [[ $component == panel ]]; then
+      echo "Environment=FS_REPOSITORY_POLICY=$c/repositories.json" >>"$dir/20-projects.conf"
+    fi
+  done
+fi
