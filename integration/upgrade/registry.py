@@ -7,6 +7,7 @@ import runpy
 import shutil
 import socket
 import subprocess as sp
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,8 +26,9 @@ def free_ports():
             sock.close()
 
 
-def exercise(root, setup, nats, slot, pin, verify=g["verify_linux"]):
-    mirror = root.parent / "mirror" if verify is g["verify_linux"] else root / "mirror"
+def exercise(root, setup, nats, slot, pin, verify=g["verify_linux"], mirror=None):
+    if mirror is None:
+        mirror = root.parent / "mirror" if verify is g["verify_linux"] else root / "mirror"
     mirror.mkdir()
     env = {"HOME": str(root), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": "/usr/bin:/bin"}
     def git(*args):
@@ -88,14 +90,20 @@ def exercise(root, setup, nats, slot, pin, verify=g["verify_linux"]):
             print("PASS private panel, mTLS, empty registry, local project, office and paused restart")
         finally:
             group.stop()
+    return args, request, saved
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(after=None, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--pin", required=True)
     parser.add_argument("--nats", type=Path, required=True)
     args = parser.parse_args()
+    check(os.geteuid() != 0 and args.bundle.is_absolute() and args.nats.is_absolute(),
+          "use an unprivileged user and absolute paths")
+    verify = g["verify_linux"]
+    if sys.platform == "darwin":
+        verify = runpy.run_path(str(Path(__file__).with_name("run.py")))["local_verify"]
     setup = runpy.run_path(str(ROOT / "deploy/linux/bootstrap.py"))
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="f13-") as temp:
@@ -105,7 +113,9 @@ def main():
         receipt = dict(source=source, manifest=args.pin)
         slot = g["release"](root, receipt)
         shutil.copytree(args.bundle, slot, symlinks=True)
-        exercise(root, setup, args.nats, slot, receipt)
+        inputs, request, saved = exercise(root, setup, args.nats, slot, receipt, verify, root.parent / "mirror")
+        if after:
+            after(root, g, verify, setup, inputs, request, saved)
 
 
 if __name__ == "__main__":

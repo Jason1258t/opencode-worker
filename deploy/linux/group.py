@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Operate one private Forge Spirits group. See group.md for the recovery boundary."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 import fcntl
 import hashlib
 import json
@@ -69,6 +69,13 @@ def private(path):
     st = path.lstat()
     require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700
             and path == path.resolve(strict=True), "expected owned private directory without symlinks")
+
+
+def private_file(path):
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1
+            and not stat.S_IMODE(st.st_mode) & 0o077, "expected private file without links")
+    return st
 
 
 def validate(root):
@@ -216,8 +223,20 @@ class Group:
 
     def stop(self):
         if self.runtime is not None:
-            self.runtime.stop()
-            self.runtime = None
+            # Record the catalog through its owner, never by opening tasks.db
+            # here. Only a normal, exposed registry can supply this observation.
+            projects = None
+            try:
+                if (self.j["phase"] in TERMINAL and self.runtime.registry
+                        and (self.root / "panel.sock").is_socket()):
+                    projects = sorted(p["projectId"] for p in self.runtime.cli("project", "list"))
+            finally:
+                self.runtime.stop()
+                self.runtime = None
+            if projects is not None and projects != self.j.get("knownProjects"):
+                require(set(self.j.get("knownProjects", [])) <= set(projects), "registered project disappeared")
+                require(read(self.journal) == self.j, "reconcile changed journal before recording projects")
+                self.save(self.j["phase"], knownProjects=projects)
 
     def inspect(self, live=False):
         private(self.root / "github-issuance")
@@ -400,15 +419,94 @@ class Group:
         self.save(outcome, finalEpoch=final["epoch"])
         r.expose()
 
+    def installed_data(self):
+        state = self.root / "state"
+        private(state / "data")
+        if read(self.root / "config/group.json")["projects"]:
+            private(state / "projects")
+            for project in self.j.get("knownProjects", []):
+                require(re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", project), "invalid known project")
+                folder = state / "projects" / project
+                # A recorded TaskService registration can still be waiting
+                # for READY. Allow the registrar to reconcile that operation.
+                for path in (folder, folder / "repo", folder / "work.git"):
+                    try:
+                        private(path)
+                    except FileNotFoundError as e:
+                        raise RuntimeError("registered project files missing") from e
+        for name in ("data/state.db", "data/tasks.db", "data/history.db", "data/backend.db", "profiles.db"):
+            require(private_file(state / name).st_size > 0, "missing or invalid initialized dataset")
+
+    def retirement_digest(self, retirement):
+        # The issuer's journal must never be copied into an independent owner.
+        # This flow deliberately supports only registry profiles without App use.
+        require(self.j.get("initialized") is True and read(self.root / "config/group.json")["projects"],
+                "expected initialized registry")
+        require(not os.path.lexists(self.request), "pending group update")
+        require(not os.path.lexists(self.root / "config/github.json")
+                and not any((self.root / "github-issuance").iterdir()),
+                "disconnect GitHub App first and preserve its original issuance journal")
+        self.installed_data()
+        private_file(self.journal)
+        for name in ("group.json", "worker.yaml", "ca.pem", "worker.pem", "worker.key",
+                     "server.pem", "server.key", "repositories.json", "providers.json"):
+            private_file(self.root / "config" / name)
+        selected_path = os.readlink(self.root / "current")
+        require(selected_path == str(release(self.root, self.j["current"]).relative_to(self.root)),
+                "unexpected selected package")
+        # Include the complete cold project tree (also untracked files), all
+        # retained releases and update evidence. Never follow a backup link.
+        trees = {name: inventory(self.root / name)
+                 for name in ("config", "state", "updates", "releases", "github-issuance")}
+        require(not any(re.fullmatch(r"projects/[^/]+/(?:[.]profile-[^/]+/)?github[.]json", name)
+                        for name in trees["state"]["files"]), "profile still has GitHub project bindings")
+        projects = sorted(p.name for p in (self.root / "state/projects").iterdir() if p.is_dir())
+        require(projects == self.j.get("knownProjects"), "clean registry stop required before retirement")
+        journal = dict(self.j, phase="retired", retirement=retirement)
+        proof = dict(version=1, uid=os.geteuid(), journal=journal, selected=selected_path, trees=trees)
+        return hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def check_retirement(self, retirement, expected=None):
+        actual = self.retirement_digest(retirement)
+        require(expected is None or actual == expected, "retirement proof mismatch")
+        # Do not execute anything in a restored copy before matching the
+        # operator's independent digest. Recheck after the offline inspections.
+        self.checked(self.j["current"])
+        require(self.inspect()["paused"], "pause Worker before retirement")
+        self.offices(live=False)
+        require(self.retirement_digest(retirement) == actual, "closed profile changed during inspection")
+        return actual
+
+    def retire(self):
+        require(self.j["phase"] in TERMINAL, "group not ready for retirement")
+        retirement = dict(id=secrets.token_hex(12), previous=self.j["phase"])
+        proof = self.check_retirement(retirement)
+        self.save("retired", retirement=dict(retirement, proof=proof))
+        return proof
+
+    def restore(self, proof):
+        require(self.j["phase"] == "retired", "expected retired group")
+        self.verify_restore(proof)
+        self.save("restored")
+
+    def verify_restore(self, proof):
+        record = dict(self.j["retirement"])
+        expected = record.pop("proof")
+        require(record["previous"] in TERMINAL and re.fullmatch("[0-9a-f]{64}", proof)
+                and expected == proof, "wrong retirement proof")
+        self.check_retirement(record, proof)
+
     def recover(self):
         phase = self.j["phase"]
+        require(phase != "retired", "retired group requires restore with the saved proof")
+        if phase == "restored":
+            proof = self.j["retirement"]["proof"]
+            self.verify_restore(proof)
+            phase = self.j["retirement"]["previous"]
+            self.save(phase, retirement=None, lastRestore=proof)
         if phase in TERMINAL:
-            required = ("data/state.db", "data/tasks.db", "data/history.db", "data/backend.db", "profiles.db")
             if self.j.get("initialized"):
-                for name in required:
-                    st = (self.root / "state" / name).lstat()
-                    require(stat.S_ISREG(st.st_mode) and st.st_size > 0 and st.st_nlink == 1,
-                            "missing or invalid initialized dataset")
+                self.installed_data()
             self.run(self.j["current"], False)
             if not self.j.get("initialized"):
                 self.save(phase, initialized=True)
@@ -500,6 +598,8 @@ def main():
     for cmd in (init, update):
         cmd.add_argument("--source", required=True)
         cmd.add_argument("--manifest-sha256", required=True)
+    actions.add_parser("retire")
+    actions.add_parser("restore").add_argument("--proof", required=True)
     actions.add_parser("status")
     actions.add_parser("serve")
     args = parser.parse_args()
@@ -510,6 +610,18 @@ def main():
         if args.action == "status":
             print(json.dumps({"journal": read(root / "group.json"), "selected": str(selected(root)),
                               "request": read(root / "request.json") if (root / "request.json").exists() else None}))
+        elif args.action in ("retire", "restore"):
+            private_file(root / "group.lock")
+            # submit() also uses this order. A held group lock alone could
+            # otherwise make a stopped installation look like a live owner.
+            with lock(root / "request.lock"), lock(root / "group.lock") as fd, redirect_stdout(sys.stderr):
+                group = Group(root, fd)
+                if args.action == "retire":
+                    proof = group.retire()
+                else:
+                    proof = args.proof
+                    group.restore(proof)
+            print(json.dumps(dict(phase=group.j["phase"], proof=proof)))
         elif args.action == "serve":
             serve(root)
         else:
