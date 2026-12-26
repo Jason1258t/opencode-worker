@@ -1,0 +1,130 @@
+import { settings, compatibility, type Settings, type Connection, type Observation } from './library'
+import { Problem, type Write } from './types'
+export function seedLibrary(): Connection[] {
+  return [
+    {
+      id: 'forge',
+      name: 'Основной шлюз',
+      model: 'forge-coder',
+      format: 'openai-chat' as const,
+      baseUrl: 'https://forge.example/v1',
+      keyRef: 'env:FORGE_API_KEY',
+      revision: 4,
+      enabled: true,
+    },
+    {
+      id: 'review',
+      name: 'Ревью кода',
+      model: 'review-pro',
+      format: 'anthropic-messages' as const,
+      baseUrl: 'https://review.example',
+      keyRef: 'env:REVIEW_API_KEY',
+      revision: 2,
+      enabled: true,
+    },
+    {
+      id: 'reserve',
+      name: 'Резервный шлюз',
+      model: 'atlas-mini',
+      format: 'openai-responses' as const,
+      baseUrl: 'https://reserve.example/v1',
+      keyRef: 'env:RESERVE_API_KEY',
+      revision: 1,
+      enabled: false,
+    },
+  ].map((x) => ({ ...x, harnesses: compatibility[x.format] }))
+}
+export const observations: Observation[] = [
+  {
+    model: 'forge-coder',
+    harness: 'opencode',
+    origin: 'live',
+    requests: 182,
+    calls: 195,
+    errors: 3,
+    ttftP95Ms: 760,
+    outputTokens: 85240,
+    passed: 38,
+    failed: 2,
+  },
+  {
+    model: 'review-pro',
+    harness: 'claude-code',
+    origin: 'live',
+    requests: 96,
+    calls: 107,
+    errors: 6,
+    ttftP95Ms: 1250,
+    outputTokens: 46100,
+    passed: 21,
+    failed: 3,
+  },
+  {
+    model: 'review-pro',
+    harness: 'deepseek',
+    origin: 'live',
+    requests: 14,
+    calls: 15,
+    errors: 1,
+    ttftP95Ms: null,
+    outputTokens: null,
+    passed: 2,
+    failed: 0,
+  },
+  {
+    model: 'atlas-mini',
+    harness: 'codex',
+    origin: 'replay',
+    requests: 33,
+    calls: 39,
+    errors: 2,
+    ttftP95Ms: 932,
+    outputTokens: 23500,
+    passed: 7,
+    failed: 1,
+  },
+  {
+    model: 'review-pro',
+    harness: 'opencode',
+    origin: 'benchmark',
+    requests: 60,
+    calls: 62,
+    errors: 2,
+    ttftP95Ms: 820,
+    outputTokens: 58330,
+    passed: 18,
+    failed: 2,
+  },
+]
+export function routeLibrary(items: Connection[], id: string, action: string, write?: Write) {
+  if (!write) return { items }
+  const index = items.findIndex((item) => item.id === id)
+  const old = items[index]
+  const rev = write.method === 'DELETE' ? Number(write.revision) : (write.body as Settings).revision
+  if (rev !== (old?.revision ?? 0)) throw new Problem('revision_conflict', 'Настройки изменились')
+  if (write.method === 'PUT') {
+    if (write.revision !== String(rev))
+      throw new Problem('revision_conflict', 'Ревизия заголовка отличается от тела запроса')
+    const config = settings(write.body as Settings)
+    const next = { ...config, id, revision: rev + 1, harnesses: compatibility[config.format] }
+    if (old) items[index] = next
+    else items.unshift(next)
+    return next
+  }
+  if (!old) throw new Problem('not_found', 'Подключение не найдено')
+  if (action === 'test') {
+    const ok = old.keyRef !== 'env:RESERVE_API_KEY'
+    return {
+      ok,
+      detail: ok
+        ? 'Шлюз ответил. Модель найдена в каталоге.'
+        : 'Переменная окружения не задана на сервере.',
+      latencyMs: ok ? 143 : 0,
+    }
+  }
+  if (write.method === 'DELETE') {
+    items.splice(index, 1)
+    return
+  }
+  throw new Problem('invalid_request', 'Неизвестная операция')
+}

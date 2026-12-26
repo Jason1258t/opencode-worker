@@ -1334,3 +1334,56 @@ dialog > p {
 .pending code {
   overflow-wrap: anywhere;
 }
+@media (max-width: 1300px) {
+  .header nav {
+    gap: 6px;
+    margin-left: 0;
+  }
+  .header nav button {
+    gap: 5px;
+    padding-inline: 5px;
+    font-size: 13px;
+  }
+  .header {
+    gap: 12px;
+  }
+  .header .select:first-of-type {
+    max-width: 165px;
+    padding-left: 12px;
+  }
+}
+@media (max-width: 1130px) {
+  .header nav button svg {
+    display: none;
+  }
+  .header .primary span {
+    display: none;
+  }
+  .header .select:first-of-type {
+    max-width: 145px;
+  }
+}
+@media (max-width: 920px) {
+  .header .brand span {
+    display: none;
+  }
+  .header {
+    gap: 7px;
+  }
+}
+@media (max-width: 740px) {
+  .header nav {
+    left: 5px;
+    right: 5px;
+    gap: 1px;
+  }
+  .header nav button {
+    font-size: clamp(10px, 2.95vw, 13px);
+    padding: 3px 1px;
+    flex: auto;
+  }
+  .header .select:first-of-type {
+    max-width: 34vw;
+    padding-left: 4px;
+  }
+}
