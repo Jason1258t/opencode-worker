@@ -151,3 +151,116 @@ test('reading an earlier event keeps its position across updates above and below
   await p.getByRole('button', { name: 'К последнему' }).click()
   await expect(log.locator('li').last()).toBeInViewport()
 })
+
+test('first task · Worker projection arrives after project event, then report and verified artifact', async ({
+  page,
+}) => {
+  const content = Buffer.from('{"Demo":true}')
+  const { createHash } = await import('node:crypto')
+  const sha256 = createHash('sha256').update(content).digest('hex')
+  const base = '/projects/site/tasks'
+  let created = false,
+    started = false,
+    projected = false,
+    sessionReady = false,
+    finished = false
+  let worker: WebSocketRoute | undefined, session: WebSocketRoute | undefined
+  await page.routeWebSocket('**/api/v1/events', (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw))
+      ws.send(JSON.stringify({ ...msg, type: 'ready' }))
+      if (msg.scope.sessionId) session = ws
+      else if (msg.scope.workerId) worker = ws
+    })
+  })
+  const ready = { ...fixture.TaskPage.items[0], revision: '1' }
+  await page.route('**/api/v1/**', (r) => {
+    const req = r.request()
+    const path = new URL(req.url()).pathname.slice(7)
+    const json = (data: unknown, status = 200) => r.fulfill({ json: data, status })
+    if (req.method() === 'POST') {
+      expect(req.headers()['idempotency-key']).toBeTruthy()
+      if (path === base) {
+        created = true
+        ready.fields = req.postDataJSON()
+        return json(ready, 201)
+      }
+      expect(path).toBe(base + '/t7/queue')
+      expect(req.postDataJSON()).toEqual({ expectedRevision: '1' })
+      started = true
+      return json({ ...ready, status: 'queued', revision: '2', generation: 1 })
+    }
+    const task = started ? { ...ready, status: 'running', revision: '3', generation: 1 } : ready
+    const attempt = {
+      ...fixture.Attempt,
+      taskRevision: '2',
+      ...(finished ? { status: 'completed', reportId: 'r1' } : {}),
+    }
+    if (path === base) return json({ ...fixture.TaskPage, items: created ? [task] : [] })
+    if (path === base + '/t7') return json(task)
+    if (path === base + '/t7/attempts')
+      return json({ items: projected ? [attempt] : [], nextCursor: null })
+    if (path === '/workers/w1/attempts/a1') return json(attempt)
+    if (path === '/workers/w1/sessions/s1' && !sessionReady)
+      return json({ ...fixture.Problem, code: 'not_found', message: 'not_found' }, 404)
+    if (path === '/workers/w1/sessions/s1')
+      return json({
+        ...fixture.Session,
+        lines: [
+          {
+            ...fixture.Session.lines[0],
+            kind: 'message',
+            eventId: 'message',
+            text: finished ? 'DEMO: done' : 'DEMO: preparing a synthetic package',
+            revision: finished ? '2' : '1',
+            phase: finished ? 'complete' : 'streaming',
+          },
+        ],
+      })
+    if (path === '/workers/w1/reports/r1')
+      return json({
+        ...fixture.Report,
+        artifacts: [
+          {
+            artifactId: 'ba1',
+            name: 'fixture.json',
+            sha256,
+            sizeBytes: content.length,
+            available: true,
+          },
+        ],
+      })
+    if (path === '/workers/w1/artifacts/ba1/content')
+      return r.fulfill({ body: content, contentType: 'application/octet-stream' })
+    return json(routes[path])
+  })
+  await page.goto(host)
+  await expect(page.getByText('Добавьте первую задачу проекта')).toBeVisible()
+  await expect(page.getByText('Home', { exact: true })).toBeVisible()
+  await page.getByLabel('Новая задача', { exact: true }).click()
+  await page.getByLabel('Название').fill('Новая карточка')
+  await page.getByRole('button', { name: 'Создать задачу' }).click()
+  await page.getByRole('button', { name: 'В очередь', exact: true }).click()
+  await expect.poll(() => started && !!worker).toBe(true)
+  await page.getByRole('button', { name: 'Живая сессия' }).click()
+  await expect(page.getByText('Попыток пока нет')).toBeVisible()
+  const changed = (resource: string, id: string, cursor: string) =>
+    worker!.send(
+      JSON.stringify({ type: 'worker.changed', scope: { workerId: 'w1' }, resource, id, cursor }),
+    )
+  projected = true
+  changed('attempt', 'a1', 'w11')
+  await expect(page.getByRole('alert')).toContainText('Данные пока недоступны')
+  sessionReady = true
+  changed('session', 's1', 'w12')
+  await expect(page.getByText('DEMO: preparing a synthetic package')).toBeVisible()
+  await expect.poll(() => !!session).toBe(true)
+  finished = true
+  changed('attempt', 'a1', 'w13')
+  await expect(page.getByText('Архив сессии')).toBeVisible()
+  await expect(page.locator('[data-event=message]')).toHaveText(/DEMO: done/)
+  await page.getByRole('button', { name: 'Отчёт', exact: true }).click()
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: /fixture.json/ }).click()
+  expect((await download).suggestedFilename()).toBe('fixture.json')
+})

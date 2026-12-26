@@ -108,7 +108,7 @@ export function Session({
   online?: boolean
 }) {
   const query = useQuery({
-    queryKey: ['session', a.workerId, a.attemptId, id],
+    queryKey: ['session', a.workerId, a.attemptId, id, a.status],
     queryFn: async () => {
       const data = await api.session(a.workerId, id)
       if (data.attemptId !== a.attemptId || data.sessionId !== id)

@@ -68,3 +68,13 @@ CAPTURE=1 npm run e2e
 Знак [spirit.svg](public/spirit.svg) и [theme.css](src/theme.css) — локальные копии материалов Forge Spirits из forge-spirits-site/dist. Пейзаж и индикатор [Dots.tsx](src/Dots.tsx) написаны для панели. Шрифты Manrope и IBM Plex Mono поставляются локально через Fontsource.
 
 Ориентир — tfc-taskmanager на `bb4a8709e5831c68befe9a08bf0956bd11d0950e`. Изучены `src/pages/dev/model/sessionEvents.ts`, `src/pages/dev/model/useWorkerSession.ts`, `src/pages/dev/ui/WorkerSession/WorkerTranscript.tsx`, `src/pages/dev/ui/WorkerSession/WorkerSession.tsx` и `src/shared/ui/DotMatrix/DotMatrix.tsx`. Использованы идеи замены строки, ограниченного хвоста, остановки слежения при чтении, ленивой загрузки и статичного режима. В `src/shared/ui/DotMatrix/vendor/LICENSE.txt` у Dots Engine указаны MIT с Commons Clause v1.0 и дополнительные разрешения. Исходники TFC, vendor и SDK в панель не переносились.
+
+### Проверка с Go Backend
+
+```sh
+npx playwright test -c playwright.backend.config.ts
+```
+
+По умолчанию нужен модуль `../backend`. Можно задать `FORGE_BACKEND_DIR` с путём к другой локальной копии. Проверка запускает реальный HTTP/WS Backend с `-demo -db :memory:` на 127.0.0.1:5192 и Vite в режиме API на 5191. Первая вкладка создаёт и ставит задачу, вторая получает изменение через поток проекта. Перехватов запросов нет. Профиль изолирован, задачи находятся в памяти, Worker отсутствует.
+
+Сценарий с первым Worker в `tests/transport.spec.ts` использует перехваты. При пустом списке панель проверяет появление машины раз в три секунды. Подписка на единственную машину начинается до назначения попытки. Событие карточки и появление проекции могут прийти в разное время. Если попытка ещё не видна, панель ограниченно повторяет чтение. При `available=false` файл остаётся недоступным независимо от наличия локального хранилища у Worker.

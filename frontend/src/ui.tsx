@@ -82,8 +82,23 @@ export function Online({ w }: { w: Worker }) {
 export const clock = (date: string) => new Date(date).toLocaleTimeString('ru-RU')
 export function ErrorBox({ error, retry }: { error: Error; retry?: () => void }) {
   const code = error instanceof Problem ? error.code : ''
+  const messages: Record<string, string> = {
+    forbidden: 'Нет доступа',
+    unauthenticated: 'Требуется вход',
+    revision_conflict: 'Карточка изменилась',
+    invalid_request: 'Проверьте данные запроса',
+    invalid_dependency: 'Проверьте зависимости задачи',
+    idempotency_conflict: 'Ключ использован для другой записи',
+    state_conflict: 'Действие недоступно в текущем состоянии',
+    stale_epoch: 'Исполнитель перезапущен, обновите состояние',
+    not_found: 'Данные пока недоступны',
+    unavailable: 'Служба временно недоступна',
+    cursor_expired: 'Срок снимка истёк',
+  }
   const msg =
-    code === 'forbidden' ? 'Нет доступа' : code === 'unauthenticated' ? 'Требуется вход' : error.message
+    code === 'forbidden' || code === 'unauthenticated' || error.message === code
+      ? (messages[code] ?? error.message)
+      : error.message
   return (
     <div className={s.error} role="alert">
       <AlertCircle size={16} />

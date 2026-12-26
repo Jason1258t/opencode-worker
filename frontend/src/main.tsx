@@ -12,7 +12,7 @@ import { demo, mode, Problem, type S } from './types'
 import { ErrorBox, Loading, Modal, Select } from './ui'
 import { useStream } from './stream'
 import { Detail, Editor, TaskList } from './Tasks'
-import { WorkerCard, WorkerList } from './Workers'
+import { NoWorkers, Roster, WorkerCard, WorkerList } from './Workers'
 const qc = new QueryClient({
   defaultOptions: {
     queries: {
@@ -97,7 +97,11 @@ function Workspace({
   const p = project.projectId
   const client = useQueryClient()
   const tasks = useQuery({ queryKey: ['tasks', p], queryFn: () => api.tasks(p) })
-  const workers = useQuery({ queryKey: ['workers'], queryFn: api.workers, refetchInterval: 30000 })
+  const workers = useQuery({
+    queryKey: ['workers'],
+    queryFn: api.workers,
+    refetchInterval: (q) => (q.state.data?.items.length === 0 && !q.state.error ? 3000 : 30000),
+  })
   const [id, set] = useState<string>()
   const [narrow, resize] = useState(matchMedia('(max-width:740px)').matches)
   useEffect(() => {
@@ -129,6 +133,7 @@ function Workspace({
     tasks.data?.cursor,
     (f) => {
       if (f.type === 'task.changed') {
+        if (!workers.data?.items.length) void workers.refetch()
         refresh(f.taskId)
         void tasks.refetch()
       }
@@ -267,7 +272,19 @@ function Workspace({
               }}
             />
           ) : (
-            <div className={s.empty}>Добавьте первую задачу проекта</div>
+            <>
+              <div className={s.empty}>Добавьте первую задачу проекта</div>
+              <aside className={s.right}>
+                {workerError ??
+                  (workers.data?.items.length === 1 ? (
+                    <WorkerCard id={workers.data.items[0].workerId} open={pick} />
+                  ) : workers.data?.items.length ? (
+                    <Roster workers={workers.data.items} pick={pick} />
+                  ) : (
+                    <NoWorkers />
+                  ))}
+              </aside>
+            </>
           )}
         </main>
       )}
