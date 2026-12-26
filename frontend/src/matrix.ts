@@ -1,5 +1,18 @@
 import type { components } from './schema'
-export type ModelEntry = components['schemas']['ModelMatrixItem']
+export const inferenceStates = {
+  success: ['Успешно', 'green'],
+  error: ['Ошибка', 'red'],
+  unknown: ['Исход неизвестен', 'orange'],
+} as const
+
+// Keep the additive field optional for panels built with the previous v1 schema.
+type Inference = {
+  harness: string
+  status: keyof typeof inferenceStates
+  observedAt: string
+  retryAfter: string | null
+}
+export type ModelEntry = components['schemas']['ModelMatrixItem'] & { inference?: Inference[] }
 
 export const catalogStates = {
   listed: ['В каталоге', 'green'],
@@ -23,7 +36,24 @@ function timestamp(value: string | null) {
 }
 
 const text = (value: string) => typeof value === 'string' && !!value.trim()
-export function modelEntries(page: components['schemas']['ModelMatrix']) {
+function validInference(calls: Inference[] | undefined) {
+  return (
+    calls === undefined ||
+    (Array.isArray(calls) &&
+      calls.every(
+        (call) =>
+          call &&
+          text(call.harness) &&
+          typeof call.status === 'string' &&
+          Object.hasOwn(inferenceStates, call.status) &&
+          call.observedAt !== null &&
+          timestamp(call.observedAt) &&
+          timestamp(call.retryAfter),
+      ))
+  )
+}
+
+export function modelEntries(page: { items: ModelEntry[] }) {
   if (
     !Array.isArray(page?.items) ||
     !page.items.every(
@@ -41,9 +71,41 @@ export function modelEntries(page: components['schemas']['ModelMatrix']) {
         Object.hasOwn(catalogStates, item.status) &&
         text(item.detail) &&
         Array.from(item.detail).length <= 256 &&
-        timestamp(item.observedAt),
+        timestamp(item.observedAt) &&
+        validInference(item.inference),
     )
   )
     throw new Error('Некорректный ответ матрицы моделей. Проверьте формат данных на Backend.')
   return page.items
+}
+
+// This is presentation order only. Catalog results never establish inference success.
+export function routeView(row: ModelEntry, cli: string, now: number) {
+  const latest = new Map<string, Inference>()
+  for (const call of row.inference ?? []) {
+    if (cli && call.harness !== cli) continue
+    const previous = latest.get(call.harness)
+    if (!previous || Date.parse(call.observedAt) > Date.parse(previous.observedAt))
+      latest.set(call.harness, call)
+  }
+  const calls = Array.from(latest.values(), (call) => ({
+    ...call,
+    excluded: call.retryAfter !== null && Date.parse(call.retryAfter) > now,
+  }))
+  const compatible = row.harnesses.filter((h) => !cli || h === cli)
+  const enabled = row.enabled && row.status !== 'disabled' && compatible.length > 0
+  const successes = calls.filter(
+    (call) => compatible.includes(call.harness) && !call.excluded && call.status === 'success',
+  )
+  const excluded = calls.some((call) => call.excluded)
+  const blocked = compatible.every((h) => calls.some((call) => call.harness === h && call.excluded))
+  const successful = enabled && successes.length > 0
+  return {
+    row,
+    calls,
+    successful,
+    excluded,
+    priority: !enabled ? 3 : blocked ? 2 : successful ? 0 : 1,
+    lastSuccess: successful ? Math.max(...successes.map((call) => Date.parse(call.observedAt))) : 0,
+  }
 }
