@@ -44,6 +44,12 @@ def identifier(value):
     return value
 
 
+def worker_id(value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
+        raise argparse.ArgumentTypeError("invalid workerId")
+    return value
+
+
 def check(task, commit, parent):
     path = f"projects/{identifier(args.project or 'site')}/tasks/{identifier(task)}"
     card = read(path)
@@ -52,9 +58,10 @@ def check(task, commit, parent):
     require(not attempts.get("nextCursor"), "more attempts than one page")
     done = [a for a in attempts["items"] if a["status"] == "completed"]
     require(len(done) == 1, "expected one completed attempt")
-    require(done[0]["taskId"] == task and done[0]["projectId"] == (args.project or "site") and
-            done[0]["workerId"] == "home", "wrong attempt scope")
-    report = read("workers/home/reports/" + identifier(done[0]["reportId"]))
+    require(done[0]["taskId"] == task and done[0]["projectId"] == (args.project or "site"), "wrong attempt scope")
+    require(done[0].get("workerId") == args.worker, f"workerId mismatch (expected {args.worker})")
+    worker = "workers/" + args.worker
+    report = read(worker + "/reports/" + identifier(done[0]["reportId"]))
     require(report["attemptId"] == done[0]["attemptId"], "wrong report")
     require(report["verification"] == "passed" and parent in report["summary"], "wrong base or verification")
     merges = [r for r in report["receipts"] if r["kind"] == "merge"]
@@ -62,7 +69,7 @@ def check(task, commit, parent):
             commit in merges[0]["evidence"], "wrong merge receipt")
     files = [f for f in report["artifacts"] if f["sha256"] == report["packageId"]]
     require(len(files) == 1, "expected one matching package")
-    patch = read("workers/home/artifacts/" + identifier(files[0]["artifactId"]) + "/content", True)
+    patch = read(worker + "/artifacts/" + identifier(files[0]["artifactId"]) + "/content", True)
     require(hashlib.sha256(patch).hexdigest() == report["packageId"], "wrong download digest")
     print(task, done[0]["attemptId"], commit, report["packageId"])
     return card["fields"]["dependsOn"]
@@ -75,6 +82,7 @@ if __name__ == "__main__":
     parser.add_argument("first")
     parser.add_argument("second", nargs="?")
     parser.add_argument("--project", help="check the first delivery of a connected project")
+    parser.add_argument("--worker", type=worker_id, default="home", help="expected worker ID for every task (default: home)")
     parser.add_argument("--socket", default="/run/forge-spirits-panel.sock")
     parser.add_argument("--third", help="dependent weekly task ID")
     parser.add_argument("--tip", help="last delivery on the current first-parent chain")
