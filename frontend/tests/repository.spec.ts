@@ -177,3 +177,137 @@ test('repository · inconsistent readback cannot switch projects or discard the 
   await expect(projects(page)).toHaveValue('product')
   expect(keys).toEqual([expect.any(String), keys[0]])
 })
+
+const accesses = [
+  { id: 'viewer', repository: input.repository, canPublish: false },
+  { id: 'writer', repository: input.repository, canPublish: true },
+]
+const remote = { accessId: 'writer', remoteBranch: 'forge/website' }
+test('repository · private access pins URL, protects read-only credentials and publishes only by choice', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  const state = await setup(page)
+  await page.route('**/api/v1/repository-profiles', (r) => {
+    if (r.request().method() === 'GET')
+      return r.fulfill({ json: { environments, accesses, items: state.items } })
+    const body = r.request().postDataJSON()
+    expect(body).toEqual({ ...input, ...remote })
+    state.items = [{ ...profile, ...remote, revision: 1 }]
+    state.projects.push('product')
+    return r.fulfill({ json: state.items[0] })
+  })
+  await fill(page)
+  const dialog = page.getByRole('dialog')
+  await page.getByLabel('Доступ GitHub').selectOption('writer')
+  await expect(page.getByLabel('Доставка')).toHaveValue('local')
+  await expect(page.locator('input[name=repository]')).toHaveCount(0)
+  await expect(dialog).toContainText(input.repository)
+  await page.getByLabel('Доставка').selectOption('remote')
+  await page.getByLabel('Удалённая ветка').fill('main')
+  await connect(page).click()
+  await expect(page.getByRole('alert')).toContainText('отдельную ветку')
+  await page.getByLabel('Доступ GitHub').selectOption('viewer')
+  await expect(page.getByLabel('Доставка')).toHaveCount(0)
+  await expect(page.getByLabel('Удалённая ветка')).toHaveCount(0)
+  await page.getByLabel('Доступ GitHub').selectOption('writer')
+  await expect(page.getByLabel('Доставка')).toHaveValue('local')
+  await page.getByLabel('Доставка').selectOption('remote')
+  await page.getByLabel('Удалённая ветка').fill(remote.remoteBranch)
+  expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2)
+  await connect(page).click()
+  await expect(projects(page)).toHaveValue('product')
+  await button(page, 'Репозитории проектов').click()
+  await expect(dialog).toContainText(remote.remoteBranch)
+})
+
+test('repository · edit preserves binding, recovers a lost reply and checks the new revision', async ({
+  page,
+}) => {
+  const state = await setup(page)
+  const initial = { ...profile, ...remote, projectId: 'old', revision: 4 }
+  state.items = [initial]
+  const expected = {
+    ...input,
+    ...remote,
+    projectId: 'old',
+    revision: 4,
+    timeoutSeconds: 86,
+    environment: 'web',
+    route: 'front',
+    check: 'lint',
+    paths: ['web/index.html'],
+  }
+  await page.route('**/api/v1/repository-profiles', (r) => {
+    const req = r.request()
+    if (req.method() === 'GET')
+      return r.fulfill({ json: { environments, accesses, items: state.items } })
+    state.writes.push({ key: req.headers()['idempotency-key'], body: req.postDataJSON() })
+    const count = state.writes.length
+    state.items = [
+      {
+        ...initial,
+        ...expected,
+        revision: count === 1 ? 4 : 5,
+        commit: count === 2 ? 'b'.repeat(40) : initial.commit,
+      },
+    ]
+    return r.abort()
+  })
+  await button(page, 'Репозитории проектов').click()
+  await button(page, 'Изменить настройки').click()
+  await expect(page.getByLabel('Исходная ветка')).toHaveCount(0)
+  await expect(page.getByLabel('Доставка')).toHaveCount(0)
+  await expect(page.getByLabel('Разрешённые файлы')).toHaveValue(input.paths.join('\n'))
+  await expect(page.getByLabel('Маршрут')).toHaveValue(input.route)
+  await page.getByLabel('Среда').selectOption('web')
+  await page.getByLabel('Тайм-аут, с').fill('86')
+  await page.getByLabel('Разрешённые файлы').fill('web/index.html')
+  for (let i = 1; i <= 2; i++) {
+    await button(page, 'Сохранить настройки').click()
+    await expect.poll(() => state.writes.length).toBe(i)
+    await expect(page.getByRole('alert')).toContainText('Исход неизвестен')
+  }
+  await button(page, 'Сохранить настройки').click()
+  await expect(page.getByRole('status')).toContainText('Настройки сохранены')
+  await expect(page.getByRole('dialog')).toContainText('web/index.html')
+  expect(state.writes).toEqual([
+    { key: expect.any(String), body: expected },
+    state.writes[0],
+    state.writes[0],
+  ])
+  await button(page, 'Готово').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+})
+
+test('repository · stale settings cannot overwrite a concurrent update', async ({ page }) => {
+  const state = await setup(page)
+  state.items = [{ ...profile, projectId: 'old', revision: 2 }]
+  await page.route('**/api/v1/repository-profiles', (r) => {
+    if (r.request().method() === 'GET') return r.fallback()
+    expect(r.request().postDataJSON().revision).toBe(2)
+    state.items = [{ ...profile, projectId: 'old', revision: 3, timeoutSeconds: 450 }]
+    return r.fulfill({ status: 409, json: { code: 'state_conflict' } })
+  })
+  await button(page, 'Репозитории проектов').click()
+  await button(page, 'Изменить настройки').click()
+  await page.getByLabel('Тайм-аут, с').fill('80')
+  await button(page, 'Сохранить настройки').click()
+  await expect(page.getByRole('alert')).toContainText('версия настроек изменилась')
+  await expect(button(page, 'Сохранить настройки')).toBeDisabled()
+  await button(page, 'Отменить правки и перечитать профиль').click()
+  await button(page, 'Изменить настройки').click()
+  await expect(page.getByLabel('Тайм-аут, с')).toHaveValue('450')
+})
+
+test('repository · revoked route cannot silently select a new provider on edit', async ({ page }) => {
+  const state = await setup(page)
+  state.items = [{ ...profile, projectId: 'old', route: 'retired', revision: 4 }]
+  await button(page, 'Репозитории проектов').click()
+  await button(page, 'Изменить настройки').click()
+  await expect(page.getByLabel('Маршрут')).toHaveValue('retired')
+  await page.getByLabel('Тайм-аут, с').fill('120')
+  await button(page, 'Сохранить настройки').click()
+  await expect(page.getByRole('alert')).toContainText('Выберите доступную среду')
+  expect(state.writes).toHaveLength(0)
+})

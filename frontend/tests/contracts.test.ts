@@ -35,6 +35,33 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('v1', () => {
+  it('requires an access alias for remote delivery and a GitHub source for that alias', () => {
+    const repository = 'https://github.com/acme/code.git'
+    const input = {
+      projectId: 'example',
+      repository,
+      branch: 'main',
+      environment: 'linux',
+      route: 'cloud',
+      check: 'json',
+      paths: ['config.json'],
+      timeoutSeconds: 300,
+    }
+    const remote = { ...input, accessId: 'ci', remoteBranch: 'forge/work', revision: 2 }
+    validate('RepositoryInput', input)
+    validate('RepositoryInput', remote)
+    validate('RepositoryProfilePage', {
+      items: [
+        { ...remote, revision: 3, state: 'ready', deliveryBranch: 'work', commit: 'a'.repeat(40) },
+      ],
+      environments: [],
+      accesses: [{ id: 'ci', repository, canPublish: true }],
+    })
+    const check = ajv.getSchema('urn:forge:panel#/components/schemas/RepositoryInput')!
+    expect(check({ ...input, remoteBranch: 'forge/work' })).toBe(false)
+    expect(check({ ...remote, repository: 'local:example' })).toBe(false)
+    expect(check({ ...remote, revision: 0 })).toBe(false)
+  })
   it('validates every supplied public example and rejects drift', () => {
     for (const [name, value] of Object.entries(fixture)) validate(name, value)
     for (const x of [...live, ...project]) expect(frame(x)).toBe(true)

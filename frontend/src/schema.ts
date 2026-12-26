@@ -11,10 +11,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description Server-approved choices and immutable repository profiles visible to the operator. */
+        /** @description Server-approved choices and repository profiles visible to the operator. Access IDs are aliases, never credentials. */
         get: operations["listRepositoryProfiles"];
         put?: never;
-        /** @description Connect a new task project. After a lost response, read the list and retry with the same key and input. */
+        /** @description Connect a project or edit its execution and acceptance settings with the expected revision. After a lost response, read the list and retry with the same key and input. */
         post: operations["connectRepository"];
         delete?: never;
         options?: never;
@@ -371,11 +371,21 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        RepositoryAccess: {
+            id: string;
+            repository: string;
+            canPublish: boolean;
+        };
         RepositoryInput: {
             projectId: string;
+            accessId?: string;
+            /** @description Optional remote branch for a pull request. Requires a publishing access ID and must differ from the source branch. */
+            remoteBranch?: string;
+            /** @description Expected profile revision for edits. Omit when connecting a project. */
+            revision?: number;
             /** @description Local alias or HTTPS Git source on an operator-approved DNS host. Nested namespaces are supported. */
             repository: string;
-            /** @description Short source branch name. Delivery always targets work. */
+            /** @description Short source branch name. The local delivery branch is work. */
             branch: string;
             environment: string;
             check: string;
@@ -385,9 +395,14 @@ export interface components {
         };
         RepositoryProfile: {
             projectId: string;
+            accessId?: string;
+            /** @description Optional remote branch for a pull request. Requires a publishing access ID and must differ from the source branch. */
+            remoteBranch?: string;
+            /** @description Current revision. Legacy profiles without a revision start at 1. */
+            revision?: number;
             /** @description Local alias or HTTPS Git source on an operator-approved DNS host. Nested namespaces are supported. */
             repository: string;
-            /** @description Short source branch name. Delivery always targets work. */
+            /** @description Short source branch name. The local delivery branch is work. */
             branch: string;
             environment: string;
             check: string;
@@ -407,6 +422,7 @@ export interface components {
             routes: string[];
         };
         RepositoryProfilePage: {
+            accesses?: components["schemas"]["RepositoryAccess"][];
             environments: components["schemas"]["RepositoryEnvironment"][];
             items: components["schemas"]["RepositoryProfile"][];
         };

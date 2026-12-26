@@ -1,14 +1,20 @@
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { GitBranch, GitFork, Plus } from 'lucide-react'
+import { GitBranch, GitFork, Plus, Settings2 } from 'lucide-react'
 import { api } from './api'
 import { Problem } from './types'
-import { inputError, type Environment, type RepositoryInput, type RepositoryProfile } from './repository'
+import {
+  inputError,
+  type Access,
+  type Environment,
+  type RepositoryInput,
+  type RepositoryProfile,
+} from './repository'
 import { ErrorBox, Loading, Modal } from './ui'
 import s from './style.module.css'
 import r from './repository.module.css'
 
-function explain(error: Error) {
+function explain(error: Error, editing = false) {
   if (!(error instanceof Problem)) return error
   if (error.code === 'outcome_unknown') return error
   switch (error.status) {
@@ -16,7 +22,13 @@ function explain(error: Error) {
       return new Error('Войдите в систему, чтобы открыть репозитории.')
     case 403:
       return new Error('Нет доступа к репозиторию или его настройкам.')
+    case 412:
+      return new Error('Версия настроек изменилась. Сверьте профиль перед сохранением.')
     case 409:
+      if (editing)
+        return new Error(
+          'Профиль занят или версия настроек изменилась. Проверьте текущие задачи и профиль.',
+        )
       return new Error('Привязка уже существует с другими параметрами. Выберите другой ID проекта.')
     case 503:
       return new Error('Модуль репозиториев отключён или временно недоступен.')
@@ -42,12 +54,25 @@ function Binding({ value }: { value: RepositoryProfile }) {
         <div className={s.flex}>
           <GitBranch /> {value.branch} → {value.deliveryBranch}
         </div>
+        {value.remoteBranch && (
+          <p>
+            Публикация в <code>{value.remoteBranch}</code> · PR в <code>{value.branch}</code>
+          </p>
+        )}
         <small>Исходный коммит</small>
         <div>
           <code>{value.commit}</code>
         </div>
       </div>
       <dl className={r.facts}>
+        <dt>Версия настроек</dt>
+        <dd>{value.revision ?? 1}</dd>
+        {value.accessId && (
+          <>
+            <dt>Доступ GitHub</dt>
+            <dd>{value.accessId}</dd>
+          </>
+        )}
         <dt>Среда</dt>
         <dd>{value.environment}</dd>
         <dt>Приёмка</dt>
@@ -71,16 +96,26 @@ function Binding({ value }: { value: RepositoryProfile }) {
 
 function RepositoryForm({
   environments,
+  accesses = [],
+  initial,
+  reload,
   busy,
   error,
   submit,
 }: {
   environments: Environment[]
+  accesses?: Access[]
+  initial?: RepositoryProfile
+  reload: () => void
   busy: boolean
   error: Error | null
   submit: (input: RepositoryInput) => void
 }) {
-  const [id, choose] = useState(environments[0]?.id)
+  const [id, choose] = useState(initial?.environment ?? environments[0]?.id)
+  const [accessId, setAccess] = useState(initial?.accessId ?? '')
+  const access = accesses.find((a) => a.id === accessId)
+  const [publish, setPublish] = useState(false)
+  const conflict = initial && error instanceof Problem && [409, 412].includes(error.status ?? 0)
   const env = environments.find((e) => e.id === id)
   const [issue, invalid] = useState<string>()
   if (!environments.length)
@@ -90,15 +125,20 @@ function RepositoryForm({
       </p>
     )
   const available = !!(env?.checks.length && env.routes.length)
+  const previous = initial?.environment === id ? initial : undefined
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || !available) return
+    if (busy || !available || conflict) return
     const data = new FormData(event.currentTarget)
     const field = (name: string) => String(data.get(name) ?? '').trim()
-    const input = {
-      projectId: field('projectId'),
-      repository: field('repository'),
-      branch: field('branch'),
+    const remoteBranch = initial ? initial.remoteBranch : publish ? field('remoteBranch') : undefined
+    const input: RepositoryInput = {
+      ...(initial && { revision: initial.revision ?? 1 }),
+      ...(accessId && { accessId }),
+      ...(remoteBranch !== undefined && { remoteBranch }),
+      projectId: initial?.projectId ?? field('projectId'),
+      repository: initial?.repository ?? access?.repository ?? field('repository'),
+      branch: initial?.branch ?? field('branch'),
       environment: id,
       check: field('check'),
       route: field('route'),
@@ -108,7 +148,7 @@ function RepositoryForm({
         .filter(Boolean),
       timeoutSeconds: Number(field('timeoutSeconds')),
     }
-    const message = inputError(input, environments)
+    const message = inputError(input, environments, accesses)
     invalid(message)
     if (!message) submit(input)
   }
@@ -121,36 +161,113 @@ function RepositoryForm({
       autoComplete="off"
     >
       <fieldset disabled={busy}>
-        <p className={s.notice}>
-          Привязка неизменяема. Для доставки будет использоваться ветка <code>work</code>.
-        </p>
-        <div className={r.pair}>
-          <label>
-            ID проекта
-            <input name="projectId" placeholder="my-project" required />
-          </label>
-          <label>
-            Исходная ветка
-            <input name="branch" placeholder="release-1.0.0" required />
-          </label>
-        </div>
-        <label>
-          Репозиторий
-          <input
-            name="repository"
-            placeholder="https://github.com/owner/repo.git"
-            required
-            spellCheck={false}
-            aria-describedby="repo-hint"
-          />
-          <small id="repo-hint">
-            HTTPS на разрешённом сервере без ключей и паролей или локальное имя, например local:demo.
-          </small>
-        </label>
+        {initial ? (
+          <section className={s.notice}>
+            <strong>
+              {initial.projectId} · Версия настроек {initial.revision ?? 1}
+            </strong>
+            <p>{initial.repository}</p>
+            <p>
+              {initial.branch} → work{initial.remoteBranch && ' → ' + initial.remoteBranch + ' · PR'}
+            </p>
+            <small>Репозиторий, доступ и ветки сохранятся.</small>
+          </section>
+        ) : (
+          <>
+            <div className={r.pair}>
+              <label>
+                ID проекта
+                <input name="projectId" placeholder="my-project" required />
+              </label>
+              <label>
+                Исходная ветка
+                <input name="branch" placeholder="release-1.0.0" required />
+              </label>
+            </div>
+            {accesses.length > 0 && (
+              <label className={r.source}>
+                Доступ GitHub
+                <select
+                  value={accessId}
+                  onChange={(e) => {
+                    setAccess(e.target.value)
+                    setPublish(false)
+                  }}
+                >
+                  <option value="">Без ключа · HTTPS или локальное имя</option>
+                  {accesses.map((a) => (
+                    <option value={a.id} key={a.id}>
+                      {a.id} · {a.repository.slice('https://github.com/'.length, -4)} ·{' '}
+                      {a.canPublish ? 'запись' : 'чтение'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {access ? (
+              <p className={s.notice}>{access.repository}</p>
+            ) : (
+              <label>
+                Репозиторий
+                <input
+                  name="repository"
+                  placeholder="https://github.com/owner/repo.git"
+                  required
+                  spellCheck={false}
+                  aria-describedby="repo-hint"
+                />
+                <small id="repo-hint">
+                  HTTPS на разрешённом сервере без ключей и паролей или локальное имя, например
+                  local:demo.
+                </small>
+              </label>
+            )}
+            {access?.canPublish ? (
+              <>
+                <div className={r.pair}>
+                  <label>
+                    Доставка
+                    <select
+                      value={publish ? 'remote' : 'local'}
+                      onChange={(e) => setPublish(e.target.value === 'remote')}
+                    >
+                      <option value="local">Только в work</option>
+                      <option value="remote">Ветка GitHub и PR</option>
+                    </select>
+                  </label>
+                  {publish && (
+                    <label>
+                      Удалённая ветка
+                      <input
+                        name="remoteBranch"
+                        placeholder="forge/my-project"
+                        required
+                        spellCheck={false}
+                      />
+                    </label>
+                  )}
+                </div>
+                {publish && (
+                  <small>
+                    После приёмки Worker обновит ветку GitHub и откроет PR в исходную ветку. Следующие
+                    задачи попадут в тот же PR.
+                  </small>
+                )}
+              </>
+            ) : (
+              <small>Результаты останутся в локальной ветке work.</small>
+            )}
+          </>
+        )}
         <div className={r.pair}>
           <label>
             Среда
             <select value={id} onChange={(e) => choose(e.target.value)}>
+              {!env && (
+                <option value={id} disabled>
+                  Среда недоступна
+                </option>
+              )}
               {environments.map((e) => (
                 <option key={e.id} value={e.id}>
                   {e.name}
@@ -160,13 +277,25 @@ function RepositoryForm({
           </label>
           <label>
             Тайм-аут, с
-            <input type="number" name="timeoutSeconds" defaultValue={300} min={30} max={900} required />
+            <input
+              type="number"
+              name="timeoutSeconds"
+              defaultValue={initial?.timeoutSeconds ?? 300}
+              min={30}
+              max={900}
+              required
+            />
           </label>
         </div>
         <div key={id} className={r.pair}>
           <label>
             Проверка приёмки
-            <select name="check" disabled={!env?.checks.length}>
+            <select name="check" defaultValue={previous?.check} disabled={!env?.checks.length}>
+              {previous && !env?.checks.includes(previous.check) && (
+                <option value={previous.check} disabled>
+                  Проверка недоступна · {previous.check}
+                </option>
+              )}
               {env?.checks.map((c) => (
                 <option key={c}>{c}</option>
               ))}
@@ -174,7 +303,12 @@ function RepositoryForm({
           </label>
           <label>
             Маршрут
-            <select name="route" disabled={!env?.routes.length}>
+            <select name="route" defaultValue={previous?.route} disabled={!env?.routes.length}>
+              {previous && !env?.routes.includes(previous.route) && (
+                <option value={previous.route} disabled>
+                  Маршрут недоступен · {previous.route}
+                </option>
+              )}
               {env?.routes.map((c) => (
                 <option key={c}>{c}</option>
               ))}
@@ -190,6 +324,7 @@ function RepositoryForm({
           Разрешённые файлы
           <textarea
             name="paths"
+            defaultValue={initial?.paths.join('\n')}
             rows={3}
             placeholder={'tests/test_example.py'}
             required
@@ -207,11 +342,16 @@ function RepositoryForm({
           {issue}
         </p>
       ) : (
-        error && <ErrorBox error={explain(error)} />
+        error && <ErrorBox error={explain(error, !!initial)} />
       )}
-      <button className={s.primary} disabled={busy || !available}>
+      {conflict && (
+        <button className={s.outline} type="button" disabled={busy} onClick={reload}>
+          Отменить правки и перечитать профиль
+        </button>
+      )}
+      <button className={s.primary} disabled={busy || !available || !!conflict}>
         <GitFork />
-        {busy ? 'Сверяем привязку…' : 'Подключить репозиторий'}
+        {busy ? 'Сверяем настройки…' : initial ? 'Сохранить настройки' : 'Подключить репозиторий'}
       </button>
     </form>
   )
@@ -228,6 +368,7 @@ export function Repositories({
 }) {
   const client = useQueryClient()
   const [creating, create] = useState(false)
+  const [editing, edit] = useState<RepositoryProfile>()
   const catalog = useQuery({
     queryKey: ['repository-profiles'],
     queryFn: api.listRepositoryProfiles,
@@ -248,10 +389,12 @@ export function Repositories({
     onSuccess: select,
   })
   const save = useMutation({
-    mutationFn: api.connectRepository,
-    onSuccess: (value) => open.mutate(value.projectId),
+    mutationFn: (body: RepositoryInput) => api.connectRepository(body, editing?.commit),
+    onSuccess: (value) => {
+      if (!editing) open.mutate(value.projectId)
+    },
   })
-  const busy = save.isPending || open.isPending
+  const busy = save.isPending || open.isPending || (!!editing && catalog.isFetching)
   return (
     <Modal
       title="Репозитории проектов"
@@ -262,10 +405,14 @@ export function Repositories({
       {save.data ? (
         <div className={r.stack}>
           <p role="status" data-color="green">
-            Привязка подтверждена
+            {editing ? 'Настройки сохранены' : 'Привязка подтверждена'}
           </p>
           <Binding value={save.data} />
-          {open.error ? (
+          {editing ? (
+            <button className={s.primary} onClick={close}>
+              Готово
+            </button>
+          ) : open.error ? (
             <ErrorBox
               error={new Error('Не удалось открыть проект. Обновите список проектов.')}
               retry={() => open.mutate(save.data.projectId)}
@@ -278,9 +425,12 @@ export function Repositories({
         <ErrorBox error={explain(catalog.error)} retry={catalog.refetch} />
       ) : !catalog.data ? (
         <Loading />
-      ) : !creating && current ? (
+      ) : !creating && !editing && current ? (
         <div className={r.stack}>
           <Binding value={current} />
+          <button className={s.primary} onClick={() => edit(current)}>
+            <Settings2 /> Изменить настройки
+          </button>
           <button className={s.outline} onClick={() => create(true)}>
             <Plus />
             Подключить другой репозиторий
@@ -288,12 +438,19 @@ export function Repositories({
         </div>
       ) : (
         <>
-          {projectId && !creating && (
+          {projectId && !creating && !editing && (
             <p>
               У проекта <strong>{projectId}</strong> нет привязки.
             </p>
           )}
           <RepositoryForm
+            initial={editing}
+            reload={async () => {
+              await catalog.refetch()
+              save.reset()
+              edit(undefined)
+            }}
+            accesses={catalog.data.accesses}
             environments={catalog.data.environments}
             busy={busy}
             submit={save.mutate}

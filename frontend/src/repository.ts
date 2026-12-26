@@ -1,27 +1,10 @@
 import type { S } from './types'
 
-// Use generated types as soon as the shared panel schema includes these operations.
-export type RepositoryInput = S extends { RepositoryInput: infer Input }
-  ? Input
-  : {
-      projectId: string
-      repository: string
-      branch: string
-      environment: string
-      check: string
-      route: string
-      paths: string[]
-      timeoutSeconds: number
-    }
-export type RepositoryProfile = S extends { RepositoryProfile: infer Profile }
-  ? Profile
-  : RepositoryInput & {
-      state: 'ready'
-      commit: string
-      deliveryBranch: 'work'
-    }
-export type Environment = { id: string; name: string; checks: string[]; routes: string[] }
-export type RepositoryPage = { environments: Environment[]; items: RepositoryProfile[] }
+export type RepositoryInput = S['RepositoryInput']
+export type RepositoryProfile = S['RepositoryProfile']
+export type Environment = S['RepositoryEnvironment']
+export type RepositoryPage = S['RepositoryProfilePage']
+export type Access = S['RepositoryAccess']
 
 const text = (value: string) => typeof value === 'string' && !!value.trim()
 const unique = (values: string[]) =>
@@ -32,7 +15,16 @@ const source =
 const alias = /^local:[a-z][a-z0-9_-]{0,40}$/
 const relative = (path: string) => path.split('/').every((part) => part && part !== '.' && part !== '..')
 
-export function inputError(input: RepositoryInput, environments?: Environment[]) {
+const github = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}\.git$/
+const validBranch = (name: string) =>
+  text(name) &&
+  relative(name) &&
+  /^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/.test(name) &&
+  name !== 'HEAD' &&
+  !/^refs\/|\.\.|\.$/.test(name) &&
+  !name.split('/').some((part) => part.startsWith('.') || part.endsWith('.lock'))
+
+export function inputError(input: RepositoryInput, environments?: Environment[], accesses?: Access[]) {
   const { projectId, repository, branch, environment, check, route, paths, timeoutSeconds } = input
   if (!text(projectId) || !project.test(projectId))
     return 'ID проекта должен начинаться со строчной латинской буквы. Допустимы строчные буквы, цифры, дефис и подчёркивание, всего до 41 символа.'
@@ -44,15 +36,29 @@ export function inputError(input: RepositoryInput, environments?: Environment[])
     )
   )
     return 'Укажите HTTPS-адрес репозитория без логина, пароля и параметров или локальное имя вида local:demo.'
+  if (!validBranch(branch)) return 'Укажите имя исходной ветки Git, например release-1.0.0.'
+  const { accessId, remoteBranch, revision } = input
+  const access = accesses?.find((a) => a.id === accessId)
   if (
-    !text(branch) ||
-    !relative(branch) ||
-    !/^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$/.test(branch) ||
-    branch === 'HEAD' ||
-    /^-|^refs\/|^@$|\.\.|@\{|[\s~^:?*\[\\\x00-\x1f\x7f]|\.$/.test(branch) ||
-    branch.split('/').some((part) => part.startsWith('.') || part.endsWith('.lock'))
+    accessId !== undefined &&
+    (!text(accessId) ||
+      !project.test(accessId) ||
+      !github.test(repository) ||
+      (accesses && access?.repository !== repository))
   )
-    return 'Укажите имя исходной ветки Git, например release-1.0.0.'
+    return 'Выберите разрешённый доступ GitHub для этого репозитория.'
+  if (remoteBranch !== undefined) {
+    if (!accessId || (accesses && !access?.canPublish))
+      return 'Для публикации нужен доступ GitHub с правом записи.'
+    if (
+      !validBranch(remoteBranch) ||
+      !/^forge\/[A-Za-z0-9_]/.test(remoteBranch) ||
+      remoteBranch === branch
+    )
+      return 'Укажите отдельную ветку для публикации, например forge/my-project.'
+  }
+  if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 1))
+    return 'Не удалось определить версию настроек. Загрузите профиль заново.'
   if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 30 || timeoutSeconds > 900)
     return 'Укажите целое число секунд от 30 до 900.'
   const selected = environments?.find((e) => e.id === environment)
@@ -99,6 +105,9 @@ export function profile(value: RepositoryProfile, expected?: RepositoryInput) {
     (value.projectId !== expected.projectId ||
       value.repository !== expected.repository ||
       value.branch !== expected.branch ||
+      value.accessId !== expected.accessId ||
+      value.remoteBranch !== expected.remoteBranch ||
+      (value.revision ?? 1) !== (expected.revision ?? 0) + 1 ||
       value.environment !== expected.environment ||
       value.check !== expected.check ||
       value.route !== expected.route ||
@@ -115,10 +124,31 @@ export function repositoryPage(page: RepositoryPage) {
     !Array.isArray(page?.environments) ||
     !unique(page.environments.map((e) => e?.id)) ||
     !page.environments.every((e) => text(e.name) && unique(e.checks) && unique(e.routes)) ||
+    (page.accesses !== undefined &&
+      (!Array.isArray(page.accesses) ||
+        !unique(page.accesses.map((a) => a?.id)) ||
+        !page.accesses.every(
+          (a) =>
+            project.test(a.id) &&
+            text(a.repository) &&
+            github.test(a.repository) &&
+            !a.repository.includes('..') &&
+            typeof a.canPublish === 'boolean',
+        ))) ||
     !Array.isArray(page.items) ||
     !unique(page.items.map((p) => p?.projectId))
   )
     throw new Error('Сервер вернул неверный список сред или репозиториев.')
   page.items.forEach((p) => profile(p))
   return page
+}
+
+// Only a confirmed GitHub pull request with a full commit in its receipt is navigable.
+export function pullRequestUrl({ kind, status, evidence }: S['Receipt']) {
+  if (kind !== 'pr' || status !== 'confirmed' || !evidence) return
+  const match =
+    /^(https:\/\/github\.com\/[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_.-]{1,100}\/pull\/[1-9]\d*) [a-f0-9]{40}$/.exec(
+      evidence,
+    )
+  if (match && !match[1].includes('..') && !match[1].includes('/./')) return match[1]
 }

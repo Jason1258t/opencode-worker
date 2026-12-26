@@ -8,6 +8,7 @@
 .pair {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
 }
+.source select,
 .pair select {
   border: 1px solid var(--edge);
   border-radius: 9px;
