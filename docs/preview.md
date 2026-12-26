@@ -13,7 +13,7 @@ scripts/preview.sh linux-amd64 /tmp/forge-linux-preview
 scripts/preview.sh darwin-arm64 /tmp/forge-mac-preview
 ```
 
-Укажите новые пути для каждой сборки. Скрипт собирает файлы зафиксированного коммита через git archive, устанавливает зависимости npm по lock-файлу, собирает панель в режиме API и Go-программы без cgo. Хеши идентифицируют конкретный архив и его содержимое. Упаковка сортирует пути, обнуляет время и числовые идентификаторы владельцев, исключает имена пользователей и групп, расширенные атрибуты, ссылки и специальные файлы. Сравнивайте повторные сборки при одинаковых версиях инструментов и библиотек сжатия. Для проверки метаданных выполните `python3 -IB -m unittest discover -s scripts`. Перед установкой проверяйте [происхождение и подпись комплекта](release/README.md).
+Укажите новые пути для каждой сборки. Скрипт собирает файлы зафиксированного коммита через git archive, устанавливает зависимости npm по lock-файлу, собирает панель в режиме API и Go-программы без cgo. Хеши идентифицируют конкретный архив и его содержимое. Упаковка сортирует пути, обнуляет время и числовые идентификаторы владельцев, исключает имена пользователей и групп, расширенные атрибуты, ссылки и специальные файлы. Сравнивайте повторные сборки при одинаковых версиях инструментов и библиотек сжатия. Для проверки метаданных выполните из исходников `python3 -IB -m unittest discover -s scripts`. Среди тестов есть проверка подписи, которая создаёт одноразовый ключ и требует OpenSSH с поддержкой `ssh-keygen -Y`. Перед установкой проверяйте [происхождение и подпись комплекта](release/README.md).
 
 ## Как проверить состав архива
 
@@ -38,7 +38,7 @@ for name in a b; do
     "forge-spirits-preview-$(git rev-parse HEAD)-linux-amd64/DEPENDENCIES.json" \
     > "/tmp/forge-inventory-$name/dependencies"
 done
-cmp /tmp/forge-inventory-{a,b}/dependencies
+cmp /tmp/forge-inventory-a/dependencies /tmp/forge-inventory-b/dependencies
 ```
 
 Сравнивайте перечни одной платформы с одинаковыми исходниками, инструментами и зависимостями. Имена локальных каталогов сборки и URL загрузки пакетов в перечень не записываются.
@@ -47,37 +47,61 @@ cmp /tmp/forge-inventory-{a,b}/dependencies
 
 Для Linux amd64 выполните [проверку содержимого и совместимости](../deploy/linux/verify-preview.md) до запуска программ. В CI содержимое архива сверяется с коммитом и деревом сборки. Для переноса на другую машину передайте хеши отдельным доверенным каналом.
 
-Для локальной проверки собственного результата сборки на машине целевой архитектуры из нового каталога, содержащего один архив и его SHA256SUMS, выполните команды ниже. Сначала сравните контрольную сумму архива со значением, полученным по доверенному каналу. Если на Linux нет shasum, используйте `sha256sum -c SHA256SUMS`.
+Для локальной проверки собственного результата сборки на машине целевой архитектуры из нового каталога, содержащего один архив и его SHA256SUMS, выполните команды ниже. Сначала сравните контрольную сумму архива со значением, полученным по доверенному каналу.
 
 ```sh
-shasum -a 256 -c SHA256SUMS
+sh <<'SMOKE'
+set -eu
+umask 077
+check_manifest() {
+  if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS
+  else shasum -a 256 -c SHA256SUMS
+  fi
+}
+check_manifest
 tar -xzf forge-spirits-preview-*.tar.gz
 cd forge-spirits-preview-*/
 cat BUILD
-shasum -a 256 -c SHA256SUMS
+check_manifest
 unset FS_PROJECTS_DIR
 export PATH="$PWD/bin:$PATH"
-testdir=$(mktemp -d)
+testdir=$(mktemp -d /tmp/forge.XXXXXX)
 export FS_CONFIG="$testdir/worker.yaml"
 forge-spirits init
 forge-spirits config validate
 forge-spirits config doctor
-forge-spirits serve &
-pid=$!
-sleep 2
-forge-spirits status
-forge-spirits pause
-forge-spirits stop
-wait "$pid"
-forge-spirits serve &
-pid=$!
-sleep 2
-forge-spirits status
-forge-spirits stop
-wait "$pid"
+
+start_worker() {
+  forge-spirits serve &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true' EXIT
+  tries=0
+  until forge-spirits status 2>/dev/null; do
+    kill -0 "$pid"
+    tries=$((tries + 1))
+    [ "$tries" -lt 20 ] || exit 1
+    sleep 1
+  done
+}
+stop_worker() {
+  forge-spirits stop
+  wait "$pid"
+  trap - EXIT
+}
+start_worker
+forge-spirits pause --key smoke-hold
+stop_worker
+start_worker
+forge-spirits command show smoke-hold
+stop_worker
+SMOKE
 ```
 
-Сначала ожидается `contractor disabled`, после перезапуска — сохранённая пауза. Для работы с кодом нужен отдельный [профиль](../worker/contractor.md). На Linux подготовьте bubblewrap, разрешённый CLI, проверяющий процесс и отдельное хранилище по [инструкции](../deploy/linux/README.md). Панель лежит в ui. Для полного комплекта примеров и зависимостей используйте исходный репозиторий на SHA из BUILD.
+Команда `init` показывает путь к временному профилю. Первый `status` должен показать `contractor disabled`, второй — новую эпоху и `paused: true`. У команды `smoke-hold` должна сохраниться фаза `applied`. После выхода из блока исходные переменные окружения восстановлены.
+
+Для [демонстрации очереди и отчёта](../worker/README.md#проверить-с-нуля) откройте отдельную оболочку, добавьте абсолютный путь к распакованному `bin` в начало `PATH` и выполните ручной пример с `jq`, пропустив строку `go build`. Используйте пустой каталог для проекта и новый временный профиль из примера. Демо включается явно, обрабатывает всю доступную очередь и создаёт синтетический отчёт `DEMO`. Критерии проекта оно не проверяет.
+
+Для работы с кодом нужен отдельный [профиль](../worker/contractor.md). На Linux подготовьте bubblewrap, разрешённый CLI, проверяющий процесс и отдельное хранилище по [инструкции](../deploy/linux/README.md). Панель лежит в ui. Для полного комплекта примеров и зависимостей используйте исходный репозиторий на SHA из BUILD.
 
 ## Обновление, откат и удаление тестового профиля
 

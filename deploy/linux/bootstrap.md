@@ -6,30 +6,30 @@
 
 ## Установка
 
-Из доверенной копии средств проверки задайте переменные KIT, PUBLIC, FINGERPRINT, SOURCE по [инструкции проверки подписи](../../docs/release/README.md). NATS и OPENCODE указывают на исполняемые файлы. PROVIDER_URL должен совпадать с адресом подключения модели. PROVIDER_FILE содержит только ключ доступа к этому адресу, имеет права 0400 или 0600 и принадлежит владельцу профиля. Подготовьте его вне поставки по [инструкции подключения](../../gateway/README.md).
+Из доверенной копии средств проверки задайте переменные KIT, PUBLIC, FINGERPRINT, SOURCE и PURPOSE по [инструкции проверки подписи](../../docs/release/README.md). Для испытаний используйте `PURPOSE=test` только в изолированном профиле. NATS и OPENCODE указывают на исполняемые файлы без права записи для группы и остальных. PROVIDER_URL должен совпадать с адресом подключения модели. PROVIDER_FILE содержит только ключ доступа к этому адресу, имеет права 0400 или 0600 и принадлежит владельцу профиля. Подготовьте его вне поставки по [инструкции подключения](../../gateway/README.md).
 
 ```sh
 umask 077
 ROOT="$HOME/forge"
-mkdir -m 700 "$ROOT" "$ROOT/releases"
+mkdir -m 700 "$ROOT" && mkdir -m 700 "$ROOT/releases" &&
 python3 -IB scripts/release.py "$KIT" --key "$PUBLIC" --fingerprint "$FINGERPRINT" \
-  --source "$SOURCE" --purpose candidate --extract linux-amd64 --releases "$ROOT/releases"
+  --source "$SOURCE" --purpose "${PURPOSE:?}" --extract linux-amd64 --releases "$ROOT/releases"
 ```
 
-Сверьте дерево с принятым. В PIN сохраните показанное при проверке значение manifest. Укажите назначение test вместо candidate только для проверочной сборки. Из проверенной поставки выполните
+Сверьте дерево с принятым. В PIN сохраните показанное при проверке значение manifest. При ошибке остановитесь. Для проверки пустого реестра без провайдера перейдите к [командам группы](group.md#установка-и-запуск). Для работы с моделью выполните из проверенной поставки
 
 ```sh
 SLOT="$ROOT/releases/forge-spirits-preview-$SOURCE-linux-amd64"
 python3 -IB "$SLOT/deploy/linux/bootstrap.py" "$ROOT" --source "$SOURCE" --manifest-sha256 "$PIN" \
-  --worker build --nats "$NATS" --opencode "$OPENCODE" --route coding \
-  --provider FS_WRITER "$PROVIDER_URL" "$PROVIDER_FILE"
-python3 -IB "$SLOT/deploy/linux/group.py" "$ROOT" status
+  --worker build --nats "$NATS" --opencode "$OPENCODE" --route coding --paused \
+  --provider FS_WRITER "$PROVIDER_URL" "$PROVIDER_FILE" &&
+python3 -IB "$SLOT/deploy/linux/group.py" "$ROOT" status &&
 python3 -IB "$SLOT/deploy/linux/group.py" "$ROOT" serve
 ```
 
 Установка создаёт локальные ключи mTLS и сертификаты на 365 дней. Закрытый ключ центра выдачи удаляется после создания пары. Не позднее месяца до истечения подготовьте новую пару вместе с новым центром, остановите группу и замените весь комплект с резервной копией. Не передавайте ключи в исходное дерево. При ошибке установки сохраните каталог для разбора. Повторный запуск в непустом профиле запрещён. Первая команда не запускает служб.
 
-По умолчанию доступен один слот. Для дополнительных маршрутов повторите --route, для подключений повторите --provider с разными именами. При необходимости задайте --egress с абсолютным путём к приватной политике Xray. Для отдельного зеркала используйте --mirror example /absolute/path и укажите local:example в кабинете. Ключи и CLI не входят в пакет. Для проверки без модели опустите --provider и не выдавайте задачи. Порты gRPC и WSS на loopback выбираются через --grpc и --events. Флаг --paused оставляет выдачу на паузе.
+По умолчанию доступен один слот. Для дополнительных маршрутов повторите --route, для подключений повторите --provider с разными именами. При необходимости задайте --egress с абсолютным путём к приватной политике Xray. Для отдельного зеркала используйте --mirror example /absolute/path и укажите local:example в кабинете. Ключи и CLI не входят в пакет. Порты gRPC и WSS на loopback выбираются через --grpc и --events. Флаг --paused оставляет выдачу на паузе.
 
 ## Доступ и первый проект
 
@@ -45,7 +45,7 @@ ssh -N -o ExitOnForwardFailure=yes -L "127.0.0.1:19090:$ROOT/panel.sock" "$SERVE
 
 1. В первом проекте задайте две задачи с проверяемыми критериями. Для второй выберите зависимость от первой. Поставьте обе в очередь. Пока первая задача не принята и не доставлена, у второй должен быть статус `blocked` и ни одной попытки.
 2. Если при установке использован `--paused`, возобновите выдачу один раз и дождитесь подтверждения команды. Сверьте обе карточки, отчёты и два связанных коммита в work.git. Вторая попытка должна использовать результат первой в качестве основы. При ошибке родителя сверяйте отчёт и состояние ветки до новой постановки. Не снимайте зависимость, чтобы обойти отказ.
-3. При подключённой доставке сверьте [квитанции и вершину PR с Mac](check-remote.py). При отсутствии отдельного [доступа GitHub](README.md#github-и-удалённая-доставка) результат остаётся в локальной ветке. Не подключайте одну установку GitHub App с разными каталогами выдачи.
+3. Для [сверки квитанций и вершины PR с Mac](check-remote.py) нужны отдельный доверенный HTTPS-адрес кабинета и доступ к репозиторию через `gh`. Описанный выше HTTP-туннель не подходит для `--panel`. Параметры приведены в [инструкции удалённой доставки](README.md#github-и-удалённая-доставка). При отсутствии отдельного [доступа GitHub](README.md#github-и-удалённая-доставка) результат остаётся в локальной ветке. Не подключайте одну установку GitHub App с разными каталогами выдачи.
 
 Для обновления сохраните путь к исходному инструменту группы. Проверяйте состав процессов и [правила смены версии](group.md).
 
@@ -59,7 +59,7 @@ ssh -N -o ExitOnForwardFailure=yes -L "127.0.0.1:19090:$ROOT/panel.sock" "$SERVE
 
    ```sh
    "$ROOT/current/bin/forge-spirits" --config "$ROOT/config/worker.yaml" --json status
-   "$ROOT/current/bin/forge-spirits" --config "$ROOT/config/worker.yaml" --json pause --key "$HOLD"
+   "$ROOT/current/bin/forge-spirits" --config "$ROOT/config/worker.yaml" --json pause --key "${HOLD:?}"
    "$ROOT/current/bin/forge-spirits" --config "$ROOT/config/worker.yaml" --json command show "$HOLD"
    "$ROOT/current/bin/forge-spirits" --config "$ROOT/config/worker.yaml" --json status
    ```
