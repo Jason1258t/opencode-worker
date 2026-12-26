@@ -26,7 +26,13 @@ export type Frame = { scope: Scope } & (
 )
 export type Write = {
   method: 'POST' | 'PUT' | 'DELETE'
-  body?: S['TaskFields'] | S['QueueRequest'] | S['CommandRequest'] | Settings | { revision: number }
+  body?:
+    | S['TaskFields']
+    | S['QueueRequest']
+    | S['CommandRequest']
+    | Settings
+    | S['RouteFields']
+    | { revision: number }
   revision?: string
 }
 export interface Transport {

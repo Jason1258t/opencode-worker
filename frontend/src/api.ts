@@ -1,3 +1,4 @@
+import { route, routeFields, routePage, type Route, type RouteFields } from './routeSettings'
 import { operationsSnapshot, type Operations } from './operations'
 import {
   connection,
@@ -51,6 +52,12 @@ export const http: Transport = {
         status,
       )
     }
+    if (
+      write &&
+      path.startsWith('/routes/') &&
+      response.status !== (write.method === 'DELETE' ? 204 : 200)
+    )
+      throw new Problem('outcome_unknown', 'Нет подтверждения изменения маршрута')
     if (response.status === 204) return
     return /^\/workers\/[^/]+\/artifacts\/[^/]+\/content$/.test(path) ? response.blob() : response.json()
   },
@@ -111,7 +118,12 @@ export async function pages<T extends Page>(path: string, get = read<T>, restart
 }
 // Only a fingerprint and original key survive a lost reply. Never resend in the background.
 export const intentPrefix = 'forge:' + mode + ':intent:'
-export async function send<T>(path: string, write: Write, adapter?: Transport): Promise<T> {
+export async function send<T>(
+  path: string,
+  write: Write,
+  adapter?: Transport,
+  verify?: (result: T) => void,
+): Promise<T> {
   const hash = await crypto.subtle.digest(
     'SHA-256',
     new TextEncoder().encode(JSON.stringify([path, write])),
@@ -121,8 +133,9 @@ export async function send<T>(path: string, write: Write, adapter?: Transport): 
   const { key, at } = saved ? JSON.parse(saved) : { key: crypto.randomUUID(), at: Date.now() }
   if (Date.now() - at >= 86400000)
     throw new Error('Ключ старше суток. Сверьте результат с администратором перед новой записью.')
-  const kind =
-    write.method === 'POST' && path.endsWith('/test')
+  const kind = path.startsWith('/routes/')
+    ? 'Маршрут · ' + path.slice(8)
+    : write.method === 'POST' && path.endsWith('/test')
       ? 'Тест подключения'
       : path.startsWith('/connections/')
         ? 'Подключение'
@@ -138,6 +151,7 @@ export async function send<T>(path: string, write: Write, adapter?: Transport): 
   localStorage.setItem(slot, JSON.stringify({ key, at, kind }))
   try {
     const result = (await (adapter ?? (await transport)).request(path, write, key)) as T
+    verify?.(result)
     if (path.startsWith('/workers/') && path.endsWith('/commands'))
       localStorage.setItem('forge:' + mode + path, (result as S['Command']).commandId)
     localStorage.removeItem(slot)
@@ -161,6 +175,34 @@ const worker = (w: string) => '/workers/' + id(w)
 export const commandSlot = (w: string) => 'forge:' + mode + worker(w) + '/commands'
 export const api = {
   operationsSummary: async () => operationsSnapshot(await read<Operations>('/operations')),
+  routes: async () => routePage(await read<S['RoutePage']>('/routes')),
+  saveRoute: async (name: string, fields: RouteFields, revision: number) => {
+    const body = routeFields(fields)
+    const result = await send<Route>(
+      '/routes/' + id(name),
+      { method: 'PUT', body, revision: String(revision) },
+      undefined,
+      (response) => {
+        const saved = route(response)
+        if (
+          saved.id !== name ||
+          saved.revision <= revision ||
+          JSON.stringify(routeFields(saved)) !== JSON.stringify(body)
+        )
+          throw new Error('Ответ не соответствует маршруту')
+      },
+    )
+    return route(result)
+  },
+  deleteRoute: (r: Route) =>
+    send<void>(
+      '/routes/' + id(r.id),
+      { method: 'DELETE', revision: String(r.revision) },
+      undefined,
+      (result) => {
+        if (result !== undefined) throw new Error('Удаление маршрута не подтверждено')
+      },
+    ),
   connections: async () => (await read<{ items: Connection[] }>('/connections')).items.map(connection),
   analytics: async () => (await read<{ items: Observation[] }>('/analytics')).items.map(observation),
   saveConnection: async (name: string, config: Settings) =>

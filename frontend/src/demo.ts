@@ -1,5 +1,6 @@
+import type { Route } from './routeSettings'
 import { demoOffice } from './demoOffice'
-import { seedLibrary, routeLibrary, observations } from './demoLibrary'
+import { seedLibrary, routeLibrary, operatorRoutes, observations } from './demoLibrary'
 import fixture from '../../contracts/fixtures/panel.json'
 import live from '../../contracts/fixtures/live-stream.json'
 import {
@@ -130,6 +131,7 @@ function seed(empty: boolean) {
     workers,
     attempts,
     connections: seedLibrary(),
+    routes: [] as Route[],
     seq: 10,
     changes: [] as {
       seq: number
@@ -288,6 +290,8 @@ export function createDemo(
   }
   function route(path: string, write?: Parameters<Transport['request']>[1]) {
     const [, kind, p, resource, t, action] = path.split('/')
+    if (kind === 'routes')
+      return operatorRoutes((db.routes ??= []), (db.connections ??= seedLibrary()), p, write)
     if (kind === 'connections')
       return routeLibrary((db.connections ??= seedLibrary()), p, resource, write)
     if (kind === 'operations' && !write) return demoOffice(scenario === 'empty')
