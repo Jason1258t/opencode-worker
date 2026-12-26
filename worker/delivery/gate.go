@@ -28,9 +28,9 @@ func NewGate(stateDir string, profile Profile) (*Gate, error) {
 	if dir == "/" || !filepath.IsAbs(stateDir) || strings.ContainsRune(stateDir, 0) || !profile.valid(true) {
 		return nil, ErrDenied
 	}
-	local := LocalAdapters()
+	adapters := ChainAdapters(profile)
 	for _, step := range profile.Steps {
-		if local[step.Kind] == nil || step.Kind == "merge" && profile.Patch == nil && profile.Chain == nil {
+		if adapters[step.Kind] == nil || step.Kind == "merge" && profile.Patch == nil && profile.Chain == nil {
 			return nil, ErrUnsupported
 		}
 		if !localTarget(step.Target) {
@@ -83,8 +83,17 @@ func (g *Gate) Check(ctx context.Context, project, task, attempt, sha string) ([
 		return nil, err
 	}
 	if p.Chain != nil {
+		if n < len(p.Steps) {
+			// A confirmed local merge is not a remote delivery.
+			return nil, nil
+		}
 		if _, err := g.verifyChain(ctx, records, ""); err != nil {
 			return nil, err
+		}
+		if p.RemoteChain() {
+			// The panel contract uses "pr". Journal actions retain the full
+			// name for operation ID verification during recovery.
+			r.Receipts[2].Kind = "pr"
 		}
 		return r.Receipts, nil
 	}

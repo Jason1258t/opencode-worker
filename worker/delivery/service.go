@@ -305,14 +305,18 @@ func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, pat
 			if !equal(records[o.AcceptanceID], *r) {
 				return ErrConflict
 			}
-			if _, err := g.verifyChain(ctx, records, o.AcceptanceID); err != nil {
+			tip, err := g.verifyChain(ctx, records, o.AcceptanceID)
+			if err != nil {
 				return err
 			}
 			// A later confirmed commit may now be the tip. The full chain
 			// check also verified this exact historical delivery.
-			if readOnly && r.Delivery != nil && r.Receipts[0].Status == "confirmed" {
+			if readOnly && r.Delivery != nil && r.Receipts[len(p.Steps)-1].Status == "confirmed" && (!p.RemoteChain() || tip != d.Proof.Commit) {
 				return nil
 			}
+		}
+		if p.RemoteChain() && (s.Adapters["branch"] == nil || s.Adapters["pull_request"] == nil) {
+			return ErrUnsupported
 		}
 		var data []byte
 		if !readOnly {
@@ -360,7 +364,7 @@ func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, pat
 				return err
 			}
 			req := Request{Step: step, OperationID: receipt.OperationID, ProjectID: p.ProjectID, SHA256: o.SHA256}
-			if step.Kind == "merge" {
+			if step.Kind == "merge" || p.Chain != nil {
 				req.Proof = d.Proof
 				req.Patch = p.Patch
 				req.verified = p.verified

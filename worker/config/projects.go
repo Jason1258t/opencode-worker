@@ -113,7 +113,7 @@ func (c Config) Project(dir, id string) (Execution, error) {
 	var plan delivery.Profile
 	raw, _, err = projectFile(filepath.Join(base, "delivery.json"))
 	if err != nil || strictjson.Decode(raw, &plan) != nil || plan.ProjectID != id ||
-		plan.Chain == nil || plan.Chain.BaseCommit != p.Commit || len(plan.Steps) != 1 || plan.Steps[0].Target != target {
+		plan.Chain == nil || plan.Chain.BaseCommit != p.Commit || len(plan.Steps) != 1 && !plan.RemoteChain() || plan.Steps[0].Target != target {
 		return Execution{}, errProject
 	}
 	gate, err := delivery.NewGate(filepath.Join(c.Worker.DataDir, "delivery"), plan)
