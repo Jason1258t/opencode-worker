@@ -29,7 +29,7 @@ func run() error {
 	routes := flag.String("connection", "", "ordered comma-separated connection IDs")
 	id := flag.String("harness", "", "opencode | deepseek | claude-code | codex")
 	fallback := flag.Bool("fallback-on-limit", false, "allow the first request to move to a compatible route after HTTP 429")
-	isolate := flag.Bool("isolate", false, "require OS isolation for the CLI (macOS, supported executables only)")
+	isolate := flag.Bool("isolate", false, "require OS isolation for the CLI (Linux with bubblewrap or macOS, supported executables only)")
 	binary := flag.String("binary", "", "absolute CLI path override")
 	dir := flag.String("dir", ".", "trusted workspace")
 	analyticsPath := flag.String("analytics", "", "optional local analytics database")

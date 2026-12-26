@@ -4,7 +4,11 @@ set -eu
 cd "$(dirname "$0")"
 umask 077
 command -v opencode >/dev/null
-command -v sandbox-exec >/dev/null
+case "$(uname -s)" in
+  Linux) test -x /usr/bin/bwrap ;;
+  Darwin) command -v sandbox-exec >/dev/null ;;
+  *) echo 'Strict harness isolation requires Linux or macOS' >&2; exit 1 ;;
+esac
 profile=$(mktemp -d /tmp/forgeproject.XXXXXXXX)
 cleanup(){
   if [ -f "$profile/db/postmaster.pid" ]; then pg_ctl -D "$profile/db" -m fast -w stop || return; fi
