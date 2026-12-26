@@ -211,3 +211,26 @@ func TestIdlePullDoesNotRequireReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReceiptMatchesOriginalOrder(t *testing.T) {
+	o := Order{"research-one", "research", "search", "grant", time.Now().UTC().Add(time.Hour)}
+	_, hash := encode(o)
+	r := Receipt{Digest: hash}
+	o.Deadline = o.Deadline.In(time.FixedZone("local", 3600))
+	if !r.Matches(o) {
+		t.Fatal("same instant did not match")
+	}
+	for _, change := range []func(*Order){
+		func(x *Order) { x.ID += "-two" },
+		func(x *Order) { x.To = "delivery" },
+		func(x *Order) { x.Kind = "publish" },
+		func(x *Order) { x.Input = "other" },
+		func(x *Order) { x.Deadline = x.Deadline.Add(time.Second) },
+	} {
+		altered := o
+		change(&altered)
+		if r.Matches(altered) {
+			t.Fatal("altered order matched")
+		}
+	}
+}

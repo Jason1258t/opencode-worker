@@ -14,22 +14,7 @@ import (
 
 	"forge.local/research"
 	"forge.local/worker/office"
-	"forge.local/worker/strictjson"
 )
-
-type config struct {
-	UID *int `json:"uid"`
-	research.Plan
-}
-
-func trusted(path string, dst any) bool {
-	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0022 != 0 {
-		return false
-	}
-	stat, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && int(stat.Uid) == os.Geteuid() && strictjson.Read(path, dst) == nil
-}
 
 func run(ctx context.Context, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("forge-research", flag.ContinueOnError)
@@ -40,18 +25,20 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	project := flags.String("project", "", "project ID")
 	subject := flags.String("subject", "", "approved subject")
 	order := flags.String("order", "", "research order ID")
-	var cfg config
-	var members office.Config
-	if flags.Parse(args) != nil || flags.NArg() != 0 || *dir == "" || *order == "" || *subject == "" || *project == "" ||
-		!trusted(*plan, &cfg) || cfg.UID == nil || *cfg.UID != os.Geteuid() || cfg.Project != *project || !trusted(*roster, &members) {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *order == "" || *subject == "" {
 		return research.ErrPlan
+	}
+	files := research.Files{Dir: *dir, Roster: *roster, Plan: *plan, Project: *project}
+	p, members, err := files.Load()
+	if err != nil {
+		return err
 	}
 	store, err := office.Open(*dir, members)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	result, err := research.Run(ctx, store, cfg.Plan, *project, *subject, *order)
+	result, err := research.Run(ctx, store, p, *project, *subject, *order)
 	if err != nil {
 		return err
 	}

@@ -115,3 +115,47 @@ func TestResearchManualReplyIsNotReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResearchRequiresMatchingConfirmation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "office")
+	cfg := roster(t)
+	s := fixture(t, dir, cfg)
+	g := researchGrant()
+	ok(t, s, "alice", issue("find", "research", "scout", "models"))
+	ctx := t.Context()
+	want := Finding{Text: "local sources", Evidence: "proof-1"}
+	if _, err := s.CollectResearch(ctx, g, "find", nil); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if err := s.ConfirmResearch(ctx, g, "find", want.Evidence); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if got, err := s.CollectResearch(ctx, g, "find", func(context.Context, Job) (Finding, error) {
+		return want, nil
+	}); err != nil || got != want {
+		t.Fatal(got, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = fixture(t, dir, cfg)
+	s.now = func() time.Time { return time.Now().Add(60 * 24 * time.Hour) }
+	if err := s.ConfirmResearch(ctx, g, "find", "wrong-proof"); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if got, err := s.CollectResearch(ctx, g, "find", nil); err != nil || got != want {
+		t.Fatal(got, err)
+	}
+	show := Request{Action: "show", ID: "find"}
+	if o := ok(t, s, "alice", show).Order; o.State != "unknown" {
+		t.Fatal(o)
+	}
+	for range 2 {
+		if err := s.ConfirmResearch(ctx, g, "find", want.Evidence); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if o := ok(t, s, "alice", show).Order; o.State != "submitted" || len(o.History) != 4 || o.History[3].Text != want.Text {
+		t.Fatal(o)
+	}
+}
