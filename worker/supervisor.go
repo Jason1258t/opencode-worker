@@ -14,6 +14,7 @@ import (
 type Supervisor struct {
 	contractor *runner.Profile
 	jobs       map[string]*process
+	deliveries map[string]*deliveryWait
 	limit      int
 	demo       config.Demo
 	enabled    bool
@@ -56,6 +57,12 @@ func (s *Supervisor) reserve(w *Worker, v t.Task) *attempt {
 	a := &attempt{Claim: t.Claim{Key: v.Key, WorkerID: w.cfg.Worker.ID, Generation: v.Generation, ExpectedRevision: v.Revision, AttemptID: "a" + rand.Text()}, Stage: "claim", Status: "preparing", PreviousID: prev, BudgetMS: s.demo.DurationMS, Fail: s.demo.Fail, UnknownDelivery: s.demo.UnknownDelivery}
 	if p := s.contractor; p != nil {
 		a.Git = &gitJob{ProfileID: p.Digest(), Commit: p.Commit, Isolation: p.Isolation}
+		if gate := w.ports.Delivery; gate != nil {
+			a.Git.DeliveryID = gate.Identity()
+			if a.Git.DeliveryID == "" {
+				return nil
+			}
+		}
 		a.BudgetMS = p.TimeoutMS
 	}
 	return a
@@ -72,6 +79,12 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	}
 	if a.Git != nil && a.Stage == "running" {
 		return s.poll(w, a)
+	}
+	if a.Stage == "delivering" && s.deliveries[a.Claim.AttemptID] != nil {
+		return s.pollDelivery(w, a)
+	}
+	if a.Git != nil && a.Git.DeliveryID != "" && a.Stage != "finishing" && !a.sameProfile(w) {
+		return a.interrupt(w)
 	}
 	if a.Git != nil && (a.Stage == "claim" || a.Stage == "registering") && (s.contractor == nil || s.contractor.Digest() != a.Git.ProfileID) {
 		if a.Status != "unknown" {
@@ -95,7 +108,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		a.Stage = "absent"
 		return w.save()
 	}
-	if r.Status == "finished" && r.Outcome != nil && *r.Outcome == a.Outcome {
+	if a.Stage == "finishing" && r.Status == "finished" && r.Outcome != nil && *r.Outcome == a.Outcome {
 		return a.close(w)
 	}
 	if r.Status != "active" || r.Grant == nil || r.Grant.Claim != c || !r.Grant.ValidUntil.After(time.Now()) {
@@ -103,6 +116,15 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	}
 	if a.Git != nil && a.Git.Fence != "" && a.Git.Fence != r.Grant.Fence {
 		return a.hold(w)
+	}
+	if a.requiresDelivery() {
+		if !a.sameProfile(w) || a.Git.Fence == "" || a.Git.Result.SHA256 == "" || !time.Now().Before(a.Due) {
+			return a.interrupt(w)
+		}
+		if a.Stage == "delivering" {
+			s.startDelivery(w, a, *r.Grant)
+			return nil
+		}
 	}
 	if a.Stage == "finishing" {
 		// Finish is idempotent and Lookup has proved the same grant is still active.
@@ -164,15 +186,29 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	if e != nil {
 		return a.hold(w)
 	}
-	a.Stage = "finishing"
 	a.ReportID = a.Outcome.ReportID
 	a.Status = "delivering"
+	if a.requiresDelivery() && a.Stage == "verifying" {
+		a.Git.PreliminaryID = a.ReportID
+		a.Stage = "delivering"
+		return w.save()
+	}
+	a.Stage = "finishing"
 	if e = w.save(); e != nil {
 		return e
 	}
 	return a.finish(ctx, w, *r.Grant)
 }
 func (a *attempt) finish(ctx context.Context, w *Worker, g t.Grant) error {
+	if a.requiresDelivery() {
+		if !a.sameProfile(w) || !time.Now().Before(a.Due) || !g.ValidUntil.After(time.Now()) ||
+			!confirmed(a.Claim.AttemptID, a.Git.Receipts) || a.ReportID == a.Git.PreliminaryID {
+			return a.interrupt(w)
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, a.Due)
+		defer cancel()
+	}
 	_, e := w.provisioner.execution.Finish(ctx, a.write("finish"), g, a.Outcome)
 	if e != nil {
 		return a.hold(w)

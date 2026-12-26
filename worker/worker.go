@@ -31,6 +31,7 @@ type Ports struct {
 	Sessions st.SessionStorage
 	Reports  st.TaskReports
 	Blobs    st.BlobStore
+	Delivery DeliveryGate
 }
 type Worker struct {
 	mu              sync.Mutex
@@ -209,7 +210,11 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 			return nil, e
 		}
 	}
-	w.supervisor = Supervisor{limit: c.Worker.MaxContractors, demo: profile.Demo, contractor: profile.Contractor, jobs: make(map[string]*process), enabled: profile.Contractor != nil || c.DemoEnabled()}
+	w.supervisor = Supervisor{
+		limit: c.Worker.MaxContractors, demo: profile.Demo, contractor: profile.Contractor,
+		jobs: make(map[string]*process), deliveries: make(map[string]*deliveryWait),
+		enabled: profile.Contractor != nil || c.DemoEnabled(),
+	}
 	w.provisioner = Provisioner{catalog: ports.Tasks, execution: ports.Tasks}
 	if e = w.tick(ctx); e != nil {
 		return nil, e
@@ -218,11 +223,17 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 	return w, nil
 }
 func (w *Worker) Close() {
+	for _, wait := range w.supervisor.deliveries {
+		wait.cancel()
+	}
 	for _, job := range w.supervisor.jobs {
 		job.cancel()
 	}
 	for _, job := range w.supervisor.jobs {
 		<-job.done
+	}
+	for _, wait := range w.supervisor.deliveries {
+		<-wait.done
 	}
 	for i := len(w.closeFns) - 1; i >= 0; i-- {
 		w.closeFns[i]()

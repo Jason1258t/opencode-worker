@@ -43,6 +43,9 @@ func (a *attempt) record(ctx context.Context, w *Worker, complete bool) error {
 		event.Text = "Contractor: " + a.Git.Commit + " (" + a.Git.Isolation + ")"
 		if complete {
 			event.Text = "Contractor: " + a.Outcome.Status + " (" + a.Git.Result.Reason + ")"
+			if a.requiresDelivery() {
+				event.Text = "Contractor: verification passed"
+			}
 		}
 	}
 	if e := w.ports.Logs.Append(ctx, event); e != nil {

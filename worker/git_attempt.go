@@ -20,6 +20,8 @@ import (
 type gitJob struct {
 	ProfileID, Commit, Isolation, Fence string
 	Result                              runner.Result
+	DeliveryID, PreliminaryID           string
+	Receipts                            []st.Receipt
 }
 
 func (s *Supervisor) allows(ctx context.Context, c t.Catalog, project string) bool {
@@ -100,9 +102,7 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.
 func (s *Supervisor) poll(w *Worker, a *attempt) error {
 	job := s.jobs[a.Claim.AttemptID]
 	if job == nil {
-		a.Stage = "interrupted"
-		a.Status = "unknown"
-		return w.save()
+		return a.interrupt(w)
 	}
 	if a.Cancel {
 		job.cancel()
@@ -113,9 +113,7 @@ func (s *Supervisor) poll(w *Worker, a *attempt) error {
 		a.Git.Result = result
 		a.Ended = time.Now().UTC()
 		if result.Reason == "lease_lost" {
-			a.Stage = "interrupted"
-			a.Status = "unknown"
-			return w.save()
+			return a.interrupt(w)
 		}
 		a.Outcome = t.Outcome{Status: "failed", ReportID: "r" + a.Claim.AttemptID}
 		if result.Reason == "passed" {
@@ -167,7 +165,9 @@ func (a *attempt) publishGit(ctx context.Context, w *Worker) error {
 		}
 		report.Receipts = append(report.Receipts, st.Receipt{OperationID: "verify-" + c.AttemptID, Kind: "other", Status: verdict, Evidence: strings.Join([]string{"Git tree", r.Tree, "on", a.Git.Commit, "profile", a.Git.ProfileID, r.Reason}, " ")})
 	}
-	if e := a.record(ctx, w, true); e != nil {
+	if len(a.Git.Receipts) > 0 {
+		report.Receipts = append(report.Receipts, a.Git.Receipts...)
+	} else if e := a.record(ctx, w, true); e != nil {
 		return e
 	}
 	return w.ports.Reports.Save(ctx, report)

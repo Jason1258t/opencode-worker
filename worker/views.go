@@ -58,12 +58,12 @@ func (w *Worker) session(ctx context.Context, a *attempt) (Object, error) {
 	}
 	return Object{"sessionId": s.SessionID, "attemptId": s.AttemptID, "resumable": s.Resumable, "lines": lines, "truncated": len(tail) > 1000}, nil
 }
-func (w *Worker) report(ctx context.Context, a *attempt) (Object, error) {
-	r, e := w.ports.Reports.Get(ctx, a.Claim.ProjectID, a.ReportID)
+func (w *Worker) report(ctx context.Context, a *attempt, id string) (Object, error) {
+	r, e := w.ports.Reports.Get(ctx, a.Claim.ProjectID, id)
 	if e != nil {
 		return nil, e
 	}
-	if r.AttemptID != a.Claim.AttemptID {
+	if r.ProjectID != a.Claim.ProjectID || r.ReportID != id || r.AttemptID != a.Claim.AttemptID {
 		return nil, ErrForbidden
 	}
 	receipts := []Object{}
@@ -115,7 +115,7 @@ func (w *Worker) Snapshot(ctx context.Context) ([]Frame, error) {
 			frames = append(frames, Frame{"session.upsert", s})
 		}
 		if a.ReportID != "" {
-			r, e := w.report(ctx, a)
+			r, e := w.report(ctx, a, a.ReportID)
 			if e != nil {
 				return nil, e
 			}
@@ -269,8 +269,8 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 			if q.Op == "session tail" && first == a.SessionID {
 				return w.session(ctx, a)
 			}
-			if q.Op == "report show" && first == a.ReportID {
-				return w.report(ctx, a)
+			if q.Op == "report show" && (first == a.ReportID || a.Git != nil && first == a.Git.PreliminaryID) {
+				return w.report(ctx, a, first)
 			}
 			if q.Op == "logs" && first == a.Claim.AttemptID {
 				events, _, e := w.ports.Logs.Read(ctx, a.Claim.ProjectID, first, "", 1000)

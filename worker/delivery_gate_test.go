@@ -1,0 +1,333 @@
+package worker
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	st "forge.local/contracts/storage/v1"
+	ts "forge.local/contracts/taskservice/v1"
+	"forge.local/worker/config"
+	"forge.local/worker/tasksqlite"
+)
+
+type testGate struct {
+	id    string
+	check func(context.Context, [4]string) ([]st.Receipt, error)
+}
+
+func (g testGate) Identity() string { return g.id }
+func (g testGate) Check(ctx context.Context, project, task, attempt, sha string) ([]st.Receipt, error) {
+	return g.check(ctx, [4]string{project, task, attempt, sha})
+}
+
+type deliveryFixture struct {
+	w             *Worker
+	cfg           config.Config
+	remote        *lostReply
+	parent, child ts.Key
+}
+
+func (f *deliveryFixture) open(t *testing.T, gate DeliveryGate) *attempt {
+	t.Helper()
+	if f.w != nil {
+		f.w.Close()
+		f.w = nil
+	}
+	w, err := Open(t.Context(), f.cfg, Ports{Tasks: f.remote, Delivery: gate})
+	must(t, err)
+	f.w = w
+	if len(w.durable.Attempts) != 1 {
+		t.Fatal("expected one attempt", len(w.durable.Attempts))
+	}
+	return w.durable.Attempts[0]
+}
+
+func (f *deliveryFixture) until(t *testing.T, stage string) *attempt {
+	t.Helper()
+	a := f.w.durable.Attempts[0]
+	deadline := time.Now().Add(10 * time.Second)
+	if a.Stage == "running" {
+		deadline = a.Due
+	}
+	for a.Stage != stage {
+		if time.Now().After(deadline) {
+			t.Fatalf("waiting for %s, got %s (%s, %s)", stage, a.Stage, a.Status, a.Git.Result.Reason)
+		}
+		must(t, f.w.tick(t.Context()))
+		time.Sleep(5 * time.Millisecond)
+	}
+	return a
+}
+
+func (f *deliveryFixture) statuses(t *testing.T, parent, child string) {
+	t.Helper()
+	for key, status := range map[ts.Key]string{f.parent: parent, f.child: child} {
+		task, err := f.remote.Get(t.Context(), key)
+		must(t, err)
+		if task.Status != status {
+			t.Fatalf("task %v: got %s, want %s", key, task.Status, status)
+		}
+	}
+}
+
+// Real local Git, runner, SQLite authority, history and blob store. Only the
+// independent delivery reader and loss of the Finish reply are simulated.
+func pendingDelivery(t *testing.T, gate testGate) *deliveryFixture {
+	t.Helper()
+	ctx, dir := t.Context(), t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	must(t, os.Mkdir(repo, 0700))
+	git := func(args ...string) string {
+		cmd := exec.CommandContext(ctx, "/usr/bin/git", args...)
+		cmd.Dir, cmd.Env = repo, []string{"HOME=" + dir, "GIT_CONFIG_NOSYSTEM=1", "PATH=/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatal(err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "--template=")
+	git("-c", "user.name=fixture", "-c", "user.email=test@invalid", "commit", "--allow-empty", "-m", "base")
+	path := filepath.Join(dir, "worker.yaml")
+	must(t, config.Init(path))
+	b, err := os.ReadFile(path)
+	must(t, err)
+	must(t, os.WriteFile(path, []byte(strings.Replace(string(b), "modules: []", "modules: [{id: contractor, enabled: true, configFile: contractor.yaml}]", 1)), 0600))
+	profile := `version: 1
+projectId: site
+repository: ./repo
+commit: "%s"
+isolation: trusted
+timeoutMs: 90000
+paths: [answer.txt]
+argv: [/usr/bin/tee, answer.txt]
+verifyArgv: [/usr/bin/grep, ACCEPT, answer.txt]
+envAllow: []
+`
+	must(t, os.WriteFile(filepath.Join(dir, "contractor.yaml"), []byte(fmt.Sprintf(profile, git("rev-parse", "HEAD"))), 0600))
+	cfg, err := config.Load(path)
+	must(t, err)
+	db, err := tasksqlite.Open(filepath.Join(dir, "tasks"))
+	must(t, err)
+	t.Cleanup(func() { db.Close() })
+	write := func(key string) ts.Write { return ts.Write{ActorID: "owner", IdempotencyKey: key} }
+	_, err = db.RegisterProject(ctx, write("p"), "site", repo)
+	must(t, err)
+	a, err := db.Create(ctx, write("a"), "site", ts.Fields{Title: "ACCEPT"})
+	must(t, err)
+	bTask, err := db.Create(ctx, write("b"), "site", ts.Fields{Title: "next", DependsOn: []string{a.TaskID}})
+	must(t, err)
+	_, err = db.Enqueue(ctx, write("qb"), bTask.Key, 1)
+	must(t, err)
+	_, err = db.Enqueue(ctx, write("qa"), a.Key, 1)
+	must(t, err)
+	f := &deliveryFixture{cfg: cfg, remote: &lostReply{TaskService: db.ForWorker("home")}, parent: a.Key, child: bTask.Key}
+	t.Cleanup(func() {
+		if f.w != nil {
+			f.w.Close()
+		}
+	})
+	start := f.open(t, gate)
+	if start.Stage != "running" || start.Git.DeliveryID != gate.id {
+		t.Fatal("delivery profile was not pinned before launch")
+	}
+	_, err = f.w.Apply(Command{ID: "pause", Actor: "local", Action: "pause"}, true, nil)
+	must(t, err)
+	f.until(t, "delivering")
+	f.statuses(t, "running", "blocked")
+	return f
+}
+
+func TestDeliveryRestartAndLostFinish(t *testing.T) {
+	ctx := t.Context()
+	calls := make(chan [4]string, 2)
+	first := true
+	gate := testGate{"delivery-v1", func(ctx context.Context, key [4]string) ([]st.Receipt, error) {
+		calls <- key
+		if first {
+			first = false
+			return nil, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	f := pendingDelivery(t, gate)
+	a := f.w.durable.Attempts[0]
+	pre, err := f.w.ports.Reports.Get(ctx, "site", a.ReportID)
+	must(t, err)
+	if a.Status != "delivering" || pre.Verification != "passed" || len(pre.Receipts) != 2 || len(pre.Artifacts) != 1 || f.w.Status().Reserved != 1 || f.w.Status().Active != 0 {
+		t.Fatal("invalid preliminary report", pre)
+	}
+	obj := pre.Artifacts[0]
+	got, err := f.w.Local(ctx, Request{Version: 1, WorkerID: "home", Op: "artifact get", Args: []string{obj.ArtifactID}})
+	must(t, err)
+	if got.(File).Meta != obj || fmt.Sprintf("%x", sha256.Sum256(got.(File).Data)) != pre.PackageID {
+		t.Fatal("downloaded different package")
+	}
+	must(t, f.w.tick(ctx))
+	want := [4]string{"site", f.parent.TaskID, a.Claim.AttemptID, pre.PackageID}
+	for range 2 {
+		select {
+		case got := <-calls:
+			if got != want {
+				t.Fatal("unexpected gate identity", got)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("missing confirmation check")
+		}
+	}
+	must(t, f.w.tick(ctx))
+	frames, err := f.w.Snapshot(ctx)
+	must(t, err)
+	if frames[len(frames)-1].Value.(Object)["reportId"] != pre.ReportID || f.remote.calls != 0 {
+		t.Fatal("preliminary report missing or premature Finish")
+	}
+	f.statuses(t, "running", "blocked")
+	proof := []st.Receipt{{OperationID: "one", Kind: "branch", Status: "confirmed"}, {OperationID: "two", Kind: "release", Status: "confirmed", Evidence: "read back"}}
+	gate.check = func(_ context.Context, key [4]string) ([]st.Receipt, error) {
+		if key != want {
+			return nil, ts.ErrConflict
+		}
+		return proof, nil
+	}
+	restarted := f.open(t, gate)
+	if restarted.Due != a.Due || restarted.Workspace != a.Workspace || restarted.ReportID != pre.ReportID || !f.w.Status().Paused {
+		t.Fatal("lost original reservation")
+	}
+	f.until(t, "confirmed")
+	// Simulate restart between receipt checkpoint and immutable final report.
+	gate.check = nil
+	f.open(t, gate)
+	final := f.until(t, "finishing")
+	if f.remote.calls != 1 || final.Status != "unknown" || final.ReportID == pre.ReportID {
+		t.Fatal("missing uncertain Finish")
+	}
+	f.statuses(t, "done", "queued")
+	final.NextCheck = time.Time{}
+	must(t, f.w.save())
+	closed := f.open(t, gate)
+	if closed.Status != "completed" || f.remote.calls != 1 || f.w.Status().Reserved != 0 || !f.w.Status().Paused {
+		t.Fatal("Finish or execution replayed")
+	}
+	after, err := f.w.ports.Reports.Get(ctx, "site", pre.ReportID)
+	must(t, err)
+	if !reflect.DeepEqual(after, pre) {
+		t.Fatal("mutated preliminary report")
+	}
+	_, err = f.w.Local(ctx, Request{Version: 1, WorkerID: "home", Op: "report show", Args: []string{pre.ReportID}})
+	must(t, err)
+	report, err := f.w.ports.Reports.Get(ctx, "site", closed.ReportID)
+	must(t, err)
+	if report.PackageID != pre.PackageID || !slices.Equal(report.Artifacts, pre.Artifacts) || !slices.Equal(report.Receipts, append(pre.Receipts, proof...)) {
+		t.Fatal("wrong final evidence", report)
+	}
+	res, err := f.remote.Lookup(ctx, f.parent, a.Claim.Generation, a.Claim.AttemptID)
+	must(t, err)
+	if res.Outcome == nil || res.Outcome.ReportID != report.ReportID {
+		t.Fatal("wrong Finish report")
+	}
+}
+
+func TestDeliveryWaitRenewsAndStopsWithinBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := ts.Grant{Claim: ts.Claim{WorkerID: "home", AttemptID: "one", Generation: 1}, Fence: "bound", ValidUntil: time.Now().Add(14 * time.Second)}
+		port := &leasePort{reply: func(int) (ts.Resolution, error) {
+			next := g
+			next.ValidUntil = next.ValidUntil.Add(time.Minute)
+			return ts.Resolution{Status: "active", Grant: &next}, nil
+		}}
+		gate := testGate{"v1", func(ctx context.Context, _ [4]string) ([]st.Receipt, error) {
+			<-ctx.Done()
+			return []st.Receipt{{OperationID: "late", Kind: "branch", Status: "confirmed"}}, nil
+		}}
+		w := &Worker{ports: Ports{Delivery: gate}, provisioner: Provisioner{execution: port}}
+		s := Supervisor{deliveries: make(map[string]*deliveryWait)}
+		a := &attempt{Due: time.Now().Add(9 * time.Second), Git: &gitJob{DeliveryID: gate.id}}
+		s.startDelivery(w, a, g)
+		if got := <-s.deliveries[g.AttemptID].done; got != nil || time.Now() != a.Due || len(port.writes) != 1 || port.read != 1 {
+			t.Fatal("late success or missed renewal", got, port.writes, port.read, time.Now(), a.Due)
+		}
+	})
+}
+
+func TestDeliveryRefusesUnconfirmedOrChangedProfile(t *testing.T) {
+	gate := testGate{id: "original"}
+	f := pendingDelivery(t, gate)
+	// Exercise recovery from the same immutable patch and pre-check checkpoint.
+	// None of these cases is allowed to change the authority or the workspace.
+	pending := *f.w.durable.Attempts[0]
+	for _, mode := range []string{"error", "partial", "disabled", "changed", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			a := pending
+			f.w.durable.Attempts[0] = &a
+			var next DeliveryGate = gate
+			switch mode {
+			case "error", "partial":
+				next = testGate{gate.id, func(context.Context, [4]string) ([]st.Receipt, error) {
+					proof := []st.Receipt{{OperationID: "one", Kind: "merge", Status: "confirmed"}}
+					if mode == "error" {
+						return proof, ts.ErrUnknown
+					}
+					return append(proof, st.Receipt{OperationID: "two", Kind: "release", Status: "unknown"}), nil
+				}}
+			case "disabled":
+				next = nil
+			case "changed":
+				next = testGate{id: "replacement"}
+			case "expired":
+				a.Due = time.Now().Add(-time.Second)
+			}
+			must(t, f.w.save())
+			f.open(t, next)
+			f.until(t, "interrupted")
+			stopped := f.open(t, gate)
+			if stopped.Status != "unknown" || stopped.Stage != "interrupted" || stopped.ReportID != a.ReportID || f.remote.calls != 0 || len(f.w.supervisor.jobs) != 0 || len(f.w.supervisor.deliveries) != 0 {
+				t.Fatal("unsafe resume", stopped.Status, stopped.Stage)
+			}
+			if _, err := os.Stat(a.Workspace); err != nil {
+				t.Fatal("workspace was removed", err)
+			}
+			f.statuses(t, "running", "blocked")
+		})
+	}
+}
+
+func TestDeliveryRechecksOwnershipAfterConfirmation(t *testing.T) {
+	gate := testGate{"v1", func(context.Context, [4]string) ([]st.Receipt, error) {
+		return []st.Receipt{{OperationID: "one", Kind: "merge", Status: "confirmed"}}, nil
+	}}
+	f := pendingDelivery(t, gate)
+	a := f.until(t, "confirmed")
+	current, err := f.remote.Lookup(t.Context(), a.Claim.Key, a.Claim.Generation, a.Claim.AttemptID)
+	must(t, err)
+	for _, mode := range []string{"owner", "generation", "fence"} {
+		grant := *current.Grant
+		switch mode {
+		case "owner":
+			grant.WorkerID = "another"
+		case "generation":
+			grant.Generation++
+		case "fence":
+			grant.Fence = "another"
+		}
+		f.w.provisioner.execution = &leasePort{Execution: f.remote, reply: func(int) (ts.Resolution, error) {
+			return ts.Resolution{Status: "active", Grant: &grant}, nil
+		}}
+		a.NextCheck = time.Time{}
+		must(t, f.w.tick(t.Context()))
+		if a.Status != "unknown" || a.ReportID != a.Git.PreliminaryID || f.remote.calls != 0 {
+			t.Fatal("accepted changed " + mode)
+		}
+		f.statuses(t, "running", "blocked")
+	}
+}
