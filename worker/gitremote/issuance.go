@@ -1,6 +1,7 @@
 package gitremote
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -9,10 +10,21 @@ import (
 	"time"
 )
 
+func issuanceBudget(ctx context.Context) error {
+	deadline, limited := ctx.Deadline()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if limited && time.Until(deadline) < tokenRequestTimeout {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // All clients of one installation/repository share an operator-owned
 // directory on a persistent local filesystem. Neither an HTTP timeout nor
 // restarting the dispatcher can establish that a token was never issued.
-func (a App) withIssuance(action string, issue func() (string, error)) (string, error) {
+func (a App) withIssuance(ctx context.Context, action string, issue func(context.Context) (string, error)) (string, error) {
 	path := os.Getenv("FS_GITHUB_STATE")
 	if !filepath.IsAbs(path) || path != filepath.Clean(path) {
 		return "", errApp
@@ -40,6 +52,14 @@ func (a App) withIssuance(action string, issue func() (string, error)) (string, 
 		return "", errApp
 	}
 	name := fmt.Sprintf("issuance-%d-%d.pending", a.InstallationID, a.RepositoryID)
+	if budgetErr := issuanceBudget(ctx); budgetErr != nil {
+		// A previous operation may already have crossed the transport boundary.
+		// Do not create a new marker just to discover whether one exists.
+		if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return "", ErrAppTokenUnknown
+		}
+		return "", budgetErr
+	}
 	marker, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -53,11 +73,24 @@ func (a App) withIssuance(action string, issue func() (string, error)) (string, 
 	if errors.Join(writeErr, statErr, marker.Sync(), dir.Sync()) != nil {
 		return "", ErrAppTokenUnknown
 	}
-	token, err := issue()
-	if err != nil && !errors.Is(err, errAppDenied) {
-		return "", ErrAppTokenUnknown
+	// Sync can consume the remaining parent budget. Start the POST timer
+	// only now, and check the parent again immediately before dispatch.
+	post, cancel := context.WithTimeout(ctx, tokenRequestTimeout)
+	defer cancel()
+	var token string
+	err = issuanceBudget(ctx)
+	if err == nil {
+		err = post.Err()
 	}
-	// Only a validated response or definite rejection clears the barrier.
+	if err == nil {
+		token, err = issue(post)
+		// From this point cancellation does not prove non-delivery.
+		if err != nil && !errors.Is(err, errAppDenied) {
+			return "", ErrAppTokenUnknown
+		}
+	}
+	// A local refusal before dispatch can clear only our own marker,
+	// just like a validated response or a definite rejection.
 	// Keep the marker descriptor open until the name has been reconciled.
 	current, statErr := root.Lstat(name)
 	if statErr != nil || !os.SameFile(original, current) || root.Remove(name) != nil || dir.Sync() != nil {

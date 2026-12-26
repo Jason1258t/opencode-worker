@@ -131,8 +131,12 @@ func appScope(action string) map[string]string {
 	return nil
 }
 
+const tokenRequestTimeout = 12 * time.Second
+
 // Token requests a new installation token for a single operation. The caller
 // must establish its own authorization before supplying the slug and action.
+// A bounded caller must leave a full tokenRequestTimeout before dispatch.
+// ErrAppTokenUnknown takes precedence over cancellation for a pending issue.
 func (a App) Token(ctx context.Context, slug, permission string) (string, error) {
 	transport := &http.Transport{TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 10 * time.Second, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
@@ -141,7 +145,7 @@ func (a App) Token(ctx context.Context, slug, permission string) (string, error)
 
 func (a App) issue(ctx context.Context, slug, action string, transport http.RoundTripper) (string, error) {
 	scope := appScope(action)
-	if len(scope) == 0 || !appSlug.MatchString(slug) || strings.Contains(slug, "..") || ctx.Err() != nil {
+	if len(scope) == 0 || !appSlug.MatchString(slug) || strings.Contains(slug, "..") {
 		return "", errApp
 	}
 	jwt, err := a.jwt(time.Now())
@@ -152,8 +156,6 @@ func (a App) issue(ctx context.Context, slug, action string, transport http.Roun
 	if err != nil {
 		return "", errApp
 	}
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
 	url := "https://api.github.com/app/installations/" + strconv.FormatInt(a.InstallationID, 10) + "/access_tokens"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
@@ -164,8 +166,8 @@ func (a App) issue(ctx context.Context, slug, action string, transport http.Roun
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
 	req.Header.Set("Authorization", "Bearer "+jwt)
-	return a.withIssuance(action, func() (string, error) {
-		return a.exchangeToken(req, transport, slug, scope)
+	return a.withIssuance(ctx, action, func(post context.Context) (string, error) {
+		return a.exchangeToken(req.WithContext(post), transport, slug, scope)
 	})
 }
 
