@@ -1411,3 +1411,11 @@ dialog > p {
     letter-spacing: -0.25px;
   }
 }
+.repository {
+  flex-shrink: 0;
+}
+@media (max-width: 1500px) {
+  .repository span {
+    display: none;
+  }
+}

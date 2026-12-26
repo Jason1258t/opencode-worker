@@ -1,3 +1,4 @@
+import { Repositories } from './Repositories'
 import { Office } from './Office'
 import { createRoot } from 'react-dom/client'
 import { useEffect, useState } from 'react'
@@ -5,6 +6,7 @@ import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tan
 import {
   Building2,
   FlaskConical,
+  GitFork,
   Layers3,
   ListTodo,
   Plus,
@@ -133,6 +135,7 @@ function Workspace({
   }, [])
   const [mobile, show] = useState(false)
 
+  const [repositories, manage] = useState(false)
   const [create, form] = useState(false)
   const [worker, pick] = useState('')
   const items = tasks.data?.items ?? []
@@ -231,6 +234,17 @@ function Workspace({
             ))}
           </Select>
         )}
+        {!demo && workspace && (
+          <button
+            className={s.repository}
+            aria-label="Репозитории проектов"
+            title="Репозитории проектов"
+            onClick={() => manage(true)}
+          >
+            <GitFork />
+            <span>Репозитории</span>
+          </button>
+        )}
         <nav>
           <button
             aria-pressed={section === 'tasks'}
@@ -297,7 +311,14 @@ function Workspace({
       ) : section === 'workers' ? (
         (workerError ?? <WorkerList workers={workers.data!.items} tasks={items} open={open} />)
       ) : !project ? (
-        <p className={s.empty}>Нет доступных проектов</p>
+        <div className={s.empty}>
+          Нет доступных проектов
+          {!demo && (
+            <button className={s.outline} onClick={() => manage(true)}>
+              Подключить репозиторий
+            </button>
+          )}
+        </div>
       ) : tasks.error ? (
         <ErrorBox error={tasks.error} retry={tasks.refetch} />
       ) : tasks.isPending ? (
@@ -336,6 +357,18 @@ function Workspace({
             </>
           )}
         </main>
+      )}
+      {repositories && (
+        <Repositories
+          projectId={p}
+          close={() => manage(false)}
+          select={(id) => {
+            manage(false)
+            select(id)
+            view('tasks')
+            show(false)
+          }}
+        />
       )}
       {create && (
         <Editor
