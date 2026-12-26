@@ -1,0 +1,327 @@
+// Package delivery binds a local review to one immutable package and delivery plan.
+package delivery
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	st "forge.local/contracts/storage/v1"
+)
+
+var (
+	ErrDenied      = errors.New("delivery: missing or invalid authorization")
+	ErrConflict    = errors.New("delivery: conflicting order or destination")
+	ErrUnknown     = errors.New("delivery: effect unconfirmed, reconcile before further action")
+	ErrUnsupported = errors.New("delivery: adapter unavailable")
+	ErrDigest      = errors.New("delivery: package SHA-256 mismatch")
+	id             = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	digest         = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+const MaxBytes = 8 << 20
+
+type Step struct {
+	Kind   string `json:"kind"`
+	Target string `json:"target"`
+	Ref    string `json:"ref,omitempty"`
+}
+
+// Steps are mandatory and ordered. Omitted kinds are forbidden.
+type Profile struct {
+	Version   int    `json:"version"`
+	ProjectID string `json:"projectId"`
+	Reviewer  string `json:"reviewer"`
+	Publisher string `json:"publisher"`
+	Steps     []Step `json:"steps"`
+}
+
+type Order struct {
+	ID        string    `json:"id"`
+	ProjectID string    `json:"projectId"`
+	Owner     string    `json:"owner"`
+	ExpiresAt time.Time `json:"expiresAt"`
+	SHA256    string    `json:"sha256"`
+}
+
+type AcceptanceOrder struct {
+	Order
+	TaskID    string `json:"taskId,omitempty"`
+	AttemptID string `json:"attemptId,omitempty"`
+}
+
+type DeliveryOrder struct {
+	Order
+	AcceptanceID string   `json:"acceptanceId"`
+	Actions      []string `json:"actions"`
+}
+
+type Decision struct {
+	Order         AcceptanceOrder `json:"order"`
+	ProfileSHA256 string          `json:"profileSha256"`
+	Accepted      bool            `json:"accepted"`
+	Reason        string          `json:"reason"`
+	Check         string          `json:"check"`
+	At            time.Time       `json:"at"`
+}
+
+type Record struct {
+	Steps    []Step         `json:"steps"`
+	Decision Decision       `json:"decision"`
+	Delivery *DeliveryOrder `json:"delivery,omitempty"`
+	Receipts []st.Receipt   `json:"receipts,omitempty"`
+}
+
+type Request struct {
+	Step
+	OperationID, ProjectID, SHA256 string
+}
+
+// Inspect returns empty evidence only for authoritative absence. Return
+// ErrConflict for an occupied target, any other error for inconclusive reads.
+// Evidence must be safe to persist. Apply's response is never proof of delivery.
+type Adapter interface {
+	Inspect(context.Context, Request) (evidence string, err error)
+	Apply(context.Context, Request, []byte) error
+}
+
+type Service struct {
+	StateDir string
+	Adapters map[string]Adapter
+}
+
+func (p Profile) fingerprint() string {
+	data, _ := json.Marshal(p)
+	return sum(data)
+}
+
+func sum(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+
+func (p Profile) valid() bool {
+	if p.Version != 1 || !id.MatchString(p.ProjectID) || !id.MatchString(p.Reviewer) || !id.MatchString(p.Publisher) || len(p.Steps) == 0 {
+		return false
+	}
+	seen := map[string]bool{}
+	for i, step := range p.Steps {
+		switch step.Kind {
+		case "branch", "release":
+			if step.Ref == "" {
+				return false
+			}
+		case "pr", "merge", "deploy", "terminal":
+			if step.Ref != "" || step.Kind == "terminal" && i != len(p.Steps)-1 {
+				return false
+			}
+		default:
+			return false
+		}
+		if seen[step.Kind] || strings.TrimSpace(step.Target) == "" {
+			return false
+		}
+		seen[step.Kind] = true
+	}
+	return true
+}
+
+func (o Order) authorized(p Profile, actor, role string) bool {
+	return p.valid() && o.ProjectID == p.ProjectID && o.Owner == role && actor == role && id.MatchString(o.ID) && digest.MatchString(o.SHA256)
+}
+
+// Read once into a private snapshot. No adapter ever reopens the input path.
+func snapshot(path, want string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > MaxBytes {
+		return nil, errors.New("expected a regular package up to 8 MiB")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, MaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxBytes || sum(b) != want {
+		return nil, ErrDigest
+	}
+	return b, nil
+}
+
+// Review requires an explicit human verdict in addition to the integrity check.
+func (s Service) Review(p Profile, o AcceptanceOrder, actor, path string, accept bool, reason string) (Record, error) {
+	if !o.authorized(p, actor, p.Reviewer) || o.TaskID != "" && !id.MatchString(o.TaskID) || o.AttemptID != "" && !id.MatchString(o.AttemptID) || strings.TrimSpace(reason) == "" || len(reason) > 512 {
+		return Record{}, ErrDenied
+	}
+	if _, err := snapshot(path, o.SHA256); err != nil {
+		return Record{}, err
+	}
+	return s.withRecord(p.ProjectID, o.ID, func(r *Record, save func() error) error {
+		d := Decision{o, p.fingerprint(), accept, reason, "sha256-v1", time.Now().UTC()}
+		if r.Decision.Order.ID != "" {
+			d.At = r.Decision.At
+			if !equal(d, r.Decision) {
+				return ErrConflict
+			}
+			return nil
+		}
+		if !d.At.Before(o.ExpiresAt) {
+			return ErrDenied
+		}
+		r.Steps = slices.Clone(p.Steps)
+		r.Decision = d
+		return save()
+	})
+}
+
+func (s Service) Status(project, acceptance string) (Record, error) {
+	return s.withRecord(project, acceptance, func(r *Record, _ func() error) error {
+		if r.Decision.Order.ID == "" {
+			return os.ErrNotExist
+		}
+		return nil
+	})
+}
+
+// Deliver runs the ordered plan.
+func (s Service) Deliver(ctx context.Context, p Profile, o DeliveryOrder, actor, path string) (Record, error) {
+	return s.run(ctx, p, o, actor, path, false)
+}
+
+// Reconcile only reads destinations, even when the package has disappeared
+// or the original authority to write has expired.
+func (s Service) Reconcile(ctx context.Context, p Profile, o DeliveryOrder, actor string) (Record, error) {
+	return s.run(ctx, p, o, actor, "", true)
+}
+
+func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, path string, readOnly bool) (Record, error) {
+	if !o.authorized(p, actor, p.Publisher) || !id.MatchString(o.AcceptanceID) || o.ID == o.AcceptanceID || len(o.Actions) != len(p.Steps) {
+		return Record{}, ErrDenied
+	}
+	for i, step := range p.Steps {
+		if o.Actions[i] != step.Kind {
+			return Record{}, ErrDenied
+		}
+	}
+	return s.withRecord(p.ProjectID, o.AcceptanceID, func(r *Record, save func() error) error {
+		d := r.Decision
+		if !d.Accepted || d.ProfileSHA256 != p.fingerprint() || !slices.Equal(r.Steps, p.Steps) || d.Order.SHA256 != o.SHA256 || d.Order.Owner != p.Reviewer {
+			return ErrDenied
+		}
+		expires := o.ExpiresAt
+		if d.Order.ExpiresAt.Before(expires) {
+			expires = d.Order.ExpiresAt
+		}
+		if r.Delivery != nil && !equal(*r.Delivery, o) {
+			return ErrConflict
+		}
+		var data []byte
+		if !readOnly {
+			if !time.Now().Before(expires) {
+				return ErrDenied
+			}
+			var err error
+			data, err = snapshot(path, o.SHA256)
+			if err != nil {
+				return err
+			}
+		}
+		if r.Delivery == nil {
+			if readOnly {
+				return os.ErrNotExist
+			}
+			r.Delivery = &o
+			for _, step := range p.Steps {
+				key := sum([]byte(p.ProjectID + "/" + o.AcceptanceID + "/" + o.ID + "/" + step.Kind))
+				r.Receipts = append(r.Receipts, st.Receipt{Kind: step.Kind, OperationID: key, Status: "pending"})
+			}
+			if err := save(); err != nil {
+				return err
+			}
+		}
+		if len(r.Receipts) != len(p.Steps) {
+			return ErrConflict
+		}
+		for i, step := range p.Steps {
+			receipt := &r.Receipts[i]
+			if receipt.Kind != step.Kind {
+				return ErrConflict
+			}
+			if receipt.Status != "pending" && receipt.Status != "unknown" && receipt.Status != "confirmed" {
+				return ErrConflict
+			}
+			if readOnly && receipt.Status == "pending" {
+				return nil
+			}
+			a := s.Adapters[step.Kind]
+			if a == nil {
+				return fmt.Errorf("%w: %s", ErrUnsupported, step.Kind)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			req := Request{step, receipt.OperationID, p.ProjectID, o.SHA256}
+			if err := advance(ctx, a, req, receipt, data, expires, save); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func advance(ctx context.Context, a Adapter, req Request, receipt *st.Receipt, data []byte, expires time.Time, save func() error) error {
+	evidence, err := a.Inspect(ctx, req)
+	if receipt.Status == "confirmed" {
+		if err != nil {
+			return err
+		}
+		if evidence == "" || evidence != receipt.Evidence {
+			return ErrConflict
+		}
+		return nil
+	}
+	if receipt.Status == "pending" && err == nil && evidence == "" {
+		if !time.Now().Before(expires) {
+			return ErrDenied
+		}
+		// A crash from here on must never lead to a second Apply.
+		receipt.Status = "unknown"
+		if err = save(); err != nil {
+			return err
+		}
+		if !time.Now().Before(expires) {
+			return ErrDenied
+		}
+		_ = a.Apply(ctx, req, slices.Clone(data))
+		evidence, err = a.Inspect(ctx, req)
+	}
+	switch {
+	case errors.Is(err, ErrConflict):
+		receipt.Status = "failed"
+		if err = save(); err != nil {
+			return err
+		}
+		return ErrConflict
+	case receipt.Status == "unknown" && (err != nil || evidence == ""):
+		return ErrUnknown
+	case err != nil:
+		return err
+	case evidence == "" || len(evidence) > 512:
+		return ErrUnknown
+	default:
+		receipt.Status = "confirmed"
+		receipt.Evidence = evidence
+		return save()
+	}
+}
