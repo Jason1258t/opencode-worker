@@ -37,7 +37,7 @@ func TestSavedRouteRelay(t *testing.T) {
 				t.Error("wrong second model")
 			}
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintln(w, `{"type":"message"}`)
+			fmt.Fprintln(w, `{"type":"message","content":[]}`)
 		default:
 			t.Error("profile budget exceeded")
 		}

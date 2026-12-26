@@ -55,11 +55,21 @@ async function browserRun(page) {
     '-name', 'Limited', '-format', 'openai-chat', '-model', 'limited',
     '-url', process.env.FS_FIX_BASE_URL, '-key-ref', 'env:FS_FIX', '-enabled', 'save',
   ])
-  execFileSync(dir + '/library', [
-    '-db', dir + '/profiles.db', '-id', 'coding', '-connections', 'limited,local',
-    '-harness', 'opencode', '-fallback-on-limit', '-max-calls', '3',
-    '-timeout', long ? '100s' : '25s', 'route-save',
-  ])
+  await page.reload()
+  await btn('Подключения').click()
+  await btn('Маршруты').click()
+  await btn('Добавить маршрут').click()
+  const form = page.getByRole('dialog', { name: 'Новый маршрут' })
+  await form.getByLabel('ID маршрута').fill('coding')
+  const add = form.getByRole('combobox', { name: 'Добавить в цепочку', exact: true })
+  await add.selectOption('limited')
+  await add.selectOption('local')
+  await form.getByRole('checkbox', { name: 'Резерв при HTTP 429' }).check()
+  await form.getByLabel('Лимит вызовов').fill('3')
+  await form.getByLabel('Тайм-аут, с').fill(long ? '100' : '25')
+  await btn('Сохранить маршрут').click()
+  await expect(page.getByRole('article', { name: 'Маршрут coding' })).toBeVisible()
+  console.log('PASS saved route from Chromium through Backend')
   await btn('Задачи').click()
   await btn('Новая задача').click()
   await page.getByLabel('Название').fill('Create answer.txt containing ACCEPT')
@@ -76,9 +86,13 @@ async function browserRun(page) {
   const root = fs.realpathSync(dir)
   fs.writeFileSync(dir + '/delivery.json', JSON.stringify({
     version: 1, projectId: 'site', reviewer: 'qa', publisher: 'release',
+    patch: { baseCommit: git('rev-parse', 'HEAD'), files: {
+      'answer.txt': createHash('sha256').update('ACCEPT\n').digest('hex'),
+    } },
     steps: [
-      { kind: 'branch', target: root + '/bare.git', ref: 'results/task1' },
-      { kind: 'release', target: root + '/bare.git', ref: 'v1' },
+      { kind: 'merge', target: root + '/bare.git', ref: 'integration' },
+      { kind: 'branch', target: root + '/bare.git', ref: 'results/{attempt}' },
+      { kind: 'release', target: root + '/bare.git', ref: 'v-{attempt}' },
       { kind: 'deploy', target: root + '/stage' },
     ],
   }))
@@ -133,6 +147,18 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
   )
   const env = { ...process.env, FS_CONFIG: cfg }
   const start = () => spawn(dir + '/forge', ['serve'], { env, stdio: 'inherit' })
+  fs.writeFileSync(dir + '/dispatch.json', JSON.stringify({
+    project: 'site', contractor: 'coder', destination: 'staging', autoApprovePatch: true,
+  }))
+  const startOffice = () => spawn(dir + '/dispatch', [
+    '-worker', cfg, '-roster', '../worker/office/example.json',
+    '-dir', dir + '/office', '-policy', dir + '/dispatch.json', '-postgres',
+  ], { cwd: __dirname, stdio: 'inherit', env: {
+    PATH: process.env.PATH, HOME: dir, FS_NATS_URL: process.env.FS_NATS_URL,
+    FS_NATS_TOKEN: process.env.FS_NATS_TOKEN,
+    FS_OFFICE_DB: 'host=' + dir + ' user=fs_office dbname=office sslmode=disable',
+  } })
+  let office
   let worker = start()
   let stopped = once(worker, 'exit')
   try {
@@ -175,17 +201,14 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
     assert.equal(attempt.status, 'delivering')
     assert.equal((await get(taskPath)).status, 'running')
     assert.ok(report.receipts.every((r) => r.kind === 'other'))
-    // No Worker observes the response. Only the durable journal and actual
-    // destinations will be available when this attempt resumes.
+    // No dispatcher was online at report time. Recover from the checkpoint
+    // and leave all Office, broker and delivery transitions to the services.
     worker.kill('SIGTERM')
     assert.equal((await stopped)[0], 0)
-    fs.writeFileSync(dir + '/worker.patch', patch)
-    execFileSync('./office-delivery.sh', [
-      dir + '/worker.patch', task.taskId, attempt.attemptId, file.sha256,
-    ], { cwd: __dirname, stdio: 'inherit' })
     assert.equal((await get(taskPath)).status, 'running')
     worker = start()
     stopped = once(worker, 'exit')
+    office = startOffice()
     let final
     await expect.poll(async () => {
       const { items } = await get(taskPath + '/attempts')
@@ -203,14 +226,28 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
     const download = await fetch(origin + '/api/v1/workers/home/artifacts/' + file.artifactId + '/content')
     assert.equal(download.status, 200)
     assert.deepEqual(Buffer.from(await download.arrayBuffer()), patch)
-    const proof = JSON.parse(fs.readFileSync(dir + '/verified.json', 'utf8'))
-    assert.deepEqual(confirmed.receipts.filter(r => r.kind !== 'other'), proof.receipts)
-    console.log('PASS delivery required before Finish, same attempt after restart, exact receipts')
-    execFileSync('python3', ['-I', 'office-stats.py', dir, task.taskId, attempt.attemptId, file.sha256],
-      { cwd: __dirname, stdio: 'inherit', env: { PATH: process.env.PATH, HOME: dir } })
+    const bare = (ref) => execFileSync('git', ['-C', dir + '/bare.git', 'show', ref])
+    assert.deepEqual(bare('refs/heads/results/' + final.attemptId + ':package.bin'), patch)
+    assert.deepEqual(bare('refs/tags/v-' + final.attemptId + ':package.bin'), patch)
+    assert.equal(bare('refs/heads/integration:answer.txt').toString(), 'ACCEPT\n')
+    assert.deepEqual(fs.readFileSync(dir + '/stage/package.bin'), patch)
+    const journal = () => JSON.parse(fs.readFileSync(dir + '/data/delivery/' +
+      createHash('sha256').update('site').digest('hex') + '.json'))[final.attemptId]
+    const receipts = journal().receipts.map(({ OperationID, Kind, Status, Evidence }) =>
+      ({ operationId: OperationID, kind: Kind, status: Status, evidence: Evidence }))
+    assert.deepEqual(receipts.map(r => r.kind), ['merge', 'branch', 'release', 'deploy'])
+    assert.ok(receipts.every(r => r.status === 'confirmed' && r.evidence))
+    assert.deepEqual(confirmed.receipts.filter(r => r.kind !== 'other'), receipts)
+    console.log('PASS JetStream, same attempt after Worker restart, verified Git tree, branch, tag and stage')
+    await expect.poll(async () => (await get('/operations')).orders.map(o => o.state),
+      { timeout: 15000 }).toEqual(['approved', 'approved'])
     const overview = await get('/operations')
     assert.equal(overview.projectId, 'site')
-    assert.deepEqual(overview.orders.map((o) => [o.id, o.state]), [['ship', 'approved'], ['verify', 'approved']])
+    const suffix = createHash('sha256').update(final.attemptId).digest('hex').slice(0,40)
+    assert.deepEqual(overview.orders.map(o => o.id), ['ship-' + suffix, 'verify-' + suffix])
+    fs.writeFileSync(dir + '/verified.json', JSON.stringify({ proof: createHash('sha256').update(JSON.stringify(journal().receipts)).digest('hex') }))
+    execFileSync('python3', ['-I', 'office-stats.py', dir, task.taskId, attempt.attemptId, file.sha256],
+      { cwd: __dirname, stdio: 'inherit', env: { PATH: process.env.PATH, HOME: dir } })
     assert.equal(overview.routes[0].id, 'coding')
     assert.ok(overview.routes[0].fallbackOnLimit)
     assert.ok(overview.modules.some((m) => m.id === 'contractor' && m.state === 'enabled'))
@@ -249,6 +286,11 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
       'PASS gateway → outbox → separate PostgreSQL database → Backend → Chromium',
     )
   } finally {
+    if (office?.exitCode === null) {
+      const closed = once(office, 'exit')
+      office.kill('SIGTERM')
+      await closed
+    }
     if (worker.exitCode === null) worker.kill('SIGTERM')
     await stopped
   }

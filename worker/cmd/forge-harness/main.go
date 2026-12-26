@@ -160,6 +160,9 @@ func run() error {
 		prompt = instructions + "\n\n--- TASK ---\n" + prompt
 	}
 	observe := func(o gateway.Observation) {
+		if o.Outcome != "success" {
+			fmt.Fprintf(os.Stderr, "gateway call %s outcome=%s http=%d\n", o.CallID, o.Outcome, o.HTTPStatus)
+		}
 		if stats == nil {
 			return
 		}

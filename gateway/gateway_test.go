@@ -122,7 +122,7 @@ func TestBoundedRelay(t *testing.T) {
 	post("wrong", "allowed", 401)
 	post(srv.Token, "other", 400)
 	post(srv.Token, "allowed", 200)
-	post(srv.Token, "allowed", 429)
+	post(srv.Token, "allowed", 409)
 	o := <-observations
 	if posts.Load() != 1 || o.Outcome != "unknown" || o.TTFTMs == nil || o.OutputTokens != nil {
 		t.Fatal(o)
@@ -192,6 +192,21 @@ func TestOnlyFirstExplicitRejectionCanFailOver(t *testing.T) {
 				t.Fatal(res.StatusCode, posts.Load())
 			}
 			one := <-obs
+			if one.HTTPStatus != tc.status {
+				t.Fatal(one)
+			}
+			if tc.want != 200 {
+				retry, _ := http.NewRequest("POST", srv.BaseURL+"/chat/completions", strings.NewReader(body))
+				retry.Header.Set("Authorization", "Bearer "+srv.Token)
+				again, err := http.DefaultClient.Do(retry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				again.Body.Close()
+				if again.StatusCode != 409 || int(posts.Load()) != tc.calls {
+					t.Fatal("CLI retried an unresolved request")
+				}
+			}
 			if one.Model != "primary" || one.Outcome != "error" {
 				t.Fatal(one)
 			}

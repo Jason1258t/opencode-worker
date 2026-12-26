@@ -17,6 +17,7 @@ type DeliveryCandidate struct {
 	AttemptID  string    `json:"attemptId"`
 	SHA256     string    `json:"sha256"`
 	ArtifactID string    `json:"artifactId"`
+	ProfileID  string    `json:"profileId"`
 	BaseCommit string    `json:"baseCommit"`
 	DeliveryID string    `json:"deliveryId"`
 	Due        time.Time `json:"due"`
@@ -50,7 +51,7 @@ func (w *Worker) deliveryRead(a *attempt, project string) (deliveryRead, bool) {
 		candidate: DeliveryCandidate{
 			ProjectID: project, TaskID: c.TaskID, AttemptID: c.AttemptID,
 			SHA256: report.PackageID, ArtifactID: report.Artifacts[0].ArtifactID,
-			BaseCommit: g.Commit, DeliveryID: g.DeliveryID, Due: a.Due,
+			ProfileID: g.ProfileID, BaseCommit: g.Commit, DeliveryID: g.DeliveryID, Due: a.Due,
 		},
 	}, true
 }

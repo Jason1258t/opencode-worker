@@ -3,24 +3,19 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"forge.local/exchange"
 	"forge.local/exchange/archive"
-	"github.com/nats-io/nats.go"
 )
 
 type config struct {
@@ -78,20 +73,11 @@ func parse(args []string, out io.Writer, env func(string) string) (config, error
 	if strings.TrimSpace(c.dsn) == "" {
 		return config{}, errFlags
 	}
-	u, e := url.Parse(c.url)
-	if e != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || strings.ContainsAny(c.url, ",%?#\\ \r\n\t") {
+	var err error
+	c.url, err = exchange.Endpoint(c.url, c.token)
+	if err != nil {
 		return config{}, errBroker
 	}
-	port, e := strconv.ParseUint(u.Port(), 10, 16)
-	if e != nil || port == 0 {
-		return config{}, errBroker
-	}
-	local := net.ParseIP(u.Hostname()).IsLoopback()
-	if !(u.Scheme == "nats" && local || u.Scheme == "tls" && (local || c.token != "")) {
-		return config{}, errBroker
-	}
-	// Reconstruct a single canonical address, never a NATS server list.
-	c.url = u.Scheme + "://" + net.JoinHostPort(u.Hostname(), strconv.FormatUint(port, 10))
 	return c, nil
 }
 
@@ -100,15 +86,7 @@ func connect(ctx context.Context, c config) (*session, error) {
 	if e != nil {
 		return nil, e
 	}
-	opts := []nats.Option{nats.NoReconnect(), nats.IgnoreDiscoveredServers(), nats.Timeout(3 * time.Second),
-		nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {})}
-	if strings.HasPrefix(c.url, "tls://") {
-		opts = append(opts, nats.Secure(&tls.Config{MinVersion: tls.VersionTLS12}))
-	}
-	if c.token != "" {
-		opts = append(opts, nats.Token(c.token))
-	}
-	nc, e := nats.Connect(c.url, opts...)
+	nc, e := exchange.Connect(c.url, c.token)
 	if e != nil {
 		store.Close()
 		return nil, e

@@ -114,6 +114,7 @@ func (c Connection) probe(ctx context.Context, key string) string {
 
 // Observation intentionally contains no prompts, output, headers or URLs.
 type Observation struct {
+	HTTPStatus                                      int // Zero when no upstream response was observed.
 	RequestID, CallID, Outcome, Model, ConnectionID string
 	TTFTMs, OutputTokens                            *int64
 }
@@ -164,6 +165,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 	var serial sync.Mutex
 	current := 0
 	first := true
+	blocked := false
 	ln, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
 		return nil, e
@@ -215,6 +217,13 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		if r.Context().Err() != nil {
 			return
 		}
+		// A CLI may automatically retry errors, even after truncated streams.
+		// Stop this session at the gateway boundary. Only an explicit first
+		// request 429 failover below may advance to another provider.
+		if blocked {
+			deny(http.StatusConflict)
+			return
+		}
 		portable := first && payload["previous_response_id"] == nil && payload["conversation"] == nil &&
 			!bytes.Contains(b, []byte(`"tool_result"`)) && !bytes.Contains(b, []byte(`"function_call_output"`)) &&
 			!bytes.Contains(b, []byte(`"tool_call_id"`))
@@ -224,6 +233,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		defer cancel()
 		var res *http.Response
 		var obs Observation
+		defer func() { blocked = obs.Outcome != "success" }()
 		var started time.Time
 		for {
 			if budget.Add(-1) < 0 {
@@ -263,6 +273,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 				deny(502)
 				return
 			}
+			obs.HTTPStatus = res.StatusCode
 			if res.StatusCode >= 200 && res.StatusCode < 300 {
 				break
 			}
