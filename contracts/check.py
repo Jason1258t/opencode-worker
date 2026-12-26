@@ -122,6 +122,10 @@ item = example["ModelMatrix"]["items"][0].copy()
 observations = item.pop("inference")
 check(model("ModelMatrixItem"), item)
 observation = observations[0]
+check(model("InferenceObservation"), observation)
+check(model("InferenceObservation"), {**observation, "reason": "http_429", "status": "error"})
+check(model("InferenceObservation"), {**observation, "reason": "deadline_exceeded", "status": "unknown"})
+check(model("InferenceObservation"), {**observation, "reason": "provider details"}, False)
 for field in observation:
     check(model("InferenceObservation"), {k: v for k, v in observation.items() if k != field}, False)
 for extra in ({"status": "done"}, {"harness": ""}, {"observedAt": None}, {"retryAfter": 60},

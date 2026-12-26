@@ -447,6 +447,11 @@ export interface components {
             harness: string;
             /** @enum {string} */
             status: "success" | "error" | "unknown";
+            /**
+             * @description Observed rejection or relay context termination for this call only. No task attribution or retry authorization.
+             * @enum {string}
+             */
+            reason?: "http_429" | "deadline_exceeded" | "canceled";
             /** Format: date-time */
             observedAt: string;
             /**

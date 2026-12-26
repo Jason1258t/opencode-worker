@@ -219,7 +219,11 @@ test('matrix · last calls, CLI-specific ordering, exclusions and legacy rows', 
   const items: ModelEntry[] = [
     { ...entry, connectionId: 'off', enabled: false, status: 'disabled', inference: [success] },
     { ...entry, connectionId: 'legacy', status: 'listed', observedAt: time, detail: 'Модель найдена' },
-    { ...entry, connectionId: 'slow', inference: [{ ...success, status: 'error', retryAfter }] },
+    {
+      ...entry,
+      connectionId: 'slow',
+      inference: [{ ...success, status: 'error', reason: 'http_429', retryAfter }],
+    },
     { ...entry, connectionId: 'older', inference: [success] },
     {
       ...entry,
@@ -229,7 +233,7 @@ test('matrix · last calls, CLI-specific ordering, exclusions and legacy rows', 
       harnesses: profile.harnesses,
       inference: [
         { ...success, harness: 'deepseek', observedAt: '2026-12-25T10:12:00Z' },
-        { ...success, status: 'unknown', retryAfter },
+        { ...success, status: 'unknown', reason: 'deadline_exceeded', retryAfter },
       ],
     },
   ]
@@ -249,6 +253,10 @@ test('matrix · last calls, CLI-specific ordering, exclusions and legacy rows', 
   await expect(writer).toContainText(/Исключён до 25\.12\.(20)?26, 13:16:00/)
   await expect(matrix.getByRole('row').filter({ hasText: 'legacy' })).toContainText('Нет наблюдений')
   await expect(matrix).toContainText('Ошибка')
+  await expect(matrix).toContainText('HTTP 429')
+  await expect(writer).toContainText('Истекло время ожидания вызова')
+  await expect(writer).toContainText('Перед повтором сверьте сессию')
+  await expect(writer).not.toContainText('HTTP 429')
   await page.setViewportSize({ width: 320, height: 760 })
   for (const element of [page.getByRole('main'), matrix, writer]) {
     expect(await element.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2)

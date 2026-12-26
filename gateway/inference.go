@@ -21,6 +21,7 @@ const (
 type Inference struct {
 	Harness    string     `json:"harness"`
 	Status     string     `json:"status"`
+	Reason     string     `json:"reason,omitempty"`
 	ObservedAt time.Time  `json:"observedAt"`
 	RetryAfter *time.Time `json:"retryAfter"`
 }
@@ -53,6 +54,9 @@ func (o *Observation) complete(c Connection, retryHeader string) {
 	o.target = c.fingerprint()
 	o.observed = time.Now().UTC()
 	o.delay = 0
+	if o.HTTPStatus == http.StatusTooManyRequests && o.Outcome == "error" {
+		o.reason = "http_429"
+	}
 	if o.Outcome == "success" {
 		return
 	}
@@ -92,7 +96,7 @@ func (l *Library) RecordInference(ctx context.Context, harness string, o Observa
 	if err != nil || c.Revision != o.revision || c.fingerprint() != o.target || c.Model != o.Model || !slices.Contains(c.Harnesses, harness) {
 		return ErrInvalid
 	}
-	_, err = tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 INSERT INTO fs_inference(id,harness,revision,target,observed,status,delay)
 VALUES(?,?,?,?,?,?,?)
 ON CONFLICT(id,harness) DO UPDATE SET
@@ -102,7 +106,28 @@ WHERE revision<>excluded.revision OR target<>excluded.target OR observed<exclude
 	if err != nil {
 		return err
 	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 0 {
+		_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO fs_inference_reason(id,harness,observed,reason) VALUES(?,?,?,?)",
+			c.ID, harness, o.observed.UnixNano(), inferenceReason(o.Outcome, o.reason))
+		if err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// Bound both writes and reads. An older client can update fs_inference
+// without writing a reason, so the timestamp must match as well.
+func inferenceReason(status, reason string) string {
+	if status == "error" && reason == "http_429" ||
+		status == "unknown" && (reason == "deadline_exceeded" || reason == "canceled") {
+		return reason
+	}
+	return ""
 }
 
 func validOutcome(status string) bool {

@@ -926,6 +926,10 @@ components:
       properties:
         harness: {type: string, minLength: 1}
         status: {type: string, enum: [success, error, unknown]}
+        reason:
+          type: string
+          enum: [http_429, deadline_exceeded, canceled]
+          description: Observed rejection or relay context termination for this call only. No task attribution or retry authorization.
         observedAt: {type: string, format: date-time}
         retryAfter:
           type: [string, 'null']

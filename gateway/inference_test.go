@@ -100,8 +100,8 @@ func TestInferenceSwitchAfterRestart(t *testing.T) {
 		return <-ch
 	}
 	late := launch("primary", true)
-	if late.Outcome != "unknown" || primary.Load() != 1 || backup.Load() != 0 {
-		t.Fatal("partial stream replayed")
+	if late.Outcome != "unknown" || late.reason != "" || primary.Load() != 1 || backup.Load() != 0 {
+		t.Fatal("partial stream replayed or assigned an unobserved cause")
 	}
 	if err = l.Close(); err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ func TestInferenceScopeAndOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := Observation{Model: c.Model, ConnectionID: c.ID, Outcome: "error", HTTPStatus: 503}
+	o := Observation{Model: c.Model, ConnectionID: c.ID, Outcome: "error", HTTPStatus: 429}
 	o.complete(c, "300")
 	older := o
 	older.Outcome = "success"
@@ -218,8 +218,23 @@ func TestInferenceScopeAndOrdering(t *testing.T) {
 	}
 	rows, err := l.ModelMatrix(ctx)
 	if err != nil || len(rows) != 1 || len(rows[0].Inference) != 2 || rows[0].Inference[0].Harness != "deepseek" ||
-		rows[0].Inference[1].Status != "error" || rows[0].Inference[1].RetryAfter == nil {
+		rows[0].Inference[1].Status != "error" || rows[0].Inference[1].Reason != "http_429" || rows[0].Inference[1].RetryAfter == nil {
 		t.Fatal(rows, err)
+	}
+	// Never present an arbitrary stored string or carry forward a previous
+	// writer's reason after a legacy update that only touches fs_inference.
+	for _, q := range []string{
+		"UPDATE fs_inference_reason SET reason='provider-private'",
+		"UPDATE fs_inference_reason SET reason='http_429'; UPDATE fs_inference SET observed=observed-1",
+		"DELETE FROM fs_inference_reason",
+	} {
+		if _, err := l.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+		rows, err = l.ModelMatrix(ctx)
+		if err != nil || len(rows[0].Inference) != 2 || rows[0].Inference[1].Reason != "" || rows[0].Inference[1].Status != "error" {
+			t.Fatal("unconfirmed reason or lost legacy status", rows, err)
+		}
 	}
 	for _, statement := range []string{
 		"UPDATE fs_inference SET target=zeroblob(32)",

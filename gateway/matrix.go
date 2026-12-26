@@ -25,9 +25,10 @@ type ModelMatrixItem struct {
 func (l *Library) ModelMatrix(ctx context.Context) ([]ModelMatrixItem, error) {
 	rows, err := l.db.QueryContext(ctx, `
 SELECT c.data, CAST(coalesce(h.observed, 0) AS INTEGER), h.result,
-       coalesce(i.harness,''),coalesce(i.status,''),coalesce(i.observed,0),coalesce(i.delay,0),i.target
+       coalesce(i.harness,''),coalesce(i.status,''),coalesce(i.observed,0),coalesce(i.delay,0),i.target,coalesce(r.reason,'')
 FROM fs_connections c LEFT JOIN fs_health h ON h.id=c.id AND h.revision=c.revision
 LEFT JOIN fs_inference i ON i.id=c.id AND i.revision=c.revision
+LEFT JOIN fs_inference_reason r ON r.id=i.id AND r.harness=i.harness AND r.observed=i.observed
 WHERE c.data IS NOT NULL ORDER BY c.id,i.harness`)
 	if err != nil {
 		return nil, err
@@ -38,8 +39,8 @@ WHERE c.data IS NOT NULL ORDER BY c.id,i.harness`)
 	for rows.Next() {
 		var data, result, target []byte
 		var observed, atNS, delay int64
-		var harness, outcome string
-		if err := rows.Scan(&data, &observed, &result, &harness, &outcome, &atNS, &delay, &target); err != nil {
+		var harness, outcome, reason string
+		if err := rows.Scan(&data, &observed, &result, &harness, &outcome, &atNS, &delay, &target, &reason); err != nil {
 			return nil, err
 		}
 		c, err := decode(data)
@@ -57,6 +58,7 @@ WHERE c.data IS NOT NULL ORDER BY c.id,i.harness`)
 			})
 		}
 		if item, ok := inferenceStatus(now, c, harness, outcome, atNS, delay, target); ok {
+			item.Reason = inferenceReason(outcome, reason)
 			row := &items[len(items)-1]
 			row.Inference = append(row.Inference, item)
 		}
