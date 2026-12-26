@@ -56,7 +56,7 @@ func TestRevokeBetweenInspectionAndPR(t *testing.T) {
 		writePolicy(t, changed)
 		return b.Initial + "\trefs/heads/main\n" + commit + "\trefs/heads/forge/example", nil
 	}}
-	if evidence, err := p.pullRequest(t.Context(), b.Initial, commit, true); evidence != "" || !errors.Is(err, unavailable) || reads != 1 || writes != 0 {
+	if evidence, err := p.pullRequest(t.Context(), b.Initial, commit, true); evidence != "" || !errors.Is(err, unavailable) || !NotSent(err) || reads != 1 || writes != 0 {
 		t.Fatalf("revoked PR: %q, %v, GET=%d POST=%d", evidence, err, reads, writes)
 	}
 }

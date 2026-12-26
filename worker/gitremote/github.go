@@ -36,6 +36,29 @@ var (
 	sha           = regexp.MustCompile("^[0-9a-f]{40}$")
 )
 
+type notSentError struct{ error }
+
+func (e *notSentError) Unwrap() error { return e.error }
+
+// NotSent reports that this Run's apply failed before Git push or the PR
+// creation POST. It says nothing about token issuance or earlier attempts.
+// An aggregate with other failures cannot prove the write was never sent.
+func NotSent(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, ok := err.(*notSentError); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func beforeWrite(apply bool, err error) error {
+	if !apply || err == nil || errors.Is(err, ErrConflict) || errors.Is(err, ErrPRRejected) {
+		return err
+	}
+	return &notSentError{err}
+}
+
 type Alias struct {
 	ID         string `json:"id"`
 	Repository string `json:"repository"`
@@ -171,7 +194,7 @@ func (a Access) git(ctx context.Context, dir string, params ...string) (string, 
 		return "", ErrConflict
 	}
 	if scope != "" && !a.authorized(scope == "push") {
-		return "", unavailable
+		return "", beforeWrite(scope == "push", unavailable)
 	}
 	remote := a.Repository
 	env := []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "LANG=C"}
@@ -184,7 +207,7 @@ func (a Access) git(ctx context.Context, dir string, params ...string) (string, 
 		if scope != "" {
 			token, err := a.App.Token(ctx, a.slug(), scope)
 			if err != nil {
-				return "", err
+				return "", beforeWrite(scope == "push", err)
 			}
 			// The helper runs in Git's minimal environment. Do not write the token to
 			// disk, the remote URL, a command argument or the contractor environment.
@@ -201,7 +224,7 @@ func (a Access) git(ctx context.Context, dir string, params ...string) (string, 
 		}
 	}
 	if scope != "" && !a.authorized(scope == "push") {
-		return "", unavailable
+		return "", beforeWrite(scope == "push", unavailable)
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/git", append(argv, params...)...)
 	cmd.Env = env
@@ -211,7 +234,8 @@ func (a Access) git(ctx context.Context, dir string, params ...string) (string, 
 	cmd.WaitDelay = time.Second
 	out, e := cmd.Output()
 	if e != nil {
-		return "", unavailable
+		// Once Git started, neither a failed exit nor cancellation rules out a push.
+		return "", beforeWrite(scope == "push" && cmd.Process == nil, unavailable)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -264,7 +288,7 @@ func (p publication) branch(ctx context.Context, base, commit string, apply bool
 	target := "refs/heads/" + b.Head
 	source, head, e := p.refs()
 	if e != nil {
-		return "", e
+		return "", beforeWrite(apply, e)
 	}
 	// An observed push remains a fact even if the PR base subsequently moves.
 	// The PR step independently requires the original base.
@@ -279,9 +303,9 @@ func (p publication) branch(ctx context.Context, base, commit string, apply bool
 	}
 	// Pin the advertised old value in a pre-push check. The ordinary Git push
 	// itself is fast-forward only and the server atomically checks the old ref.
-	prior, e := p.pull(ctx, base, false)
+	prior, e := p.findPR(ctx, base)
 	if e != nil {
-		return "", e
+		return "", beforeWrite(apply, e)
 	}
 	if (base == b.Initial) != (prior == "") {
 		return "", ErrConflict
@@ -295,7 +319,7 @@ func (p publication) branch(ctx context.Context, base, commit string, apply bool
 	}
 	hooks, e := os.MkdirTemp("", "forge-push-*")
 	if e != nil {
-		return "", unavailable
+		return "", beforeWrite(apply, unavailable)
 	}
 	defer os.RemoveAll(hooks)
 	script := fmt.Sprintf(`#!/bin/sh
@@ -305,13 +329,13 @@ if read -r extra; then exit 1; fi
 exit 0
 `, commit, target, expected)
 	if os.WriteFile(filepath.Join(hooks, "pre-push"), []byte(script), 0700) != nil {
-		return "", unavailable
+		return "", beforeWrite(apply, unavailable)
 	}
 	// The API read above may have taken time. Recheck both refs immediately
 	// before pushing. Git's pre-push check additionally pins the old head.
 	source, current, e := p.refs()
 	if e != nil {
-		return "", e
+		return "", beforeWrite(apply, e)
 	}
 	if source != b.Initial || current != head {
 		return "", ErrConflict
@@ -343,8 +367,8 @@ func (a Access) client() *http.Client {
 	return &http.Client{Transport: t, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 func (a Access) api(ctx context.Context, c *http.Client, query string, body []byte, result any) error {
-	if !a.authorized(body != nil) {
-		return unavailable
+	if !a.authorized(body != nil) || ctx.Err() != nil {
+		return beforeWrite(body != nil, unavailable)
 	}
 	origin := "https://api.github.com"
 	if a.APISocket != "" {
@@ -356,7 +380,7 @@ func (a Access) api(ctx context.Context, c *http.Client, query string, body []by
 	}
 	r, e := http.NewRequestWithContext(ctx, method, origin+"/repos/"+a.slug()+"/pulls"+query, bytes.NewReader(body))
 	if e != nil {
-		return unavailable
+		return beforeWrite(body != nil, unavailable)
 	}
 	if a.App != nil {
 		scope := "pr-read"
@@ -365,20 +389,20 @@ func (a Access) api(ctx context.Context, c *http.Client, query string, body []by
 		}
 		token, err := a.App.Token(ctx, a.slug(), scope)
 		if err != nil {
-			return err
+			return beforeWrite(body != nil, err)
 		}
 		r.Header.Set("Authorization", "Bearer "+token)
 	} else if a.APISocket == "" {
 		key, err := os.ReadFile(a.TokenFile)
 		if err != nil {
-			return unavailable
+			return beforeWrite(body != nil, unavailable)
 		}
 		r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(key)))
 	}
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Accept", "application/vnd.github+json")
-	if !a.authorized(body != nil) {
-		return unavailable
+	if !a.authorized(body != nil) || ctx.Err() != nil {
+		return beforeWrite(body != nil, unavailable)
 	}
 	res, e := c.Do(r)
 	if e != nil {
@@ -412,21 +436,34 @@ func (p publication) checkPRRefs(commit string) error {
 func (p publication) pullRequest(ctx context.Context, base, commit string, apply bool) (string, error) {
 	// Only the first delivery may create a PR. A retargeted or missing
 	// PR on an existing chain requires an operator decision.
-	evidence, err := p.pull(ctx, commit, apply && base == p.binding.Initial)
-	if err == nil && evidence == "" && base != p.binding.Initial {
+	evidence, err := p.findPR(ctx, commit)
+	if err != nil {
+		return "", beforeWrite(apply, err)
+	}
+	if evidence == "" && base != p.binding.Initial {
 		return "", ErrConflict
 	}
-	if err == nil && !apply {
-		// The API may still show the previous base after a branch change.
-		// Confirm live Git refs both before reserving a write and on readback.
-		if err = p.checkPRRefs(commit); err != nil {
-			return "", err
-		}
+	if apply && evidence != "" {
+		return evidence, nil
 	}
-	return evidence, err
+	// The API may still show the previous base after a branch change.
+	// Confirm live Git refs before reserving a write, creating a PR and on readback.
+	if err = p.checkPRRefs(commit); err != nil {
+		return "", beforeWrite(apply, err)
+	}
+	if !apply {
+		return evidence, nil
+	}
+	b := p.binding
+	data, _ := json.Marshal(map[string]string{"title": "Forge Spirits · " + b.Project, "head": b.Head, "base": b.Base, "body": "Automated delivery for " + b.Project + ". Subsequent verified commits continue on this branch."})
+	var pr pull
+	if err := p.access.api(ctx, p.client, "", data, &pr); err != nil {
+		return "", err
+	}
+	return p.prEvidence(pr, commit)
 }
 
-func (p publication) pull(ctx context.Context, commit string, create bool) (string, error) {
+func (p publication) findPR(ctx context.Context, commit string) (string, error) {
 	a, b, c := p.access, p.binding, p.client
 	owner, _, _ := strings.Cut(a.slug(), "/")
 	q := url.Values{"head": {owner + ":" + b.Head}, "base": {b.Base}, "state": {"all"}, "per_page": {"2"}}
@@ -437,21 +474,14 @@ func (p publication) pull(ctx context.Context, commit string, create bool) (stri
 	if prs == nil || len(prs) > 1 {
 		return "", ErrConflict
 	}
-	var pr pull
 	if len(prs) == 0 {
-		if !create {
-			return "", nil
-		}
-		if err := p.checkPRRefs(commit); err != nil {
-			return "", err
-		}
-		data, _ := json.Marshal(map[string]string{"title": "Forge Spirits · " + b.Project, "head": b.Head, "base": b.Base, "body": "Automated delivery for " + b.Project + ". Subsequent verified commits continue on this branch."})
-		if e := a.api(ctx, c, "", data, &pr); e != nil {
-			return "", e
-		}
-	} else {
-		pr = prs[0]
+		return "", nil
 	}
+	return p.prEvidence(prs[0], commit)
+}
+
+func (p publication) prEvidence(pr pull, commit string) (string, error) {
+	a, b := p.access, p.binding
 	if pr.Number <= 0 || pr.State != "open" || pr.Head.Ref != b.Head || pr.Head.Repo.FullName != a.slug() || pr.Base.Ref != b.Base || pr.Base.SHA != b.Initial || pr.Base.Repo.FullName != a.slug() {
 		return "", ErrConflict
 	}
@@ -485,6 +515,9 @@ func (b Binding) registered(snapshot projectprofile.Snapshot) bool {
 func Run(ctx context.Context, action, project, repo, head, base, commit string, apply bool) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
+	if action != "branch" && action != "pull_request" {
+		return "", fmt.Errorf("%w: invalid action", ErrConflict)
+	}
 	var b Binding
 	if !filepath.IsAbs(repo) || filepath.Base(repo) != "work.git" || filepath.Base(filepath.Dir(repo)) != project || !name.MatchString(project) || !sha.MatchString(base) || !sha.MatchString(commit) {
 		return "", ErrConflict
@@ -495,17 +528,14 @@ func Run(ctx context.Context, action, project, repo, head, base, commit string, 
 	}
 	a, e := Lookup(b.AccessID, b.Repository)
 	if e != nil || !a.CanPublish {
-		return "", unavailable
+		return "", beforeWrite(apply, unavailable)
 	}
 	p := publication{
 		access: a, binding: b, client: a.client(),
 		git: func(args ...string) (string, error) { return a.git(ctx, repo, args...) },
 	}
-	switch action {
-	case "branch":
+	if action == "branch" {
 		return p.branch(ctx, base, commit, apply)
-	case "pull_request":
-		return p.pullRequest(ctx, base, commit, apply)
 	}
-	return "", fmt.Errorf("%w: invalid action", ErrConflict)
+	return p.pullRequest(ctx, base, commit, apply)
 }

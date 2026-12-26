@@ -1,8 +1,10 @@
 package gitremote
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -93,12 +95,12 @@ func TestReadAfterLostPR(t *testing.T) {
 	act := func(write bool) (string, error) { return release.pullRequest(t.Context(), b.Initial, commit, write) }
 	for _, moved := range []string{"", strings.Repeat("d", 40)} {
 		source = moved
-		if _, e := act(true); !errors.Is(e, ErrConflict) || posts != 0 {
+		if _, e := act(true); !errors.Is(e, ErrConflict) || NotSent(e) || posts != 0 {
 			t.Fatal("PR created on changed or missing base")
 		}
 	}
 	source = b.Initial
-	if _, e := act(true); e == nil || posts != 1 {
+	if _, e := act(true); e == nil || NotSent(e) || posts != 1 {
 		t.Fatal(e)
 	}
 	if evidence, e := act(false); e != nil || evidence != "https://github.com/demo/fixture/pull/12 "+commit || posts != 1 {
@@ -229,12 +231,12 @@ func TestPushRequiresPinnedBase(t *testing.T) {
 			}}
 			_, err := p.branch(t.Context(), tc.parent, tc.commit, true)
 			if !tc.wantPush {
-				if !errors.Is(err, ErrConflict) || pushes != 0 {
+				if !errors.Is(err, ErrConflict) || NotSent(err) || pushes != 0 {
 					t.Fatal("base drift must stop push", err, pushes)
 				}
 				return
 			}
-			if !errors.Is(err, io.ErrUnexpectedEOF) || pushes != 1 {
+			if !errors.Is(err, io.ErrUnexpectedEOF) || NotSent(err) || pushes != 1 {
 				t.Fatal(err, pushes)
 			}
 			source = other // an unrelated later change cannot erase an observed push
@@ -248,15 +250,139 @@ func TestPushRequiresPinnedBase(t *testing.T) {
 
 func TestCreatePullRequestValidationFailure(t *testing.T) {
 	a := socketAccess(t, Alias{"example", "https://github.com/team/demo.git", true})
-	for _, code := range []int{422, 403, 502} {
+	for _, code := range []int{201, 422, 403, 502} {
 		c := &http.Client{Transport: appTransport(func(r *http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("private server message"))}, nil
 		})}
 		for _, body := range [][]byte{nil, []byte("{}")} {
 			err := a.api(t.Context(), c, "", body, &pull{})
-			if err == nil || strings.Contains(err.Error(), "private") || errors.Is(err, ErrPRRejected) != (code == 422 && body != nil) {
+			if err == nil || NotSent(err) || strings.Contains(err.Error(), "private") || errors.Is(err, ErrPRRejected) != (code == 422 && body != nil) {
 				t.Fatalf("status %d: %v", code, err)
 			}
 		}
+	}
+}
+
+func TestRunNotSent(t *testing.T) {
+	b := Binding{"demo", "selected", "https://github.com/team/demo.git", "main", "forge/test", strings.Repeat("a", 40)}
+	root := filepath.Join(t.TempDir(), b.Project)
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	profile := map[string]string{"projectId": b.Project, "accessId": b.AccessID, "repository": b.Repository, "branch": b.Base, "remoteBranch": b.Head, "commit": b.Initial}
+	for file, data := range map[string][]byte{
+		"READY": []byte("v1\n"), "github.json": appJSON(t, b),
+		"receipt.json": appJSON(t, map[string]any{"Profile": profile}),
+	} {
+		if err := os.WriteFile(filepath.Join(root, file), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(action, head string, apply bool) error {
+		_, err := Run(t.Context(), action, b.Project, filepath.Join(root, "work.git"), head, b.Initial, strings.Repeat("b", 40), apply)
+		return err
+	}
+	writePolicy(t)
+	if err := run("branch", "forge/other", true); !errors.Is(err, ErrConflict) || NotSent(err) {
+		t.Fatal("invalid binding", err)
+	}
+	for _, action := range []string{"branch", "pull_request"} {
+		for _, apply := range []bool{false, true} {
+			err := run(action, b.Head, apply)
+			if !errors.Is(err, unavailable) || NotSent(err) != apply {
+				t.Fatalf("no policy %s apply=%v: %v", action, apply, err)
+			}
+		}
+	}
+
+	// Lose a token response locally. Its durable barrier blocks both scopes.
+	app, _ := testApp(t, false)
+	dir := appState(t)
+	a := Access{Alias: Alias{b.AccessID, b.Repository, true}, App: &app}
+	writePolicy(t, a)
+	_, lost := app.issue(t.Context(), "team/demo", "pr-read", appTransport(func(r *http.Request) (*http.Response, error) {
+		r.Body.Close()
+		return nil, io.ErrUnexpectedEOF
+	}))
+	if !errors.Is(lost, ErrAppTokenUnknown) || NotSent(lost) {
+		t.Fatal("token outcome", lost)
+	}
+	for _, action := range []string{"branch", "pull_request"} {
+		for _, apply := range []bool{false, true} {
+			err := run(action, b.Head, apply)
+			if !errors.Is(err, ErrAppTokenUnknown) || NotSent(fmt.Errorf("run: %w", err)) != apply {
+				t.Fatalf("token barrier %s apply=%v: %v", action, apply, err)
+			}
+			if NotSent(errors.Join(err, io.ErrUnexpectedEOF)) {
+				t.Fatal("ambiguous aggregate accepted")
+			}
+		}
+	}
+	if _, err := a.git(t.Context(), root, "push", "--no-such-option"); !errors.Is(err, ErrAppTokenUnknown) || !NotSent(err) {
+		t.Fatal("blocked push token", err)
+	}
+	client := &http.Client{Transport: appTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unexpected POST")
+		return nil, nil
+	})}
+	if err := a.api(t.Context(), client, "", []byte("{}"), &pull{}); !errors.Is(err, ErrAppTokenUnknown) || !NotSent(err) {
+		t.Fatal("blocked PR write token", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("token barrier lost", err)
+	}
+}
+
+func TestNotSentGitStartBoundary(t *testing.T) {
+	a := socketAccess(t, Alias{"selected", "https://github.com/demo/fixture.git", true})
+	dir := t.TempDir()
+	// An invalid option and an empty working directory keep Git entirely local.
+	for _, path := range []string{filepath.Join(dir, "absent"), dir} {
+		_, err := a.git(t.Context(), path, "push", "--no-such-option")
+		if !errors.Is(err, unavailable) || NotSent(err) != (path != dir) {
+			t.Fatalf("started=%v: %v", path == dir, err)
+		}
+	}
+}
+
+func TestNotSentPreflightAndCancellation(t *testing.T) {
+	a := socketAccess(t, Alias{"selected", "https://github.com/demo/fixture.git", true})
+	b := Binding{Base: "main", Head: "forge/test", Initial: strings.Repeat("a", 40)}
+	commit := strings.Repeat("b", 40)
+	p := publication{access: a, binding: b, git: func(args ...string) (string, error) {
+		switch args[0] {
+		case "ls-remote":
+			return b.Initial + "\trefs/heads/main", nil
+		case "rev-parse":
+			return b.Initial, nil
+		}
+		t.Fatal("unexpected write")
+		return "", nil
+	}, client: &http.Client{Transport: appTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != "GET" {
+			t.Fatal("unexpected POST")
+		}
+		return nil, io.ErrUnexpectedEOF
+	})}}
+	for _, apply := range []bool{false, true} {
+		_, err := p.branch(t.Context(), b.Initial, commit, apply)
+		if !errors.Is(err, unavailable) || NotSent(err) != apply {
+			t.Fatal("PR read before push", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p.client.Transport = appTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != "GET" {
+			t.Fatal("POST after cancellation")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+	})
+	p.git = func(...string) (string, error) {
+		cancel()
+		return b.Initial + "\trefs/heads/main\n" + commit + "\trefs/heads/forge/test", nil
+	}
+	if _, err := p.pullRequest(ctx, b.Initial, commit, true); !errors.Is(err, unavailable) || !NotSent(err) {
+		t.Fatal("cancel before POST", err)
 	}
 }
