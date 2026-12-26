@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -20,6 +21,15 @@ import (
 // This test binary is also the explicitly trusted harness fixture. The second
 // invocation checks stdin, literal argv and selective inheritance without a shell.
 func TestHelperHarness(t *testing.T) {
+	if os.Args[len(os.Args)-1] == "crash verifier" {
+		// verifyArgv runs on a separate checkout with the proposed patch
+		// applied. It must not receive the contractor's credentials.
+		data, err := os.ReadFile("answer.txt")
+		if err != nil || !bytes.Contains(data, []byte("crash fixture")) || os.Getenv("FORGE_FIXTURE_TOKEN") != "" {
+			os.Exit(16)
+		}
+		holdCrashFixture()
+	}
 	if os.Getenv("FORGE_FIXTURE_TOKEN") == "" {
 		return
 	}
@@ -31,19 +41,7 @@ func TestHelperHarness(t *testing.T) {
 		os.Exit(13)
 	}
 	if strings.Contains(string(data), "crash fixture") {
-		if os.WriteFile("answer.txt", []byte("started once"), 0600) != nil {
-			os.Exit(14)
-		}
-		for range 600 {
-			if _, err := os.Stat("release"); err == nil {
-				if os.WriteFile("answer.txt", []byte("finished once"), 0600) != nil {
-					os.Exit(14)
-				}
-				os.Exit(0)
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		os.Exit(15)
+		holdCrashFixture()
 	}
 	if strings.Contains(string(data), "hold fixture") {
 		if e = os.WriteFile("answer.txt", []byte("started once"), 0600); e != nil {
@@ -58,12 +56,30 @@ func TestHelperHarness(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestGitContractorCLI(t *testing.T)   { testGitContractorCLI(t, false, false) }
-func TestDeliveryPendingCLI(t *testing.T) { testGitContractorCLI(t, true, false) }
+func holdCrashFixture() {
+	if os.WriteFile("answer.txt", []byte("started once"), 0600) != nil {
+		os.Exit(14)
+	}
+	for range 600 {
+		if _, err := os.Stat("release"); err == nil {
+			if os.WriteFile("answer.txt", []byte("finished once"), 0600) != nil {
+				os.Exit(14)
+			}
+			os.Exit(0)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	os.Exit(15)
+}
 
-func TestCrashContractorCLI(t *testing.T) { testGitContractorCLI(t, false, true) }
+func TestGitContractorCLI(t *testing.T)   { testGitContractorCLI(t, false, "") }
+func TestDeliveryPendingCLI(t *testing.T) { testGitContractorCLI(t, true, "") }
 
-func testGitContractorCLI(t *testing.T, delivery, crash bool) {
+func TestCrashContractorCLI(t *testing.T) { testGitContractorCLI(t, false, "work") }
+
+func TestCrashVerifierCLI(t *testing.T) { testGitContractorCLI(t, true, "verify") }
+
+func testGitContractorCLI(t *testing.T, delivery bool, crashDir string) {
 	dir, e := os.MkdirTemp("/tmp", "forge-real-")
 	if e != nil {
 		t.Fatal(e)
@@ -134,6 +150,12 @@ func testGitContractorCLI(t *testing.T, delivery, crash bool) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	argv := fmt.Sprintf(`[%q, "-test.run=^TestHelperHarness$", "--", "a b; literal"]`, harness)
+	verifyArgv := `["/usr/bin/grep", "test requirement", "answer.txt"]`
+	if crashDir == "verify" {
+		argv = `["/usr/bin/tee", "answer.txt"]`
+		verifyArgv = fmt.Sprintf(`[%q, "-test.run=^TestHelperHarness$", "--", "crash verifier"]`, harness)
+	}
 	profile := fmt.Sprintf(`version: 1
 projectId: site
 repository: ./repo
@@ -141,10 +163,10 @@ commit: "%s"
 isolation: trusted
 timeoutMs: 12000
 paths: [answer.txt]
-argv: [%q, "-test.run=^TestHelperHarness$", "--", "a b; literal"]
-verifyArgv: ["/usr/bin/grep", "test requirement", "answer.txt"]
+argv: %s
+verifyArgv: %s
 envAllow: [FORGE_FIXTURE_TOKEN]
-`, sha, harness)
+`, sha, argv, verifyArgv)
 	write(filepath.Join(dir, "contractor.yaml"), profile)
 	cli("config", "doctor")
 	server := call("serve")
@@ -176,7 +198,7 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 			t.Fatal("unexpected pending deliveries")
 		}
 	}
-	if crash {
+	if crashDir != "" {
 		var parent, child struct{ TaskID string }
 		read := func(out any, args ...string) {
 			t.Helper()
@@ -201,7 +223,7 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 		}
 		var work string
 		waitFor(func() bool {
-			files, _ := filepath.Glob(filepath.Join(dir, "data", "work-*", "work", "answer.txt"))
+			files, _ := filepath.Glob(filepath.Join(dir, "data", "work-*", crashDir, "answer.txt"))
 			if len(files) != 1 {
 				return false
 			}
@@ -215,6 +237,14 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 			t.Fatal(attempts)
 		}
 		id := attempts[0].AttemptID
+		patchPath := filepath.Join(filepath.Dir(work), "result.patch")
+		var originalPatch []byte
+		if crashDir == "verify" {
+			originalPatch, e = os.ReadFile(patchPath)
+			if e != nil || !bytes.Contains(originalPatch, []byte("crash fixture")) {
+				t.Fatal("verifier started without expected patch", e)
+			}
+		}
 		if err := server.Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
@@ -303,6 +333,20 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 			read(&card, "task", "show", "site", key)
 			if card.Status != status {
 				t.Fatal(card)
+			}
+		}
+		if crashDir == "verify" {
+			retained, err := os.ReadFile(patchPath)
+			if err != nil || !bytes.Equal(retained, originalPatch) {
+				t.Fatal("interrupted verification lost or changed the patch", err)
+			}
+			if string(cli("delivery", "pending", "site")) != "[]" {
+				t.Fatal("unverified patch offered for delivery")
+			}
+			for _, name := range []string{"remote.git", "data/delivery"} {
+				if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+					t.Fatal("unexpected delivery effect", name)
+				}
 			}
 		}
 		body, _ := os.ReadFile(filepath.Join(work, "answer.txt"))
