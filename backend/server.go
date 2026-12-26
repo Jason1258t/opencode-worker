@@ -25,6 +25,7 @@ import (
 // Access identifies the object being authorized. Empty fields denote collection access.
 type Access struct {
 	Operation, Project, Task, Worker, Attempt, Session, Report, Artifact, Command, Action, Connection, Route string
+	RepositoryAccess, RemoteBranch                                                                           string
 }
 type Enrollment struct {
 	Name, AuthorityID string

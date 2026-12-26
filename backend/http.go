@@ -273,6 +273,7 @@ func (q *request) parse(r *http.Request) error {
 			return invalid
 		}
 		q.Project, q.Route = field(q.body, "projectId"), field(q.body, "route")
+		q.RepositoryAccess, q.RemoteBranch = field(q.body, "accessId"), field(q.body, "remoteBranch")
 	}
 	if model == "QueueRequest" {
 		q.rev, err = strconv.ParseUint(field(q.body, "expectedRevision"), 10, 64)

@@ -20,8 +20,13 @@ var protectedFile = regexp.MustCompile(`(?i)(^|/)(\.env($|\.)|id_(rsa|ed25519)|c
 var repositoryToken = regexp.MustCompile(`(?i)(^|[^a-z0-9])(sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]+|github_pat_[a-z0-9_]+)`)
 
 func safeRepository(profile object) bool {
-	if repositoryToken.MatchString(field(profile, "repository")) {
+	if field(profile, "remoteBranch") == field(profile, "branch") {
 		return false
+	}
+	for _, key := range []string{"repository", "accessId", "remoteBranch", "branch"} {
+		if repositoryToken.MatchString(field(profile, key)) {
+			return false
+		}
 	}
 	for _, path := range profile["paths"].([]any) {
 		if protectedFile.MatchString(path.(string)) {
@@ -29,6 +34,23 @@ func safeRepository(profile object) bool {
 		}
 	}
 	return true
+}
+
+func (q *request) canReadAccess(id string) bool {
+	return id == "" || q.allowed(Access{Operation: "listRepositoryAccess"}) &&
+		q.allowed(Access{Operation: "listRepositoryAccess", RepositoryAccess: id})
+}
+
+func (q *request) canConnect() bool {
+	if !q.canReadAccess(q.RepositoryAccess) {
+		return false
+	}
+	if q.RemoteBranch == "" {
+		return true
+	}
+	a := q.Access
+	a.Operation = "publishRepository"
+	return q.allowed(a)
 }
 
 // Normalize typed adapter records into private JSON values before filtering.
@@ -54,7 +76,7 @@ func (q *request) repositories() (any, error) {
 	visible := func(route string) bool {
 		return canList && q.allowed(Access{Operation: "listRoutes", Route: route})
 	}
-	if q.Operation == "connectRepository" && !visible(q.Route) {
+	if q.Operation == "connectRepository" && (!visible(q.Route) || !q.canConnect()) {
 		return nil, denied
 	}
 
@@ -65,6 +87,22 @@ func (q *request) repositories() (any, error) {
 	page, err := repositoryResult(value, "RepositoryProfilePage")
 	if err != nil {
 		return nil, err
+	}
+	accesses := map[string]object{}
+	if rows, ok := page["accesses"].([]any); ok {
+		for _, entry := range rows {
+			row := entry.(object)
+			id := field(row, "id")
+			if accesses[id] != nil || repositoryToken.MatchString(id) || repositoryToken.MatchString(field(row, "repository")) {
+				return nil, ts.ErrUnavailable
+			}
+			accesses[id] = row
+		}
+		if q.Operation == "listRepositoryProfiles" {
+			page["accesses"] = slices.DeleteFunc(rows, func(entry any) bool {
+				return !q.canReadAccess(field(entry.(object), "id"))
+			})
+		}
 	}
 	environments := map[string]object{}
 	for _, entry := range page["environments"].([]any) {
@@ -90,26 +128,63 @@ func (q *request) repositories() (any, error) {
 		}
 		projects[id] = profile
 	}
+	// If an alias is revoked or reassigned, the new scope does not grant
+	// access to the old repository URL.
+	readable := func(p object) bool {
+		id := field(p, "accessId")
+		return id == "" || q.canReadAccess(id) && accesses[id]["repository"] == p["repository"]
+	}
 	if q.Operation == "listRepositoryProfiles" {
 		page["items"] = slices.DeleteFunc(items, func(entry any) bool {
 			p := entry.(object)
-			a := Access{Operation: q.Operation, Project: field(p, "projectId"), Route: field(p, "route")}
-			return !q.allowed(a) || !visible(a.Route)
+			a := Access{Operation: q.Operation, Project: field(p, "projectId"), Route: field(p, "route"),
+				RepositoryAccess: field(p, "accessId"), RemoteBranch: field(p, "remoteBranch")}
+			return !q.allowed(a) || !visible(a.Route) || !readable(p)
 		})
 		return page, nil
 	}
 
-	return q.connectRepository(projects[q.Project], environments[field(q.body, "environment")])
+	if q.RepositoryAccess != "" {
+		access := accesses[q.RepositoryAccess]
+		if access == nil || access["repository"] != q.body["repository"] || q.RemoteBranch != "" && access["canPublish"] != true {
+			return nil, denied
+		}
+	}
+	existing := projects[q.Project]
+	if existing != nil && (!visible(field(existing, "route")) || !readable(existing)) {
+		return nil, denied
+	}
+	return q.connectRepository(existing, environments[field(q.body, "environment")])
+}
+
+func profileRevision(profile object) float64 {
+	if rev, ok := profile["revision"].(float64); ok {
+		return rev
+	}
+	return 1 // profiles created before versioned edits
+}
+
+func sameBinding(profile, input object) bool {
+	for _, k := range []string{"projectId", "repository", "branch", "accessId", "remoteBranch"} {
+		if profile[k] != input[k] {
+			return false
+		}
+	}
+	return true
 }
 
 func (q *request) connectRepository(existing, env object) (any, error) {
-	// An existing binding remains readable and replayable when choices change.
-	// Only the adapter can atomically fence concurrent creates and key reuse.
-	if existing != nil {
-		if !matchesRepository(existing, q.body) {
+	// The adapter must fence concurrent changes and recognize the original
+	// actor and key. A lost response can leave the next revision visible.
+	expected, editing := q.body["revision"].(float64)
+	if existing == nil && editing || existing != nil && !sameBinding(existing, q.body) {
+		return nil, ts.ErrState
+	}
+	replay := existing != nil && matchesRepository(existing, q.body)
+	if !replay {
+		if existing != nil && (!editing || profileRevision(existing) != expected || expected == 9007199254740991) {
 			return nil, ts.ErrState
 		}
-	} else {
 		if env == nil || !slices.Contains(env["checks"].([]any), q.body["check"]) ||
 			!slices.Contains(env["routes"].([]any), q.body["route"]) {
 			return nil, invalid
@@ -129,15 +204,23 @@ func (q *request) connectRepository(existing, env object) (any, error) {
 		return nil, err
 	}
 	profile, err := repositoryResult(result, "RepositoryProfile")
-	if err != nil || !matchesRepository(profile, q.body) || existing != nil && !reflect.DeepEqual(profile, existing) {
+	if err != nil || !safeRepository(profile) || !matchesRepository(profile, q.body) ||
+		existing != nil && profile["commit"] != existing["commit"] {
 		return nil, ts.ErrUnknown
 	}
 	return profile, nil
 }
 
 func matchesRepository(profile, input object) bool {
+	if !sameBinding(profile, input) {
+		return false
+	}
+	expected, _ := input["revision"].(float64)
+	if profileRevision(profile) != expected+1 {
+		return false
+	}
 	for k, v := range input {
-		if !reflect.DeepEqual(profile[k], v) {
+		if k != "revision" && !reflect.DeepEqual(profile[k], v) {
 			return false
 		}
 	}

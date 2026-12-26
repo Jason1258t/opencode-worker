@@ -12,7 +12,7 @@ paths:
   /repository-profiles:
     get:
       operationId: listRepositoryProfiles
-      description: Server-approved choices and immutable repository profiles visible to the operator.
+      description: Server-approved choices and repository profiles visible to the operator. Access IDs are aliases, never credentials.
       parameters: []
       responses:
         '200':
@@ -25,7 +25,7 @@ paths:
           $ref: '#/components/responses/Error'
     post:
       operationId: connectRepository
-      description: Connect a new task project. After a lost response, read the list and retry with the same key and input.
+      description: Connect a project or edit its execution and acceptance settings with the expected revision. After a lost response, read the list and retry with the same key and input.
       parameters:
       - name: Idempotency-Key
         in: header
@@ -772,12 +772,35 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
   schemas:
+    RepositoryAccess:
+      type: object
+      additionalProperties: false
+      required: [id, repository, canPublish]
+      properties:
+        id: &repositoryId {type: string, pattern: '^[a-z][a-z0-9_-]{0,40}$'}
+        repository: &githubSource
+          type: string
+          pattern: '^https://github\.com/[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}\.git$'
+          not: {pattern: '\.\.'}
+        canPublish: {type: boolean}
     RepositoryInput:
       type: object
       additionalProperties: false
       required: [projectId, repository, branch, environment, check, route, paths, timeoutSeconds]
       properties:
-        projectId: &repositoryId {type: string, pattern: '^[a-z][a-z0-9_-]{0,40}$'}
+        projectId: *repositoryId
+        accessId: *repositoryId
+        remoteBranch: &remoteBranch
+          type: string
+          description: Optional remote branch for a pull request. Requires a publishing access ID and must differ from the source branch.
+          maxLength: 200
+          pattern: '^forge/[A-Za-z0-9_][A-Za-z0-9_./-]*$'
+          not: {pattern: '//|/\.|\.\.|\.lock(/|$)|[./]$'}
+        revision:
+          type: integer
+          description: Expected profile revision for edits. Omit when connecting a project.
+          minimum: 1
+          maximum: 9007199254740991
         repository: &repositorySource
           type: string
           description: Local alias or HTTPS Git source on an operator-approved DNS host. Nested namespaces are supported.
@@ -786,7 +809,7 @@ components:
           not: {pattern: '\.\.|^https://[0-9.]+/|^https://[^/]{254}'}
         branch: &repositoryBranch
           type: string
-          description: Short source branch name. Delivery always targets work.
+          description: Short source branch name. The local delivery branch is work.
           pattern: '^[A-Za-z0-9_][A-Za-z0-9_./-]*$'
           not: {pattern: '^HEAD$|^refs/|//|/\.|\.\.|\.lock(/|$)|[./]$'}
         environment: *repositoryId
@@ -803,12 +826,26 @@ components:
             pattern: '^[^/\\:*?\[\]{}\x00-\x1f\x7f]+(/[^/\\:*?\[\]{}\x00-\x1f\x7f]+)*$'
             not: {pattern: '(^|/)(\.{1,2}|\.[gG][iI][tT])(/|$)|^\s|\s$'}
         timeoutSeconds: &repositoryTimeout {type: integer, minimum: 30, maximum: 900}
+      dependentSchemas: &repositoryDependencies
+        remoteBranch:
+          required: [accessId]
+        accessId:
+          properties:
+            repository: *githubSource
     RepositoryProfile:
+      dependentSchemas: *repositoryDependencies
       type: object
       additionalProperties: false
       required: [projectId, repository, branch, environment, check, route, paths, timeoutSeconds, commit, deliveryBranch, state]
       properties:
         projectId: *repositoryId
+        accessId: *repositoryId
+        remoteBranch: *remoteBranch
+        revision:
+          type: integer
+          description: Current revision. Legacy profiles without a revision start at 1.
+          minimum: 1
+          maximum: 9007199254740991
         repository: *repositorySource
         branch: *repositoryBranch
         environment: *repositoryId
@@ -833,6 +870,10 @@ components:
       additionalProperties: false
       required: [environments, items]
       properties:
+        accesses:
+          type: array
+          items:
+            $ref: '#/components/schemas/RepositoryAccess'
         environments:
           type: array
           items:
