@@ -136,6 +136,8 @@ function useRefresh(p: string) {
     void qc.invalidateQueries({ queryKey: ['tasks', p] })
   }
 }
+const completedNote = 'Завершённую задачу нельзя изменить. Для новых требований создайте задачу.'
+
 export function Editor({
   p,
   t,
@@ -184,6 +186,7 @@ export function Editor({
     },
   })
   const oversized = criteria.split('\n').some((x) => x.length > 1024)
+  const completed = base?.status === 'done'
   const conflict = save.error instanceof Problem && save.error.code === 'revision_conflict'
   return (
     <Modal
@@ -196,7 +199,7 @@ export function Editor({
         className={s.form}
         onSubmit={(e) => {
           e.preventDefault()
-          if (!save.isPending && !oversized && !conflict && title.trim()) save.mutate()
+          if (!completed && !save.isPending && !oversized && !conflict && title.trim()) save.mutate()
         }}
       >
         <fieldset disabled={save.isPending}>
@@ -270,8 +273,8 @@ export function Editor({
             Текущая версия {base!.revision} · {base!.fields.title}
             <p>{base!.fields.description}</p>
             {base!.fields.criteria.join(' · ')}
-            <p>Зависимости · {base!.fields.dependsOn.join(', ') || 'нет'}</p>Сохранение заменит эту
-            версию вашим текстом.
+            <p>Зависимости · {base!.fields.dependsOn.join(', ') || 'нет'}</p>
+            {completed ? completedNote : 'Сохранение заменит эту версию вашим текстом.'}
           </div>
         )}
         <div className={s.end}>
@@ -280,7 +283,7 @@ export function Editor({
           </button>
           <button
             className={s.primary}
-            disabled={conflict || save.isPending || !title.trim() || oversized}
+            disabled={completed || conflict || save.isPending || !title.trim() || oversized}
           >
             {t ? 'Сохранить' : 'Создать задачу'}
           </button>
@@ -466,7 +469,12 @@ export function Detail({
                 <Play />В очередь
               </button>
             )}
-            <button aria-label="Изменить" disabled={t.status === 'running'} onClick={() => editing(t)}>
+            <button
+              aria-label="Изменить"
+              aria-describedby={t.status === 'done' ? 'completed-note' : undefined}
+              disabled={t.status === 'running' || t.status === 'done'}
+              onClick={() => editing(t)}
+            >
               <Pencil />
             </button>
             <button aria-label="Удалить" disabled={t.status === 'running'} onClick={() => deleting(t)}>
@@ -474,6 +482,7 @@ export function Detail({
             </button>
           </div>
           <h1>{t.fields.title}</h1>
+          {t.status === 'done' && <small id="completed-note">{completedNote}</small>}
           {queue.error && (
             <ErrorBox
               error={queue.error}

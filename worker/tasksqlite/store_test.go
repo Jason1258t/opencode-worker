@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -165,6 +166,10 @@ func TestDependenciesAndSnapshot(t *testing.T) {
 	if _, e = db.List(ctx, "p", next); !errors.Is(e, ts.ErrExpired) {
 		t.Fatal(e)
 	}
+	reviewed := ts.Fields{Title: "A", Criteria: []string{"accepted scope"}}
+	edited, e := db.Replace(ctx, intent("edit"), a.Key, a.Revision, reviewed)
+	must(t, e)
+	a = edited
 	for i, status := range []string{"failed", "done"} {
 		k := fmt.Sprint(i)
 		a, e = db.Enqueue(ctx, intent("qa"+k), a.Key, a.Revision)
@@ -181,6 +186,25 @@ func TestDependenciesAndSnapshot(t *testing.T) {
 		if b.Status != []string{"blocked", "queued"}[i] {
 			t.Fatal(b)
 		}
+	}
+	// A new dependency or criterion has not been verified by the finished attempt.
+	c, e := db.Create(ctx, intent("c"), "p", ts.Fields{Title: "C"})
+	must(t, e)
+	before, e := db.List(ctx, "p", ts.Page{})
+	must(t, e)
+	_, e = db.Replace(ctx, intent("rewrite"), a.Key, a.Revision, ts.Fields{Title: "A", Criteria: []string{"new scope"}, DependsOn: []string{c.TaskID}})
+	if !errors.Is(e, ts.ErrState) {
+		t.Fatalf("replaced a completed prerequisite: %v", e)
+	}
+	replay, e := db.Replace(ctx, intent("edit"), a.Key, edited.Revision-1, reviewed)
+	must(t, e)
+	if !reflect.DeepEqual(replay, edited) {
+		t.Fatal("lost original edit receipt", replay)
+	}
+	after, e := db.List(ctx, "p", ts.Page{})
+	must(t, e)
+	if !reflect.DeepEqual(after, before) {
+		t.Fatal("completed task, dependent or journal changed", after)
 	}
 }
 

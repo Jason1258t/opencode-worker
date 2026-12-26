@@ -231,7 +231,8 @@ func (s *Store) edit(ctx context.Context, w t.Write, op string, k t.Key, rev uin
 		if v.Revision != rev {
 			return t.Task{}, t.ErrConflict
 		}
-		if v.Status == "running" {
+		// A completed prerequisite must still describe the work that passed.
+		if v.Status == "running" || (op == "replace" && v.Status == "done") {
 			return t.Task{}, t.ErrState
 		}
 		switch op {
