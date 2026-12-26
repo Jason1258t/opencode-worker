@@ -18,19 +18,24 @@ import (
 )
 
 func command() *cobra.Command {
-	var profile, key string
+	var profile, key, unit string
 	root := &cobra.Command{
-		Use: "forge-lifecycle", Short: "Maintain one stopped Worker profile offline (JSON output)",
+		Use: "forge-lifecycle", Short: "Maintain a local Worker profile (JSON output)",
 		SilenceUsage: true, SilenceErrors: true,
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.PersistentFlags().StringVar(&profile, "config", "", "explicit Worker YAML (required)")
 	module := &cobra.Command{Use: "module", Short: "Manage external module declarations"}
-	root.AddCommand(module)
+	service := &cobra.Command{Use: "service", Short: "Update a running systemd user service"}
+	service.PersistentFlags().StringVar(&unit, "unit", "", "explicit systemd user service name")
+	root.AddCommand(module, service)
 	for _, spec := range []struct {
 		parent    *cobra.Command
 		use, help string
 	}{
+		{service, "update BUNDLE", "Pause, stop, update and health-check a running Worker"},
+		{service, "recover", "Reconcile an unfinished service update"},
+		{service, "status", "Read the latest maintenance journal"},
 		{root, "init BUNDLE", "Install first signed release and pin its trusted public key"},
 		{root, "check BUNDLE", "Check upgrade without installing or executing it"},
 		{root, "apply BUNDLE", "Verify, stage, probe and activate a newer release"},
@@ -48,6 +53,16 @@ func command() *cobra.Command {
 				q := lifecycle.Request{Config: profile, Action: cmd.Name()}
 				if len(args) > 0 {
 					q.Argument = args[0]
+				}
+				if cmd.Parent() == service {
+					if unit == "" {
+						return errors.New("--unit is required")
+					}
+					journal, err := lifecycle.Manage(cmd.Context(), profile, lifecycle.SystemdUser(unit), q.Action, q.Argument)
+					if err != nil {
+						return err
+					}
+					return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"version": 1, "ok": true, "data": journal})
 				}
 				if cmd.Name() == "init" {
 					public, err := base64.StdEncoding.Strict().DecodeString(key)
