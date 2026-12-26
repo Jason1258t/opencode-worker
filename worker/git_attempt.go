@@ -18,6 +18,7 @@ import (
 // Only the immutable profile identity is checkpointed. Credentials, task
 // contents and command arguments are never copied into the execution log.
 type gitJob struct {
+	Guard                               *runner.Guard      `json:",omitempty"`
 	Progress                            contractorProgress `json:",omitzero"`
 	ProfileID, Commit, Isolation, Fence string
 	Result                              runner.Result
@@ -51,6 +52,19 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.
 	if grant.Fence == "" || time.Until(grant.ValidUntil) <= 5*time.Second || !time.Now().Before(a.Due) {
 		return a.hold(w)
 	}
+	guard, e := runner.NewGuard(a.Workspace)
+	if e != nil {
+		return a.hold(w)
+	}
+	write := func(pgid int) error {
+		_, err := w.state.Exec("INSERT OR REPLACE INTO process_group VALUES(?, ?)", grant.AttemptID, pgid)
+		return err
+	}
+	if e = write(runner.Preparing); e != nil {
+		guard.Remove(a.Workspace)
+		return a.hold(w)
+	}
+	a.Git.Guard = guard
 	a.Git.Fence = grant.Fence
 	a.Stage = "running"
 	a.Status = "running"
@@ -58,10 +72,7 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.
 		return e
 	}
 	op, cancel := context.WithDeadline(context.Background(), a.Due)
-	op = runner.WithProcessJournal(op, func(pgid int) error {
-		_, err := w.state.Exec("INSERT OR REPLACE INTO process_group VALUES(?, ?)", grant.AttemptID, pgid)
-		return err
-	})
+	op = runner.WithProcessJournal(op, a.Workspace, guard, write)
 	job := &process{cancel: cancel, done: make(chan runner.Result, 1), progress: make(chan observation, runner.StageCount)}
 	op = runner.WithProgress(op, job.observe)
 	s.jobs[a.Claim.AttemptID] = job
@@ -132,6 +143,11 @@ func (s *Supervisor) poll(w *Worker, a *attempt) error {
 // Save the local result before any storage or delivery calls. The next
 // advance still requires the same profile, live grant and fence.
 func (a *attempt) saveResult(w *Worker, result runner.Result) error {
+	if a.Git.Guard != nil {
+		if _, err := a.stoppedProcess(context.Background(), w); err != nil {
+			return a.interrupt(w)
+		}
+	}
 	a.Git.Result = result
 	a.Ended = time.Now().UTC()
 	if result.Reason == "lease_lost" || result.Reason == "base_changed" {
@@ -146,7 +162,13 @@ func (a *attempt) saveResult(w *Worker, result runner.Result) error {
 	}
 	a.Stage = "verifying"
 	a.Status = "verifying"
-	return w.save()
+	if err := w.save(); err != nil {
+		return err
+	}
+	if a.Git.Guard != nil {
+		a.Git.Guard.Remove(a.Workspace)
+	}
+	return nil
 }
 
 // gitReport derives the immutable report from the checkpoint for both saving
