@@ -14,7 +14,7 @@ import (
 	"forge.local/worker"
 	"forge.local/worker/delivery"
 	"forge.local/worker/office"
-	"forge.local/worker/strictjson"
+	"forge.local/worker/projectprofile"
 )
 
 var projectID = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,40}$`)
@@ -34,25 +34,16 @@ func trusted(path string, kind os.FileMode) (os.FileInfo, bool) {
 		info.Sys().(*syscall.Stat_t).Uid == uint32(os.Geteuid()) && info.Mode().Perm()&0022 == 0
 }
 
-func ready(dir string) bool {
-	path := filepath.Join(dir, "READY")
-	if info, ok := trusted(path, 0); !ok || info.Size() != 3 {
-		return false
-	}
-	b, err := os.ReadFile(path)
-	return err == nil && string(b) == "v1\n"
-}
-
 func loadProject(dir, id string) (project, bool) {
 	p := project{dir: dir}
-	if _, ok := trusted(dir, os.ModeDir); !ok || !ready(dir) {
+	snapshot, err := projectprofile.Open(dir)
+	if err != nil {
 		return project{}, false
 	}
 	for name, dst := range map[string]any{
 		"dispatch.json": &p.policy, "roster.json": &p.roster, "delivery.json": &p.profile,
 	} {
-		path := filepath.Join(dir, name)
-		if _, ok := trusted(path, 0); !ok || strictjson.Read(path, dst) != nil {
+		if snapshot.Decode(name, dst) != nil {
 			return project{}, false
 		}
 	}
@@ -75,7 +66,7 @@ func loadProject(dir, id string) (project, bool) {
 			return project{}, false
 		}
 	}
-	return p, ready(dir)
+	return p, snapshot.Current()
 }
 
 func scan(root, primary string) (map[string]project, error) {

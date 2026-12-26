@@ -3,6 +3,7 @@
 package repositories
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -20,9 +21,9 @@ import (
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/gateway"
 	"forge.local/worker/config"
-	"forge.local/worker/delivery"
 	"forge.local/worker/gitremote"
-	"forge.local/worker/office"
+	"forge.local/worker/projectprofile"
+	"forge.local/worker/projectprofile/install"
 	"forge.local/worker/strictjson"
 )
 
@@ -177,7 +178,7 @@ func (s *Store) List(ctx context.Context) (any, error) {
 			continue
 		}
 		var rec registration
-		if readRegistration(dir, &rec) != nil || rec.Profile.ProjectID != d.Name() || !ready(dir) {
+		if readRegistration(dir, &rec) != nil || rec.Profile.ProjectID != d.Name() {
 			return nil, ts.ErrState
 		}
 		root, e := s.tasks.ProjectRoot(ctx, d.Name())
@@ -201,42 +202,9 @@ func (s *Store) List(ctx context.Context) (any, error) {
 	return map[string]any{"items": items, "environments": envs, "accesses": aliases}, nil
 }
 
-func ready(dir string) bool {
-	path := filepath.Join(dir, "READY")
-	st, e := os.Lstat(path)
-	if e != nil || !st.Mode().IsRegular() || st.Size() != 3 {
-		return false
-	}
-	v, e := os.ReadFile(path)
-	return e == nil && string(v) == "v1\n"
-}
 func digest(v any) string {
 	data, _ := json.Marshal(v)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
-}
-func put(dir, name string, v any) error {
-	data, e := json.Marshal(v)
-	if e != nil {
-		return e
-	}
-	if raw, ok := v.([]byte); ok {
-		data = raw
-	}
-	tmp, e := os.CreateTemp(dir, ".writing-")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(tmp.Name())
-	if _, e = tmp.Write(data); e == nil {
-		e = tmp.Sync()
-	}
-	if err := tmp.Close(); e == nil {
-		e = err
-	}
-	if e != nil {
-		return e
-	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, name))
 }
 
 func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]any) (any, error) {
@@ -263,13 +231,12 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 	}
 	token := digest([]string{actor, key})
 	intent := digest(request)
-	keyFile := ".request-" + token
-	prior, e := os.ReadFile(filepath.Join(s.root, keyFile))
-	if e == nil && string(prior) != intent {
-		return nil, ts.ErrKeyReuse
+	prior, e := projectprofile.Intent(s.root, token)
+	if e != nil {
+		return nil, ts.ErrState
 	}
-	if e != nil && !errors.Is(e, os.ErrNotExist) {
-		return nil, e
+	if prior != "" && prior != intent {
+		return nil, ts.ErrKeyReuse
 	}
 	dir := filepath.Join(s.root, in.ProjectID)
 	repo := filepath.Join(dir, "repo")
@@ -278,7 +245,7 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 		return s.edit(ctx, dir, in, request.Revision, token, intent)
 	}
 	if _, e = os.Lstat(dir); e == nil {
-		if !privateDirectory(dir) || readRegistration(dir, &rec) != nil || rec.Profile.Revision != 1 || rec.Intent != intent || digest(rec.Profile.input) != intent || !commitID.MatchString(rec.Profile.Commit) {
+		if !privateDirectory(dir) {
 			return nil, ts.ErrState
 		}
 	} else if errors.Is(e, os.ErrNotExist) {
@@ -300,10 +267,10 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 		if e != nil {
 			return nil, e
 		}
-		if e = put(s.root, keyFile, []byte(intent)); e != nil {
+		if e = projectprofile.RecordIntent(s.root, token, intent); e != nil {
 			return nil, e
 		}
-		prior = []byte(intent)
+		prior = intent
 		stage, e := os.MkdirTemp(s.root, ".prepare-")
 		if e != nil {
 			return nil, e
@@ -320,17 +287,57 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 		if e = os.Rename(stage, dir); e != nil {
 			return nil, e
 		}
+		if e = projectprofile.Sync(s.root); e != nil {
+			return nil, ts.ErrUnknown
+		}
 	} else {
 		return nil, e
 	}
-	if !ready(dir) {
-		raw, err := os.ReadFile(filepath.Join(dir, "contractor.json"))
-		if err != nil || config.ValidateContractorJSON(raw, dir) != nil {
+	selected, e := projectprofile.Open(dir)
+	pending := os.IsNotExist(e)
+	if pending {
+		selected, e = projectprofile.Pending(dir)
+	}
+	if e != nil || registrationAt(selected, &rec) != nil || rec.Profile.ProjectID != in.ProjectID || !commitID.MatchString(rec.Profile.Commit) {
+		return nil, ts.ErrState
+	}
+	if !pending && rec.Profile.Revision > 1 {
+		if prior == "" {
+			return nil, ts.ErrState
+		}
+		return s.replay(ctx, selected, rec, 1, token, intent, repo)
+	}
+	if rec.Profile.Revision != 1 || rec.Intent != intent || digest(rec.Profile.input) != intent {
+		return nil, ts.ErrState
+	}
+	if pending {
+		if prior == "" || rec.Key != token {
+			return nil, ts.ErrState
+		}
+		// An unknown TaskService reply can outlive the operator policy.
+		// Do not activate a stale executable or a revoked access on recovery.
+		if _, err := checkAccess(in); err != nil {
+			return nil, err
+		}
+		preset, err := s.selectPreset(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		cfg, err := s.contractor(dir, dir, preset, rec)
+		if err != nil {
+			return nil, err
+		}
+		expected, err := json.Marshal(cfg)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := selected.Read("contractor.json")
+		if err != nil || !bytes.Equal(expected, raw) || config.ValidateContractorJSON(raw, dir) != nil {
 			return nil, ts.ErrState
 		}
 	}
-	if prior == nil {
-		if e = put(s.root, keyFile, []byte(intent)); e != nil {
+	if prior == "" {
+		if e = projectprofile.RecordIntent(s.root, token, intent); e != nil {
 			return nil, e
 		}
 	}
@@ -338,6 +345,9 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 	// exact root. Never refetch or move the branch on a lost HTTP response.
 	root, e := s.tasks.ProjectRoot(ctx, in.ProjectID)
 	if errors.Is(e, sql.ErrNoRows) {
+		if !pending {
+			return nil, ts.ErrState
+		}
 		_, e = s.tasks.RegisterProject(ctx, ts.Write{ActorID: "local-admin", IdempotencyKey: "repository-" + rec.Key}, in.ProjectID, repo)
 		if e != nil {
 			return nil, e
@@ -350,10 +360,12 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 	if root != repo {
 		return nil, ts.ErrState
 	}
-	if !ready(dir) {
-		if e = put(dir, "READY", []byte("v1\n")); e != nil {
+	if pending {
+		if selected.Activate() != nil {
 			return nil, ts.ErrUnknown
 		}
+	} else if !selected.Current() {
+		return nil, ts.ErrUnknown
 	}
 	return rec.Profile, nil
 }
@@ -390,31 +402,19 @@ func (s *Store) writeProfiles(stage, dir string, p preset, rec registration) err
 	if e != nil {
 		return e
 	}
-	plan := delivery.Profile{Version: 1, ProjectID: in.ProjectID, Reviewer: "qa", Publisher: "release", Chain: &delivery.ChainPolicy{BaseCommit: in.Commit}, Steps: []delivery.Step{{Kind: "merge", Target: filepath.Join(dir, "work.git"), Ref: "work"}}}
-	destination := "staging"
-	if in.RemoteBranch != "" {
-		destination = "github"
-		for _, kind := range []string{"branch", "pull_request"} {
-			plan.Steps = append(plan.Steps, delivery.Step{Kind: kind, Target: plan.Steps[0].Target, Ref: in.RemoteBranch})
-		}
-		binding := gitremote.Binding{Project: in.ProjectID, AccessID: in.AccessID, Repository: in.Repository, Base: in.Branch, Head: in.RemoteBranch, Initial: in.Commit}
-		if e := put(stage, "github.json", binding); e != nil {
-			return e
-		}
+	raw, e := json.Marshal(contractor)
+	if e != nil {
+		return e
 	}
-	if _, err := delivery.NewGate(dir, plan); err != nil {
-		return err
+	meta, e := json.Marshal(rec)
+	if e != nil {
+		return e
 	}
-	roster := office.Config{Policies: map[string]office.Policy{in.ProjectID: {Destinations: []string{destination}}}, Projects: map[string]map[string]office.Member{in.ProjectID: {
-		"coder": {Department: "engineering", Role: "contractor"}, "qa": {Department: "checks", Role: "acceptance"}, "release": {Department: "operations", Role: "delivery"}, "supervisor": {Department: "operations", Role: "supervisor"},
-	}}}
-	dispatch := map[string]string{"project": in.ProjectID, "contractor": "coder", "destination": destination}
-	for filename, obj := range map[string]any{"receipt.json": rec, "contractor.json": contractor, "delivery.json": plan, "dispatch.json": dispatch, "roster.json": roster} {
-		if err := put(stage, filename, obj); err != nil {
-			return err
-		}
-	}
-	return nil
+	return install.New(stage, dir, in.target(), meta, raw)
+}
+
+func (p profile) target() gitremote.Binding {
+	return gitremote.Binding{Project: p.ProjectID, AccessID: p.AccessID, Repository: p.Repository, Base: p.Branch, Head: p.RemoteBranch, Initial: p.Commit}
 }
 
 // Snapshot never falls back to another project's office. The dispatcher
@@ -426,16 +426,24 @@ func (s *Store) Snapshot(ctx context.Context, project, workerProfile string) (an
 	dir := filepath.Join(s.root, project)
 	state := filepath.Join(dir, "office")
 	root, e := s.tasks.ProjectRoot(ctx, project)
-	if e != nil || root != filepath.Join(dir, "repo") || !privateDirectory(dir) || !ready(dir) || !privateDirectory(state) {
+	if e != nil || root != filepath.Join(dir, "repo") || !privateDirectory(dir) || !privateDirectory(state) {
 		return nil, ts.ErrUnavailable
 	}
-	for _, name := range []string{"roster.json", "office/office.db"} {
-		info, err := os.Lstat(filepath.Join(dir, name))
+	selected, err := projectprofile.Open(dir)
+	if err != nil {
+		return nil, ts.ErrUnavailable
+	}
+	roster := filepath.Join(selected.Directory(), "roster.json")
+	for _, name := range []string{roster, filepath.Join(state, "office.db")} {
+		info, err := os.Lstat(name)
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 			return nil, ts.ErrUnavailable
 		}
 	}
-	src, e := operations.Open(project, state, filepath.Join(dir, "roster.json"), workerProfile, s.library)
+	if !selected.Current() {
+		return nil, ts.ErrUnavailable
+	}
+	src, e := operations.Open(project, state, roster, workerProfile, s.library)
 	if e != nil {
 		return nil, e
 	}

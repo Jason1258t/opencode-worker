@@ -12,12 +12,42 @@ import (
 
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/gateway"
+	"forge.local/worker/config"
+	"forge.local/worker/office"
+	"forge.local/worker/projectprofile"
 	"forge.local/worker/tasksqlite"
 )
 
+func put(dir, name string, v any) error {
+	b, ok := v.([]byte)
+	if !ok {
+		var err error
+		b, err = json.Marshal(v)
+		if err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(dir, name), b, 0600)
+}
+func ready(dir string) bool { p, e := projectprofile.Open(dir); return e == nil && p.Current() }
+
 type lostReply struct {
 	*tasksqlite.Store
-	writes int
+	writes       int
+	publications int
+	losePublish  bool
+}
+
+func (l *lostReply) WhileIdle(ctx context.Context, id string, publish func() error) error {
+	err := l.Store.WhileIdle(ctx, id, publish)
+	if err == nil {
+		l.publications++
+		if l.losePublish {
+			l.losePublish = false
+			return ts.ErrUnknown
+		}
+	}
+	return err
 }
 
 func (l *lostReply) RegisterProject(ctx context.Context, w ts.Write, id, root string) (ts.Project, error) {
@@ -88,6 +118,14 @@ func TestRegistrationRecovery(t *testing.T) {
 	}
 	change("[]")
 	s = open()
+	s.cfg.Verify = "/usr/bin/false"
+	if _, e := connect("k"); !errors.Is(e, ts.ErrState) || ready(dir) {
+		t.Fatal("obsolete verifier activated", e)
+	}
+	if _, e := connect("other-key"); !errors.Is(e, ts.ErrState) || ready(dir) {
+		t.Fatal("different operation resumed pending registration", e)
+	}
+	s = open()
 	v, e := connect("k")
 	must(e)
 	if !ready(dir) || v.(profile).Commit != sha || reg.writes != 1 || git(filepath.Join(dir, "work.git"), "rev-parse", "work") != sha {
@@ -102,8 +140,25 @@ func TestRegistrationRecovery(t *testing.T) {
 	if strings.Contains(string(raw), base) || !strings.Contains(string(raw), sha) {
 		t.Fatal(string(raw))
 	}
+	// A receipt and its execution identity are pinned together. The office
+	// database lives in the project root and survives revisions.
+	var runtime config.Config
+	runtime.Worker.DataDir = base
+	before, err := runtime.Project(root, "example")
+	must(err)
+	first, err := projectprofile.Open(dir)
+	must(err)
+	var roster office.Config
+	must(first.Decode("roster.json", &roster))
+	ledger, err := office.Open(filepath.Join(dir, "office"), roster)
+	must(err)
+	must(ledger.Close())
 	body["revision"] = 1
 	body["timeoutSeconds"] = 200
+	reg.losePublish = true
+	if _, e := connect("edit1"); !errors.Is(e, ts.ErrUnknown) {
+		t.Fatal(e)
+	}
 	for i := 0; i < 2; i++ {
 		s = open()
 		edited, err := connect("edit1")
@@ -112,6 +167,23 @@ func TestRegistrationRecovery(t *testing.T) {
 			t.Fatal("not idempotent")
 		}
 	}
+	if first.Current() || reg.publications != 1 {
+		t.Fatal("edit replayed")
+	}
+	after, err := runtime.Project(root, "example")
+	must(err)
+	if after.Contractor.TimeoutMS != 200000 || after.Contractor.Digest() == before.Contractor.Digest() || before.Delivery.Identity() != after.Delivery.Identity() {
+		t.Fatal("incorrect runtime revision")
+	}
+	updated, err := projectprofile.Open(dir)
+	must(err)
+	var policy map[string]any
+	must(updated.Decode("dispatch.json", &policy))
+	if policy["contractorProfile"] != after.Contractor.Digest() {
+		t.Fatal("stale dispatch binding")
+	}
+	_, err = s.Snapshot(ctx, "example", "")
+	must(err)
 	if _, err := connect("stale"); !errors.Is(err, ts.ErrState) {
 		t.Fatal(err)
 	}
@@ -121,6 +193,26 @@ func TestRegistrationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	body["branch"] = "source"
+	body["timeoutSeconds"] = 300
+	_, e = connect("edit2")
+	must(e)
+	body["timeoutSeconds"] = 200
+	body["revision"] = 1
+	s = open()
+	old, e := connect("edit1")
+	must(e)
+	if old.(profile).Revision != 2 || reg.publications != 2 {
+		t.Fatal("lost historical reply")
+	}
+	delete(body, "revision")
+	body["timeoutSeconds"] = 120
+	old, e = connect("k")
+	must(e)
+	if old.(profile).Revision != 1 || reg.writes != 1 {
+		t.Fatal("registration replayed")
+	}
+	body["revision"] = 3
+	body["timeoutSeconds"] = 310
 	card, e := tasks.Create(ctx, ts.Write{ActorID: "operator", IdempotencyKey: "new-card"}, "example", ts.Fields{Title: "test"})
 	must(e)
 	_, e = tasks.Enqueue(ctx, ts.Write{ActorID: "operator", IdempotencyKey: "enqueue"}, card.Key, card.Revision)
@@ -128,9 +220,15 @@ func TestRegistrationRecovery(t *testing.T) {
 	if _, e = connect("while-busy"); !errors.Is(e, ts.ErrState) {
 		t.Fatal(e)
 	}
+	if leftovers, e := filepath.Glob(filepath.Join(dir, ".staging-*")); e != nil || len(leftovers) > 0 {
+		t.Fatal("busy edit left a staged profile", e)
+	}
+	if revisions, e := filepath.Glob(filepath.Join(dir, ".profile-*")); e != nil || len(revisions) != 3 {
+		t.Fatal("busy edit persisted an extra snapshot", e)
+	}
 	var unchanged registration
 	must(readRegistration(dir, &unchanged))
-	if unchanged.Profile.Revision != 2 {
+	if unchanged.Profile.Revision != 3 || unchanged.Profile.Timeout != 300 || reg.publications != 2 {
 		t.Fatal("busy profile changed")
 	}
 	delete(body, "revision")
@@ -170,11 +268,67 @@ func TestRegistrationRecovery(t *testing.T) {
 	if _, e = connect("approved-suite"); e != nil {
 		t.Fatal(e)
 	}
-	profileJSON, e := os.ReadFile(filepath.Join(root, "second", "contractor.json"))
+	selected, e := projectprofile.Open(filepath.Join(root, "second"))
+	must(e)
+	profileJSON, e := selected.Read("contractor.json")
 	must(e)
 	if !strings.Contains(string(profileJSON), `"verifyArgv":["/usr/bin/true","-check","python-unittest","-path","test_accept.py"]`) {
 		t.Fatal("wrong verification target")
 	}
+	// Existing v1 profiles stay readable until the first operator edit.
+	// Model the v1 active.json pair separately from the original receipt.
+	legacy := filepath.Join(root, "second")
+	for _, name := range []string{"receipt.json", "contractor.json", "dispatch.json", "delivery.json", "roster.json"} {
+		document, err := selected.Read(name)
+		must(err)
+		must(put(legacy, name, document))
+	}
+	var oldRecord registration
+	must(selected.Decode("receipt.json", &oldRecord))
+	oldRecord.Profile.Revision = 2
+	meta, err := json.Marshal(oldRecord)
+	must(err)
+	must(put(legacy, "active.json", config.ActiveProfile{Registration: meta, Contractor: profileJSON}))
+	must(put(legacy, "READY", []byte("v1\n")))
+	must(os.RemoveAll(selected.Directory()))
+	_, err = runtime.Project(root, "second")
+	must(err)
+	body["revision"] = 2
+	body["timeoutSeconds"] = 150
+	oldRecord.Profile.Repository = "local:other"
+	badMeta, err := json.Marshal(oldRecord)
+	must(err)
+	must(put(legacy, "active.json", config.ActiveProfile{Registration: badMeta, Contractor: profileJSON}))
+	if _, err = connect("conflict"); !errors.Is(err, ts.ErrState) {
+		t.Fatal("legacy target changed", err)
+	}
+	must(put(legacy, "active.json", config.ActiveProfile{Registration: meta, Contractor: profileJSON}))
+	_, err = connect("upgrade")
+	must(err)
+	migrated, err := projectprofile.Open(legacy)
+	must(err)
+	if migrated.Legacy() {
+		t.Fatal("legacy profile not migrated")
+	}
+	execution, err := runtime.Project(root, "second")
+	must(err)
+	if execution.Contractor.TimeoutMS != 150000 {
+		t.Fatal("legacy active.json used after migration")
+	}
+	if _, err = os.Stat(filepath.Join(legacy, "active.json")); err != nil {
+		t.Fatal("legacy files removed", err)
+	}
+	must(os.WriteFile(filepath.Join(migrated.Directory(), "roster.json"), []byte("{}"), 0600))
+	if _, err = runtime.Project(root, "second"); err == nil {
+		t.Fatal("Worker admitted an inconsistent office")
+	}
+	if _, err = s.List(ctx); !errors.Is(err, ts.ErrState) {
+		t.Fatal("Backend returned damaged metadata", err)
+	}
+	if s.CheckQueue("second") == nil {
+		t.Fatal("queued damaged profile")
+	}
+	delete(body, "revision")
 	body["projectId"], body["check"] = "third", "json"
 	must(os.Symlink("/tmp", filepath.Join(src, "link")))
 	git(src, "add", "link")

@@ -2,7 +2,6 @@ package config
 
 import (
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +9,7 @@ import (
 
 	"forge.local/worker/delivery"
 	"forge.local/worker/internal/runner"
+	"forge.local/worker/projectprofile"
 	"forge.local/worker/strictjson"
 )
 
@@ -30,20 +30,6 @@ func trustedRoot(dir string) bool {
 	}
 	info, err := os.Lstat(dir)
 	return err == nil && info.IsDir() && trusted(info) && info.Mode().Perm() == 0700
-}
-
-func projectFile(path string) ([]byte, os.FileInfo, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, nil, errProject
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !trusted(info) || info.Sys().(*syscall.Stat_t).Nlink != 1 {
-		return nil, nil, errProject
-	}
-	data, err := io.ReadAll(io.LimitReader(f, strictjson.MaxBytes+1))
-	return data, info, err
 }
 
 // ValidateContractorJSON checks a generated Contractor against the same local
@@ -92,12 +78,11 @@ func (c Config) Project(dir, id string) (Execution, error) {
 			return Execution{}, errProject
 		}
 	}
-	marker := filepath.Join(base, "READY")
-	data, before, err := projectFile(marker)
-	if err != nil || string(data) != "v1\n" {
+	snapshot, err := projectprofile.Open(base)
+	if err != nil {
 		return Execution{}, errProject
 	}
-	raw, err := activeContractor(base)
+	raw, err := activeContractor(snapshot)
 	if err != nil {
 		return Execution{}, errProject
 	}
@@ -111,7 +96,7 @@ func (c Config) Project(dir, id string) (Execution, error) {
 		}
 	}
 	var plan delivery.Profile
-	raw, _, err = projectFile(filepath.Join(base, "delivery.json"))
+	raw, err = snapshot.Read("delivery.json")
 	if err != nil || strictjson.Decode(raw, &plan) != nil || plan.ProjectID != id ||
 		plan.Chain == nil || plan.Chain.BaseCommit != p.Commit || len(plan.Steps) != 1 && !plan.RemoteChain() || plan.Steps[0].Target != target {
 		return Execution{}, errProject
@@ -120,8 +105,7 @@ func (c Config) Project(dir, id string) (Execution, error) {
 	if err != nil {
 		return Execution{}, errProject
 	}
-	data, after, err := projectFile(marker)
-	if err != nil || string(data) != "v1\n" || !os.SameFile(before, after) || before.ModTime() != after.ModTime() {
+	if !snapshot.Current() {
 		return Execution{}, errProject
 	}
 	return Execution{Contractor: p, Delivery: gate}, nil
