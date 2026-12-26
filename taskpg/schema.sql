@@ -115,15 +115,16 @@ DECLARE
  request_body jsonb := jsonb_build_array(op,arg);
  machine text; proj projects; card jsonb; child jsonb; result jsonb;
  rev bigint; gen bigint; phase text; a attempts; admission jsonb; expiry timestamptz;
- execution boolean := op IN ('acquire','renew','finish');
+ execution boolean := op IN ('acquire','renew','finish','fail-unstarted');
  pattern constant text := '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$';
 BEGIN
  IF arg ? 'authority' AND arg->>'authority' IS DISTINCT FROM (SELECT authority::text FROM dataset)
  THEN RAISE SQLSTATE 'P1008'; END IF;
  IF coalesce(actor_id,'')='' OR coalesce(intent_key,'')='' OR coalesce(p,'') !~ pattern
-    OR op IS NULL OR op NOT IN ('register','create','replace','delete','queue','acquire','renew','finish')
+    OR op IS NULL OR (NOT execution AND op NOT IN ('register','create','replace','delete','queue'))
  THEN RAISE SQLSTATE 'P1003'; END IF;
- SELECT worker_id INTO machine FROM bindings WHERE login=session_user AND project=p;
+ -- Serialize revocation with writes, including reads of prior receipts.
+ SELECT worker_id INTO machine FROM bindings WHERE login=session_user AND project=p FOR SHARE;
  IF NOT FOUND AND session_user<>current_user THEN RAISE SQLSTATE 'P1001'; END IF;
  IF execution THEN
    IF actor_id IS DISTINCT FROM claim->>'WorkerID' OR actor_id !~ pattern OR
@@ -156,7 +157,7 @@ BEGIN
      IF card IS NULL THEN RAISE SQLSTATE 'P1001'; END IF;
    END IF;
    phase := card->>'Status'; rev := (card->>'Revision')::bigint; gen := (card->>'Generation')::bigint;
-   IF op NOT IN ('renew','finish') AND rev IS DISTINCT FROM (arg->>'rev')::bigint THEN
+   IF (NOT execution OR op='acquire') AND rev IS DISTINCT FROM (arg->>'rev')::bigint THEN
      RAISE SQLSTATE 'P1006';
    END IF;
    IF (NOT execution AND phase='running') OR (op='replace' AND phase='done')
@@ -197,15 +198,27 @@ BEGIN
      INSERT INTO attempts VALUES(claim->>'AttemptID',p,k,gen,admission,NULL) ON CONFLICT DO NOTHING;
      IF NOT FOUND THEN RAISE SQLSTATE 'P1004'; END IF;
      result := admission; phase := 'running';
-   WHEN op IN ('renew','finish') THEN
+   WHEN op IN ('renew','finish','fail-unstarted') THEN
      SELECT * INTO a FROM attempts WHERE id=claim->>'AttemptID' AND project=p AND task=k FOR UPDATE;
-     expiry := (a.admission->>'ValidUntil')::timestamptz;
      IF NOT FOUND OR a.outcome IS NOT NULL OR phase<>'running' OR gen<>a.generation OR
-        rev IS DISTINCT FROM (claim->>'ExpectedRevision')::bigint+1 OR
-        a.admission-'ValidUntil' IS DISTINCT FROM claim-'ValidUntil' OR
-        (claim->>'ValidUntil')::timestamptz IS DISTINCT FROM expiry OR expiry<=clock_timestamp()
+        rev IS DISTINCT FROM (claim->>'ExpectedRevision')::bigint+1
      THEN RAISE SQLSTATE 'P1004'; END IF;
-     IF op='renew' THEN
+     expiry := (a.admission->>'ValidUntil')::timestamptz;
+     IF expiry IS NULL OR NOT isfinite(expiry) OR expiry='0001-01-01 00:00:00+00' OR coalesce(a.admission->>'Fence','')=''
+     THEN RAISE SQLSTATE 'P1004'; END IF;
+     IF op='fail-unstarted' THEN
+       -- This recovery path has no live grant. Require the exact claim and
+       -- the acquiring login's receipt, even after a Worker ID is reassigned.
+       IF expiry>clock_timestamp() OR a.admission-'ValidUntil'-'Fence' IS DISTINCT FROM claim OR
+          NOT EXISTS (SELECT FROM intents AS i WHERE i.login=session_user AND i.actor=actor_id AND
+                      i.request->>0='acquire' AND i.result-'ValidUntil'=a.admission-'ValidUntil')
+       THEN RAISE SQLSTATE 'P1004'; END IF;
+       phase := 'failed';
+       UPDATE attempts SET outcome=jsonb_build_object('Status',phase,'ReportID','r'||a.id) WHERE id=a.id;
+     ELSIF a.admission-'ValidUntil' IS DISTINCT FROM claim-'ValidUntil' OR
+           (claim->>'ValidUntil')::timestamptz IS DISTINCT FROM expiry OR expiry<=clock_timestamp()
+     THEN RAISE SQLSTATE 'P1004';
+     ELSIF op='renew' THEN
        result := a.admission || jsonb_build_object('ValidUntil',greatest(expiry+interval '1 microsecond',clock_timestamp()+interval '60 seconds'));
        UPDATE attempts SET admission=result WHERE id=a.id;
      ELSE
