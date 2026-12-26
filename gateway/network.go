@@ -120,6 +120,10 @@ type Observation struct {
 	HTTPStatus                                      int // Zero when no upstream response was observed.
 	RequestID, CallID, Outcome, Model, ConnectionID string
 	TTFTMs, OutputTokens                            *int64
+	revision                                        int64
+	target                                          [32]byte
+	observed                                        time.Time
+	delay                                           time.Duration
 }
 type Relay struct {
 	BaseURL, Token string
@@ -237,9 +241,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 			deny(http.StatusConflict)
 			return
 		}
-		portable := first && payload["previous_response_id"] == nil && payload["conversation"] == nil &&
-			!bytes.Contains(b, []byte(`"tool_result"`)) && !bytes.Contains(b, []byte(`"function_call_output"`)) &&
-			!bytes.Contains(b, []byte(`"tool_call_id"`))
+		portable := first && len(routes) > 1 && statelessRequest(b)
 		first = false
 		logical := rand.Text()
 		callCtx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
@@ -282,6 +284,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 			res, e = clients[current].Do(req)
 			if e != nil {
 				if observe != nil {
+					obs.complete(target, "")
 					observe(obs)
 				}
 				deny(502)
@@ -291,12 +294,20 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 			if res.StatusCode >= 200 && res.StatusCode < 300 {
 				break
 			}
-			res.Body.Close()
 			obs.Outcome = "error"
+			if res.StatusCode == http.StatusTooManyRequests {
+				// A truncated or streaming rejection isn't a safe replay point.
+				n, readErr := io.Copy(io.Discard, io.LimitReader(res.Body, (1<<20)+1))
+				if readErr != nil || n > 1<<20 || strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
+					obs.Outcome = "unknown"
+				}
+			}
+			res.Body.Close()
 			if observe != nil {
+				obs.complete(target, res.Header.Get("Retry-After"))
 				observe(obs)
 			}
-			if res.StatusCode == 429 && portable && current+1 < len(routes) && budget.Load() > 0 {
+			if res.StatusCode == 429 && obs.Outcome == "error" && portable && current+1 < len(routes) && budget.Load() > 0 && callCtx.Err() == nil {
 				current++
 				continue
 			}
@@ -309,7 +320,14 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		}
 		defer res.Body.Close()
 		if observe != nil {
-			defer func() { observe(obs) }()
+			defer func() {
+				obs.complete(routes[current], "")
+				observe(obs)
+			}()
+		}
+		if res.StatusCode == http.StatusPartialContent {
+			deny(502)
+			return
 		}
 		ct := res.Header.Get("Content-Type")
 		stream := strings.HasPrefix(ct, "text/event-stream")
@@ -319,7 +337,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		}
 		w.Header().Set("Content-Type", ct)
 		w.WriteHeader(res.StatusCode)
-		meter := meter{start: started, obs: &obs}
+		meter := meter{start: started, obs: &obs, format: c.Format}
 		buf := make([]byte, 32<<10)
 		for {
 			n, err := res.Body.Read(buf)
@@ -327,13 +345,13 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 				if _, e = w.Write(buf[:n]); e != nil {
 					return
 				}
-				if stream {
-					http.NewResponseController(w).Flush()
+				if stream && http.NewResponseController(w).Flush() != nil {
+					return
 				}
 				meter.feed(buf[:n], stream)
 			}
 			if err != nil {
-				if errors.Is(err, io.EOF) {
+				if errors.Is(err, io.EOF) && callCtx.Err() == nil && http.NewResponseController(w).Flush() == nil {
 					meter.finish(stream)
 				}
 				return
@@ -343,4 +361,26 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 	srv := &http.Server{Handler: http.HandlerFunc(handle), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	go srv.Serve(ln)
 	return &Relay{base, token, srv, clients}, nil
+}
+
+// Decode strings so JSON escapes cannot hide tool results. The first request
+// of a fresh CLI may itself be a continuation of an earlier conversation.
+func statelessRequest(body []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(body))
+	var previous string
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err == io.EOF
+		}
+		value, _ := token.(string)
+		switch value {
+		case "previous_response_id", "conversation", "tool_result", "tool_use", "tool_call_id", "tool_calls", "call_id", "function_call":
+			return false
+		}
+		if strings.HasSuffix(value, "_call_output") || previous == "role" && (value == "tool" || value == "function") {
+			return false
+		}
+		previous = value
+	}
 }

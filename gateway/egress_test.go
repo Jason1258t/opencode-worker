@@ -356,3 +356,48 @@ func TestColdLocalModelBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestEgressBeforeLaunch(t *testing.T) {
+	ctx := t.Context()
+	l, err := Open(filepath.Join(t.TempDir(), "library.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var contacts atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		contacts.Add(1)
+		w.WriteHeader(403)
+	}))
+	defer proxy.Close()
+	ids := []string{"primary", "backup"}
+	for _, id := range ids {
+		c := egressConnection(t, id, "https://models.invalid/"+id+"/v1")
+		if _, err := l.Change(ctx, "owner", id, id, c.Fields, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	route := Route{ID: "writer", Harness: "opencode", Connections: ids, FallbackOnLimit: true, MaxCalls: 1, TimeoutSeconds: 30}
+	if _, err := l.ChangeRoute(ctx, "owner", "approve", route, false); err != nil {
+		t.Fatal(err)
+	}
+	file := setRoutes(t, map[string]string{"https://models.invalid/backup/v1": proxy.URL})
+	if c, err := l.Select(ctx, route.Harness, ids); err != nil || c.ID != "backup" {
+		t.Fatal(c.ID, err)
+	}
+	if _, plan, err := l.ResolveRoute(ctx, route.ID); err != nil || len(plan) != 1 || plan[0].ID != "backup" {
+		t.Fatal("egress denial before dispatch", err)
+	}
+	if err := os.WriteFile(file, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Select(ctx, route.Harness, ids); err != ErrEgress {
+		t.Fatal("malformed policy accepted", err)
+	}
+	if _, _, err := l.ResolveRoute(ctx, route.ID); err != ErrEgress {
+		t.Fatal("malformed policy accepted", err)
+	}
+	if contacts.Load() != 0 {
+		t.Fatal("selection opened a tunnel")
+	}
+}

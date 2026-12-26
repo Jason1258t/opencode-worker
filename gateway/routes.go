@@ -80,7 +80,7 @@ func (r Route) targets(ctx context.Context, tx *sql.Tx) ([]Connection, []byte, e
 		}
 		out = append(out, c)
 		// Enabled and display name remain dynamic. Key rotation keeps the reference.
-		_ = json.NewEncoder(h).Encode([]string{c.ID, c.Format, c.BaseURL, c.Model, c.KeyRef})
+		_ = json.NewEncoder(h).Encode(c.target())
 	}
 	return out, h.Sum(nil), nil
 }
@@ -174,9 +174,13 @@ func (l *Library) ResolveRoute(ctx context.Context, id string) (Route, []Connect
 	if !bytes.Equal(pins, current) {
 		return Route{}, nil, ErrChanged
 	}
+	policy, e := LoadEgress()
+	if e != nil {
+		return Route{}, nil, e
+	}
 	var plan []Connection
 	for _, c := range targets {
-		ok, e := eligible(ctx, tx, c, r.Harness)
+		ok, e := eligible(ctx, tx, c, r.Harness, policy)
 		if e != nil {
 			return Route{}, nil, e
 		}

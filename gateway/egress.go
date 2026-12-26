@@ -109,15 +109,24 @@ func NewEgressClient(base string) (*http.Client, error) {
 	return p.Client(base)
 }
 
-// Client selects the full base URL, including its path, before any network
-// operation. Callers must bound the request context and close idle connections.
-func (p *Egress) Client(base string) (*http.Client, error) {
+// destination checks admission without opening a socket or resolving DNS.
+func (p *Egress) destination(base string) (upstream, proxy *url.URL) {
 	u := upstreamURL(base)
 	if u == nil || p == nil {
-		return nil, ErrEgress
+		return nil, nil
 	}
 	proxy, listed := p.routes[base]
 	if !listed && !p.unrestricted && u.Hostname() != "127.0.0.1" {
+		return nil, nil
+	}
+	return u, proxy
+}
+
+// Client selects the full base URL, including its path, before any network
+// operation. Callers must bound the request context and close idle connections.
+func (p *Egress) Client(base string) (*http.Client, error) {
+	u, proxy := p.destination(base)
+	if u == nil {
 		return nil, ErrEgress
 	}
 	dial := (&net.Dialer{Timeout: 6 * time.Second}).DialContext

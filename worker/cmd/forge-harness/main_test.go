@@ -14,12 +14,14 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSavedRouteRelay(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/curl"); err != nil {
 		t.Skip("test CLI requires /usr/bin/curl")
 	}
+	t.Setenv("FS_EGRESS_FILE", "")
 	var calls atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -31,13 +33,14 @@ func TestSavedRouteRelay(t *testing.T) {
 			if !strings.Contains(string(body), "first") {
 				t.Error("wrong first model")
 			}
+			w.Header().Set("Retry-After", "90")
 			w.WriteHeader(429)
-		case 2:
+		case 2, 3, 4:
 			if !strings.Contains(string(body), "second") {
 				t.Error("wrong second model")
 			}
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintln(w, `{"type":"message","content":[]}`)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
 		default:
 			t.Error("profile budget exceeded")
 		}
@@ -71,8 +74,10 @@ func TestSavedRouteRelay(t *testing.T) {
 set -eu
 test -z "${FS_ROUTE_FIXTURE_FILE-}"
 test "$ANTHROPIC_API_KEY" != fake-secret
+test "$3" = --model
+model=$4
 call() {
- /usr/bin/curl -q -sS --max-time 3 -o /dev/null -w '%{http_code}' -H "x-api-key: $ANTHROPIC_API_KEY" --data '{"model":"first"}' "$ANTHROPIC_BASE_URL/v1/messages"
+ /usr/bin/curl -q -sS --max-time 3 -o /dev/null -w '%{http_code}' -H "x-api-key: $ANTHROPIC_API_KEY" --data "{\"model\":\"$model\"}" "$ANTHROPIC_BASE_URL/v1/messages"
 }
 test "$(call)" = 200
 test "$(call)" = 429
@@ -114,8 +119,40 @@ test "$(call)" = 429
 	if e = invoke(args, true); e != nil || calls.Load() != 2 {
 		t.Fatal(e, calls.Load())
 	}
-	calls.Store(0)
+	// A new process opens the same DB without analytics. The emitted CLI
+	// model must now be second, including when fallback is disabled.
+	if e = invoke(append(args, "-max-calls", "1"), true); e != nil || calls.Load() != 3 {
+		t.Fatal(e, calls.Load())
+	}
 	adhoc := []string{"forge-harness", "-db", path, "-harness", "claude-code", "-connection", "first,second", "-fallback-on-limit", "-max-calls", "2", "-binary", bin, "-dir", t.TempDir()}
+	if e = invoke(append(adhoc, "-max-calls", "1", "-fallback-on-limit=false"), true); e != nil || calls.Load() != 4 {
+		t.Fatal(e, calls.Load())
+	}
+	lib, e = gateway.Open(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer lib.Close()
+	rows, e := lib.ModelMatrix(t.Context())
+	if e != nil || len(rows) != 2 || len(rows[0].Inference) != 1 || len(rows[1].Inference) != 1 {
+		t.Fatal(rows, e)
+	}
+	a, b := rows[0].Inference[0], rows[1].Inference[0]
+	if a.Harness != "claude-code" || a.Status != "error" || a.RetryAfter == nil || a.RetryAfter.Sub(a.ObservedAt) != 90*time.Second ||
+		b.Harness != "claude-code" || b.Status != "success" || b.RetryAfter != nil {
+		t.Fatal(a, b)
+	}
+	// A new connection revision clears the observation, preserving explicit
+	// ad-hoc fallback and the old physical call budget.
+	first, e := lib.Get(t.Context(), "first")
+	if e != nil {
+		t.Fatal(e)
+	}
+	first.Name = "renamed"
+	if _, e = lib.Change(t.Context(), "cli", "rename", first.ID, first.Fields, false); e != nil {
+		t.Fatal(e)
+	}
+	calls.Store(0)
 	if e = invoke(adhoc, true); e != nil || calls.Load() != 2 {
 		t.Fatal(e, calls.Load())
 	}

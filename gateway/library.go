@@ -128,6 +128,9 @@ func Open(path string) (*Library, error) {
 	_, e = db.Exec(`create table if not exists fs_connections (id text primary key, revision integer not null, data blob);
  create table if not exists fs_routes (id text primary key, revision integer not null, data blob, pins blob);
  create table if not exists fs_changes (actor text, key text, intent text not null,result blob not null, primary key(actor,key));
+ create table if not exists fs_inference (
+   id text not null, harness text not null, revision integer not null, target blob not null,
+   observed integer not null, status text not null, delay integer not null, primary key(id,harness));
  create table if not exists fs_health (id text primary key, revision integer, observed integer, result blob);`)
 	if e != nil {
 		db.Close()
@@ -235,12 +238,16 @@ func (l *Library) Change(ctx context.Context, actor, key, id string, in Fields, 
 
 // Select resolves explicit priority order before dispatch. It never replays a generation.
 func (l *Library) Select(ctx context.Context, harness string, ids []string) (Connection, error) {
+	policy, err := LoadEgress()
+	if err != nil {
+		return Connection{}, err
+	}
 	for _, id := range ids {
 		c, e := l.Get(ctx, id)
 		if e != nil {
 			return Connection{}, e
 		}
-		ok, e := eligible(ctx, l.db, c, harness)
+		ok, e := eligible(ctx, l.db, c, harness, policy)
 		if e != nil {
 			return Connection{}, e
 		}
@@ -256,8 +263,11 @@ type querier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func eligible(ctx context.Context, db querier, c Connection, harness string) (bool, error) {
+func eligible(ctx context.Context, db querier, c Connection, harness string, policy *Egress) (bool, error) {
 	if !c.Enabled || !slices.Contains(c.Harnesses, harness) {
+		return false, nil
+	}
+	if u, _ := policy.destination(c.BaseURL); u == nil {
 		return false, nil
 	}
 	if _, e := c.key(); e != nil {
@@ -270,5 +280,18 @@ func eligible(ctx context.Context, db querier, c Connection, harness string) (bo
 		return false, err
 	}
 	status, _, _ := catalogStatus(time.Now(), observed, data)
-	return status != "unavailable", nil
+	if status == "unavailable" {
+		return false, nil
+	}
+	var delay int64
+	var target []byte
+	err = db.QueryRowContext(ctx, "SELECT status,observed,delay,target FROM fs_inference WHERE id=? AND revision=? AND harness=?", c.ID, c.Revision, harness).Scan(&status, &observed, &delay, &target)
+	if err == sql.ErrNoRows {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	item, ok := inferenceStatus(time.Now(), c, harness, status, observed, delay, target)
+	return !ok || item.RetryAfter == nil, nil
 }
