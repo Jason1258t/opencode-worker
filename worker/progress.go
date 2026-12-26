@@ -128,6 +128,8 @@ func (a *attempt) resultText() string {
 			return "Проверка пройдена. Подтверждение доставки смотрите в квитанциях отчёта."
 		}
 		return "Проверка пройдена. Итог попытки и пакет смотрите в отчёте."
+	case "resource_limit":
+		return "Не удалось применить лимиты попытки или исчерпан бюджет. Проверьте cgroup и место в рабочей копии."
 	case "checkout_failed":
 		return "Рабочую копию подготовить не удалось. Проверьте доступ к репозиторию и исходную ревизию."
 	case "contractor_failed":
@@ -177,7 +179,7 @@ func (a *attempt) recordContractor(ctx context.Context, w *Worker, complete bool
 	if complete {
 		event.EventID = "end"
 		switch g.Result.Reason {
-		case "passed", "checkout_failed", "contractor_failed", "unsafe_changes", "package_failed", "apply_failed", "verification_failed", "timeout_or_stop", "operator_reconciled":
+		case "passed", "resource_limit", "checkout_failed", "contractor_failed", "unsafe_changes", "package_failed", "apply_failed", "verification_failed", "timeout_or_stop", "operator_reconciled":
 			switch a.Outcome.Status {
 			case "done", "cancelled", "failed":
 				event.Text = "Contractor: " + a.Outcome.Status + " (" + g.Result.Reason + ")"

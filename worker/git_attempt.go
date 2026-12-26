@@ -101,13 +101,14 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.
 			return true
 		}
 	}
+	limits := w.cfg.Worker.AttemptLimits
 	go func() {
-		var result runner.Result
-		if confirm != nil {
-			result = p.ExecuteChain(op, root, []byte(prompt), confirm)
-		} else {
-			result = p.Execute(op, root, []byte(prompt))
-		}
+		result := runner.RunLimited(op, root, limits, func(ctx context.Context) runner.Result {
+			if confirm != nil {
+				return p.ExecuteChain(ctx, root, []byte(prompt), confirm)
+			}
+			return p.Execute(ctx, root, []byte(prompt))
+		})
 		cancel()
 		if !<-kept {
 			result.Reason = "lease_lost"

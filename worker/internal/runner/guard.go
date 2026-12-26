@@ -131,6 +131,7 @@ type permit struct {
 	Argv, Env []string
 	Guard     Guard
 	Deadline  time.Time
+	FileBytes uint64
 }
 
 const launcher = "forge-spirits/launch-v1"
@@ -169,7 +170,7 @@ func (j *journal) run(ctx context.Context, cmd *exec.Cmd) error {
 	if !ok {
 		return errors.New("missing attempt deadline")
 	}
-	p := permit{cmd.Args, cmd.Env, *j.guard, deadline}
+	p := permit{Argv: cmd.Args, Env: cmd.Env, Guard: *j.guard, Deadline: deadline}
 	cmd.Path, err = os.Executable()
 	if err != nil {
 		return err
@@ -180,6 +181,10 @@ func (j *journal) run(ctx context.Context, cmd *exec.Cmd) error {
 	cmd.Args = []string{launcher}
 	cmd.Env = []string{}
 	cmd.ExtraFiles = []*os.File{read, guard}
+	if limits, ok := ctx.Value(budgetKey{}).(budget); ok {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, limits.dir)
+		p.FileBytes = limits.fileBytes
+	}
 	if err = cmd.Start(); err != nil {
 		return err
 	}

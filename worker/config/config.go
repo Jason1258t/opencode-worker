@@ -37,6 +37,7 @@ type Config struct {
 		MaxContractors  int
 		InitiallyPaused bool
 		Admission       *Admission
+		AttemptLimits   *AttemptLimits
 	}
 	Tasks     struct{ Driver, Path, DSNRef string }
 	History   struct{ Driver, Path string }
@@ -47,6 +48,9 @@ type Config struct {
 		Enabled        bool
 	}
 }
+
+// AttemptLimits describes operator-owned process and workspace limits.
+type AttemptLimits = runner.Limits
 
 // Admission applies to new Git Contractor claims on this machine.
 type Admission struct {
@@ -265,6 +269,9 @@ func Load(path string) (Config, error) {
 	return c, c.resolve(filepath.Dir(path))
 }
 func (c *Config) resolve(base string) error {
+	if l := c.Worker.AttemptLimits; l != nil && l.FileMiB > l.WorkspaceMiB {
+		return errors.New("file limit exceeds workspace budget")
+	}
 	paths := []*string{&c.Worker.DataDir}
 	endpoints := []string{c.Artifacts.Endpoint}
 	if b := c.Backend; b != nil {
@@ -385,6 +392,11 @@ func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
 	profile := Execution{Demo: Demo{Version: 1, DurationMS: 1800}}
 	demo := &profile.Demo
 	var problems []error
+	if limits := c.Worker.AttemptLimits; limits != nil {
+		if err := limits.Validate(); err != nil {
+			problems = append(problems, err)
+		}
+	}
 	if dir := os.Getenv("FS_PROJECTS_DIR"); dir != "" {
 		if !trustedRoot(dir) {
 			problems = append(problems, errors.New("FS_PROJECTS_DIR requires a private absolute directory owned by the worker (0700), without symlinks"))

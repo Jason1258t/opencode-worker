@@ -14,6 +14,18 @@
         "id": { "$ref": "#/$defs/id" },
         "dataDir": { "$ref": "#/$defs/path" },
         "maxContractors": { "type": "integer", "minimum": 1, "maximum": 1024 },
+        "attemptLimits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cpuPercent", "memoryMiB", "tasks", "fileMiB", "workspaceMiB"],
+          "properties": {
+            "cpuPercent": { "type": "integer", "minimum": 1, "maximum": 10000 },
+            "memoryMiB": { "type": "integer", "minimum": 16, "maximum": 1073741824 },
+            "tasks": { "type": "integer", "minimum": 4, "maximum": 65536 },
+            "fileMiB": { "type": "integer", "minimum": 1, "maximum": 1073741824 },
+            "workspaceMiB": { "type": "integer", "minimum": 1, "maximum": 1073741824 }
+          }
+        },
         "admission": {
           "type": "object",
           "additionalProperties": false,

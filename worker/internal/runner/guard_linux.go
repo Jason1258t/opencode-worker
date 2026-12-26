@@ -28,6 +28,15 @@ func launch(p permit, guard *os.File) int {
 	signal.Notify(term, syscall.SIGTERM)
 	defer signal.Stop(term)
 	child := exec.Command(p.Argv[0], p.Argv[1:]...)
+	if p.FileBytes != 0 {
+		// FD 5 is inherited only by the observer. clone3 places the command in
+		// the cgroup before any instruction of the caller's command can run.
+		syscall.CloseOnExec(5)
+		child.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: 5}
+		if unix.Setrlimit(unix.RLIMIT_FSIZE, &unix.Rlimit{Cur: p.FileBytes, Max: p.FileBytes}) != nil {
+			return 125
+		}
+	}
 	child.Stdin, child.Stdout, child.Stderr, child.Env = os.Stdin, os.Stdout, os.Stderr, p.Env
 	// If cancellation reached the launcher before Start, it still owes
 	// the idle receipt once ECHILD is verified.
