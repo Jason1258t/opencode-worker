@@ -44,7 +44,13 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y bubblewrap protobuf-compiler postgresql
+          # Use the packaged Chrome binary directly. A launcher may close
+          # descriptors 3 and 4, which carry the DevTools pipe.
+          test -x /opt/google/chrome/chrome
+          /opt/google/chrome/chrome --version
+          echo "FORGE_CHROME=/opt/google/chrome/chrome" >> "$GITHUB_ENV"
           uv run contracts/check.py
+          (cd worker && FORGE_CHROME=/opt/google/chrome/chrome go test -race -v -count=1 ./browser)
           echo "$(pg_config --bindir)" >> "$GITHUB_PATH"
           test -x "$(pg_config --bindir)/initdb"
           # Only the disposable broker requires the newer compiler.
