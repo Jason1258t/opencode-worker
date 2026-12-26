@@ -117,6 +117,9 @@ func (p Profile) valid() bool {
 	for i, step := range p.Steps {
 		switch step.Kind {
 		case "branch", "release":
+			if step.Kind == "release" && strings.Contains(step.Target, "://") && (!validEndpoint(step.Target) || !id.MatchString(step.Ref)) {
+				return false
+			}
 			if step.Ref == "" {
 				return false
 			}
