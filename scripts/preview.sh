@@ -80,8 +80,7 @@ digest() {
   digest -c SHA256SUMS >/dev/null
 )
 cd "$tmp/package"
-# Do not export macOS provenance attributes to a Linux tar reader.
-COPYFILE_DISABLE=1 tar --no-xattrs -czf "$name.tar.gz" -C "$tmp" "$name"
+python3 -IB "$tmp/src/scripts/package_preview.py" "$bundle" "$name.tar.gz"
 digest "$name.tar.gz" >SHA256SUMS
 digest -c SHA256SUMS
 mkdir "$out"
