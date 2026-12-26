@@ -22,10 +22,6 @@ type Probe struct {
 	LatencyMS int64  `json:"latencyMs"`
 }
 
-func client() *http.Client {
-	// No ambient proxy, cookies, redirect forwarding or automatic POST retries.
-	return &http.Client{Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 6 * time.Second}).DialContext, TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 90 * time.Second, IdleConnTimeout: 15 * time.Second, MaxConnsPerHost: 4}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-}
 func auth(r *http.Request, c Connection, k string) {
 	if c.Format == Messages {
 		r.Header.Set("x-api-key", k)
@@ -56,8 +52,15 @@ func (l *Library) Test(ctx context.Context, id string, revision int64) (Probe, e
 	return p, e
 }
 func (c Connection) probe(ctx context.Context, key string) string {
-	cl := client()
+	cl, err := NewEgressClient(c.BaseURL)
+	if err != nil {
+		return "egress_denied"
+	}
 	defer cl.CloseIdleConnections()
+	return c.probeCatalog(ctx, key, cl)
+}
+
+func (c Connection) probeCatalog(ctx context.Context, key string, cl *http.Client) string {
 	path := "/models"
 	if c.Format == Messages {
 		path = "/v1/models"
@@ -121,7 +124,7 @@ type Observation struct {
 type Relay struct {
 	BaseURL, Token string
 	server         *http.Server
-	client         *http.Client
+	clients        []*http.Client
 }
 
 func (r *Relay) Close() {
@@ -130,7 +133,9 @@ func (r *Relay) Close() {
 	if r.server.Shutdown(ctx) != nil {
 		r.server.Close()
 	}
-	r.client.CloseIdleConnections()
+	for _, client := range r.clients {
+		client.CloseIdleConnections()
+	}
 }
 
 // Start opens one short-lived loopback endpoint for a single model. The real
@@ -149,6 +154,11 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 	}
 	routes = append([]Connection(nil), routes...)
 	c := routes[0]
+	policy, err := LoadEgress()
+	if err != nil {
+		return nil, err
+	}
+	clients := make([]*http.Client, len(routes))
 	keys := make([]string, len(routes))
 	seen := map[string]bool{}
 	for i, route := range routes {
@@ -157,6 +167,10 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		}
 		seen[route.ID] = true
 		k, e := route.key()
+		if e != nil {
+			return nil, e
+		}
+		clients[i], e = policy.Client(route.BaseURL)
 		if e != nil {
 			return nil, e
 		}
@@ -178,7 +192,6 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		localPath = "/v1" + route
 	}
 	token := rand.Text()
-	cl := client()
 	var budget atomic.Int64
 	budget.Store(limit)
 	handle := func(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +278,8 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 			}
 			obs = Observation{RequestID: logical, CallID: rand.Text(), Outcome: "unknown", Model: target.Model, ConnectionID: target.ID}
 			started = time.Now()
-			res, e = cl.Do(req)
+			req.GetBody = nil // Never replay an inference body on a stale connection.
+			res, e = clients[current].Do(req)
 			if e != nil {
 				if observe != nil {
 					observe(obs)
@@ -328,5 +342,5 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 	}
 	srv := &http.Server{Handler: http.HandlerFunc(handle), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	go srv.Serve(ln)
-	return &Relay{base, token, srv, cl}, nil
+	return &Relay{base, token, srv, clients}, nil
 }
