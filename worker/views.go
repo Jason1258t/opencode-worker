@@ -159,6 +159,11 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 		second = q.Args[1]
 	}
 	switch q.Op {
+	case "delivery pending":
+		if len(q.Args) != 1 || first == "" {
+			return nil, ErrInvalid
+		}
+		return w.pendingDeliveries(ctx, first)
 	case "command show":
 		r := w.Lookup(first)
 		if r.Phase == "unknown" {

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	fs "forge.local/worker"
 )
 
 // This test binary is also the explicitly trusted harness fixture. The second
@@ -39,7 +41,10 @@ func TestHelperHarness(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestGitContractorCLI(t *testing.T) {
+func TestGitContractorCLI(t *testing.T)   { testGitContractorCLI(t, false) }
+func TestDeliveryPendingCLI(t *testing.T) { testGitContractorCLI(t, true) }
+
+func testGitContractorCLI(t *testing.T, delivery bool) {
 	dir, e := os.MkdirTemp("/tmp", "forge-real-")
 	if e != nil {
 		t.Fatal(e)
@@ -100,7 +105,12 @@ func TestGitContractorCLI(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	write(os.Getenv("FS_CONFIG"), strings.Replace(string(origin), "modules: []", "modules: [{id: contractor, enabled: true, configFile: contractor.yaml}]", 1))
+	modules := "modules: [{id: contractor, enabled: true, configFile: contractor.yaml}]"
+	if delivery {
+		modules = strings.TrimSuffix(modules, "]") + ", {id: delivery, enabled: true, configFile: plan.json}]"
+		write(filepath.Join(dir, "plan.json"), fmt.Sprintf(`{"version":1,"projectId":"site","reviewer":"qa","publisher":"release","steps":[{"kind":"branch","target":%q,"ref":"results/site"}]}`, filepath.Join(dir, "remote.git")))
+	}
+	write(os.Getenv("FS_CONFIG"), strings.Replace(string(origin), "modules: []", modules, 1))
 	harness, e := os.Executable()
 	if e != nil {
 		t.Fatal(e)
@@ -139,6 +149,14 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 		t.Fatal("wrong project root accepted")
 	}
 	cli("project", "init", "site", "--root", repo)
+	if delivery {
+		if cmd := call("delivery", "pending", "other"); cmd.Run() == nil || cmd.ProcessState.ExitCode() != 4 {
+			t.Fatal("foreign project accepted")
+		}
+		if string(cli("delivery", "pending", "site")) != "[]" {
+			t.Fatal("unexpected pending deliveries")
+		}
+	}
 	var card struct{ TaskID string }
 	if e = json.Unmarshal(cli("task", "create", "site", "--title", "test issue", "--criterion", "test requirement"), &card); e != nil {
 		t.Fatal(e)
@@ -146,7 +164,7 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 	for range 2 {
 		cli("task", "queue", "site", card.TaskID, "--revision", "1", "--key", "once")
 	}
-	var attempts []struct{ ReportID, Status, BaseCommit, ContractorResult string }
+	var attempts []struct{ AttemptID, ReportID, Status, BaseCommit, ContractorResult string }
 	for range 150 {
 		if e = json.Unmarshal(cli("attempt", "list", "site", card.TaskID), &attempts); e != nil {
 			t.Fatal(e)
@@ -156,7 +174,11 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 		}
 		time.Sleep(60 * time.Millisecond)
 	}
-	if len(attempts) != 1 || attempts[0].Status != "completed" || attempts[0].BaseCommit != sha {
+	status := "completed"
+	if delivery {
+		status = "delivering"
+	}
+	if len(attempts) != 1 || attempts[0].Status != status || attempts[0].BaseCommit != sha {
 		t.Fatal(attempts)
 	}
 	var report struct {
@@ -165,6 +187,29 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 	}
 	if e = json.Unmarshal(cli("report", "show", attempts[0].ReportID), &report); e != nil || len(report.Artifacts) != 1 || report.Verification != "passed" || report.PackageID != report.Artifacts[0].SHA256 || report.Artifacts[0].Name != "result.patch" {
 		t.Fatal(report, e)
+	}
+	if delivery {
+		raw := cli("delivery", "pending", "site")
+		var items []fs.DeliveryCandidate
+		var fields []map[string]any
+		if json.Unmarshal(raw, &items) != nil || len(items) != 1 || json.Unmarshal(raw, &fields) != nil || len(fields[0]) != 8 {
+			t.Fatal("unexpected pending delivery fields")
+		}
+		c := items[0]
+		if c.ProjectID != "site" || c.TaskID != card.TaskID || c.AttemptID != attempts[0].AttemptID || c.BaseCommit != sha ||
+			c.SHA256 != report.PackageID || c.ArtifactID != report.Artifacts[0].ArtifactID || c.DeliveryID == "" || !c.Due.After(time.Now()) {
+			t.Fatal("wrong delivery candidate", c)
+		}
+		for _, name := range []string{"remote.git", "data/delivery"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatal("read created delivery state", name)
+			}
+		}
+		cli("stop")
+		if e = server.Wait(); e != nil {
+			t.Fatal(e)
+		}
+		return
 	}
 	patch := filepath.Join(dir, "out.patch")
 	cli("artifact", "get", report.Artifacts[0].ArtifactID, "--output", patch)

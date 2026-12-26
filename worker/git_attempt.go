@@ -130,7 +130,9 @@ func (s *Supervisor) poll(w *Worker, a *attempt) error {
 	}
 }
 
-func (a *attempt) publishGit(ctx context.Context, w *Worker) error {
+// gitReport derives the immutable report from the checkpoint for both saving
+// and validating the exact package offered to a local delivery reader.
+func (a *attempt) gitReport() st.Report {
 	r := a.Git.Result
 	c := a.Claim
 	report := st.Report{ProjectID: c.ProjectID, AttemptID: c.AttemptID, ReportID: a.Outcome.ReportID, Verification: "failed", Artifacts: []st.Object{}, Receipts: []st.Receipt{}}
@@ -141,6 +143,25 @@ func (a *attempt) publishGit(ctx context.Context, w *Worker) error {
 	}
 	if r.SHA256 != "" {
 		o := st.Object{ProjectID: c.ProjectID, ArtifactID: "patch-" + c.AttemptID, SHA256: r.SHA256, SizeBytes: r.Size}
+		report.PackageID = r.SHA256
+		report.Artifacts = append(report.Artifacts, o)
+		report.Receipts = append(report.Receipts, st.Receipt{OperationID: "store-" + c.AttemptID, Kind: "other", Status: "confirmed", Evidence: "patch SHA-256 " + r.SHA256})
+		verdict := "failed"
+		if a.Outcome.Status == "done" {
+			report.Verification = "passed"
+			verdict = "confirmed"
+		}
+		report.Receipts = append(report.Receipts, st.Receipt{OperationID: "verify-" + c.AttemptID, Kind: "other", Status: verdict, Evidence: strings.Join([]string{"Git tree", r.Tree, "on", a.Git.Commit, "profile", a.Git.ProfileID, r.Reason}, " ")})
+	}
+	if len(a.Git.Receipts) > 0 {
+		report.Receipts = append(report.Receipts, a.Git.Receipts...)
+	}
+	return report
+}
+
+func (a *attempt) publishGit(ctx context.Context, w *Worker) error {
+	report := a.gitReport()
+	for _, o := range report.Artifacts {
 		actual, e := w.ports.Blobs.Stat(ctx, o.ProjectID, o.ArtifactID)
 		if os.IsNotExist(e) {
 			var data []byte
@@ -155,20 +176,11 @@ func (a *attempt) publishGit(ctx context.Context, w *Worker) error {
 		if e != nil || actual != o {
 			return t.ErrUnknown
 		}
-		report.PackageID = r.SHA256
-		report.Artifacts = append(report.Artifacts, o)
-		report.Receipts = append(report.Receipts, st.Receipt{OperationID: "store-" + c.AttemptID, Kind: "other", Status: "confirmed", Evidence: "patch SHA-256 " + r.SHA256})
-		verdict := "failed"
-		if a.Outcome.Status == "done" {
-			report.Verification = "passed"
-			verdict = "confirmed"
-		}
-		report.Receipts = append(report.Receipts, st.Receipt{OperationID: "verify-" + c.AttemptID, Kind: "other", Status: verdict, Evidence: strings.Join([]string{"Git tree", r.Tree, "on", a.Git.Commit, "profile", a.Git.ProfileID, r.Reason}, " ")})
 	}
-	if len(a.Git.Receipts) > 0 {
-		report.Receipts = append(report.Receipts, a.Git.Receipts...)
-	} else if e := a.record(ctx, w, true); e != nil {
-		return e
+	if len(a.Git.Receipts) == 0 {
+		if e := a.record(ctx, w, true); e != nil {
+			return e
+		}
 	}
 	return w.ports.Reports.Save(ctx, report)
 }
