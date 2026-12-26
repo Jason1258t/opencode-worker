@@ -164,6 +164,7 @@ func (o *options) root() *cobra.Command {
 		{"project init ID", "Register an existing directory", true}, {"project list", "List projects", false},
 		{"task create PROJECT", "Create a pending task", true}, {"task edit PROJECT TASK", "Replace all task fields", true}, {"task list PROJECT", "List cards", false}, {"task show PROJECT TASK", "Show one card", false}, {"task delete PROJECT TASK", "Delete an unreferenced task", true}, {"task queue PROJECT TASK", "Enqueue a revision", true},
 		{"attempt list PROJECT TASK", "Show recorded attempts", false}, {"attempt cancel ID", "Request cancellation of this attempt", true},
+		{"delivery pending PROJECT", "List verified patches still waiting for delivery (read-only snapshot)", false},
 		{"session tail ID", "Read current session tail", false}, {"logs", "Read attempt log", false}, {"report show ID", "Show verification and receipts", false}, {"artifact get ID", "Download without overwriting", true}, {"stop", "Stop this daemon", true},
 	} {
 		words := strings.Fields(spec.use)
@@ -198,6 +199,11 @@ func (o *options) root() *cobra.Command {
 			}
 		}
 		switch spec.use {
+		case "delivery pending PROJECT":
+			cmd.Example = "  forge-spirits --json delivery pending site"
+			cmd.Long = "Read verified Git patches awaiting delivery for the configured project. " +
+				"Each result identifies one attempt, package, artifact, base commit, delivery profile and deadline. " +
+				"Recheck the original attempt and delivery order before publishing. This command grants no permissions."
 		case "project init ID":
 			f.StringVar(&o.request.Root, "root", "", "Existing project directory")
 			cmd.MarkFlagRequired("root")

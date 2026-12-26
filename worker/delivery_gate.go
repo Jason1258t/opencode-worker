@@ -14,7 +14,7 @@ import (
 // DeliveryGate reads independent confirmation for one exact patch. Identity
 // returns a stable, non-secret profile ID without I/O. Check must be read-only,
 // respect cancellation and return nil, nil while evidence is still pending.
-// Different attempts may be checked concurrently.
+// The supervisor and local status readers may check the same attempt concurrently.
 type DeliveryGate interface {
 	Identity() string
 	Check(ctx context.Context, project, task, attempt, sha string) ([]st.Receipt, error)
