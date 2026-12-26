@@ -247,6 +247,22 @@ func (w *Worker) Close() {
 	for _, job := range w.supervisor.jobs {
 		job.cancel()
 	}
+	// A verifier can finish between the final supervisor tick and shutdown.
+	// Keep its verified result for reconciliation. Cancellation alone proves
+	// nothing about an interrupted tool or a missing process.
+	for _, a := range w.durable.Attempts {
+		job := w.supervisor.jobs[a.Claim.AttemptID]
+		if job == nil {
+			continue
+		}
+		result := <-job.done
+		delete(w.supervisor.jobs, a.Claim.AttemptID)
+		if w.fault == nil && a.Git != nil && a.Stage == "running" && result.Reason == "passed" {
+			// A failed checkpoint leaves the prior running intent on disk.
+			// Recovery holds such an attempt rather than relaunching it.
+			_ = a.saveResult(w, result)
+		}
+	}
 	for _, job := range w.supervisor.jobs {
 		<-job.done
 	}

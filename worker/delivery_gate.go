@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"slices"
 	"time"
@@ -98,15 +99,40 @@ func checkDelivery(ctx context.Context, exec t.Execution, g t.Grant, gate Delive
 			return nil
 		case <-time.After(time.Second):
 		}
-		op, cancel = context.WithTimeout(ctx, 3*time.Second)
-		r, err := exec.Lookup(op, g.Key, g.Generation, g.AttemptID)
-		cancel()
-		if err != nil || r.Status != "active" || r.Grant == nil || r.Grant.Claim != g.Claim || r.Grant.Fence != g.Fence {
+		next, ok := deliveryGrant(ctx, exec, g)
+		if !ok {
 			return nil
 		}
-		g = *r.Grant
+		g = next
 	}
 	return nil
+}
+
+// Retry transient reads only. An unknown resolution or a changed owner
+// immediately stops the wait, even if a concurrent renewal may succeed.
+func deliveryGrant(ctx context.Context, exec t.Execution, g t.Grant) (t.Grant, bool) {
+	ctx, stop := context.WithDeadline(ctx, g.ValidUntil.Add(-5*time.Second))
+	defer stop()
+	for n := 0; n < 3 && ctx.Err() == nil; n++ {
+		if n > 0 {
+			select {
+			case <-ctx.Done():
+				return t.Grant{}, false
+			case <-time.After(time.Duration(n) * 150 * time.Millisecond):
+			}
+		}
+		op, cancel := context.WithTimeout(ctx, 3*time.Second)
+		r, err := exec.Lookup(op, g.Key, g.Generation, g.AttemptID)
+		cancel()
+		if errors.Is(err, t.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+			continue
+		}
+		if err != nil || ctx.Err() != nil || r.Status != "active" || r.Outcome != nil || r.Grant == nil || r.Grant.Claim != g.Claim || g.Fence == "" || r.Grant.Fence != g.Fence {
+			break
+		}
+		return *r.Grant, true
+	}
+	return t.Grant{}, false
 }
 
 func (s *Supervisor) pollDelivery(ctx context.Context, w *Worker, a *attempt) error {

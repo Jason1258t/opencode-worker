@@ -337,3 +337,73 @@ func TestDeliveryRechecksOwnershipAfterConfirmation(t *testing.T) {
 		f.statuses(t, "running", "blocked")
 	}
 }
+
+func TestDeliveryLookupRecovery(t *testing.T) {
+	for _, mode := range []string{"transient", "revoked", "permanent", "unknown", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				g := ts.Grant{Claim: ts.Claim{WorkerID: "home", AttemptID: "one", Generation: 1}, Fence: "bound", ValidUntil: start.Add(time.Minute)}
+				port := &leasePort{reply: func(n int) (ts.Resolution, error) {
+					if mode == "unknown" {
+						return ts.Resolution{Status: "unknown"}, nil
+					}
+					if n == 1 || mode == "permanent" || mode == "timeout" {
+						return ts.Resolution{}, ts.ErrUnavailable
+					}
+					next := g
+					if mode == "revoked" {
+						next.Fence = "new"
+					}
+					return ts.Resolution{Status: "active", Grant: &next}, nil
+				}}
+				checks := 0
+				gate := testGate{"v1", func(context.Context, [4]string) ([]st.Receipt, error) {
+					checks++
+					if checks == 1 {
+						return nil, nil
+					}
+					return []st.Receipt{{OperationID: "one", Kind: "branch", Status: "confirmed"}}, nil
+				}}
+				limit := 5 * time.Second
+				if mode == "timeout" {
+					limit = 1100 * time.Millisecond
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), limit)
+				defer cancel()
+				got := checkDelivery(ctx, port, g, gate, "v1", "digest")
+				wantReads := map[string]int{"transient": 2, "revoked": 2, "permanent": 3, "unknown": 1, "timeout": 1}[mode]
+				if (got != nil) != (mode == "transient") || port.read != wantReads || len(port.writes) != 0 || time.Since(start) > limit || (mode != "transient" && checks != 1) {
+					t.Fatalf("got %v after %v, reads=%d checks=%d", got, time.Since(start), port.read, checks)
+				}
+			})
+		})
+	}
+}
+
+func TestStopRetainsVerifiedResultBeforePoll(t *testing.T) {
+	f, _ := queuedDelivery(t)
+	gate := testGate{id: "original"}
+	a := f.open(t, gate)
+	job := f.w.supervisor.jobs[a.Claim.AttemptID]
+	if job == nil {
+		t.Fatal("missing process")
+	}
+	// Leave the completed result in the process channel just as the main loop stops.
+	select {
+	case result := <-job.done:
+		if result.Reason != "passed" {
+			t.Fatal(result.Reason)
+		}
+		job.done <- result
+	case <-time.After(10 * time.Second):
+		t.Fatal("no contractor result")
+	}
+	_, err := f.w.Apply(Command{ID: "pause", Actor: "local", Action: "pause"}, true, nil)
+	must(t, err)
+	b := f.open(t, gate)
+	if b.Claim != a.Claim || b.Stage != "delivering" || b.Git.Result.SHA256 == "" || len(f.w.supervisor.jobs) != 0 || !f.w.Status().Paused || f.remote.calls != 0 {
+		t.Fatal("lost verified result or replayed after stop", b.Stage)
+	}
+	f.statuses(t, "running", "blocked")
+}

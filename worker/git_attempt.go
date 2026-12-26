@@ -110,24 +110,30 @@ func (s *Supervisor) poll(w *Worker, a *attempt) error {
 	select {
 	case result := <-job.done:
 		delete(s.jobs, a.Claim.AttemptID)
-		a.Git.Result = result
-		a.Ended = time.Now().UTC()
-		if result.Reason == "lease_lost" || result.Reason == "base_changed" {
-			return a.interrupt(w)
-		}
-		a.Outcome = t.Outcome{Status: "failed", ReportID: "r" + a.Claim.AttemptID}
-		if result.Reason == "passed" {
-			a.Outcome.Status = "done"
-		}
-		if a.Cancel {
-			a.Outcome.Status = "cancelled"
-		}
-		a.Stage = "verifying"
-		a.Status = "verifying"
-		return w.save()
+		return a.saveResult(w, result)
 	default:
 		return nil
 	}
+}
+
+// Save the local result before any storage or delivery calls. The next
+// advance still requires the same profile, live grant and fence.
+func (a *attempt) saveResult(w *Worker, result runner.Result) error {
+	a.Git.Result = result
+	a.Ended = time.Now().UTC()
+	if result.Reason == "lease_lost" || result.Reason == "base_changed" {
+		return a.interrupt(w)
+	}
+	a.Outcome = t.Outcome{Status: "failed", ReportID: "r" + a.Claim.AttemptID}
+	if result.Reason == "passed" {
+		a.Outcome.Status = "done"
+	}
+	if a.Cancel {
+		a.Outcome.Status = "cancelled"
+	}
+	a.Stage = "verifying"
+	a.Status = "verifying"
+	return w.save()
 }
 
 // gitReport derives the immutable report from the checkpoint for both saving
