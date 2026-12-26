@@ -1,4 +1,4 @@
-// Command forge-dispatch is the trusted Office process for one project.
+// Command forge-dispatch is the trusted Office process for the main and optional local projects.
 package main
 
 import (
@@ -77,14 +77,41 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer s.Close()
-	agent, err := dispatch.New(policy, roster, profile, filepath.Join(c.Worker.DataDir, "delivery"), dispatch.Socket{Config: c}, s)
+	h := host{
+		address: address, token: token,
+		journal: filepath.Join(c.Worker.DataDir, "delivery"),
+		source:  dispatch.Socket{Config: c},
+	}
+	agent, err := dispatch.New(policy, roster, profile, h.journal, h.source, s)
 	if err != nil {
 		return err
 	}
+	return h.run(ctx, policy.Project, agent)
+}
+
+type host struct {
+	address, token, journal string
+	source                  dispatch.Source
+}
+
+func (h host) run(ctx context.Context, primary string, agent *dispatch.Dispatcher) error {
+	if root, ok := os.LookupEnv("FS_PROJECTS_DIR"); ok {
+		ctx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.watch(ctx, root, primary, time.Second)
+		}()
+		defer func() { cancel(); <-done }()
+	}
+	return h.serve(ctx, primary, agent)
+}
+
+func (h host) serve(ctx context.Context, project string, agent *dispatch.Dispatcher) error {
 	failures := 0
 	for ctx.Err() == nil {
 		start := time.Now()
-		session(ctx, address, token, policy.Project, agent)
+		session(ctx, h.address, h.token, project, agent)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -95,7 +122,7 @@ func run(ctx context.Context) error {
 		if failures >= 6 {
 			return exchange.ErrUncertain
 		}
-		fmt.Fprintln(os.Stderr, "forge-dispatch: broker unavailable, reconnecting")
+		fmt.Fprintln(os.Stderr, "forge-dispatch:", project, "broker unavailable, reconnecting")
 		select {
 		case <-ctx.Done():
 		case <-time.After(time.Second << (failures - 1)):
@@ -115,7 +142,7 @@ func session(ctx context.Context, address, token, project string, d *dispatch.Di
 	if err != nil {
 		return
 	}
-	fmt.Fprintln(os.Stderr, "forge-dispatch: connected")
+	fmt.Fprintln(os.Stderr, "forge-dispatch: connected", project)
 	ctx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -125,7 +152,7 @@ func session(ctx context.Context, address, token, project string, d *dispatch.Di
 			err := bus.Take(work, "delivery", d)
 			cancel()
 			if err != nil && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				fmt.Fprintln(os.Stderr, "forge-dispatch: delivery requires reconciliation")
+				fmt.Fprintln(os.Stderr, "forge-dispatch:", project, "delivery requires reconciliation")
 				select {
 				case <-ctx.Done():
 				case <-time.After(time.Second):
@@ -140,7 +167,7 @@ func session(ctx context.Context, address, token, project string, d *dispatch.Di
 		err := d.Poll(pass, bus)
 		cancel()
 		if err != nil && ctx.Err() == nil {
-			fmt.Fprintln(os.Stderr, "forge-dispatch: check Worker, policy and outstanding receipts")
+			fmt.Fprintln(os.Stderr, "forge-dispatch:", project, "check Worker, policy and outstanding receipts")
 			delay = min(delay*2, 15*time.Second)
 		} else {
 			delay = time.Second
