@@ -58,6 +58,7 @@ jobs:
           test -x "$(go env GOPATH)/bin/nats-server"
           echo "FS_TEST_NATS_SERVER=$(go env GOPATH)/bin/nats-server" >> "$GITHUB_ENV"
           echo "FS_TEST_INITDB=1" >> "$GITHUB_ENV"
+          echo "FS_TEST_RECOVERY=1" >> "$GITHUB_ENV"
       - name: Check panel schema, tests and API build
         working-directory: frontend
         run: |

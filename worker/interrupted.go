@@ -17,8 +17,9 @@ import (
 	"forge.local/worker/internal/runner"
 )
 
-// Only the private control socket exposes this optional capability. Even
-// after expiry the original owner must prove the exact claim and fence.
+// An operator on the private socket or a confirmed terminal Office
+// review can resolve an expired grant. Both require the original owner,
+// the exact claim and the fence. Ordinary unknown lookups are insufficient.
 type interruptedRecovery interface {
 	InterruptedOutcome(context.Context, t.Claim, string) (*t.Outcome, error)
 	FailInterrupted(context.Context, t.Write, t.Claim, string) (t.Task, error)

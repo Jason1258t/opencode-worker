@@ -167,13 +167,6 @@ type closedReviewSource interface {
 	ClosedReview(ctx context.Context, project, task, attempt, sha, base, tree string, due time.Time) (orderID, state string, err error)
 }
 
-// Some TaskService adapters can authenticate an expired grant without
-// reviving it. An ordinary unknown Lookup is never enough to release a slot.
-type expiredReviewService interface {
-	InterruptedOutcome(context.Context, t.Claim, string) (*t.Outcome, error)
-	FailInterrupted(context.Context, t.Write, t.Claim, string) (t.Task, error)
-}
-
 // The dispatcher's cancellation can arrive after the delivery timer. Keep
 // the reservation until both the terminal event and original grant match.
 func (a *attempt) recoverClosedReview(ctx context.Context, w *Worker) error {
@@ -228,7 +221,7 @@ func (a *attempt) recoverClosedReview(ctx context.Context, w *Worker) error {
 	if err != nil {
 		return a.hold(w)
 	}
-	expired, canExpire := exec.(expiredReviewService)
+	expired, canExpire := exec.(interruptedRecovery)
 	done := false
 	switch r.Status {
 	case "finished":
