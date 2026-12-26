@@ -97,7 +97,10 @@ func TestLocalCLI(t *testing.T) {
 				defer cancel()
 				err = Run(ctx, cfg, "Reply using the test server.", &out, &diag)
 				relay.Close()
-				if err != nil || !complete.Load() || calls.Load() != 1 || !strings.Contains(out.String(), "LOCAL_OK") || strings.Contains(out.String()+diag.String(), key) {
+				if strings.Contains(out.String()+diag.String(), key) || strings.Contains(out.String()+diag.String(), relay.Token) {
+					t.Fatal("credential leaked in CLI output")
+				}
+				if err != nil || !complete.Load() || calls.Load() != 1 || !strings.Contains(out.String(), "LOCAL_OK") {
 					t.Fatalf("calls=%d err=%v output=%q diag=%q", calls.Load(), err, out.String()[:min(out.Len(), 800)], diag.String()[:min(diag.Len(), 500)])
 				}
 			})

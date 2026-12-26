@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -37,7 +38,7 @@ const seatbelt = `(version 1)
  (allow network-outbound (remote tcp "localhost:PORT"))
 `
 
-func isolate(cmd *exec.Cmd, base, home, inbound string) error {
+func isolate(cmd *exec.Cmd, base, home, inbound, id string) error {
 	if runtime.GOOS != "darwin" {
 		return errors.New("harness system isolation requires macOS")
 	}
@@ -78,10 +79,24 @@ func isolate(cmd *exec.Cmd, base, home, inbound string) error {
 		return errors.New("sandbox needs a dedicated workspace and an external executable")
 	}
 	policy := strings.Replace(seatbelt, "PORT", u.Port(), 1)
+	if id == "codex" {
+		// Managed policy synchronization needs cfprefsd and its generation
+		// counters. Do not grant user-preference-read or access to plist files.
+		policy += `(allow mach-lookup (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.cfprefsd.daemon"))
+(allow ipc-posix-shm-read-data (ipc-posix-name "apple.cfprefs.` + strconv.Itoa(os.Getuid()) + `v1") (ipc-posix-name "apple.cfprefs.daemonv1"))
+`
+	}
 	if inbound != "" {
 		policy += `(allow network-bind network-inbound (local tcp "localhost:` + inbound + `"))`
 	}
-	args := []string{sandbox, "-D", "WORK=" + work, "-D", "HOME=" + profile, "-D", "EXEC=" + exe, "-p", policy, exe}
+	args := []string{sandbox, "-D", "WORK=" + work, "-D", "HOME=" + profile}
+	if id == "deepseek" {
+		exe, err = nodeProfile(cmd, exe, work, &policy, &args)
+		if err != nil {
+			return err
+		}
+	}
+	args = append(args, "-D", "EXEC="+exe, "-p", policy, exe)
 	cmd.Args = append(args, cmd.Args[1:]...)
 	cmd.Path = sandbox
 	cmd.Dir = work
@@ -115,7 +130,7 @@ func openCodeServer(ctx context.Context, client *exec.Cmd, base, home string) (s
 	client.Env = append(client.Env, "OPENCODE_PASSWORD="+secret, "OPENCODE_SERVER_PASSWORD="+secret)
 	server.Env = client.Env
 	server.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err = isolate(server, base, home, port); err != nil {
+	if err = isolate(server, base, home, port, "opencode"); err != nil {
 		return "", nil, err
 	}
 	stdin, err := server.StdinPipe()
