@@ -1,3 +1,5 @@
+import { ModelMatrix } from './ModelMatrix'
+import { HarnessSelect, ModuleError, useCatalogProbe } from './libraryUi'
 import { Routes } from './Routes'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -15,7 +17,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
-  Unplug,
+  Table2,
 } from 'lucide-react'
 import { api } from './api'
 import { demo, Problem } from './types'
@@ -33,54 +35,7 @@ import { ErrorBox, Loading, Modal, Select } from './ui'
 import s from './style.module.css'
 import c from './library.module.css'
 
-export function ModuleError({ error, retry }: { error: Error; retry: () => void }) {
-  const unavailable =
-    error instanceof Problem &&
-    ([404, 503].includes(error.status ?? 0) || ['not_found', 'unavailable'].includes(error.code))
-  return unavailable ? (
-    <section className={c.empty} role="alert">
-      <Unplug />
-      <h2>Модуль недоступен</h2>
-      <p>Проверьте настройку модуля на Backend и повторите запрос.</p>
-      <button className={s.outline} onClick={retry}>
-        <RefreshCw />
-        Обновить
-      </button>
-    </section>
-  ) : (
-    <ErrorBox error={error} retry={retry} />
-  )
-}
-export function HarnessSelect({
-  value,
-  change,
-  options,
-}: {
-  value: string
-  change: (v: string) => void
-  options: string[]
-}) {
-  return (
-    <Select
-      value={value}
-      label="Фильтр по harness"
-      content={
-        <>
-          <Network />
-          {value ? harnessName(value) : 'Все harness'}
-        </>
-      }
-      onChange={change}
-    >
-      <option value="">Все harness</option>
-      {options.map((id) => (
-        <option key={id} value={id}>
-          {harnessName(id)}
-        </option>
-      ))}
-    </Select>
-  )
-}
+export { HarnessSelect, ModuleError } from './libraryUi'
 const empty: Settings = {
   name: '',
   format: 'openai-chat',
@@ -297,12 +252,12 @@ function Tile({
   remove: () => void
   done: (v: Connection) => void
 }) {
-  const test = useMutation({ mutationFn: () => api.probe(item) })
+  const test = useCatalogProbe(item)
   const toggle = useMutation({
     mutationFn: () => api.saveConnection(item.id, { ...item, enabled: !item.enabled }),
     onSuccess: done,
   })
-  const busy = test.isPending || toggle.isPending
+  const busy = test.busy || toggle.isPending
   const result = test.data
   return (
     <article className={c.card} aria-label={item.name}>
@@ -374,7 +329,7 @@ function Tile({
       <div className={c.actions}>
         <button disabled={busy} className={s.outline} onClick={() => test.mutate()}>
           <FlaskConical />
-          {test.isPending ? 'Проверка…' : 'Проверить каталог'}
+          {test.busy ? 'Проверка…' : 'Проверить каталог'}
         </button>
         <button disabled={busy} onClick={edit}>
           <Pencil />
@@ -562,20 +517,24 @@ function Library() {
 }
 
 export function Connections() {
-  const [routes, showRoutes] = useState(false)
+  const [section, show] = useState<'library' | 'routes' | 'matrix'>('library')
   return (
     <main className={c.page}>
       <div role="group" aria-label="Настройки подключений" className={c.sections}>
-        <button aria-pressed={!routes} onClick={() => showRoutes(false)}>
+        <button aria-pressed={section === 'library'} onClick={() => show('library')}>
           <Link2 />
           Библиотека
         </button>
-        <button aria-pressed={routes} onClick={() => showRoutes(true)}>
+        <button aria-pressed={section === 'routes'} onClick={() => show('routes')}>
           <Network />
           Маршруты
         </button>
+        <button aria-pressed={section === 'matrix'} onClick={() => show('matrix')}>
+          <Table2 />
+          Матрица моделей
+        </button>
       </div>
-      {routes ? <Routes /> : <Library />}
+      {section === 'matrix' ? <ModelMatrix /> : section === 'routes' ? <Routes /> : <Library />}
     </main>
   )
 }

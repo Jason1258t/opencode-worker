@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/model-matrix": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Read saved catalog observations with listConnections permission. This makes no provider requests. */
+        get: operations["getModelMatrix"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/connections": {
         parameters: {
             query?: never;
@@ -336,6 +353,21 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ModelMatrix: {
+            items: components["schemas"]["ModelMatrixItem"][];
+        };
+        ModelMatrixItem: {
+            connectionId: string;
+            model: string;
+            harnesses: string[];
+            enabled: boolean;
+            /** @enum {string} */
+            status: "listed" | "unavailable" | "unknown" | "stale" | "disabled";
+            /** @description Operator-facing explanation from a fixed set of messages. */
+            detail: string;
+            /** Format: date-time */
+            observedAt: string | null;
+        };
         ConnectionFields: {
             name: string;
             /** @enum {string} */
@@ -627,6 +659,27 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getModelMatrix: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configured models and CLI compatibility, one row per connection. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelMatrix"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     listConnections: {
         parameters: {
             query?: never;

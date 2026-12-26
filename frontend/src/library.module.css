@@ -535,3 +535,142 @@
     padding: 6px 8px;
   }
 }
+
+.matrix {
+  border-radius: 15px;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  overflow: hidden;
+}
+.matrix table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 13px;
+  text-align: left;
+}
+.matrix th,
+.matrix td {
+  padding: 18px 12px;
+}
+.matrix thead th {
+  background: #101325;
+  font-weight: 600;
+  color: var(--muted);
+  text-align: center;
+}
+.matrix thead th:first-child,
+.matrix thead th:nth-last-child(2) {
+  width: 23%;
+  text-align: left;
+}
+.matrix thead th:last-child {
+  width: 208px;
+}
+.matrix tr > :first-child {
+  padding-left: 20px;
+}
+.matrix tbody tr {
+  border-top: 1px solid var(--edge);
+}
+.matrix tbody th {
+  color: #d4cbff;
+  font-size: 14px;
+}
+.matrix small,
+.matrix code,
+.matrix time {
+  display: block;
+  font-weight: 500;
+  margin-top: 4px;
+}
+.compatible {
+  text-align: center;
+}
+.compatible span {
+  display: none;
+}
+.catalog p {
+  margin-top: 4px;
+  color: var(--muted);
+}
+.probe button {
+  margin: auto;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.probe small {
+  text-align: center;
+}
+@media (max-width: 1090px) {
+  .matrix,
+  .matrix table,
+  .matrix tbody {
+    display: block;
+    background: none;
+    border: 0;
+    border-radius: 0;
+  }
+  .matrix thead {
+    display: none;
+  }
+  .matrix tbody {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(345px, 100%), 1fr));
+    gap: 14px;
+  }
+  .matrix tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 16px;
+    gap: 8px 14px;
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    border-radius: 14px;
+  }
+  .matrix tr > :first-child,
+  .matrix td {
+    padding: 0;
+  }
+  .matrix tbody th,
+  .matrix .catalog,
+  .matrix .probe {
+    grid-column: 1/-1;
+  }
+  .matrix tbody th {
+    padding-bottom: 6px;
+  }
+  .matrix .catalog {
+    padding-block: 12px;
+    border-top: 1px solid var(--edge);
+    margin-top: 6px;
+  }
+  .compatible {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12px;
+  }
+  .compatible span {
+    display: inline;
+  }
+  .matrix .probe {
+    align-self: end;
+  }
+  .probe button {
+    width: 100%;
+  }
+}
+@media (max-width: 500px) {
+  .sections {
+    width: 100%;
+  }
+  .sections button {
+    flex: 1;
+    font-size: 12px;
+    padding: 6px 3px;
+  }
+  .sections button svg {
+    display: none;
+  }
+}

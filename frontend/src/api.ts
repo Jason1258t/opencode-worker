@@ -1,3 +1,4 @@
+import { modelEntries } from './matrix'
 import { route, routeFields, routePage, type Route, type RouteFields } from './routeSettings'
 import { operationsSnapshot, type Operations } from './operations'
 import {
@@ -203,6 +204,7 @@ export const api = {
         if (result !== undefined) throw new Error('Удаление маршрута не подтверждено')
       },
     ),
+  getModelMatrix: async () => modelEntries(await read<S['ModelMatrix']>('/model-matrix')),
   connections: async () => (await read<{ items: Connection[] }>('/connections')).items.map(connection),
   analytics: async () => (await read<{ items: Observation[] }>('/analytics')).items.map(observation),
   saveConnection: async (name: string, config: Settings) =>

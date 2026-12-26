@@ -1,3 +1,4 @@
+import type { ModelEntry } from './matrix'
 import { chainError, routeFields, type Route, type RouteFields } from './routeSettings'
 import { settings, compatibility, type Settings, type Connection, type Observation } from './library'
 import { Problem, type Write } from './types'
@@ -97,17 +98,46 @@ export const observations: Observation[] = [
     failed: 2,
   },
 ]
-export function routeLibrary(items: Connection[], id: string, action: string, write?: Write) {
+export function demoMatrix(items: Connection[], checks: ModelEntry[]) {
+  return {
+    items: items.map(({ id, model, enabled, harnesses }) => {
+      const checked = checks.find((x) => x.connectionId === id)
+      return {
+        connectionId: id,
+        model,
+        enabled,
+        harnesses,
+        observedAt: checked?.observedAt ?? null,
+        status: !enabled ? 'disabled' : (checked?.status ?? 'unknown'),
+        detail:
+          checked?.detail ??
+          (enabled ? 'Каталог ещё не проверяли.' : 'Подключение выключено в библиотеке.'),
+      }
+    }),
+  }
+}
+export function routeLibrary(
+  items: Connection[],
+  checks: ModelEntry[],
+  id: string,
+  action: string,
+  write?: Write,
+) {
   if (!write) return { items }
   const index = items.findIndex((item) => item.id === id)
   const old = items[index]
   const rev = write.method === 'DELETE' ? Number(write.revision) : (write.body as Settings).revision
   if (rev !== (old?.revision ?? 0)) throw new Problem('revision_conflict', 'Настройки изменились')
+  function forget() {
+    const i = checks.findIndex((x) => x.connectionId === id)
+    if (i >= 0) checks.splice(i, 1)
+  }
   if (write.method === 'PUT') {
     if (write.revision !== String(rev))
       throw new Problem('revision_conflict', 'Ревизия заголовка отличается от тела запроса')
     const config = settings(write.body as Settings)
     const next = { ...config, id, revision: rev + 1, harnesses: compatibility[config.format] }
+    forget()
     if (old) items[index] = next
     else items.unshift(next)
     return next
@@ -115,15 +145,27 @@ export function routeLibrary(items: Connection[], id: string, action: string, wr
   if (!old) throw new Problem('not_found', 'Подключение не найдено')
   if (action === 'test') {
     const ok = old.keyRef !== 'env:RESERVE_API_KEY'
-    return {
+    const result = {
       ok,
       detail: ok
         ? 'Шлюз ответил. Модель найдена в каталоге.'
         : 'Переменная окружения не задана на сервере.',
       latencyMs: ok ? 143 : 0,
     }
+    forget()
+    checks.push({
+      connectionId: id,
+      model: old.model,
+      harnesses: old.harnesses,
+      enabled: old.enabled,
+      status: ok ? 'listed' : 'unavailable',
+      observedAt: new Date().toISOString(),
+      detail: result.detail,
+    })
+    return result
   }
   if (write.method === 'DELETE') {
+    forget()
     items.splice(index, 1)
     return
   }
