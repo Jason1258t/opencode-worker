@@ -201,9 +201,11 @@ func (s *Server) accept(f *feed, msg object) (object, error) {
 			return superseded
 		}
 		if f.staging != nil {
-			for id, next := range f.staging.Resources["session"] {
-				if old := w.Resources["session"][id]; old != nil && old["attemptId"] == next["attemptId"] {
-					if err := retainNewer(next, old); err != nil {
+			// A full snapshot replaces the projection, but IDs in the same
+			// epoch still refer to the same attempts and their resources.
+			for _, kind := range []string{"attempt", "report", "session"} {
+				for id, next := range f.staging.Resources[kind] {
+					if err := reconcile(kind, next, w.Resources[kind][id]); err != nil {
 						return err
 					}
 				}
@@ -280,18 +282,8 @@ func (w *worker) change(msg object) error {
 				}
 			}
 		}
-		if old := w.Resources[kind][id]; old != nil {
-			if kind == "session" {
-				// An upsert must not roll a streaming message back to an older revision.
-				if err := retainNewer(v, old); err != nil {
-					return err
-				}
-			}
-			for _, k := range []string{"attemptId", "projectId", "taskId", "taskRevision", "generation"} {
-				if old[k] != v[k] {
-					return invalid
-				}
-			}
+		if err := reconcile(kind, v, w.Resources[kind][id]); err != nil {
+			return err
 		}
 		if w.Resources[kind] == nil {
 			w.Resources[kind] = map[string]object{}
@@ -307,6 +299,24 @@ func (w *worker) change(msg object) error {
 		a = v
 	}
 	w.publish(event{Resource: kind, ID: id, Project: field(a, "projectId"), Task: field(a, "taskId"), Attempt: field(v, "attemptId")})
+	return nil
+}
+
+func reconcile(kind string, next, old object) error {
+	if old == nil {
+		return nil
+	}
+	for _, k := range []string{"attemptId", "projectId", "taskId", "taskRevision", "generation"} {
+		if old[k] != next[k] {
+			return invalid
+		}
+	}
+	if kind == "attempt" && old["status"] == "completed" && next["status"] != "completed" {
+		return invalid
+	}
+	if kind == "session" {
+		return retainNewer(next, old)
+	}
 	return nil
 }
 
