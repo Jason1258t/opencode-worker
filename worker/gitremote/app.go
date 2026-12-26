@@ -115,18 +115,20 @@ func (a App) jwt(now time.Time) (string, error) {
 	return payload + "." + enc(signature), nil
 }
 
-func appScope(action string) (string, string) {
+func appScope(action string) map[string]string {
 	switch action {
 	case "read":
-		return "contents", "read"
+		return map[string]string{"contents": "read"}
 	case "push":
-		return "contents", "write"
+		return map[string]string{"contents": "write"}
 	case "pr-read":
-		return "pull_requests", "read"
+		return map[string]string{"pull_requests": "read"}
 	case "pr-write":
-		return "pull_requests", "write"
+		// GitHub must be able to resolve both refs when creating a PR
+		// in a private repository. No permission to update refs is needed.
+		return map[string]string{"pull_requests": "write", "contents": "read"}
 	}
-	return "", ""
+	return nil
 }
 
 // Token requests a new installation token for a single operation. The caller
@@ -138,15 +140,15 @@ func (a App) Token(ctx context.Context, slug, permission string) (string, error)
 }
 
 func (a App) issue(ctx context.Context, slug, action string, transport http.RoundTripper) (string, error) {
-	resource, level := appScope(action)
-	if resource == "" || !appSlug.MatchString(slug) || strings.Contains(slug, "..") || ctx.Err() != nil {
+	scope := appScope(action)
+	if len(scope) == 0 || !appSlug.MatchString(slug) || strings.Contains(slug, "..") || ctx.Err() != nil {
 		return "", errApp
 	}
 	jwt, err := a.jwt(time.Now())
 	if err != nil {
 		return "", err
 	}
-	data, err := json.Marshal(map[string]any{"repository_ids": []int64{a.RepositoryID}, "permissions": map[string]string{resource: level}})
+	data, err := json.Marshal(map[string]any{"repository_ids": []int64{a.RepositoryID}, "permissions": scope})
 	if err != nil {
 		return "", errApp
 	}
@@ -163,11 +165,11 @@ func (a App) issue(ctx context.Context, slug, action string, transport http.Roun
 	req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
 	req.Header.Set("Authorization", "Bearer "+jwt)
 	return a.withIssuance(action, func() (string, error) {
-		return a.exchangeToken(req, transport, slug, resource, level)
+		return a.exchangeToken(req, transport, slug, scope)
 	})
 }
 
-func (a App) exchangeToken(req *http.Request, transport http.RoundTripper, slug, resource, level string) (string, error) {
+func (a App) exchangeToken(req *http.Request, transport http.RoundTripper, slug string, scope map[string]string) (string, error) {
 	// A single RoundTrip cannot follow a redirect with the bearer header.
 	res, err := transport.RoundTrip(req)
 	if err != nil {
@@ -186,10 +188,10 @@ func (a App) exchangeToken(req *http.Request, transport http.RoundTripper, slug,
 	if err != nil {
 		return "", ErrAppTokenUnknown
 	}
-	return a.checkToken(raw, slug, resource, level, time.Now())
+	return a.checkToken(raw, slug, scope, time.Now())
 }
 
-func (a App) checkToken(raw []byte, slug, resource, level string, now time.Time) (string, error) {
+func (a App) checkToken(raw []byte, slug string, scope map[string]string, now time.Time) (string, error) {
 	var reply struct {
 		Token        string            `json:"token"`
 		Expires      time.Time         `json:"expires_at"`
@@ -208,11 +210,16 @@ func (a App) checkToken(raw []byte, slug, resource, level string, now time.Time)
 		!reply.Expires.After(now) || reply.Expires.After(now.Add(61*time.Minute)) ||
 		reply.Selection != "selected" || len(reply.Repositories) != 1 ||
 		reply.Repositories[0].ID != a.RepositoryID || reply.Repositories[0].FullName != slug ||
-		reply.Permissions[resource] != level {
+		len(scope) == 0 {
 		return "", ErrAppTokenUnknown
 	}
+	for k, v := range scope {
+		if reply.Permissions[k] != v {
+			return "", ErrAppTokenUnknown
+		}
+	}
 	for k, v := range reply.Permissions {
-		if k != resource && !(k == "metadata" && v == "read") {
+		if _, ok := scope[k]; !ok && !(k == "metadata" && v == "read") {
 			return "", ErrAppTokenUnknown
 		}
 	}

@@ -133,7 +133,12 @@ func appState(t *testing.T) string {
 func TestAppIssue(t *testing.T) {
 	appState(t)
 	a, key := testApp(t, false)
-	for action, scope := range map[string][2]string{"read": {"contents", "read"}, "push": {"contents", "write"}, "pr-read": {"pull_requests", "read"}, "pr-write": {"pull_requests", "write"}} {
+	for action, scope := range map[string]map[string]string{
+		"read":     {"contents": "read"},
+		"push":     {"contents": "write"},
+		"pr-read":  {"pull_requests": "read"},
+		"pr-write": {"pull_requests": "write", "contents": "read"},
+	} {
 		t.Run(action, func(t *testing.T) {
 			calls := 0
 			token, err := a.issue(t.Context(), "team/demo", action, appTransport(func(r *http.Request) (*http.Response, error) {
@@ -166,12 +171,19 @@ func TestAppIssue(t *testing.T) {
 					t.Fatal("invalid JWT signature")
 				}
 				defer r.Body.Close()
-				var body map[string]any
-				want := map[string]any{"repository_ids": []any{float64(23)}, "permissions": map[string]any{scope[0]: scope[1]}}
-				if json.NewDecoder(r.Body).Decode(&body) != nil || !reflect.DeepEqual(body, want) {
+				var body struct {
+					IDs         []int64           `json:"repository_ids"`
+					Permissions map[string]string `json:"permissions"`
+				}
+
+				if json.NewDecoder(r.Body).Decode(&body) != nil || !reflect.DeepEqual(body.IDs, []int64{23}) || !reflect.DeepEqual(body.Permissions, scope) {
 					t.Fatal("unexpected privileges")
 				}
-				data := appJSON(t, appReply(now, scope[0], scope[1]))
+				reply := appReply(now, "metadata", "read")
+				for k, v := range scope {
+					reply["permissions"].(map[string]string)[k] = v
+				}
+				data := appJSON(t, reply)
 				return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 			}))
 			if err != nil || token != "ghs_17_a.b.c" || calls != 1 {
@@ -194,14 +206,14 @@ func TestAppRejectScopeDrift(t *testing.T) {
 		for _, value := range values {
 			reply := appReply(now, "contents", "read")
 			reply[field] = value
-			if token, err := a.checkToken(appJSON(t, reply), "team/demo", "contents", "read", now); token != "" || !errors.Is(err, ErrAppTokenUnknown) {
+			if token, err := a.checkToken(appJSON(t, reply), "team/demo", appScope("read"), now); token != "" || !errors.Is(err, ErrAppTokenUnknown) {
 				t.Fatalf("invalid %s accepted", field)
 			}
 		}
 	}
 	data := appJSON(t, appReply(now, "contents", "read"))
 	for _, invalid := range [][]byte{append([]byte(`{"token":"ghs_extra",`), data[1:]...), append(data, '{')} {
-		if _, err := a.checkToken(invalid, "team/demo", "contents", "read", now); err == nil {
+		if _, err := a.checkToken(invalid, "team/demo", appScope("read"), now); err == nil {
 			t.Fatal("ambiguous response accepted")
 		}
 	}
@@ -296,5 +308,22 @@ func TestAppIssuanceCrash(t *testing.T) {
 	t.Setenv("FS_GITHUB_STATE", "")
 	if _, err := a.withIssuance("read", refuse); !errors.Is(err, errApp) {
 		t.Fatal(err)
+	}
+}
+
+func TestAppPrivatePullRequestScope(t *testing.T) {
+	a := App{RepositoryID: 23}
+	now := time.Now()
+	for _, permissions := range []map[string]string{
+		{"pull_requests": "write"},
+		{"pull_requests": "read", "contents": "read"},
+		{"pull_requests": "write", "contents": "write"},
+		{"pull_requests": "write", "contents": "read", "actions": "read"},
+	} {
+		reply := appReply(now, "pull_requests", "write")
+		reply["permissions"] = permissions
+		if token, err := a.checkToken(appJSON(t, reply), "team/demo", appScope("pr-write"), now); token != "" || !errors.Is(err, ErrAppTokenUnknown) {
+			t.Fatal("incorrect PR scope accepted")
+		}
 	}
 }
