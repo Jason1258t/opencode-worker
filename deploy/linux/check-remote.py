@@ -39,6 +39,15 @@ def github(path):
     return json.loads(data)
 
 
+def check_destination(repo, base_branch, initial, branch, parent, pull):
+    pr = github("pulls/" + pull)
+    require(pr["state"] == "open" and pr["head"]["sha"] == parent and pr["head"]["ref"] == branch and
+            pr["base"]["ref"] == base_branch and pr["base"].get("sha") == initial and
+            all(pr[key]["repo"]["full_name"] == repo for key in ("base", "head")), "PR changed")
+    require(github("git/ref/heads/" + branch)["object"]["sha"] == parent, "branch changed")
+    require(github("git/ref/heads/" + base_branch)["object"]["sha"] == initial, "base changed")
+
+
 def check():
     origin = urlparse(args.panel)
     require(origin.scheme == "https" and origin.netloc and not origin.username and
@@ -95,11 +104,7 @@ def check():
         require(actions["merge"] == f"refs/heads/work {commit} tree {tree} sha256 {package}", "wrong tree")
         print(task, attempt["attemptId"], commit, package, link)
         previous, parent, pull = task, commit, number
-    pr = github("pulls/" + pull)
-    require(pr["state"] == "open" and pr["head"]["sha"] == parent and pr["head"]["ref"] == branch and
-            pr["base"]["ref"] == profile["branch"] and
-            all(pr[key]["repo"]["full_name"] == args.repo for key in ("base", "head")), "PR changed")
-    require(github("git/ref/heads/" + branch)["object"]["sha"] == parent, "branch changed")
+    check_destination(args.repo, profile["branch"], args.base, branch, parent, pull)
     print("PASS remote ancestry, verified trees, package downloads and one open pull request")
 
 
