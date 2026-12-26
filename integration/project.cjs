@@ -195,6 +195,33 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
     const next = cards.find(t => t.fields.title.startsWith('Extend'))
     if (chain) assert.deepEqual(next.fields.dependsOn, [task.taskId])
     let attempt
+    let observed
+    if (process.env.FS_TEST_PROGRESS === '1') {
+      // Drop only Worker events after the harness stage has been observed.
+      const snapshot = () => get('/workers/home/snapshot')
+      await expect.poll(async () => {
+        const { items } = await get(tasks + '/' + task.taskId + '/attempts')
+        const id = items[0]?.sessionIds?.[0]
+        if (!id) return false
+        observed = await get('/workers/home/sessions/' + id)
+        return observed.lines.at(-1)?.eventId === 'harness'
+      }, { timeout: 15000, intervals: [100] }).toBe(true)
+      fs.writeFileSync(dir + '/disconnect', '')
+      try {
+        await expect.poll(async () => {
+          const { worker } = await snapshot()
+          return worker.controlOnline && !worker.eventsOnline
+        }, { timeout: 10000 }).toBe(true)
+        await expect.poll(() => {
+          const raw = execFileSync(dir + '/forge', [
+            '--json', 'session', 'tail', observed.sessionId,
+          ], { env, encoding: 'utf8' })
+          return JSON.parse(raw).data.lines.at(-1).eventId
+        }, { timeout: 30000 }).toBe('result')
+      } finally {
+        fs.unlinkSync(dir + '/disconnect')
+      }
+    }
     for (let i = 0; i < (long ? 600 : 200); i++) {
       if (worker.exitCode != null) throw Error('worker exited')
       const list = await get(tasks + '/' + task.taskId + '/attempts')
@@ -203,6 +230,15 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
       await new Promise((resolve) => setTimeout(resolve, 200))
     }
     assert.ok(attempt?.reportId, JSON.stringify(attempt))
+    if (observed) {
+      const session = await get('/workers/home/sessions/' + observed.sessionId)
+      assert.equal(session.resumable, false)
+      assert.deepEqual(session.lines.slice(0, observed.lines.length), observed.lines)
+      assert.deepEqual(session.lines.map(l => l.eventId),
+        ['allocated', 'checkout', 'harness', 'package', 'verify', 'result'])
+      assert.ok(!JSON.stringify(session).includes(process.env.FS_FIX))
+      console.log('PASS Git progress recovered after WSS loss with stable timestamps')
+    }
     const report = await get('/workers/home/reports/' + attempt.reportId)
     assert.equal(report.verification, 'passed', report.summary)
     const file = report.artifacts[0]

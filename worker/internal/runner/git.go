@@ -102,6 +102,7 @@ func (p Profile) execute(ctx context.Context, root string, task []byte, confirm 
 		}
 	}()
 	r.Reason = "checkout_failed"
+	observed(ctx, Checkout)
 	root, e := filepath.EvalSymlinks(root)
 	if e != nil {
 		return
@@ -122,10 +123,12 @@ func (p Profile) execute(ctx context.Context, root string, task []byte, confirm 
 		return
 	}
 	r.Reason = "contractor_failed"
+	observed(ctx, Harness)
 	if p.invoke(ctx, work.dir, filepath.Join(root, "home"), p.Argv, task) != nil {
 		return
 	}
 	r.Reason = "unsafe_changes"
+	observed(ctx, Package)
 	tree, e := work.tree(ctx)
 	if e != nil {
 		return
@@ -167,6 +170,7 @@ func (p Profile) execute(ctx context.Context, root string, task []byte, confirm 
 		return
 	}
 	r.Reason = "verification_failed"
+	observed(ctx, Verify)
 	if p.invoke(ctx, verify.dir, filepath.Join(root, "verify-home"), p.VerifyArgv, nil) != nil {
 		return
 	}

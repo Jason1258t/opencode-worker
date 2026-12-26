@@ -27,6 +27,7 @@ func (a *attempt) requiresDelivery() bool {
 }
 
 func (a *attempt) interrupt(w *Worker) error {
+	a.noteInterruption()
 	a.Stage = "interrupted"
 	a.Status = "unknown"
 	return w.save()
