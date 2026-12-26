@@ -92,7 +92,7 @@ jobs:
           tar --no-same-owner -xzf "$out/$name.tar.gz" -C "$out"
           python3 -IB deploy/linux/verify-preview.py "$out/$name" --source "$GITHUB_SHA" --manifest-sha256 "$pin"
           grep -Fx "tree=$(git rev-parse 'HEAD^{tree}')" "$out/$name/BUILD"
-          python3 -IBu "$out/$name/integration/upgrade/registry.py" --bundle "$out/$name" --pin "$pin" --nats "$FS_TEST_NATS_SERVER"
+          python3 -IBu "$out/$name/integration/upgrade/reinstall.py" --bundle "$out/$name" --pin "$pin" --nats "$FS_TEST_NATS_SERVER"
       - name: Verify the macOS preview and its internal manifest
         if: runner.os == 'macOS'
         run: |
