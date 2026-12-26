@@ -57,7 +57,15 @@ check(model("CommandRequest"), {"action": "cancelAttempt", "expectedEpoch": "boo
 check(model("CommandRequest"), {"action": "resume"}, False)
 matrix = api["paths"]["/model-matrix"]
 assert set(matrix) == {"get"} and matrix["get"]["operationId"] == "getModelMatrix"
-item = example["ModelMatrix"]["items"][0]
+item = example["ModelMatrix"]["items"][0].copy()
+observations = item.pop("inference")
+check(model("ModelMatrixItem"), item)
+observation = observations[0]
+for field in observation:
+    check(model("InferenceObservation"), {k: v for k, v in observation.items() if k != field}, False)
+for extra in ({"status": "done"}, {"harness": ""}, {"observedAt": None}, {"retryAfter": 60},
+              {"retryAfter": "later"}, {"url": "private"}, {"detail": "prompt"}, {"keyRef": "env:TEST"}):
+    check(model("ModelMatrixItem"), {**item, "inference": [{**observation, **extra}]}, False)
 check(model("ModelMatrixItem"), {**item, "status": "unknown", "observedAt": None})
 for field in item:
     check(model("ModelMatrixItem"), {k: v for k, v in item.items() if k != field}, False)

@@ -130,7 +130,7 @@ func TestBoundedRelay(t *testing.T) {
 }
 func TestEventFragments(t *testing.T) {
 	o := Observation{Outcome: "unknown"}
-	m := meter{obs: &o}
+	m := meter{obs: &o, format: Messages}
 	for _, b := range []byte("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"✦\"}}\r\n\r\ndata: {\"type\":\"message_stop\",\"usage\":{\"output_tokens\":3}}\n\n") {
 		m.feed([]byte{b}, true)
 	}
@@ -215,6 +215,77 @@ func TestOnlyFirstExplicitRejectionCanFailOver(t *testing.T) {
 				if two.Model != "backup" || two.Outcome != "success" || one.RequestID != two.RequestID || one.CallID == two.CallID {
 					t.Fatal(two)
 				}
+			}
+		})
+	}
+}
+
+func TestNoReplayAfterEffectOrPartialReason(t *testing.T) {
+	t.Setenv("FS_EGRESS_FILE", "")
+	for _, scenario := range []string{"after-effect", "partial-429", "partial-206", "malformed-sse", "escaped-tool"} {
+		t.Run(scenario, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if r.Header.Get("Authorization") != "Bearer primary-private" {
+					t.Error("unsafe fallback")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch scenario {
+				case "after-effect":
+					if n == 1 {
+						io.WriteString(w, `{"choices":[{"message":{"tool_calls":[{"id":"one"}]}}]}`)
+						return
+					}
+				case "partial-429":
+					w.Header().Set("Content-Length", "10")
+					w.WriteHeader(429)
+					io.WriteString(w, "bad")
+					return
+				case "partial-206":
+					w.WriteHeader(206)
+					io.WriteString(w, `{"choices":[]}`)
+					return
+				case "malformed-sse":
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, "data: {\n\ndata: [DONE]\n\n")
+					return
+				}
+				w.WriteHeader(429)
+			}))
+			defer server.Close()
+			plan := []Connection{egressConnection(t, "primary", server.URL+"/v1"), egressConnection(t, "backup", server.URL+"/v1")}
+			var last Observation
+			r, err := StartRoutes(t.Context(), plan, 4, func(o Observation) { last = o })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			want := int32(1)
+			switch scenario {
+			case "after-effect":
+				if relayCall(r) != 200 || last.Outcome != "success" {
+					t.Fatal("first call failed", last)
+				}
+				want++
+				if relayCall(r) != 429 || last.Outcome != "error" {
+					t.Fatal(last)
+				}
+			case "escaped-tool":
+				req := httptest.NewRequest("POST", r.BaseURL+"/chat/completions", strings.NewReader(`{"model":"primary","input":[{"type":"function_call_\u006futput"}]}`))
+				req.Header.Set("Authorization", "Bearer "+r.Token)
+				r.server.Handler.ServeHTTP(httptest.NewRecorder(), req)
+				if last.Outcome != "error" {
+					t.Fatal(last)
+				}
+			default:
+				relayCall(r)
+				if last.Outcome != "unknown" {
+					t.Fatal(last)
+				}
+			}
+			if relayCall(r) != 409 || calls.Load() != want {
+				t.Fatal("unexpected replay", calls.Load())
 			}
 		})
 	}

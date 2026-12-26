@@ -190,8 +190,12 @@
         "harnesses": ["opencode", "deepseek"],
         "enabled": true,
         "status": "listed",
-        "detail": "Модель есть в каталоге. Генерация и остаток квоты не проверялись.",
-        "observedAt": "2026-01-01T10:00:00Z"
+        "detail": "Модель есть в каталоге. Каталог не подтверждает генерацию или остаток квоты.",
+        "observedAt": "2026-01-01T10:00:00Z",
+        "inference": [
+          {"harness": "deepseek", "status": "success", "observedAt": "2026-01-01T10:00:05Z", "retryAfter": null},
+          {"harness": "opencode", "status": "unknown", "observedAt": "2026-01-01T10:00:10Z", "retryAfter": "2026-01-01T10:01:10Z"}
+        ]
       }
     ]
   },

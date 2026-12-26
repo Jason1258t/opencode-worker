@@ -9,10 +9,11 @@ import (
 // Parse a bounded line at a time without retaining a transcript. Missing
 // protocol completion is unknown even on a clean TCP EOF.
 type meter struct {
-	start              time.Time
-	obs                *Observation
-	pending            []byte
-	skip, done, failed bool
+	start                         time.Time
+	obs                           *Observation
+	pending                       []byte
+	format                        string
+	skip, done, failed, malformed bool
 }
 
 func (m *meter) feed(b []byte, stream bool) {
@@ -22,7 +23,7 @@ func (m *meter) feed(b []byte, stream bool) {
 			part, rest, cut = bytes.Cut(b, []byte("\n"))
 		}
 		if len(m.pending)+len(part) > 1<<20 {
-			m.skip = true
+			m.skip, m.malformed = true, true
 			m.pending = nil
 		}
 		if !m.skip {
@@ -47,7 +48,9 @@ func (m *meter) consume(b []byte, stream bool) {
 		}
 		b = bytes.TrimSpace(b[5:])
 		if bytes.Equal(b, []byte("[DONE]")) {
-			m.done = true
+			if m.format == Chat {
+				m.done = true
+			}
 			return
 		}
 	}
@@ -55,14 +58,22 @@ func (m *meter) consume(b []byte, stream bool) {
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	if !json.Valid(b) || d.Decode(&x) != nil || x == nil {
+		m.malformed = true
 		return
 	}
 	typ, _ := x["type"].(string)
 	if typ == "error" || typ == "response.failed" || typ == "response.incomplete" || x["error"] != nil {
 		m.failed = true
 	}
-	if typ == "message_stop" || typ == "response.completed" || !stream && (x["choices"] != nil || x["content"] != nil || x["status"] == "completed") {
-		m.done = true
+	switch m.format {
+	case Messages:
+		_, content := x["content"].([]any)
+		m.done = m.done || stream && typ == "message_stop" || !stream && content
+	case Responses:
+		m.done = m.done || stream && typ == "response.completed" || !stream && x["status"] == "completed"
+	case Chat:
+		_, choices := x["choices"].([]any)
+		m.done = m.done || !stream && choices
 	}
 	if res, ok := x["response"].(map[string]any); ok {
 		x["usage"] = res["usage"]
@@ -103,7 +114,7 @@ func (m *meter) finish(stream bool) {
 	}
 	if m.failed {
 		m.obs.Outcome = "error"
-	} else if m.done {
+	} else if m.done && !m.malformed && (!stream || len(bytes.TrimSpace(m.pending)) == 0) {
 		m.obs.Outcome = "success"
 	}
 }

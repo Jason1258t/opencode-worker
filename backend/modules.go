@@ -151,6 +151,9 @@ func matrixDetail(item gateway.ModelMatrixItem) string {
 	case "not_checked":
 		return "Для текущей версии подключения ещё нет проверки каталога."
 	case "model_listed":
+		if len(item.Inference) != 0 {
+			return "Модель есть в каталоге. Каталог не подтверждает генерацию или остаток квоты."
+		}
 		return "Модель есть в каталоге. Генерация и остаток квоты не проверялись."
 	case "model_not_listed":
 		return "Модель отсутствует в ответе каталога. Подключение временно исключено."

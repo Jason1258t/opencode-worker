@@ -10,22 +10,25 @@ const catalogFreshness = time.Minute
 
 // ModelMatrixItem describes one configured connection, not a successful inference.
 type ModelMatrixItem struct {
-	ConnectionID string     `json:"connectionId"`
-	Model        string     `json:"model"`
-	Harnesses    []string   `json:"harnesses"`
-	Enabled      bool       `json:"enabled"`
-	Status       string     `json:"status"`
-	Detail       string     `json:"detail"`
-	ObservedAt   *time.Time `json:"observedAt"`
+	ConnectionID string      `json:"connectionId"`
+	Model        string      `json:"model"`
+	Harnesses    []string    `json:"harnesses"`
+	Enabled      bool        `json:"enabled"`
+	Status       string      `json:"status"`
+	Detail       string      `json:"detail"`
+	ObservedAt   *time.Time  `json:"observedAt"`
+	Inference    []Inference `json:"inference,omitempty"`
 }
 
 // ModelMatrix reads a single SQLite snapshot. Never resolve credentials or
 // probe a provider when a panel refreshes the matrix.
 func (l *Library) ModelMatrix(ctx context.Context) ([]ModelMatrixItem, error) {
 	rows, err := l.db.QueryContext(ctx, `
-SELECT c.data, CAST(coalesce(h.observed, 0) AS INTEGER), h.result
+SELECT c.data, CAST(coalesce(h.observed, 0) AS INTEGER), h.result,
+       coalesce(i.harness,''),coalesce(i.status,''),coalesce(i.observed,0),coalesce(i.delay,0),i.target
 FROM fs_connections c LEFT JOIN fs_health h ON h.id=c.id AND h.revision=c.revision
-WHERE c.data IS NOT NULL ORDER BY c.id`)
+LEFT JOIN fs_inference i ON i.id=c.id AND i.revision=c.revision
+WHERE c.data IS NOT NULL ORDER BY c.id,i.harness`)
 	if err != nil {
 		return nil, err
 	}
@@ -33,23 +36,30 @@ WHERE c.data IS NOT NULL ORDER BY c.id`)
 	items := []ModelMatrixItem{}
 	now := time.Now()
 	for rows.Next() {
-		var data, result []byte
-		var observed int64
-		if err := rows.Scan(&data, &observed, &result); err != nil {
+		var data, result, target []byte
+		var observed, atNS, delay int64
+		var harness, outcome string
+		if err := rows.Scan(&data, &observed, &result, &harness, &outcome, &atNS, &delay, &target); err != nil {
 			return nil, err
 		}
 		c, err := decode(data)
 		if err != nil {
 			return nil, err
 		}
-		status, detail, at := catalogStatus(now, observed, result)
-		if !c.Enabled {
-			status, detail = "disabled", "disabled"
+		if len(items) == 0 || items[len(items)-1].ConnectionID != c.ID {
+			status, detail, at := catalogStatus(now, observed, result)
+			if !c.Enabled {
+				status, detail = "disabled", "disabled"
+			}
+			items = append(items, ModelMatrixItem{
+				ConnectionID: c.ID, Model: c.Model, Harnesses: c.Harnesses, Enabled: c.Enabled,
+				Status: status, Detail: detail, ObservedAt: at,
+			})
 		}
-		items = append(items, ModelMatrixItem{
-			ConnectionID: c.ID, Model: c.Model, Harnesses: c.Harnesses, Enabled: c.Enabled,
-			Status: status, Detail: detail, ObservedAt: at,
-		})
+		if item, ok := inferenceStatus(now, c, harness, outcome, atNS, delay, target); ok {
+			row := &items[len(items)-1]
+			row.Inference = append(row.Inference, item)
+		}
 	}
 	return items, rows.Err()
 }

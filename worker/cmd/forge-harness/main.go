@@ -163,6 +163,12 @@ func run() error {
 		if o.Outcome != "success" {
 			fmt.Fprintf(os.Stderr, "gateway call %s outcome=%s http=%d\n", o.CallID, o.Outcome, o.HTTPStatus)
 		}
+		// Record even a cancelled or truncated call, independently of analytics.
+		saveCtx, cancelSave := context.WithTimeout(context.Background(), 2*time.Second)
+		if e := lib.RecordInference(saveCtx, *id, o); e != nil {
+			fmt.Fprintln(os.Stderr, "gateway observation not saved")
+		}
+		cancelSave()
 		if stats == nil {
 			return
 		}

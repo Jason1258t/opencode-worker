@@ -22,6 +22,12 @@ func TestModelMatrixAPI(t *testing.T) {
 	var requests atomic.Int32
 	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		if r.Method == "POST" && r.URL.Path == "/v1/responses" {
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(429)
+			io.WriteString(w, "provider-private")
+			return
+		}
 		if r.Method != "GET" || r.URL.Path != "/v1/models" {
 			t.Errorf("unexpected provider request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(400)
@@ -80,8 +86,33 @@ func TestModelMatrixAPI(t *testing.T) {
 	if v := p.post("/connections/a/test", "probe", object{"revision": 1}, 200, "ProbeResult"); v["ok"] != true {
 		t.Fatal(v)
 	}
+	if _, ok := before[0].(object)["inference"]; ok {
+		t.Fatal("unexpected inference before any model calls")
+	}
+	// The catalog and the actual inference may disagree. Route both through
+	// real HTTP and check the schema as served to a restricted reader.
+	for _, id := range []string{"a", "b"} {
+		c, err := lib.Get(t.Context(), id)
+		must(t, err)
+		srv, err := gateway.Start(t.Context(), c, 1, func(o gateway.Observation) {
+			if err := lib.RecordInference(t.Context(), "codex", o); err != nil {
+				t.Error(err)
+			}
+		})
+		must(t, err)
+		req, err := http.NewRequestWithContext(t.Context(), "POST", srv.BaseURL+"/responses", bytes.NewBufferString(`{"model":"tiny","input":"prompt-private"}`))
+		must(t, err)
+		req.Header.Set("Authorization", "Bearer "+srv.Token)
+		res, err := http.DefaultClient.Do(req)
+		must(t, err)
+		res.Body.Close()
+		srv.Close()
+		if res.StatusCode != 429 {
+			t.Fatal(res.StatusCode)
+		}
+	}
 	page := p.get(path, "ModelMatrix")
-	for _, forbidden := range []string{"fixture-private", "private-profile", "FS_MATRIX_LOCAL_TEST", catalog.URL, "keyRef", "baseUrl"} {
+	for _, forbidden := range []string{"fixture-private", "private-profile", "prompt-private", "provider-private", "FS_MATRIX_LOCAL_TEST", catalog.URL, "keyRef", "baseUrl"} {
 		if bytes.Contains(encode(page), []byte(forbidden)) {
 			t.Fatal("private connection data in matrix")
 		}
@@ -90,16 +121,30 @@ func TestModelMatrixAPI(t *testing.T) {
 	a, b, c := rows[0].(object), rows[1].(object), rows[2].(object)
 	_, err = time.Parse(time.RFC3339, field(a, "observedAt"))
 	must(t, err)
-	if a["connectionId"] != "a" || a["status"] != "listed" || a["detail"] != "Модель есть в каталоге. Генерация и остаток квоты не проверялись." || a["model"] != "tiny" ||
+	if a["connectionId"] != "a" || a["status"] != "listed" || a["detail"] != "Модель есть в каталоге. Каталог не подтверждает генерацию или остаток квоты." || a["model"] != "tiny" ||
 		!reflect.DeepEqual(a["harnesses"], []any{"opencode", "deepseek", "codex"}) ||
 		b["status"] != "unknown" || b["observedAt"] != nil || c["status"] != "disabled" || c["enabled"] != false {
 		t.Fatal(rows)
+	}
+	for _, row := range []object{a, b} {
+		inference, ok := row["inference"].([]any)
+		if !ok || len(inference) != 1 {
+			t.Fatal(row)
+		}
+		item := inference[0].(object)
+		at, err := time.Parse(time.RFC3339, field(item, "observedAt"))
+		must(t, err)
+		until, err := time.Parse(time.RFC3339, field(item, "retryAfter"))
+		must(t, err)
+		if len(item) != 4 || item["harness"] != "codex" || item["status"] != "error" || until.Sub(at) != 120*time.Second {
+			t.Fatal(item)
+		}
 	}
 	code, body, err := p.call("reader", origin, "GET", path, "", "", nil)
 	must(t, err)
 	view, err := decode(body, "ModelMatrix")
 	must(t, err)
-	if code != 200 || !reflect.DeepEqual(view["items"], []any{a}) || requests.Load() != 1 {
+	if code != 200 || !reflect.DeepEqual(view["items"], []any{a}) || requests.Load() != 3 {
 		t.Fatal(code, view, requests.Load())
 	}
 }
