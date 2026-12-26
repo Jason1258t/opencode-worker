@@ -472,7 +472,8 @@ func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
 		}
 		contractor := profile.Contractor
 		if contractor == nil || plan.ProjectID != contractor.ProjectID ||
-			plan.Patch != nil && plan.Patch.BaseCommit != contractor.Commit {
+			plan.Patch != nil && plan.Patch.BaseCommit != contractor.Commit ||
+			plan.Chain != nil && plan.Chain.BaseCommit != contractor.Commit {
 			problems = append(problems, errors.New("delivery requires a matching Git Contractor project and revision"))
 			continue
 		}

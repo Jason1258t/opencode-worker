@@ -30,11 +30,12 @@ type Broker interface {
 	Lookup(context.Context, string) (exchange.Receipt, error)
 }
 type Policy struct {
-	Project                  string `json:"project"`
-	Contractor               string `json:"contractor"`
-	Destination              string `json:"destination"`
-	AutoApproveBranchProfile string `json:"autoApproveBranchProfile,omitempty"`
-	AutoApprovePatch         bool   `json:"autoApprovePatch"`
+	Project     string `json:"project"`
+	Contractor  string `json:"contractor"`
+	Destination string `json:"destination"`
+	// Automatic approval is the default for an enabled, trusted profile.
+	ManualApproval    bool   `json:"manualApproval,omitempty"`
+	ContractorProfile string `json:"contractorProfile,omitempty"`
 }
 type Dispatcher struct {
 	policy   Policy
@@ -52,20 +53,17 @@ func New(p Policy, roster office.Config, profile delivery.Profile, state string,
 	}
 	members := roster.Projects[p.Project]
 	if p.Project != profile.ProjectID || members[p.Contractor].Role != "contractor" || members[profile.Reviewer].Role != "acceptance" || members[profile.Publisher].Role != "delivery" ||
-		!slices.Contains(roster.Policies[p.Project].Destinations, p.Destination) || p.AutoApprovePatch && profile.Patch == nil || source == nil || store == nil {
+		!slices.Contains(roster.Policies[p.Project].Destinations, p.Destination) || source == nil || store == nil {
 		return nil, delivery.ErrDenied
 	}
-	// A verified, pinned Contractor may publish review branches without
-	// knowing the output bytes in advance. Merges and deployments require
-	// separate approval or an independently pinned patch policy.
-	if profileID := p.AutoApproveBranchProfile; profileID != "" {
-		digest, err := hex.DecodeString(profileID)
-		if err != nil || len(digest) != sha256.Size || profileID != strings.ToLower(profileID) || p.AutoApprovePatch || profile.Patch != nil ||
-			len(profile.Steps) != 1 || profile.Steps[0].Kind != "branch" || !strings.Contains(profile.Steps[0].Ref, "{attempt}") {
-			return nil, delivery.ErrDenied
-		}
+	if p.ContractorProfile != "" && !validDigest(p.ContractorProfile) {
+		return nil, delivery.ErrDenied
 	}
 	return &Dispatcher{p, profile, gate.Identity(), source, store, delivery.Service{StateDir: state, Adapters: delivery.LocalAdapters()}}, nil
+}
+func validDigest(s string) bool {
+	digest, err := hex.DecodeString(s)
+	return err == nil && len(digest) == sha256.Size && s == strings.ToLower(s)
 }
 func hash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 func ids(attempt string) (string, string) {
@@ -89,7 +87,7 @@ func (d *Dispatcher) step(ctx context.Context, actor, id, action string, r offic
 	return result.Order, nil
 }
 func (d *Dispatcher) valid(c worker.DeliveryCandidate) bool {
-	return (d.policy.AutoApproveBranchProfile == "" || d.policy.AutoApproveBranchProfile == c.ProfileID) && c.ProjectID == d.policy.Project && c.DeliveryID == d.identity && c.TaskID != "" && c.AttemptID != "" && time.Now().Before(c.Due) &&
+	return validDigest(c.ProfileID) && validDigest(c.SHA256) && (d.policy.ContractorProfile == "" || d.policy.ContractorProfile == c.ProfileID) && c.ProjectID == d.policy.Project && c.DeliveryID == d.identity && c.TaskID != "" && c.AttemptID != "" && time.Now().Before(c.Due) &&
 		(d.profile.Patch == nil || d.profile.Patch.BaseCommit == c.BaseCommit)
 }
 func (d *Dispatcher) snapshot(ctx context.Context, c worker.DeliveryCandidate, path string) error {
@@ -106,7 +104,7 @@ func (d *Dispatcher) prepare(ctx context.Context, c worker.DeliveryCandidate, di
 	if !d.valid(c) {
 		return delivery.ErrDenied
 	}
-	p, err := d.profile.ForAttempt(c.AttemptID)
+	p, err := d.profile.ForVerified(c.AttemptID, c.BaseCommit, c.Tree)
 	if err != nil {
 		return err
 	}
@@ -131,14 +129,16 @@ func (d *Dispatcher) prepare(ctx context.Context, c worker.DeliveryCandidate, di
 		}
 		review := delivery.AcceptanceOrder{Order: delivery.Order{ID: c.AttemptID, ProjectID: c.ProjectID, Owner: p.Reviewer, ExpiresAt: links.Deadline, SHA256: c.SHA256}, TaskID: c.TaskID, AttemptID: c.AttemptID}
 		reason := "Worker verification passed and package digest matched"
-		if p.Patch != nil {
+		if d.profile.Chain != nil {
+			reason = "Pinned working branch base and independently verified Git tree matched"
+		} else if p.Patch != nil {
 			reason = "Pinned base, changed paths and file digests verified"
 		}
 		record, err := d.service.Review(p, review, p.Reviewer, path, true, reason)
 		if err != nil {
 			return err
 		}
-		if !record.Decision.Accepted || d.policy.AutoApprovePatch && record.Decision.Proof == nil {
+		if !record.Decision.Accepted || (d.profile.Patch != nil || d.profile.Chain != nil) && (record.Decision.Proof == nil || record.Decision.Proof.BaseCommit != c.BaseCommit || record.Decision.Proof.Tree != c.Tree) {
 			return delivery.ErrDenied
 		}
 		if a.State == "running" {
@@ -152,7 +152,7 @@ func (d *Dispatcher) prepare(ctx context.Context, c worker.DeliveryCandidate, di
 		return office.ErrDenied
 	}
 	if a.State == "submitted" {
-		if !d.policy.AutoApprovePatch && d.policy.AutoApproveBranchProfile == "" {
+		if d.policy.ManualApproval {
 			return nil
 		}
 		a, err = d.step(ctx, d.policy.Contractor, verify, "approve", office.Request{})
@@ -203,7 +203,20 @@ func (d *Dispatcher) grant(ctx context.Context, id string) (orderbridge.Grant, e
 	if a.Kind != "acceptance" || a.State != "approved" || a.Verdict != "pass" || a.Subject != o.Subject || a.Task != o.Task || a.Attempt != o.Attempt || a.Sender != d.policy.Contractor || a.Target != p.Reviewer || !a.Deadline.Equal(o.Deadline) || a.Expected != "Verify the Worker report and the pinned delivery policy "+d.identity {
 		return zero, delivery.ErrDenied
 	}
-	p, err = p.ForAttempt(o.Attempt)
+	record, err := d.service.Status(o.Project, o.Attempt)
+	if err != nil {
+		return zero, err
+	}
+	decision := record.Decision
+	if !decision.Accepted || decision.Order.ID != o.Attempt || decision.Order.TaskID != o.Task || decision.Order.AttemptID != o.Attempt ||
+		decision.Order.ProjectID != o.Project || decision.Order.SHA256 != o.Subject || !decision.Order.ExpiresAt.Equal(o.Deadline) {
+		return zero, delivery.ErrDenied
+	}
+	var base, tree string
+	if proof := decision.Proof; proof != nil {
+		base, tree = proof.BaseCommit, proof.Tree
+	}
+	p, err = p.ForVerified(o.Attempt, base, tree)
 	if err != nil {
 		return zero, err
 	}
@@ -224,6 +237,45 @@ func (d *Dispatcher) bridge() orderbridge.Destination {
 func (d *Dispatcher) Lookup(ctx context.Context, o exchange.Order) (string, error) {
 	return d.bridge().Lookup(ctx, o)
 }
+
+// A transiently offline Worker must not turn a queued, unstarted delivery
+// into an unknown external effect.
+func (d *Dispatcher) Ready(ctx context.Context, o exchange.Order) error {
+	_, _, err := d.activeGrant(ctx, o)
+	return err
+}
+func (d *Dispatcher) activeGrant(ctx context.Context, o exchange.Order) (orderbridge.Grant, worker.DeliveryCandidate, error) {
+	id := o.ID
+	g, err := d.grant(ctx, id)
+	if err != nil {
+		return g, worker.DeliveryCandidate{}, err
+	}
+	if o.Kind != "publish" || o.To != "delivery" || o.Input != g.Order.SHA256 || !o.Deadline.Equal(g.Order.ExpiresAt) {
+		return g, worker.DeliveryCandidate{}, delivery.ErrDenied
+	}
+	order, err := d.step(ctx, g.Actor, id, "show", office.Request{})
+	if err != nil || order.State != "unknown" {
+		return g, worker.DeliveryCandidate{}, delivery.ErrDenied
+	}
+	list, err := d.source.Pending(ctx, d.policy.Project)
+	if err != nil {
+		return g, worker.DeliveryCandidate{}, err
+	}
+	for _, c := range list {
+		if !d.valid(c) || c.TaskID != order.Task || c.AttemptID != order.Attempt || c.SHA256 != order.Subject || !c.Due.Equal(order.Deadline) {
+			continue
+		}
+		if d.profile.Chain != nil || d.profile.Patch != nil {
+			r, e := d.service.Status(c.ProjectID, c.AttemptID)
+			proof := r.Decision.Proof
+			if e != nil || proof == nil || proof.Tree != c.Tree || proof.BaseCommit != c.BaseCommit {
+				return g, worker.DeliveryCandidate{}, delivery.ErrDenied
+			}
+		}
+		return g, c, nil
+	}
+	return g, worker.DeliveryCandidate{}, delivery.ErrDenied
+}
 func (d *Dispatcher) Run(ctx context.Context, o exchange.Order) (string, error) {
 	b := d.bridge()
 	dir, err := os.MkdirTemp("", "forge-delivery-")
@@ -232,45 +284,28 @@ func (d *Dispatcher) Run(ctx context.Context, o exchange.Order) (string, error) 
 	}
 	defer os.RemoveAll(dir)
 	b.Resolve = func(ctx context.Context, id string) (orderbridge.Grant, error) {
-		g, err := d.grant(ctx, id)
+		g, c, err := d.activeGrant(ctx, o)
 		if err != nil {
 			return g, err
 		}
-		if o.Kind != "publish" || o.To != "delivery" || o.Input != g.Order.SHA256 || !o.Deadline.Equal(g.Order.ExpiresAt) {
-			return g, delivery.ErrDenied
-		}
-		order, err := d.step(ctx, g.Actor, id, "show", office.Request{})
-		if err != nil || order.State != "unknown" {
-			return g, delivery.ErrDenied
-		}
-		list, err := d.source.Pending(ctx, d.policy.Project)
-		if err != nil {
+		if err = d.snapshot(ctx, c, filepath.Join(dir, id)); err != nil {
 			return g, err
 		}
-		for _, c := range list {
-			if !d.valid(c) || c.TaskID != order.Task || c.AttemptID != order.Attempt || c.SHA256 != order.Subject || !c.Due.Equal(order.Deadline) {
-				continue
-			}
-			if err = d.snapshot(ctx, c, filepath.Join(dir, id)); err != nil {
-				return g, err
-			}
-			for i, step := range g.Profile.Steps {
-				if step.Kind == "deploy" && step.Target != d.profile.Steps[i].Target {
-					if err = worker.Private(filepath.Dir(step.Target), os.ModeDir); err != nil {
-						return g, err
-					}
-					if err = os.Mkdir(step.Target, 0700); err != nil && !os.IsExist(err) {
-						return g, err
-					}
-					if err = worker.Private(step.Target, os.ModeDir); err != nil {
-						return g, err
-					}
+		for i, step := range g.Profile.Steps {
+			if step.Kind == "deploy" && step.Target != d.profile.Steps[i].Target {
+				if err = worker.Private(filepath.Dir(step.Target), os.ModeDir); err != nil {
+					return g, err
+				}
+				if err = os.Mkdir(step.Target, 0700); err != nil && !os.IsExist(err) {
+					return g, err
+				}
+				if err = worker.Private(step.Target, os.ModeDir); err != nil {
+					return g, err
 				}
 			}
-			g.Source = filepath.Join(dir, id)
-			return g, nil
 		}
-		return g, delivery.ErrDenied
+		g.Source = filepath.Join(dir, id)
+		return g, nil
 	}
 	return b.Run(ctx, o)
 }

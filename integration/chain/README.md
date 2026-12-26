@@ -3,7 +3,7 @@
 Из корня Forge Spirits запустите
 
 ```sh
-export FS_TEST_NATS_SERVER=/private/tmp/forge-round3.1798274612075/nats-server
+export FS_TEST_NATS_SERVER="$(command -v nats-server)"
 python3 -I -B -u integration/chain/run.py
 ```
 
@@ -26,4 +26,6 @@ python3 -I -B -u integration/chain/run.py
 python3 -I -B -u integration/chain/run.py --smoke
 ```
 
-Этот режим явно выбирает прежний профиль `patch` с известным SHA-256 результата и `autoApprovePatch: true`. В положительном случае проверяется только один коммит. Отрицательный случай по-прежнему проверяет зависимую пару. Строка `PASS infrastructure smoke only` подтверждает работу стенда и не доказывает переход второй задачи на новую базу.
+Этот режим явно выбирает прежний профиль `patch` с известным SHA-256 результата. В положительном случае проверяется только один коммит. Отрицательный случай по-прежнему проверяет зависимую пару. Строка `PASS infrastructure smoke only` подтверждает работу стенда и не доказывает переход второй задачи на новую базу.
+
+Для проверки уже собранного комплекта добавьте `--bin-dir /путь/к/bin`. В этом режиме нужны исполняемые файлы `forge-spirits` и `forge-dispatch` для текущей системы. Go и кеш модулей не используются.

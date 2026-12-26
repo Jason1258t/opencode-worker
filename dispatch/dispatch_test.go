@@ -69,6 +69,7 @@ func fixture(t *testing.T) (*Dispatcher, *fixtureSource, string, func() *Dispatc
 func TestApprovalAndRecheck(t *testing.T) {
 	ctx := t.Context()
 	d, src, path, _ := fixture(t)
+	d.policy.ManualApproval = true
 	q := new(queue)
 	verify, ship := ids("run1")
 	check(t, d.Poll(ctx, q))
@@ -111,17 +112,7 @@ func TestBranchApprovalPinnedToContractor(t *testing.T) {
 	var cfg office.Config
 	check(t, strictjson.Read("../worker/office/example.json", &cfg))
 	p := d.policy
-	p.AutoApproveBranchProfile = src.items[0].ProfileID
-	if _, err := New(p, cfg, d.profile, d.service.StateDir, src, d.store); err == nil {
-		t.Fatal("branch permission allowed deploy")
-	}
-	p.AutoApproveBranchProfile = ""
-	p.AutoApprovePatch = true
-	if _, err := New(p, cfg, d.profile, d.service.StateDir, src, d.store); err == nil {
-		t.Fatal("missing patch criterion")
-	}
-	p.AutoApprovePatch = false
-	p.AutoApproveBranchProfile = src.items[0].ProfileID
+	p.ContractorProfile = src.items[0].ProfileID
 	profile := d.profile
 	profile.Steps = []delivery.Step{{Kind: "branch", Target: filepath.Join(t.TempDir(), "project.git"), Ref: "review/{attempt}"}}
 	branch, err := New(p, cfg, profile, d.service.StateDir, src, d.store)
@@ -132,7 +123,7 @@ func TestBranchApprovalPinnedToContractor(t *testing.T) {
 	if err = branch.Poll(t.Context(), q); err == nil || len(q.sent) > 0 {
 		t.Fatal("changed verifier")
 	}
-	src.items[0].ProfileID = p.AutoApproveBranchProfile
+	src.items[0].ProfileID = p.ContractorProfile
 	check(t, branch.Poll(t.Context(), q))
 	if len(q.sent) != 1 {
 		t.Fatal("missing approved order")
@@ -145,11 +136,19 @@ func TestRecoveryAfterWorkerFinish(t *testing.T) {
 	bus, err := exchange.Open(ctx, nc, "site", "delivery")
 	check(t, err)
 	d, src, path, open := fixture(t)
-	verify, ship := ids("run1")
+	_, ship := ids("run1")
 	check(t, d.Poll(ctx, bus))
-	_, err = d.step(ctx, "coder", verify, "approve", office.Request{})
+	items := src.items
+	src.items = nil
+	if err = bus.Take(ctx, "delivery", d); !errors.Is(err, delivery.ErrDenied) {
+		t.Fatal("missing active grant", err)
+	}
+	pending, err := bus.Lookup(ctx, ship)
 	check(t, err)
-	check(t, d.Poll(ctx, bus))
+	if pending.State != "pending" {
+		t.Fatal("reserved inactive delivery", pending)
+	}
+	src.items = items
 	check(t, d.Poll(ctx, bus))
 	check(t, bus.Take(ctx, "delivery", d))
 	data, err := os.ReadFile(path)

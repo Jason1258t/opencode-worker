@@ -88,5 +88,5 @@ export FS_OPENCODE="$(command -v opencode)"
 node project.cjs "$profile"
 test ! -e "$profile/office/office.db"
 approved=$(sql office -Atc "select count(*) from forge_office.orders where body->>'state'='approved'")
-test "$approved" = 2
+if [ "${FS_TEST_CHAIN:-0}" = 1 ]; then test "$approved" = 4; else test "$approved" = 2; fi
 echo 'PASS PostgreSQL Office runtime and separate dashboard reader, no SQLite fallback'

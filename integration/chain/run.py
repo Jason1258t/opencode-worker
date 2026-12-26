@@ -132,7 +132,6 @@ verifyArgv: {json.dumps(fixture + ["verify", first.decode(), second.decode()])}
                         steps=[dict(kind="merge", target=str(self.bare), ref="work")])
         if smoke:
             delivery["patch"] = dict(baseCommit=self.initial, files={"answer.txt": digest(first)})
-            policy["autoApprovePatch"] = True
         else:
             delivery["chain"] = dict(baseCommit=self.initial)
         (self.path / "dispatch.json").write_text(json.dumps(policy))
@@ -263,6 +262,7 @@ verifyArgv: {json.dumps(fixture + ["verify", first.decode(), second.decode()])}
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="test infrastructure with one pinned patch only")
+    parser.add_argument("--bin-dir", type=Path, help="directory with trusted, prebuilt forge-spirits and forge-dispatch")
     args = parser.parse_args()
     binary = os.getenv("FS_TEST_NATS_SERVER") or shutil.which("nats-server")
     check(binary and os.access(binary, os.X_OK), "set FS_TEST_NATS_SERVER to the nats-server binary")
@@ -271,8 +271,13 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory(prefix="fs-chain-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
-        build(root, "worker", "forge-spirits")
-        build(root, "dispatch", "forge-dispatch")
+        for module, name in (("worker", "forge-spirits"), ("dispatch", "forge-dispatch")):
+            if args.bin_dir is None:
+                build(root, module, name)
+            else:
+                binary = (args.bin_dir / name).resolve(strict=True)
+                check(binary.is_file() and os.access(binary, os.X_OK), f"executable required: {name}")
+                (root / name).symlink_to(binary)
         for case in ("positive", "negative"):
             path = root / case
             path.mkdir()

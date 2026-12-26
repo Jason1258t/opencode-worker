@@ -39,6 +39,10 @@ FORGE_PROXY=http://127.0.0.1:8080 npm run dev:api -- --port 5187 --strictPort
 
 Откройте [подключения в панели](http://127.0.0.1:5187/) и выберите «Подключения». Сводка появится после первого экспорта аналитики. Для управления Worker, просмотра сессий и получения отчётов дополнительно настройте [сертификаты и профиль связи](backend/README.md). Одно подключение к базе не включает удалённое управление.
 
+### Выполнить цепочку задач в рабочей ветке
+
+В разделе «Подключения» сохраните [маршрут и исполнителя](frontend/README.md). Укажите этот маршрут в профиле [Contractor](worker/contractor.md). Подключите [автоматическую доставку через JetStream](dispatch/README.md) и выберите цепочку на локальной ветке. Создайте карточки с зависимостями и поставьте их в очередь. Офис самостоятельно одобряет подходящие пакеты. Для ручной проверки есть параметр `manualApproval`. Регулярную проверку очереди и очистку кеша удобно задать в [плане офиса](worker/office/periodic.md).
+
 ## Карта проекта
 
 | Задача | Реализация |
@@ -51,7 +55,7 @@ FORGE_PROXY=http://127.0.0.1:8080 npm run dev:api -- --port 5187 --strictPort
 | Наблюдения и хранение | [События, бенчмарки и аналитика](analytics/README.md), [Supabase Storage](blobhttp/README.md) |
 | Проверка системы | [Сценарии](integration/README.md), [покрытие и оставшиеся работы](docs/iteration-3.md) |
 
-[Четвёртая итерация](docs/iteration-4.md) описывает проверку пакета, подтверждение доставки после перезапуска и оставшиеся ограничения.
+[Пятая итерация](docs/iteration-5.md) описывает проверку пакета, подтверждение доставки после перезапуска и оставшиеся ограничения.
 
 ## Контрольная сборка
 
@@ -59,7 +63,7 @@ FORGE_PROXY=http://127.0.0.1:8080 npm run dev:api -- --port 5187 --strictPort
 
 ```sh
 uv run --offline contracts/check.py
-for module in contracts taskpg gateway analytics blobhttp worker backend exchange integration
+for module in contracts taskpg gateway analytics blobhttp worker backend exchange dispatch integration
 do
   (cd "$module" && go mod verify && go vet ./... && FS_TEST_INITDB=1 go test -race -count=1 ./...) || exit 1
 done
@@ -67,6 +71,8 @@ done
 integration/run.sh
 integration/office-delivery.sh
 integration/project.sh
+FS_TEST_RESTART=1 integration/project.sh
+FS_TEST_CHAIN=1 integration/project.sh
 ```
 
-Для первого наполнения кеша uv опустите --offline. Для последнего сценария нужен OpenCode 2.1.4 и [системная изоляция](worker/harness/README.md). Для тестов брокера установите FS_TEST_NATS_SERVER по [инструкции](exchange/README.md). Сценарии, собирающие одну панель Vite, запускайте последовательно. Они создают локальные стенды и не используют платные вызовы.
+Для первого наполнения кеша uv опустите --offline. Для сценариев project.sh нужны NATS JetStream, OpenCode 2.1.4 и [системная изоляция](worker/harness/README.md). Для тестов брокера установите FS_TEST_NATS_SERVER по [инструкции](exchange/README.md). Сценарии, собирающие одну панель Vite, запускайте последовательно. Они создают локальные стенды и не используют платные вызовы.

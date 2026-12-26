@@ -110,6 +110,10 @@ modules:
   - {id: delivery, enabled: true, configFile: delivery.json}
 ```
 
+Для самостоятельной обработки запустите [forge-dispatch](../dispatch/README.md) с тем же YAML и политикой офиса. В режиме chain доверенный начальный коммит определяет начало истории. Каждая следующая задача работает от подтверждённой вершины отдельной ветки. Зависимости задайте в карточках. Для диагностики используйте `forge-spirits --json delivery pending site`.
+
+### Ручная проверка через CLI
+
 Используйте один [профиль доставки](delivery/README.md) для Worker и forge-delivery. Разместите его вне исходного проекта. Задайте абсолютные локальные назначения и тот же projectId, а при использовании patch укажите baseCommit из contractor.yaml. Поддерживаются branch, release в локальный Git, merge с проверкой патча и deploy в каталог. Выполните `forge-spirits config doctor` перед запуском. Проверка настроек не удостоверяет доставку.
 
 1. После успешной проверки статус попытки становится `delivering`. Карточка остаётся `running`. Получите attemptId и предварительный reportId через `attempt list`, откройте `report show` и скачайте файл командой `artifact get`. Сверьте SHA-256 с packageId.

@@ -162,6 +162,12 @@ type Destination interface {
 	Lookup(context.Context, Order) (string, error)
 }
 
+// Readiness is an optional read-only check before reserving an external
+// effect. Failure leaves the order pending. Run still checks authority at use.
+type Readiness interface {
+	Ready(context.Context, Order) error
+}
+
 // Take processes one message. Unacknowledged messages return to this inbox.
 // If progress becomes uncertain, only a destination receipt can finish it.
 func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
@@ -199,6 +205,11 @@ func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
 				return err
 			}
 			return msg.DoubleAck(ctx)
+		}
+		if check, ok := d.(Readiness); ok {
+			if e := check.Ready(ctx, o); e != nil {
+				return errors.Join(e, msg.NakWithDelay(min(b.retry, time.Second)))
+			}
 		}
 		rev, err = b.markers.Update(ctx, key(o.ID), marker(o, hash, "unknown", ""), rev)
 		if err != nil {

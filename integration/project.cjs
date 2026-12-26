@@ -9,6 +9,7 @@ const { once } = require('node:events')
 const { createHash } = require('node:crypto')
 const [dir, origin, grpc, events] = process.argv.slice(2)
 const db = dir + '/stats.db'
+const chain = process.env.FS_TEST_CHAIN === '1'
 const long = process.env.FS_TEST_LONG === '1'
 async function outer() {
   const model = await require('./model.cjs')()
@@ -23,7 +24,7 @@ async function outer() {
     })
     const [code] = await once(child, 'exit')
     assert.equal(code, 0)
-    assert.equal(model.calls(), 3)
+    assert.equal(model.calls(), chain ? 6 : 3)
   } finally {
     model.close()
   }
@@ -79,6 +80,19 @@ async function browserRun(page) {
   await btn('Создать задачу').click()
   await btn('В очередь').click()
   await expect(page.getByRole('article')).toContainText('В очереди')
+  if (chain) {
+    await page.reload()
+    await btn('Задачи').click()
+    await btn('Новая задача').click()
+    await page.getByLabel('Название').fill('Extend the approved answer in followup.txt')
+    await page.getByLabel('Критерии приёмки').fill('Keep the first answer and add the follow-up')
+    await page.locator('summary').filter({ hasText: 'Зависимости' }).click()
+    await page.getByRole('checkbox', { name: /Create answer.txt containing ACCEPT/ }).check()
+    await btn('Создать задачу').click()
+    await btn('В очередь').click()
+    await expect(page.getByRole('article')).toContainText('Заблокировано')
+    console.log('PASS dependent task blocked before delivery')
+  }
   const git = (...args) =>
     execFileSync('git', ['-C', dir + '/project', ...args], {
       encoding: 'utf8',
@@ -86,6 +100,10 @@ async function browserRun(page) {
   const root = fs.realpathSync(dir)
   fs.writeFileSync(dir + '/delivery.json', JSON.stringify({
     version: 1, projectId: 'site', reviewer: 'qa', publisher: 'release',
+    ...(chain ? {
+      chain: { baseCommit: git('rev-parse', 'HEAD') },
+      steps: [{ kind: 'merge', target: root + '/bare.git', ref: 'integration' }],
+    } : {
     patch: { baseCommit: git('rev-parse', 'HEAD'), files: {
       'answer.txt': createHash('sha256').update('ACCEPT\n').digest('hex'),
     } },
@@ -95,6 +113,7 @@ async function browserRun(page) {
       { kind: 'release', target: root + '/bare.git', ref: 'v-{attempt}' },
       { kind: 'deploy', target: root + '/stage' },
     ],
+    }),
   }))
   const cfg = dir + '/worker.yaml'
   fs.writeFileSync(
@@ -139,7 +158,7 @@ repository: ./project
 commit: "${git('rev-parse', 'HEAD')}"
 isolation: trusted
 timeoutMs: ${long ? 150000 : 90000}
-paths: [answer.txt]
+paths: ${chain ? '[answer.txt, followup.txt]' : '[answer.txt]'}
 argv: ${JSON.stringify(argv)}
 verifyArgv: ["/usr/bin/grep", "-qx", "ACCEPT", "answer.txt"]
 envAllow: [FS_FIX, FS_FIX_BASE_URL]
@@ -148,7 +167,7 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
   const env = { ...process.env, FS_CONFIG: cfg }
   const start = () => spawn(dir + '/forge', ['serve'], { env, stdio: 'inherit' })
   fs.writeFileSync(dir + '/dispatch.json', JSON.stringify({
-    project: 'site', contractor: 'coder', destination: 'staging', autoApprovePatch: true,
+    project: 'site', contractor: 'coder', destination: 'staging',
   }))
   const startOffice = () => spawn(dir + '/dispatch', [
     '-worker', cfg, '-roster', '../worker/office/example.json',
@@ -158,7 +177,8 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
     FS_NATS_TOKEN: process.env.FS_NATS_TOKEN,
     FS_OFFICE_DB: 'host=' + dir + ' user=fs_office dbname=office sslmode=disable',
   } })
-  let office
+  const restart = process.env.FS_TEST_RESTART === '1'
+  let office = restart ? undefined : startOffice()
   let worker = start()
   let stopped = once(worker, 'exit')
   try {
@@ -170,15 +190,16 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
       return r.json()
     }
     const tasks = '/projects/site/tasks'
-    const {
-      items: [task],
-    } = await get(tasks)
+    const { items: cards } = await get(tasks)
+    const task = cards.find(t => t.fields.title.startsWith('Create answer'))
+    const next = cards.find(t => t.fields.title.startsWith('Extend'))
+    if (chain) assert.deepEqual(next.fields.dependsOn, [task.taskId])
     let attempt
     for (let i = 0; i < (long ? 600 : 200); i++) {
       if (worker.exitCode != null) throw Error('worker exited')
       const list = await get(tasks + '/' + task.taskId + '/attempts')
       attempt = list.items[0]
-      if (attempt?.reportId) break
+      if (attempt?.reportId && (restart || attempt.status === 'completed' || attempt.status === 'failed')) break
       await new Promise((resolve) => setTimeout(resolve, 200))
     }
     assert.ok(attempt?.reportId, JSON.stringify(attempt))
@@ -198,17 +219,19 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
     )
     assert.ok(task.taskId && attempt.attemptId)
     const taskPath = tasks + '/' + task.taskId
-    assert.equal(attempt.status, 'delivering')
-    assert.equal((await get(taskPath)).status, 'running')
-    assert.ok(report.receipts.every((r) => r.kind === 'other'))
-    // No dispatcher was online at report time. Recover from the checkpoint
-    // and leave all Office, broker and delivery transitions to the services.
-    worker.kill('SIGTERM')
-    assert.equal((await stopped)[0], 0)
-    assert.equal((await get(taskPath)).status, 'running')
-    worker = start()
-    stopped = once(worker, 'exit')
-    office = startOffice()
+    if (restart) {
+      assert.equal(attempt.status, 'delivering')
+      assert.equal((await get(taskPath)).status, 'running')
+      assert.ok(report.receipts.every((r) => r.kind === 'other'))
+      // No dispatcher was online at report time. Recover from the checkpoint
+      // and leave all Office, broker and delivery transitions to the services.
+      worker.kill('SIGTERM')
+      assert.equal((await stopped)[0], 0)
+      assert.equal((await get(taskPath)).status, 'running')
+      worker = start()
+      stopped = once(worker, 'exit')
+      office = startOffice()
+    }
     let final
     await expect.poll(async () => {
       const { items } = await get(taskPath + '/attempts')
@@ -218,7 +241,7 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
       assert.equal(final.attemptId, attempt.attemptId)
       return final.status
     }, { timeout: 20000 }).toBe('completed')
-    assert.notEqual(final.reportId, attempt.reportId)
+    if (restart) assert.notEqual(final.reportId, attempt.reportId)
     assert.equal((await get(taskPath)).status, 'done')
     const confirmed = await get('/workers/home/reports/' + final.reportId)
     assert.equal(confirmed.packageId, file.sha256)
@@ -227,6 +250,30 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
     assert.equal(download.status, 200)
     assert.deepEqual(Buffer.from(await download.arrayBuffer()), patch)
     const bare = (ref) => execFileSync('git', ['-C', dir + '/bare.git', 'show', ref])
+    if (chain) {
+      const nextPath = tasks + '/' + next.taskId
+      await expect.poll(async () => (await get(nextPath)).status,
+        { timeout: long ? 110000 : 45000 }).toBe('done')
+      const { items: attempts } = await get(nextPath + '/attempts')
+      assert.equal(attempts.length, 1)
+      const second = await get('/workers/home/reports/' + attempts[0].reportId)
+      const head = 'refs/heads/integration'
+      const oid = (ref) => execFileSync('git', ['-C', dir + '/bare.git', 'rev-parse', ref], { encoding: 'utf8' }).trim()
+      assert.equal(oid(head + '^^'), git('rev-parse', 'HEAD'))
+      assert.ok(second.summary.includes(oid(head + '^')))
+      for (const [result, ref] of [[confirmed, head + '^'], [second, head]]) {
+        const merges = result.receipts.filter(r => r.kind === 'merge')
+        assert.equal(merges.length, 1)
+        assert.equal(merges[0].status, 'confirmed')
+        assert.ok(merges[0].evidence.includes(oid(ref)))
+        assert.equal(bare(ref + ':answer.txt').toString(), 'ACCEPT\n')
+      }
+      assert.equal(bare(head + ':followup.txt').toString(), 'SECOND\n')
+      await expect.poll(async () => (await get('/operations')).orders.map(o => o.state),
+        { timeout: 15000 }).toEqual(Array(4).fill('approved'))
+      console.log('PASS Chromium chain, two tasks and two successive commits, both confirmed automatically')
+      return
+    }
     assert.deepEqual(bare('refs/heads/results/' + final.attemptId + ':package.bin'), patch)
     assert.deepEqual(bare('refs/tags/v-' + final.attemptId + ':package.bin'), patch)
     assert.equal(bare('refs/heads/integration:answer.txt').toString(), 'ACCEPT\n')
@@ -238,7 +285,7 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
     assert.deepEqual(receipts.map(r => r.kind), ['merge', 'branch', 'release', 'deploy'])
     assert.ok(receipts.every(r => r.status === 'confirmed' && r.evidence))
     assert.deepEqual(confirmed.receipts.filter(r => r.kind !== 'other'), receipts)
-    console.log('PASS JetStream, same attempt after Worker restart, verified Git tree, branch, tag and stage')
+    console.log('PASS JetStream, one attempt, verified Git tree, branch, tag and stage', { restart })
     await expect.poll(async () => (await get('/operations')).orders.map(o => o.state),
       { timeout: 15000 }).toEqual(['approved', 'approved'])
     const overview = await get('/operations')

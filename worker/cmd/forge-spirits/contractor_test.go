@@ -192,12 +192,13 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 		raw := cli("delivery", "pending", "site")
 		var items []fs.DeliveryCandidate
 		var fields []map[string]any
-		if json.Unmarshal(raw, &items) != nil || len(items) != 1 || json.Unmarshal(raw, &fields) != nil || len(fields[0]) != 8 {
+		if json.Unmarshal(raw, &items) != nil || len(items) != 1 || json.Unmarshal(raw, &fields) != nil || len(fields[0]) != 10 {
 			t.Fatal("unexpected pending delivery fields")
 		}
 		c := items[0]
 		if c.ProjectID != "site" || c.TaskID != card.TaskID || c.AttemptID != attempts[0].AttemptID || c.BaseCommit != sha ||
-			c.SHA256 != report.PackageID || c.ArtifactID != report.Artifacts[0].ArtifactID || c.DeliveryID == "" || !c.Due.After(time.Now()) {
+			c.SHA256 != report.PackageID || c.ArtifactID != report.Artifacts[0].ArtifactID || len(c.DeliveryID) != 64 ||
+			len(c.ProfileID) != 64 || len(c.Tree) != 40 || fields[0]["tree"] != c.Tree || fields[0]["profileId"] != c.ProfileID || !c.Due.After(time.Now()) {
 			t.Fatal("wrong delivery candidate", c)
 		}
 		for _, name := range []string{"remote.git", "data/delivery"} {

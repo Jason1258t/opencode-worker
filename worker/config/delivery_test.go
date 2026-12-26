@@ -52,7 +52,13 @@ verifyArgv: [/usr/bin/grep, ACCEPT, answer.txt]
 	if _, err := os.Stat(c.Worker.DataDir); !os.IsNotExist(err) {
 		t.Fatal("doctor created a journal")
 	}
+	chain := fmt.Sprintf(`{"version":1,"projectId":"site","reviewer":"qa","publisher":"release","chain":{"baseCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"steps":[{"kind":"merge","target":%q,"ref":"work"}]}`, filepath.Join(dir, "remote.git"))
+	write("plan.json", chain)
+	if execution, _, err := c.Doctor(false); err != nil || execution.Delivery == nil || !execution.Delivery.ChainEnabled() {
+		t.Fatal("chain unavailable", err)
+	}
 	for _, bad := range []string{
+		strings.Replace(chain, strings.Repeat("a", 40), strings.Repeat("b", 40), 1),
 		strings.Replace(plan, "site", "another", 1),
 		strings.Replace(plan, `"version"`, `"Version":1,"version"`, 1),
 		strings.Replace(plan, `"steps"`, `"patch":{"baseCommit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","files":{"answer.txt":"deleted"}},"steps"`, 1),

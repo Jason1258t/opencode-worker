@@ -15,8 +15,10 @@ module.exports = async function model() {
     let raw = ''
     for await (const buf of req) raw += buf
     const input = JSON.parse(raw)
-    assert.ok(++calls <= 3)
-    if (calls === 1) {
+    assert.ok(++calls <= (process.env.FS_TEST_CHAIN === '1' ? 6 : 3))
+    const part = (calls - 1) % 3 + 1
+    if (calls === 4) assert.ok(raw.includes('Extend the approved answer'))
+    if (part === 1) {
       assert.equal(input.model, 'limited')
       res.writeHead(429)
       res.end()
@@ -24,7 +26,7 @@ module.exports = async function model() {
     }
     assert.equal(input.model, 'fixture')
     assert.equal(input.stream, true)
-    const edit = calls === 2
+    const edit = part === 2
     if (edit)
       assert.ok(
         input.tools.some((t) => t.function?.name === 'write'),
@@ -62,8 +64,8 @@ module.exports = async function model() {
             function: {
               name: 'write',
               arguments: JSON.stringify({
-                path: 'answer.txt',
-                content: 'ACCEPT\n',
+                path: calls > 3 ? 'followup.txt' : 'answer.txt',
+                content: calls > 3 ? 'SECOND\n' : 'ACCEPT\n',
               }),
             },
           },
