@@ -1,4 +1,4 @@
-// Command forge-delivery is an offline operator CLI. Its inputs and state must
+// Command forge-delivery is an operator CLI. Its inputs and state must
 // be supplied by the trusted local owner, never by a contractor process.
 package main
 
@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"forge.local/worker/delivery"
+	"forge.local/worker/gitremote"
 	"forge.local/worker/strictjson"
 )
 
-const usage = `forge-delivery accept|reject -state DIR -profile FILE -order FILE -actor NAME -package FILE -reason TEXT
+const usage = `forge-delivery check-github -access ID -repository HTTPS_URL -base BRANCH [-expect SHA]
+forge-delivery accept|reject -state DIR -profile FILE -order FILE -actor NAME -package FILE -reason TEXT
 forge-delivery deliver -state DIR -profile FILE -order FILE -actor NAME -package FILE
 forge-delivery reconcile -state DIR -profile FILE -order FILE -actor NAME
 forge-delivery status -state DIR -project ID -acceptance ID
@@ -62,6 +64,26 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 	flags.Usage = func() { fmt.Fprintln(diagnostic, usage) }
 	var state, profile, order, actor, path, reason, project, acceptance string
 	var endpoint, tokenEnv string
+	if args[0] == "check-github" {
+		id := flags.String("access", "", "GitHub App access ID")
+		repo := flags.String("repository", "", "exact HTTPS repository URL from the operator policy")
+		base := flags.String("base", "", "branch to inspect")
+		expect := flags.String("expect", "", "optional pinned base commit")
+		if err := flags.Parse(args[1:]); err == flag.ErrHelp {
+			return 0
+		} else if err != nil || flags.NArg() != 0 || *id == "" || *repo == "" || *base == "" {
+			return 2
+		}
+		check, err := gitremote.CheckApp(ctx, *id, *repo, *base, *expect)
+		if err != nil {
+			fmt.Fprintln(diagnostic, err)
+			return 1
+		}
+		if json.NewEncoder(out).Encode(check) != nil {
+			return 1
+		}
+		return 0
+	}
 	flags.StringVar(&state, "state", "", "private journal directory")
 	switch args[0] {
 	case "status":

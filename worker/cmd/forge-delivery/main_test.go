@@ -58,3 +58,15 @@ func TestOperatorFlow(t *testing.T) {
 		call(2, "deliver", deliver...)
 	}
 }
+
+func TestCheckGitHubArguments(t *testing.T) {
+	t.Setenv("FS_GITHUB_POLICY", "")
+	cmd := []string{"check-github", "-access", "example", "-repository", "https://github.com/team/demo.git", "-base", "main"}
+	for _, args := range [][]string{cmd[:5], append(cmd, "-state", "tmp"), append(cmd, "extra"), cmd} {
+		var out, diagnostic bytes.Buffer
+		code := run(t.Context(), args, &out, &diagnostic)
+		if out.Len() != 0 || len(args) == len(cmd) && code != 1 || len(args) != len(cmd) && code != 2 {
+			t.Fatalf("unexpected result for %v", args)
+		}
+	}
+}
