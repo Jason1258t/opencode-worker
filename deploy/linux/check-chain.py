@@ -1,4 +1,4 @@
-"""Read-only acceptance of two or three successive deliveries via a private panel socket."""
+"""Read-only acceptance of a repository profile or successive schedule deliveries via a private panel socket."""
 import argparse
 import hashlib
 import http.client
@@ -45,14 +45,17 @@ def identifier(value):
 
 
 def check(task, commit, parent):
-    path = f"projects/site/tasks/{identifier(task)}"
+    path = f"projects/{identifier(args.project or 'site')}/tasks/{identifier(task)}"
     card = read(path)
     require(card["status"] == "done", f"{task} is {card['status']}")
     attempts = read(path + "/attempts")
     require(not attempts.get("nextCursor"), "more attempts than one page")
     done = [a for a in attempts["items"] if a["status"] == "completed"]
     require(len(done) == 1, "expected one completed attempt")
+    require(done[0]["taskId"] == task and done[0]["projectId"] == (args.project or "site") and
+            done[0]["workerId"] == "home", "wrong attempt scope")
     report = read("workers/home/reports/" + identifier(done[0]["reportId"]))
+    require(report["attemptId"] == done[0]["attemptId"], "wrong report")
     require(report["verification"] == "passed" and parent in report["summary"], "wrong base or verification")
     merges = [r for r in report["receipts"] if r["kind"] == "merge"]
     require(len(merges) == 1 and merges[0]["status"] == "confirmed" and
@@ -70,7 +73,8 @@ if __name__ == "__main__":
     parser.add_argument("repository")
     parser.add_argument("base")
     parser.add_argument("first")
-    parser.add_argument("second")
+    parser.add_argument("second", nargs="?")
+    parser.add_argument("--project", help="check the first delivery of a connected project")
     parser.add_argument("--socket", default="/run/forge-spirits-panel.sock")
     parser.add_argument("--third", help="dependent weekly task ID")
     parser.add_argument("--tip", help="last delivery on the current first-parent chain")
@@ -79,6 +83,21 @@ if __name__ == "__main__":
     head = args.tip or live
     require(re.fullmatch(r"[a-f0-9]{40}", head) and head in git("rev-list", "--first-parent", live).splitlines(),
             "tip outside current chain")
+    if args.project is not None:
+        require(not args.second and not args.third, "supply just one task for --project")
+        profiles = [p for p in read("repository-profiles")["items"] if p["projectId"] == args.project]
+        require(len(profiles) == 1 and profiles[0]["commit"] == args.base and
+                profiles[0]["deliveryBranch"] == "work", "wrong profile")
+        require(git("rev-parse", head + "^") == args.base, "wrong base")
+        changed = subprocess.check_output(["git", "-C", args.repository, "diff", "--no-ext-diff",
+                                          "--no-renames", "--name-only", "-z", args.base, head])
+        require(changed and set(changed.decode().split("\0")[:-1]) <= set(profiles[0]["paths"]),
+                "unexpected changes")
+        check(args.first, head, args.base)
+        require(git("rev-parse", "refs/heads/work") == live, "head changed during verification")
+        print("PASS project, Git paths, report, receipt and download")
+        raise SystemExit(0)
+    require(args.second, "missing second task")
     second = git("rev-parse", head + "^") if args.third else head
     first = git("rev-parse", second + "^")
     require(git("rev-parse", first + "^") == args.base, "unexpected chain")
