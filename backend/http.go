@@ -97,7 +97,12 @@ func (s *Server) Panel() http.Handler {
 				}
 			}
 			param := func(k string) string { return chi.URLParam(r, k) }
-			a := Access{Operation: op, Connection: param("connectionId"), Project: param("projectId"), Task: param("taskId"), Worker: param("workerId"), Attempt: param("attemptId"), Session: param("sessionId"), Report: param("reportId"), Command: param("commandId"), Artifact: param("artifactId")}
+			a := Access{
+				Operation: op, Connection: param("connectionId"), Route: param("routeId"),
+				Project: param("projectId"), Task: param("taskId"), Worker: param("workerId"),
+				Attempt: param("attemptId"), Session: param("sessionId"), Report: param("reportId"),
+				Command: param("commandId"), Artifact: param("artifactId"),
+			}
 			q := &request{Context: r.Context(), Server: s, Access: a, actor: actor}
 			if op == "subscribe" {
 				q.stream(w, r)
@@ -117,7 +122,8 @@ func (s *Server) Panel() http.Handler {
 			var data any
 			var err error
 			switch op {
-			case "listConnections", "saveConnection", "deleteConnection", "testConnection", "analyticsSummary", "operationsSummary":
+			case "listConnections", "saveConnection", "deleteConnection", "testConnection",
+				"listRoutes", "saveRoute", "deleteRoute", "analyticsSummary", "operationsSummary":
 				data, err = q.modules()
 			case "listProjects", "listTasks", "getTask", "createTask", "replaceTaskFields", "deleteTask", "enqueueTask":
 				data, err = q.tasks()
@@ -151,6 +157,9 @@ func (s *Server) Panel() http.Handler {
 	route("PUT", "/connections/{connectionId}", "saveConnection", "Connection", 200)
 	route("DELETE", "/connections/{connectionId}", "deleteConnection", "", 204)
 	route("POST", "/connections/{connectionId}/test", "testConnection", "ProbeResult", 200)
+	route("GET", "/routes", "listRoutes", "RoutePage", 200)
+	route("PUT", "/routes/{routeId}", "saveRoute", "Route", 200)
+	route("DELETE", "/routes/{routeId}", "deleteRoute", "", 204)
 	route("GET", "/operations", "operationsSummary", "OperationsSummary", 200)
 	route("GET", "/analytics", "analyticsSummary", "AnalyticsSummary", 200)
 	const tasks = "/projects/{projectId}/tasks"
@@ -201,7 +210,8 @@ func (q *request) parse(r *http.Request) error {
 	}
 	if r.Method == "PUT" || r.Method == "DELETE" {
 		tag := r.Header.Get("If-Match")
-		if len(r.Header.Values("If-Match")) != 1 || (!matchPattern.MatchString(tag) && !(q.Operation == "saveConnection" && tag == `"0"`)) {
+		create := (q.Operation == "saveConnection" || q.Operation == "saveRoute") && tag == `"0"`
+		if len(r.Header.Values("If-Match")) != 1 || (!matchPattern.MatchString(tag) && !create) {
 			return invalid
 		}
 		var err error
@@ -226,6 +236,8 @@ func (q *request) parse(r *http.Request) error {
 	}
 	model := "TaskFields"
 	switch q.Operation {
+	case "saveRoute":
+		model = "RouteFields"
 	case "saveConnection":
 		model = "ConnectionFields"
 	case "testConnection":

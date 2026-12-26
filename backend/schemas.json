@@ -123,6 +123,116 @@
           }
         }
       },
+      "RouteFields": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "harness",
+          "connections",
+          "fallbackOnLimit",
+          "maxCalls",
+          "timeoutSeconds"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+          },
+          "connections": {
+            "description": "Connection IDs in priority order, preferred first.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+            }
+          },
+          "fallbackOnLimit": {
+            "type": "boolean",
+            "description": "Requires at least two connections of the same format when enabled."
+          },
+          "maxCalls": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400
+          }
+        }
+      },
+      "Route": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "revision",
+          "harness",
+          "connections",
+          "fallbackOnLimit",
+          "maxCalls",
+          "timeoutSeconds"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "harness": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+          },
+          "connections": {
+            "description": "Connection IDs in priority order, preferred first.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+            }
+          },
+          "fallbackOnLimit": {
+            "type": "boolean",
+            "description": "Requires at least two connections of the same format when enabled."
+          },
+          "maxCalls": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400
+          }
+        }
+      },
+      "RoutePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Route"
+            }
+          }
+        }
+      },
       "ProbeRequest": {
         "type": "object",
         "additionalProperties": false,

@@ -55,6 +55,15 @@ for field in ("workerId", "adapter", "connectionString"):
 check(model("TaskFields"), {**example["TaskFields"], "status": "done"}, False)
 check(model("CommandRequest"), {"action": "cancelAttempt", "expectedEpoch": "boot7"}, False)
 check(model("CommandRequest"), {"action": "resume"}, False)
+route_fields = example["RouteFields"]
+route = {**route_fields, "id": "writer", "revision": 1}
+check(model("RoutePage"), {"items": [route]})
+check(model("Route"), route_fields, False)
+for extra in ({"id": "writer"}, {"revision": 1}, {"keyRef": "env:TEST"}, {"connections": ["x", "x"]},
+              {"connections": []}, {"maxCalls": 0}, {"timeoutSeconds": 86401}):
+    check(model("RouteFields"), {**route_fields, **extra}, False)
+for field in ("apiKey", "keyRef", "baseUrl", "running"):
+    check(model("Route"), {**route, field: "hidden"}, False)
 for path, operations in api["paths"].items():
     if "/tasks" in path:
         assert path.startswith("/projects/{projectId}/tasks")
