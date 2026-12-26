@@ -4,7 +4,7 @@
 
 **Статус 1.0.0 — идёт подготовка.** Доступны [проверочные сборки из исходников](docs/preview.md). Перед обновлением изучите [изменения и миграции](docs/release-notes-preview.md). Для рабочего контура переход пока не принят.
 
-[Карта архитектуры](docs/architecture-audit-1.0.md) · [План и блокеры выпуска](docs/release-readiness.md) · [Новый профиль Linux](deploy/linux/bootstrap.md) · [Проверки тринадцатой итерации](docs/iteration-13.md) · [Процедура выпуска](docs/release-1.0.0.md)
+[Карта архитектуры](docs/architecture-audit-1.0.md) · [План и блокеры выпуска](docs/release-readiness.md) · [Новый профиль Linux](deploy/linux/bootstrap.md) · [Испытания двух проектов](docs/iteration-14.md) · [Процедура выпуска](docs/release-1.0.0.md)
 
 ## Собрать и запустить
 

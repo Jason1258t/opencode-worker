@@ -183,7 +183,7 @@ func (w *Worker) tick(ctx context.Context) error {
 		// claim at its durable pre-allocation boundary when there is too little
 		// time for NextBase. The next tick goes through Lookup, never Acquire.
 		if deadline, ok := ctx.Deadline(); ok && a.Git != nil && a.Git.Chain &&
-			time.Until(deadline) < 3*time.Second {
+			time.Until(deadline) < chainReadBudget {
 			return nil
 		}
 		if e = w.supervisor.advance(ctx, w, a); e != nil {
