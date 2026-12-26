@@ -556,6 +556,11 @@ export interface components {
         OperationIdentifier: string;
         AnalyticsSummary: {
             items: components["schemas"]["AnalyticsItem"][];
+            /**
+             * @description A local producer reported possible gaps in this snapshot. Absence does not guarantee complete coverage.
+             * @constant
+             */
+            incomplete?: true;
         };
         Problem: {
             code: string;

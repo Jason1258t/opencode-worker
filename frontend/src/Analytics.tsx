@@ -29,7 +29,8 @@ export function Analytics() {
   const [source, pick] = useState('live')
   const [harness, select] = useState('')
   const [text, search] = useState('')
-  const rows = query.data ?? []
+  const rows = query.data?.items ?? []
+  const incomplete = query.data?.incomplete
   const sources = Array.from(new Set(rows.map((r) => r.origin)))
   const origin = sources.includes(source) ? source : sources[0]
   const sample = rows.filter((r) => r.origin === origin)
@@ -55,6 +56,18 @@ export function Analytics() {
           Обновить
         </button>
       </div>
+      {!query.error && incomplete && (
+        <div className={c.result} role="status">
+          <TriangleAlert data-color="orange" aria-hidden="true" />
+          <div>
+            <strong>Данные могут быть неполными</strong>
+            <p>
+              Часть наблюдений могла не попасть в сводку. Показаны только сохранённые данные. Проверьте
+              очередь аналитики и последний экспорт.
+            </p>
+          </div>
+        </div>
+      )}
       {query.error ? (
         <ModuleError error={query.error} retry={query.refetch} />
       ) : query.isPending ? (
@@ -62,8 +75,8 @@ export function Analytics() {
       ) : !rows.length ? (
         <div className={c.empty}>
           <ChartNoAxesColumn />
-          <h2>Пока нет наблюдений</h2>
-          <p>Данные появятся после работы исполнителей.</p>
+          <h2>{incomplete ? 'Нет сохранённых наблюдений' : 'Пока нет наблюдений'}</h2>
+          {!incomplete && <p>Данные появятся после работы исполнителей.</p>}
         </div>
       ) : (
         <>

@@ -5,6 +5,7 @@ go 1.26
 replace forge.local/contracts => ../contracts
 
 require (
+	forge.local/analytics v0.0.0
 	forge.local/blobhttp v0.0.0-00010101000000-000000000000
 	forge.local/contracts v0.0.0
 	github.com/coder/websocket v1.8.17

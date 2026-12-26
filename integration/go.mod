@@ -10,6 +10,7 @@ require (
 )
 
 require (
+	forge.local/analytics v0.0.0 // indirect
 	forge.local/blobhttp v0.0.0-00010101000000-000000000000 // indirect
 	forge.local/gateway v0.0.0 // indirect
 	github.com/coder/websocket v1.8.17 // indirect

@@ -50,6 +50,10 @@ def model(name):
 
 for name, value in example.items():
     check(model(name), value)
+check(model("AnalyticsSummary"), {"items": []})
+check(model("AnalyticsSummary"), {"items": [], "incomplete": True})
+check(model("AnalyticsSummary"), {"items": [], "incomplete": False}, False)
+check(model("AnalyticsSummary"), {"items": [], "marker": "private"}, False)
 for field in ("workerId", "adapter", "connectionString"):
     check(model("Task"), {**example["Task"], field: "hidden"}, False)
 check(model("TaskFields"), {**example["TaskFields"], "status": "done"}, False)

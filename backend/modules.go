@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 
+	"forge.local/analytics/snapshot"
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/gateway"
 )
@@ -71,18 +72,30 @@ func (q *request) modules() (any, error) {
 		if m.AnalyticsFile == "" {
 			return nil, ts.ErrUnavailable
 		}
+		// Check the warning after opening the snapshot. A writer may have
+		// marked it before publishing the replacement we are about to read.
 		f, e := os.Open(m.AnalyticsFile)
+		incomplete, markerErr := snapshot.Incomplete(m.AnalyticsFile)
 		if e != nil {
+			if os.IsNotExist(e) && incomplete {
+				return object{"items": []any{}, "incomplete": true}, nil
+			}
 			return nil, ts.ErrUnavailable
 		}
 		defer f.Close()
+		if markerErr != nil {
+			return nil, ts.ErrUnavailable
+		}
 		b, e := io.ReadAll(io.LimitReader(f, (4<<20)+1))
 		if e != nil || len(b) > 4<<20 {
 			return nil, ts.ErrUnavailable
 		}
 		v, e := decode(b, "AnalyticsSummary")
-		if e != nil {
+		if _, embedded := v["incomplete"]; e != nil || embedded {
 			return nil, ts.ErrUnavailable
+		}
+		if incomplete {
+			v["incomplete"] = true
 		}
 		return v, nil
 	}

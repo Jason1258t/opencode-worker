@@ -187,3 +187,47 @@ test('library · accessible filters, editor and analytics', async ({ page }) => 
     expect(result.violations.map((v) => v.id)).toEqual([])
   }
 })
+
+test('API · source gaps remain visible across filters and differ from missing token usage', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  const row = {
+    model: 'writer',
+    harness: 'opencode',
+    origin: 'live',
+    requests: 1,
+    calls: 1,
+    errors: 0,
+    ttftP95Ms: null,
+    outputTokens: 7,
+    passed: 0,
+    failed: 0,
+  }
+  let summary: unknown = { items: [], incomplete: true }
+  await page.route('**/api/v1/**', (route) =>
+    route.fulfill({
+      json: route.request().url().endsWith('/analytics') ? summary : { items: [], nextCursor: null },
+    }),
+  )
+  await page.goto('http://127.0.0.1:5189')
+  await nav(page, 'Аналитика')
+  const warning = page.getByText('Данные могут быть неполными')
+  await expect(warning).toBeVisible()
+  await expect(page.getByText('Нет сохранённых наблюдений')).toBeVisible()
+  await expect(page.getByText('Пока нет наблюдений')).toHaveCount(0)
+  summary = { items: [row], incomplete: true }
+  await nav(page, 'Обновить')
+  await expect(page.getByRole('table')).toContainText('writer')
+  await expect(warning).toBeVisible()
+  await expect(page.getByText(/есть пропуски/)).toHaveCount(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
+  await page.getByLabel('Поиск модели').fill('other')
+  await expect(page.getByText('Нет совпадений')).toBeVisible()
+  await expect(warning).toBeVisible()
+  await nav(page, 'Сбросить фильтры')
+  summary = { items: [{ ...row, outputTokens: null }] }
+  await nav(page, 'Обновить')
+  await expect(page.getByText(/есть пропуски/)).toBeVisible()
+  await expect(warning).toHaveCount(0)
+})

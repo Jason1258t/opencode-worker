@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"forge.local/analytics/snapshot"
 )
 
 type Item struct {
@@ -87,6 +89,17 @@ func (s *Store) Export(ctx context.Context, path string) error {
 	sum, err := s.Summary(ctx)
 	if err != nil {
 		return err
+	}
+	// A rejected admission may have been retried. Warn conservatively
+	// without treating the cumulative counter as a number of lost calls.
+	var rejected bool
+	if err := s.db.QueryRowContext(ctx, "SELECT rejected>0 FROM queue_state WHERE singleton=1").Scan(&rejected); err != nil {
+		return err
+	}
+	if rejected {
+		if err := snapshot.MarkIncomplete(path); err != nil {
+			return err
+		}
 	}
 	return sum.Export(path)
 }

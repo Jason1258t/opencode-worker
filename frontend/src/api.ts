@@ -9,15 +9,7 @@ import {
 import { modelEntries } from './matrix'
 import { route, routeFields, routePage, type Route, type RouteFields } from './routeSettings'
 import { operationsSnapshot, type Operations } from './operations'
-import {
-  connection,
-  observation,
-  settings,
-  type Connection,
-  type Settings,
-  type Probe,
-  type Observation,
-} from './library'
+import { connection, observation, settings, type Connection, type Settings, type Probe } from './library'
 import { Problem, mode, type Transport, type S, type Write, type Task } from './types'
 export const policy = { timeout: 12000, retries: 3, backoff: (n: number) => 500 * 2 ** n }
 function retryAfter(value: string | null) {
@@ -257,7 +249,11 @@ export const api = {
     ),
   getModelMatrix: async () => modelEntries(await read<S['ModelMatrix']>('/model-matrix')),
   connections: async () => (await read<{ items: Connection[] }>('/connections')).items.map(connection),
-  analytics: async () => (await read<{ items: Observation[] }>('/analytics')).items.map(observation),
+  analytics: async () => {
+    const { items, incomplete } = await read<S['AnalyticsSummary']>('/analytics')
+    if (incomplete !== undefined && incomplete !== true) throw new Error('Некорректный ответ аналитики')
+    return { items: items.map(observation), incomplete }
+  },
   saveConnection: async (name: string, config: Settings) =>
     connection(
       await send<Connection>('/connections/' + id(name), {
