@@ -33,14 +33,25 @@ func run(ctx context.Context) error {
 	rosterPath := flag.String("roster", "", "Office roster JSON")
 	policyPath := flag.String("policy", "", "Dispatch policy JSON")
 	dir := flag.String("dir", "", "Private office state directory")
+	projectsOnly := flag.Bool("projects-only", false, "watch FS_PROJECTS_DIR without a primary project")
 	pg := flag.Bool("postgres", false, "require PostgreSQL via FS_OFFICE_DB")
 	flag.Parse()
-	if *dir == "" || flag.NArg() != 0 {
+	if flag.NArg() != 0 || !*projectsOnly && *dir == "" {
 		return office.ErrInvalid
 	}
 	c, err := config.Load(*workerPath)
 	if err != nil {
 		return err
+	}
+	address, token := os.Getenv("FS_NATS_URL"), os.Getenv("FS_NATS_TOKEN")
+	if _, err = exchange.Endpoint(address, token); err != nil {
+		return err
+	}
+	if *projectsOnly {
+		if *pg || *rosterPath != "" || *policyPath != "" || *dir != "" || len(c.Modules) != 0 || c.Tasks.Driver != "sqlite" {
+			return office.ErrInvalid
+		}
+		return registry(ctx, c, os.Getenv("FS_PROJECTS_DIR"), address, token)
 	}
 	var roster office.Config
 	var policy dispatch.Policy
@@ -57,10 +68,6 @@ func run(ctx context.Context) error {
 				return err
 			}
 		}
-	}
-	address, token := os.Getenv("FS_NATS_URL"), os.Getenv("FS_NATS_TOKEN")
-	if _, err = exchange.Endpoint(address, token); err != nil {
-		return err
 	}
 	var s *office.Store
 	if *pg {
@@ -183,4 +190,21 @@ func session(ctx context.Context, address, token, project string, d *dispatch.Di
 		case <-time.After(delay):
 		}
 	}
+}
+
+// A registry-only installation has no placeholder project, office or order
+// authority. Prove the broker connection even when the registry is empty.
+func registry(ctx context.Context, c config.Config, root, address, token string) error {
+	if _, err := scan(root, ""); err != nil {
+		return err
+	}
+	nc, err := exchange.Connect(address, token)
+	if err != nil {
+		return err
+	}
+	nc.Close()
+	h := host{address: address, token: token, journal: filepath.Join(c.Worker.DataDir, "delivery"), source: dispatch.Socket{Config: c}}
+	fmt.Fprintln(os.Stderr, "forge-dispatch: registry ready")
+	h.watch(ctx, root, "", time.Second)
+	return nil
 }

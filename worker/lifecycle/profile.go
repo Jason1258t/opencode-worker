@@ -103,18 +103,24 @@ func idle(ctx context.Context, c config.Config) (idleState, error) {
 // Check published results through the read-only delivery contract. An old
 // report alone does not establish that the current destination agrees.
 func (s idleState) deliveries(ctx context.Context, c config.Config) error {
-	var gate worker.DeliveryGate
+	gates := make(map[string]worker.DeliveryGate)
 	for _, a := range s.attempts {
 		g := a.Git
 		if g == nil || g.DeliveryID == "" || a.Status != "completed" && len(g.Receipts) == 0 {
 			continue
 		}
+		project := a.Claim.ProjectID
+		gate := gates[project]
 		if gate == nil {
 			profile, _, err := c.Doctor(false)
+			if err == nil && profile.ProjectsDir != "" && profile.Delivery == nil {
+				profile, err = c.Project(profile.ProjectsDir, project)
+			}
 			if err != nil || profile.Delivery == nil {
 				return ErrActive
 			}
 			gate = profile.Delivery
+			gates[project] = gate
 		}
 		if gate.Identity() != g.DeliveryID {
 			return ErrActive

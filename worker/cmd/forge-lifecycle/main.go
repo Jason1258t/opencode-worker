@@ -28,7 +28,19 @@ func command() *cobra.Command {
 	module := &cobra.Command{Use: "module", Short: "Manage external module declarations"}
 	service := &cobra.Command{Use: "service", Short: "Update a running systemd user service"}
 	service.PersistentFlags().StringVar(&unit, "unit", "", "explicit systemd user service name")
-	root.AddCommand(module, service)
+	var observe bool
+	inspect := &cobra.Command{
+		Use: "inspect-idle", Short: "Check a stopped local Worker before group maintenance", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			state, err := lifecycle.InspectIdle(cmd.Context(), profile, observe)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"version": 1, "ok": true, "data": state})
+		},
+	}
+	inspect.Flags().BoolVar(&observe, "observe", false, "read pause count on a running Worker, without authorizing a switch")
+	root.AddCommand(module, service, inspect)
 	for _, spec := range []struct {
 		parent    *cobra.Command
 		use, help string
