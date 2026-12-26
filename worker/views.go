@@ -38,13 +38,18 @@ func taskView(v t.Task) Object {
 // Keep only value fields. A shallow copy of an attempt still aliases live Git
 // and recovery state that the supervisor can change while storage is busy.
 type historyRef struct {
+	progress                    contractorProgress
 	Claim                       t.Claim
 	Status, SessionID, ReportID string
 	git                         bool
 }
 
 func (a *attempt) historyRef() historyRef {
-	return historyRef{Claim: a.Claim, Status: a.Status, SessionID: a.SessionID, ReportID: a.ReportID, git: a.Git != nil}
+	ref := historyRef{Claim: a.Claim, Status: a.Status, SessionID: a.SessionID, ReportID: a.ReportID, git: a.Git != nil}
+	if a.Git != nil {
+		ref.progress = a.Git.Progress
+	}
+	return ref
 }
 func (a *attempt) view() Object { return a.historyRef().view() }
 
@@ -67,6 +72,13 @@ func (w *Worker) session(ctx context.Context, a historyRef) (Object, error) {
 	}
 	if s.ProjectID != a.Claim.ProjectID || s.SessionID != a.SessionID || s.AttemptID != a.Claim.AttemptID || s.WorkerID != a.Claim.WorkerID {
 		return nil, ErrForbidden
+	}
+	if a.git {
+		s.Resumable = new(bool)
+		tail, e = a.progress.merge(tail)
+		if e != nil {
+			return nil, e
+		}
 	}
 	lines := []Object{}
 	for _, l := range tail[max(0, len(tail)-1000):] {

@@ -23,6 +23,9 @@ func (a *attempt) manifest() []byte {
 	return data
 }
 func (a *attempt) record(ctx context.Context, w *Worker, complete bool) error {
+	if a.Git != nil {
+		return a.recordContractor(ctx, w, complete)
+	}
 	c := a.Claim
 	event := st.Event{WorkerID: c.WorkerID, ProjectID: c.ProjectID, AttemptID: c.AttemptID, EventID: "start", At: a.Started, Kind: "status", Text: "DEMO: preparing a synthetic package"}
 	phase := "streaming"
@@ -37,23 +40,12 @@ func (a *attempt) record(ctx context.Context, w *Worker, complete bool) error {
 			phase = "failed"
 		}
 	}
-	agent := "demo"
-	if a.Git != nil {
-		agent = "contractor"
-		event.Text = "Contractor: " + a.Git.Commit + " (" + a.Git.Isolation + ")"
-		if complete {
-			event.Text = "Contractor: " + a.Outcome.Status + " (" + a.Git.Result.Reason + ")"
-			if a.requiresDelivery() {
-				event.Text = "Contractor: verification passed"
-			}
-		}
-	}
 	if e := w.ports.Logs.Append(ctx, event); e != nil {
 		return e
 	}
 	event.EventID = "message"
 	event.Kind = "message"
-	return w.ports.Sessions.Upsert(ctx, st.Line{Event: event, SessionID: a.sessionID(), Agent: agent, Phase: phase, Position: 1, Revision: rev})
+	return w.ports.Sessions.Upsert(ctx, st.Line{Event: event, SessionID: a.sessionID(), Agent: "demo", Phase: phase, Position: 1, Revision: rev})
 }
 func (a *attempt) sessionID() string { return "s" + a.Claim.AttemptID }
 func (a *attempt) allocate(w *Worker) error {
@@ -73,7 +65,7 @@ func (a *attempt) allocate(w *Worker) error {
 }
 func (a *attempt) prepare(ctx context.Context, w *Worker) error {
 	c := a.Claim
-	session, _, e := w.ports.Sessions.Tail(ctx, c.ProjectID, a.sessionID(), 1)
+	session, tail, e := w.ports.Sessions.Tail(ctx, c.ProjectID, a.sessionID(), 1)
 	switch {
 	case os.IsNotExist(e):
 		resumable := false
@@ -84,6 +76,17 @@ func (a *attempt) prepare(ctx context.Context, w *Worker) error {
 		return e
 	case session.WorkerID != c.WorkerID || session.AttemptID != c.AttemptID || session.ProjectID != c.ProjectID || session.SessionID != a.sessionID():
 		return ErrForbidden
+	case a.Git != nil && len(tail) != 0:
+		// A lost Upsert acknowledgement can leave a complete initial
+		// record. Only the exact initial line permits moving past it.
+		line := tail[len(tail)-1]
+		if line == a.contractorLine(false) {
+			return nil
+		}
+		// A pre-upgrade registration used position 1.
+		if line.EventID != "message" || line.Position != 1 || line.Revision != 1 || line.Phase != "streaming" || line.AttemptID != c.AttemptID || line.WorkerID != c.WorkerID || line.ProjectID != c.ProjectID || line.SessionID != a.sessionID() {
+			return ErrForbidden
+		}
 	}
 	return a.record(ctx, w, false)
 }

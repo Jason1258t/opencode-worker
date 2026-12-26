@@ -18,6 +18,7 @@ import (
 // Only the immutable profile identity is checkpointed. Credentials, task
 // contents and command arguments are never copied into the execution log.
 type gitJob struct {
+	Progress                            contractorProgress `json:",omitzero"`
 	ProfileID, Commit, Isolation, Fence string
 	Result                              runner.Result
 	DeliveryID, PreliminaryID           string
@@ -27,8 +28,9 @@ type gitJob struct {
 }
 
 type process struct {
-	cancel context.CancelFunc
-	done   chan runner.Result
+	progress chan observation
+	cancel   context.CancelFunc
+	done     chan runner.Result
 }
 
 func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.Grant, p runner.Profile) error {
@@ -60,7 +62,8 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.
 		_, err := w.state.Exec("INSERT OR REPLACE INTO process_group VALUES(?, ?)", grant.AttemptID, pgid)
 		return err
 	})
-	job := &process{cancel: cancel, done: make(chan runner.Result, 1)}
+	job := &process{cancel: cancel, done: make(chan runner.Result, 1), progress: make(chan observation, runner.StageCount)}
+	op = runner.WithProgress(op, job.observe)
 	s.jobs[a.Claim.AttemptID] = job
 	root := a.Workspace
 	kept := make(chan bool, 1)
@@ -113,9 +116,15 @@ func (s *Supervisor) poll(w *Worker, a *attempt) error {
 	}
 	select {
 	case result := <-job.done:
+		job.collect(&a.Git.Progress)
 		delete(s.jobs, a.Claim.AttemptID)
 		return a.saveResult(w, result)
 	default:
+		if job.collect(&a.Git.Progress) {
+			// Publish observations now. The next ordinary checkpoint saves
+			// them without adding synchronous disk I/O for each stage.
+			w.revision++
+		}
 		return nil
 	}
 }
