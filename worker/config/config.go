@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"forge.local/worker/internal/runner"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 	"go.yaml.in/yaml/v3"
@@ -49,6 +50,10 @@ type Demo struct {
 	DurationMS            int
 	Fail, UnknownDelivery bool
 }
+type Execution struct {
+	Demo
+	Contractor *runner.Profile
+}
 type Module struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
@@ -58,12 +63,16 @@ type Module struct {
 }
 
 func (c Config) DemoEnabled() bool {
+	defaultDemo := true
 	for _, m := range c.Modules {
+		if m.ID == "contractor" {
+			defaultDemo = false
+		}
 		if m.ID == "demo" {
 			return m.Enabled
 		}
 	}
-	return true
+	return defaultDemo
 }
 func (c Config) Registry() []Module {
 	modules := []Module{
@@ -71,6 +80,16 @@ func (c Config) Registry() []Module {
 		{"history", c.History.Driver, "1", "ready", "LogStorage, SessionStorage, TaskReports · private"},
 		{"artifacts", c.Artifacts.Driver, "1", "ready", "BlobStore · private, immutable"},
 		{"demo", "Synthetic Contractor", "1", "ready", "Trusted fixture only · no shell, models or project code"},
+	}
+	for _, m := range c.Modules {
+		if m.ID == "contractor" && m.Enabled {
+			modules[3] = Module{"contractor", "Git Contractor", "1", "ready", "Pinned Git copy, supervised argv and independent patch verification"}
+			return modules
+		}
+	}
+	if !c.DemoEnabled() {
+		modules[3].Health = "unavailable"
+		modules[3].Detail = "Disabled by profile"
 	}
 	for _, m := range c.Modules {
 		if !m.Enabled {
@@ -317,8 +336,9 @@ func (b Backend) TLS() (*tls.Config, error) {
 }
 
 // Doctor resolves references only for the daemon or an explicit offline diagnostic.
-func (c Config) Doctor(injected bool) (Demo, *tls.Config, error) {
-	demo := Demo{Version: 1, DurationMS: 1800}
+func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
+	profile := Execution{Demo: Demo{Version: 1, DurationMS: 1800}}
+	demo := &profile.Demo
 	var problems []error
 	for role, driver := range map[string]string{"tasks": c.Tasks.Driver, "history": c.History.Driver, "artifacts": c.Artifacts.Driver} {
 		if role == "tasks" && injected {
@@ -359,6 +379,32 @@ func (c Config) Doctor(injected bool) (Demo, *tls.Config, error) {
 		if !m.Enabled {
 			continue
 		}
+		if m.ID == "contractor" {
+			v, e := document(m.ConfigFile)
+			if e != nil {
+				problems = append(problems, e)
+				continue
+			}
+			data, _ := json.Marshal(v)
+			d := json.NewDecoder(bytes.NewReader(data))
+			d.DisallowUnknownFields()
+			p := new(runner.Profile)
+			if d.Decode(p) != nil {
+				problems = append(problems, errors.New("invalid contractor settings"))
+				continue
+			}
+			if e = p.Validate(filepath.Dir(m.ConfigFile)); e != nil {
+				problems = append(problems, e)
+				continue
+			}
+			for _, path := range []string{c.Worker.DataDir, c.Tasks.Path, c.History.Path, c.Artifacts.Directory} {
+				if path != "" && inside(p.Repository, path) {
+					problems = append(problems, errors.New("contractor requires storage outside the source checkout"))
+				}
+			}
+			profile.Contractor = p
+			continue
+		}
 		if m.ID != "demo" {
 			problems = append(problems, fmt.Errorf("unregistered module %s", m.ID))
 			continue
@@ -372,7 +418,7 @@ func (c Config) Doctor(injected bool) (Demo, *tls.Config, error) {
 		d := json.NewDecoder(bytes.NewReader(data))
 		d.DisallowUnknownFields()
 		demo.Version = 0
-		if d.Decode(&demo) != nil || demo.Version != 1 || demo.DurationMS < 10 || demo.DurationMS > 30000 {
+		if d.Decode(demo) != nil || demo.Version != 1 || demo.DurationMS < 10 || demo.DurationMS > 30000 {
 			problems = append(problems, errors.New("demo requires version 1 and durationMs 10..30000"))
 		}
 	}
@@ -384,5 +430,27 @@ func (c Config) Doctor(injected bool) (Demo, *tls.Config, error) {
 			problems = append(problems, e)
 		}
 	}
-	return demo, tc, errors.Join(problems...)
+	if profile.Contractor != nil {
+		for _, m := range c.Modules {
+			if m.ID == "demo" && m.Enabled {
+				problems = append(problems, errors.New("enable either contractor or demo"))
+			}
+		}
+	}
+	return profile, tc, errors.Join(problems...)
+}
+
+// Resolve the existing prefix, including symlinks above a future data directory.
+func inside(root, path string) bool {
+	for {
+		actual, e := filepath.EvalSymlinks(path)
+		if e == nil {
+			rel, e := filepath.Rel(root, actual)
+			return e != nil || rel == "." || filepath.IsLocal(rel)
+		}
+		if !os.IsNotExist(e) || filepath.Dir(path) == path {
+			return true
+		}
+		path = filepath.Dir(path)
+	}
 }

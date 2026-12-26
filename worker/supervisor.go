@@ -7,16 +7,19 @@ import (
 
 	t "forge.local/contracts/taskservice/v1"
 	"forge.local/worker/config"
+	"forge.local/worker/internal/runner"
 )
 
-// Supervisor owns bounded single-job slots. A demo slot is a checkpointed
-// state machine in this process, never an OS process running project code.
+// Supervisor owns slot reservations and live process handles.
 type Supervisor struct {
-	limit   int
-	demo    config.Demo
-	enabled bool
+	contractor *runner.Profile
+	jobs       map[string]*process
+	limit      int
+	demo       config.Demo
+	enabled    bool
 }
 type attempt struct {
+	Git                                            *gitJob
 	Claim                                          t.Claim
 	Stage, Status, SessionID, ReportID, PreviousID string
 	Started, Due, Ended                            time.Time
@@ -50,7 +53,12 @@ func (s *Supervisor) reserve(w *Worker, v t.Task) *attempt {
 			prev = a.Claim.AttemptID
 		}
 	}
-	return &attempt{Claim: t.Claim{Key: v.Key, WorkerID: w.cfg.Worker.ID, Generation: v.Generation, ExpectedRevision: v.Revision, AttemptID: "a" + rand.Text()}, Stage: "claim", Status: "preparing", PreviousID: prev, BudgetMS: s.demo.DurationMS, Fail: s.demo.Fail, UnknownDelivery: s.demo.UnknownDelivery}
+	a := &attempt{Claim: t.Claim{Key: v.Key, WorkerID: w.cfg.Worker.ID, Generation: v.Generation, ExpectedRevision: v.Revision, AttemptID: "a" + rand.Text()}, Stage: "claim", Status: "preparing", PreviousID: prev, BudgetMS: s.demo.DurationMS, Fail: s.demo.Fail, UnknownDelivery: s.demo.UnknownDelivery}
+	if p := s.contractor; p != nil {
+		a.Git = &gitJob{ProfileID: p.Digest(), Commit: p.Commit, Isolation: p.Isolation}
+		a.BudgetMS = p.TimeoutMS
+	}
+	return a
 }
 func (a *attempt) hold(w *Worker) error {
 	a.Status = "unknown"
@@ -59,6 +67,19 @@ func (a *attempt) hold(w *Worker) error {
 	return w.save()
 }
 func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
+	if a.Stage == "interrupted" {
+		return nil
+	}
+	if a.Git != nil && a.Stage == "running" {
+		return s.poll(w, a)
+	}
+	if a.Git != nil && (a.Stage == "claim" || a.Stage == "registering") && (s.contractor == nil || s.contractor.Digest() != a.Git.ProfileID) {
+		if a.Status != "unknown" {
+			a.Status = "unknown"
+			return w.save()
+		}
+		return nil
+	}
 	if a.Stage == "running" && !a.Cancel && time.Now().Before(a.Due) {
 		return nil
 	}
@@ -103,10 +124,16 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		}
 	}
 	if a.Stage == "registering" {
+		if a.Git != nil && w.durable.Paused {
+			return nil
+		}
 		if e = a.prepare(ctx, w); e != nil {
 			return a.hold(w)
 		}
 		a.SessionID = a.sessionID()
+		if a.Git != nil {
+			return s.launch(ctx, w, a)
+		}
 		a.Stage = "running"
 		a.Status = "running"
 		return w.save()
@@ -126,7 +153,12 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 			return e
 		}
 	}
-	if e = a.publish(ctx, w); e != nil {
+	if a.Git != nil {
+		e = a.publishGit(ctx, w)
+	} else {
+		e = a.publish(ctx, w)
+	}
+	if e != nil {
 		return a.hold(w)
 	}
 	a.Stage = "finishing"
@@ -154,7 +186,11 @@ func (a *attempt) close(w *Worker) error {
 	if e := w.save(); e != nil {
 		return e
 	}
-	if !a.UnknownDelivery {
+	if a.Git != nil {
+		if a.Status == "completed" && !a.UnknownDelivery && a.Git.Result.SHA256 != "" {
+			runner.Cleanup(a.Workspace, a.Claim.AttemptID, a.Git.Result.Seal)
+		}
+	} else if !a.UnknownDelivery {
 		a.cleanup()
 	}
 	return nil

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	st "forge.local/contracts/storage/v1"
@@ -79,9 +80,17 @@ func (w *Worker) report(ctx context.Context, a *attempt) (Object, error) {
 		// independently checks permissions and Stat on its own store.
 		obj, err := w.ports.Blobs.Stat(ctx, a.Claim.ProjectID, v.ArtifactID)
 		available := err == nil && obj == v && v.ProjectID == a.Claim.ProjectID
-		artifacts = append(artifacts, Object{"artifactId": v.ArtifactID, "name": "fixture.json", "sha256": v.SHA256, "sizeBytes": v.SizeBytes, "available": available})
+		name := "fixture.json"
+		if a.Git != nil {
+			name = "result.patch"
+		}
+		artifacts = append(artifacts, Object{"artifactId": v.ArtifactID, "name": name, "sha256": v.SHA256, "sizeBytes": v.SizeBytes, "available": available})
 	}
-	return Object{"reportId": r.ReportID, "attemptId": r.AttemptID, "packageId": r.PackageID, "verification": r.Verification, "summary": r.Summary, "receipts": receipts, "artifacts": artifacts}, nil
+	var pkg any
+	if r.PackageID != "" {
+		pkg = r.PackageID
+	}
+	return Object{"reportId": r.ReportID, "attemptId": r.AttemptID, "packageId": pkg, "verification": r.Verification, "summary": r.Summary, "receipts": receipts, "artifacts": artifacts}, nil
 }
 
 // Snapshot returns only contract projections. It never includes tasks, private
@@ -193,6 +202,12 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 		if e != nil || !info.IsDir() {
 			return nil, ErrInvalid
 		}
+		if profile := w.supervisor.contractor; profile != nil && profile.ProjectID == first {
+			actual, e := filepath.EvalSymlinks(q.Root)
+			if e != nil || actual != profile.Repository {
+				return nil, ErrForbidden
+			}
+		}
 		p, e := reg.RegisterProject(ctx, intent, first, q.Root)
 		w.provisioner.next = time.Time{}
 		return Object{"projectId": p.ProjectID, "name": p.Name}, e
@@ -228,6 +243,15 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 			if a.Claim.Key == k && a.Stage != "absent" {
 				item := a.view()
 				item["budgetMs"] = a.BudgetMS
+				if a.Git != nil {
+					item["baseCommit"] = a.Git.Commit
+					item["isolation"] = a.Git.Isolation
+					item["contractorResult"] = a.Git.Result.Reason
+					if a.Workspace != "" {
+						_, err := os.Lstat(a.Workspace)
+						item["workspaceRetained"] = !os.IsNotExist(err)
+					}
+				}
 				item["reconciliationChecks"] = a.Rechecks
 				if a.Status == "unknown" {
 					item["pendingStage"] = a.Stage

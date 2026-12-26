@@ -1,0 +1,152 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	st "forge.local/contracts/storage/v1"
+	t "forge.local/contracts/taskservice/v1"
+	"forge.local/worker/internal/runner"
+)
+
+// Only the immutable profile identity is checkpointed. Credentials, task
+// contents and command arguments are never copied into the execution log.
+type gitJob struct {
+	ProfileID, Commit, Isolation string
+	Result                       runner.Result
+}
+
+func (s *Supervisor) allows(ctx context.Context, c t.Catalog, project string) bool {
+	p := s.contractor
+	if p == nil {
+		return true
+	}
+	if p.ProjectID != project {
+		return false
+	}
+	if local, ok := c.(interface {
+		ProjectRoot(context.Context, string) (string, error)
+	}); ok {
+		root, e := local.ProjectRoot(ctx, project)
+		if e != nil {
+			return false
+		}
+		actual, e := filepath.EvalSymlinks(root)
+		return e == nil && actual == p.Repository
+	}
+	// Remote Catalog exposes no machine-local paths. The trusted profile binds them.
+	return true
+}
+
+type process struct {
+	cancel context.CancelFunc
+	done   chan runner.Result
+}
+
+func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt) error {
+	p := s.contractor
+	if p == nil || a.Git.ProfileID != p.Digest() || !s.allows(ctx, w.ports.Tasks, a.Claim.ProjectID) {
+		return a.hold(w)
+	}
+	card, e := w.ports.Tasks.Get(ctx, a.Claim.Key)
+	if e != nil || card.Key != a.Claim.Key || card.Status != "running" || card.Revision != a.Claim.ExpectedRevision+1 || card.Generation != a.Claim.Generation {
+		return a.hold(w)
+	}
+	prompt := card.Fields.Title + "\n" + card.Fields.Description + "\n"
+	for _, criterion := range card.Fields.Criteria {
+		prompt += "- " + criterion + "\n"
+	}
+	// Persist the launch boundary first. Losing the process handle after this
+	// point is never permission to start the same harness a second time.
+	a.Stage = "running"
+	a.Status = "running"
+	if e = w.save(); e != nil {
+		return e
+	}
+	op, cancel := context.WithDeadline(context.Background(), a.Due)
+	job := &process{cancel: cancel, done: make(chan runner.Result, 1)}
+	s.jobs[a.Claim.AttemptID] = job
+	root := a.Workspace
+	go func() {
+		defer cancel()
+		job.done <- p.Execute(op, root, []byte(prompt))
+	}()
+	return nil
+}
+
+func (s *Supervisor) poll(w *Worker, a *attempt) error {
+	job := s.jobs[a.Claim.AttemptID]
+	if job == nil {
+		a.Stage = "interrupted"
+		a.Status = "unknown"
+		return w.save()
+	}
+	if a.Cancel {
+		job.cancel()
+	}
+	select {
+	case result := <-job.done:
+		delete(s.jobs, a.Claim.AttemptID)
+		a.Git.Result = result
+		a.Ended = time.Now().UTC()
+		a.Outcome = t.Outcome{Status: "failed", ReportID: "r" + a.Claim.AttemptID}
+		if result.Reason == "passed" {
+			a.Outcome.Status = "done"
+		}
+		if a.Cancel {
+			a.Outcome.Status = "cancelled"
+		}
+		a.Stage = "verifying"
+		a.Status = "verifying"
+		return w.save()
+	default:
+		return nil
+	}
+}
+
+func (a *attempt) publishGit(ctx context.Context, w *Worker) error {
+	r := a.Git.Result
+	c := a.Claim
+	report := st.Report{ProjectID: c.ProjectID, AttemptID: c.AttemptID, ReportID: a.Outcome.ReportID, Verification: "failed", Artifacts: []st.Object{}, Receipts: []st.Receipt{}}
+	report.Summary = fmt.Sprintf("Git %s, task %s revision %d, isolation %s, result %s", a.Git.Commit, c.TaskID, c.ExpectedRevision, a.Git.Isolation, r.Reason)
+	if a.Cancel {
+		report.Verification = "blocked"
+		report.Summary += " (cancelled)"
+	}
+	if r.SHA256 != "" {
+		o := st.Object{ProjectID: c.ProjectID, ArtifactID: "patch-" + c.AttemptID, SHA256: r.SHA256, SizeBytes: r.Size}
+		actual, e := w.ports.Blobs.Stat(ctx, o.ProjectID, o.ArtifactID)
+		if os.IsNotExist(e) {
+			var data []byte
+			data, e = os.ReadFile(filepath.Join(a.Workspace, "result.patch"))
+			if e != nil || int64(len(data)) != o.SizeBytes || fmt.Sprintf("%x", sha256.Sum256(data)) != o.SHA256 {
+				return t.ErrUnknown
+			}
+			// Read back even when the response to PutIfAbsent was lost.
+			_ = w.ports.Blobs.PutIfAbsent(ctx, o, bytes.NewReader(data))
+			actual, e = w.ports.Blobs.Stat(ctx, o.ProjectID, o.ArtifactID)
+		}
+		if e != nil || actual != o {
+			return t.ErrUnknown
+		}
+		report.PackageID = r.SHA256
+		report.Artifacts = append(report.Artifacts, o)
+		report.Receipts = append(report.Receipts, st.Receipt{OperationID: "store-" + c.AttemptID, Kind: "other", Status: "confirmed", Evidence: "patch SHA-256 " + r.SHA256})
+		verdict := "failed"
+		if a.Outcome.Status == "done" {
+			report.Verification = "passed"
+			verdict = "confirmed"
+		}
+		report.Receipts = append(report.Receipts, st.Receipt{OperationID: "verify-" + c.AttemptID, Kind: "other", Status: verdict, Evidence: strings.Join([]string{"Git tree", r.Tree, "on", a.Git.Commit, "profile", a.Git.ProfileID, r.Reason}, " ")})
+	}
+	if e := a.record(ctx, w, true); e != nil {
+		return e
+	}
+	return w.ports.Reports.Save(ctx, report)
+}
