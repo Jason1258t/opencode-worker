@@ -193,7 +193,12 @@ func run() error {
 		cancelSave()
 		stats.enqueue(o)
 	}
-	relay, err := gateway.StartRoutes(ctx, plan, *budget, observe)
+	// Local 429 and subsequent 409 responses may trigger CLI retries.
+	// Cancel only on an actual refusal, never on a successful final call.
+	session, stopSession := context.WithCancelCause(ctx)
+	defer stopSession(nil)
+	budgetErr := fmt.Errorf("gateway call budget exhausted (calls=%d/%d). Please verify tool effects before retrying.", *budget, *budget)
+	relay, err := gateway.StartRoutesWithBudgetStop(ctx, plan, *budget, observe, func() { stopSession(budgetErr) })
 	if err != nil {
 		return err
 	}
@@ -204,11 +209,14 @@ func run() error {
 			return err
 		}
 	}
-	err = harness.Run(ctx, cfg, prompt, os.Stdout, os.Stderr)
+	err = harness.Run(session, cfg, prompt, os.Stdout, os.Stderr)
 	if cfg.Isolate {
 		err = errors.Join(err, sandboxchildren.Collect())
 	}
 	relay.Close()
+	if context.Cause(session) == budgetErr {
+		return errors.Join(budgetErr, err)
+	}
 	if err == nil {
 		err = ctx.Err()
 	}

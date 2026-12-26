@@ -144,6 +144,13 @@ func Start(ctx context.Context, c Connection, limit int64, observe func(Observat
 // to the next operator-approved route. Never retry transport failures, tool
 // continuations, partial streams or a request that may have taken effect.
 func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe func(Observation)) (*Relay, error) {
+	return StartRoutesWithBudgetStop(ctx, routes, limit, observe, nil)
+}
+
+// StartRoutesWithBudgetStop also signals the first valid request refused by
+// the local call limit. The final permitted call can still complete normally.
+// stop runs under the relay lock and must not block or close the relay.
+func StartRoutesWithBudgetStop(ctx context.Context, routes []Connection, limit int64, observe func(Observation), stop func()) (*Relay, error) {
 	if len(routes) == 0 || limit < 1 {
 		return nil, ErrInvalid
 	}
@@ -260,6 +267,10 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		var started time.Time
 		for {
 			if budget.Add(-1) < 0 {
+				// No upstream POST, so no inference observation or provider cooldown.
+				if stop != nil {
+					stop()
+				}
 				deny(429)
 				return
 			}

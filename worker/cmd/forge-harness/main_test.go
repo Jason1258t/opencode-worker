@@ -82,7 +82,10 @@ call() {
  /usr/bin/curl -q -sS --max-time 3 -o /dev/null -w '%{http_code}' -H "x-api-key: $ANTHROPIC_API_KEY" --data "{\"model\":\"$model\"}" "$ANTHROPIC_BASE_URL/v1/messages"
 }
 test "$(call)" = 200
-test "$(call)" = 429
+if [ -e try-extra ]; then
+ call || true
+ exec /bin/sleep 15
+fi
 `
 	if e = os.WriteFile(bin, []byte(script), 0700); e != nil {
 		t.Fatal(e)
@@ -90,7 +93,8 @@ test "$(call)" = 429
 	stdin, oldFlags := os.Stdin, flag.CommandLine
 	original := os.Args
 	defer func() { os.Stdin = stdin; flag.CommandLine = oldFlags; os.Args = original }()
-	args := []string{"forge-harness", "-db", path, "-route", "writer", "-dir", t.TempDir(), "-binary", bin}
+	project := t.TempDir()
+	args := []string{"forge-harness", "-db", path, "-route", "writer", "-dir", project, "-binary", bin}
 	for _, flags := range [][]string{{"-harness", "claude-code"}, {"-fallback-on-limit=false"}, {"-max-calls", "3"}, {"-timeout", "31s"}} {
 		flag.CommandLine = flag.NewFlagSet("cli", flag.ContinueOnError)
 		os.Args = append(args, flags...)
@@ -125,8 +129,18 @@ test "$(call)" = 429
 		t.Fatal(err)
 	}
 	summary := filepath.Join(root, "panel.json")
-	if e = invoke(append(args, "-analytics", broken, "-summary", summary), true); e != nil || calls.Load() != 2 {
+	if e = os.WriteFile(filepath.Join(project, "try-extra"), nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	started := time.Now()
+	if e = invoke(append(args, "-analytics", broken, "-summary", summary), true); e == nil ||
+		!strings.Contains(e.Error(), "gateway call budget exhausted (calls=2/2)") ||
+		!strings.Contains(e.Error(), "verify tool effects") || strings.Contains(e.Error(), "fake-secret") ||
+		calls.Load() != 2 || time.Since(started) > 8*time.Second {
 		t.Fatal(e, calls.Load())
+	}
+	if e = os.Remove(filepath.Join(project, "try-extra")); e != nil {
+		t.Fatal(e)
 	}
 	if _, err := os.Stat(summary); !os.IsNotExist(err) {
 		t.Fatal("published summary from unavailable analytics")
@@ -175,7 +189,7 @@ test "$(call)" = 429
 	if err := os.WriteFile(bin, []byte(retrying), 0700); err != nil {
 		t.Fatal(err)
 	}
-	started := time.Now()
+	started = time.Now()
 	if e = invoke(args, true); e == nil || calls.Load() != 5 || time.Since(started) > 8*time.Second {
 		t.Fatal(e, calls.Load(), time.Since(started))
 	}
