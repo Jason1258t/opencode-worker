@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -134,7 +135,7 @@ func (l link) status(t *testing.T, phase pb.Phase) *pb.CommandStatus {
 	return nil
 }
 func (l link) welcome(t *testing.T, id string) {
-	check(t, l.stream.Send(&pb.BackendFrame{Body: &pb.BackendFrame_Welcome{Welcome: &pb.Welcome{ConnectionId: id, HeartbeatSeconds: 1, EnabledCapabilities: capabilities}}}))
+	check(t, l.stream.Send(&pb.BackendFrame{Body: &pb.BackendFrame_Welcome{Welcome: &pb.Welcome{ConnectionId: id, HeartbeatSeconds: 1, EnabledCapabilities: []string{"pause", "resume", "cancelAttempt", "sessions"}}}}))
 }
 func pause(id, epoch string, deadline time.Time) *pb.BackendFrame {
 	return &pb.BackendFrame{Body: &pb.BackendFrame_Command{Command: &pb.Command{CommandId: id, ActorId: "tester", ExpectedEpoch: epoch, ExpiresAt: timestamppb.New(deadline), Action: &pb.Command_SetPaused{SetPaused: &pb.SetPaused{Paused: true}}}}}
@@ -228,13 +229,36 @@ func TestOutboundRecovery(t *testing.T) {
 	}
 	l := start()
 	_, epoch, authority := w.Identity()
+	if !slices.Contains(l.hello.Capabilities, "sessions") {
+		t.Fatal("session feature missing from Hello")
+	}
 	if l.hello.TaskAuthorityId != authority || l.hello.Epoch != epoch || l.hello.Initial.Revision == 0 {
 		t.Fatal(l.hello)
 	}
 	l.welcome(t, "first")
 	open("first")
 	send(fs.Object{"type": "resume", "after": "0"})
+	// Backend discards the in-progress snapshot. Without an explicit resync
+	// it requires the very next sequence number after its saved cursor.
+	partial := read()
+	if partial["type"] != "snapshot.begin" || partial["seq"] != "1" {
+		t.Fatal(partial)
+	}
+	socket.CloseNow()
+	open("first")
+	send(fs.Object{"type": "resume", "after": "0"})
 	snapshot()
+	send(fs.Object{"type": "resync", "reason": "gap"})
+	snapshot()
+	// Simulate lost receiver state after the first snapshot was superseded.
+	socket.CloseNow()
+	open("first")
+	send(fs.Object{"type": "resume", "after": "0"})
+	gap := read()
+	seq++
+	if gap["type"] != "snapshot.begin" || gap["seq"] != fmt.Sprint(seq) {
+		t.Fatal(gap)
+	}
 	send(fs.Object{"type": "resync", "reason": "gap"})
 	snapshot()
 	// All cards travel through TaskService. Disconnect after the first line
@@ -281,6 +305,12 @@ func TestOutboundRecovery(t *testing.T) {
 			t.Fatal("missing replay", f)
 		}
 		seen[f["type"].(string)] = true
+		if f["type"] == "report.upsert" {
+			artifact := f["value"].(map[string]any)["artifacts"].([]any)[0].(map[string]any)
+			if artifact["available"] != true {
+				t.Fatal("verified artifact cannot be served even with a shared store", artifact)
+			}
+		}
 		if f["type"] == "session.line" && f["line"].(map[string]any)["revision"] != "2" {
 			t.Fatal(f)
 		}
@@ -321,8 +351,14 @@ func TestOutboundRecovery(t *testing.T) {
 	if r.CommandEpoch != epoch || !r.ResultingState.Paused {
 		t.Fatal(r)
 	}
-	_, e = w.Apply(fs.Command{ID: "local", Actor: "owner", Action: "resume"}, true, nil)
-	check(t, e)
+	resume := pause("remote-resume", l.hello.Epoch, future)
+	resume.GetCommand().GetSetPaused().Paused = false
+	check(t, l.stream.Send(resume))
+	l.status(t, pb.Phase_PHASE_ACCEPTED)
+	resumed := l.status(t, pb.Phase_PHASE_APPLIED)
+	if resumed.ResultingState == nil || resumed.ResultingState.Paused || w.Status().Paused {
+		t.Fatal("SetPaused(false) did not resume", resumed)
+	}
 	check(t, l.stream.Send(cmd))
 	again := l.status(t, pb.Phase_PHASE_APPLIED)
 	items := local("attempt list", []string{"p", task}).([]fs.Object)
@@ -331,5 +367,36 @@ func TestOutboundRecovery(t *testing.T) {
 	}
 	if again.ResultingState.Revision != r.ResultingState.Revision || w.Status().Paused {
 		t.Fatal("duplicate replayed")
+	}
+}
+
+func TestSessionNegotiationOnReconnect(t *testing.T) {
+	var j journal
+	frames := []fs.Frame{
+		{Type: "attempt.upsert", Value: fs.Object{"attemptId": "a", "sessionIds": []string{"s"}}},
+		{Type: "session.upsert", Value: fs.Object{"attemptId": "a", "sessionId": "s", "lines": []fs.Object{}}},
+	}
+	j.configure(true)
+	j.project(frames, true)
+	if len(j.pending) != 4 {
+		t.Fatal(j.pending)
+	}
+	j.configure(false)
+	if j.resume(0) || len(j.pending) != 0 {
+		t.Fatal("stale transcript replay")
+	}
+	j.project(frames, true)
+	if len(j.pending) != 3 || len(j.pending[1]["value"].(fs.Object)["sessionIds"].([]string)) != 0 {
+		t.Fatal(j.pending)
+	}
+	if len(frames[0].Value.(fs.Object)["sessionIds"].([]string)) != 1 {
+		t.Fatal("mutated source")
+	}
+	if !j.ack(j.seq) {
+		t.Fatal("snapshot end not accepted")
+	}
+	j.configure(true)
+	if j.resume(j.seq) {
+		t.Fatal("capability change requires full snapshot")
 	}
 }

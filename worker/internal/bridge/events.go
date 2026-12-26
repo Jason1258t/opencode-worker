@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"strconv"
 	"time"
@@ -18,6 +19,7 @@ type journal struct {
 	seq, acked, minimum uint64
 	pending             []fs.Object
 	previous            map[string][]byte
+	sessions            bool
 }
 
 func (j *journal) enqueue(frame fs.Object) {
@@ -33,6 +35,28 @@ func (j *journal) ack(n uint64) bool {
 	j.pending = j.pending[len(j.pending)-int(j.seq-n):]
 	return true
 }
+
+// A new Welcome may grant or remove the sessions feature. Never replay a
+// transcript prepared under the preceding policy to a different enrollment.
+func (j *journal) configure(sessions bool) {
+	if j.sessions == sessions {
+		return
+	}
+	j.sessions = sessions
+	j.previous = nil
+	j.pending = nil
+	j.minimum = j.seq + 1
+}
+
+// A dropped snapshot has no partial ACK. Replay its original begin, including
+// after=0, so Backend sees through+1 until it explicitly requests resync.
+func (j *journal) resume(after uint64) bool {
+	if len(j.pending) > 0 && j.pending[0]["type"] == "snapshot.begin" && after == j.seq-uint64(len(j.pending)) {
+		return true
+	}
+	return after != 0 && j.ack(after)
+}
+
 func (j *journal) project(frames []fs.Frame, full bool) {
 	if full {
 		j.previous = map[string][]byte{}
@@ -40,6 +64,16 @@ func (j *journal) project(frames []fs.Frame, full bool) {
 		j.enqueue(fs.Object{"type": "snapshot.begin"})
 	}
 	for _, f := range frames {
+		if !j.sessions {
+			if f.Type == "session.upsert" {
+				continue
+			}
+			if f.Type == "attempt.upsert" {
+				attempt := maps.Clone(f.Value.(fs.Object))
+				attempt["sessionIds"] = []string{}
+				f.Value = attempt
+			}
+		}
 		data, _ := json.Marshal(f.Value)
 		var ids struct{ ID, AttemptID, SessionID, ReportID string }
 		json.Unmarshal(data, &ids)
@@ -109,6 +143,7 @@ func (b *bridge) observe(ctx context.Context, connection string) {
 	ping := time.NewTicker(10 * time.Second)
 	defer ping.Stop()
 	started := false
+	awaitingResync := false
 	defer b.w.Online(true, false)
 	j := &b.journal
 	last := time.Now()
@@ -127,10 +162,10 @@ func (b *bridge) observe(ctx context.Context, connection string) {
 			}
 			continue
 		case <-ticker.C:
-			if (!started || len(j.pending) > 0) && time.Since(last) > timeout {
+			if (!started || awaitingResync || len(j.pending) > 0) && time.Since(last) > timeout {
 				return
 			}
-			if !started || b.w.Status().Revision == revision {
+			if !started || awaitingResync || b.w.Status().Revision == revision {
 				continue
 			}
 		case f := <-replies:
@@ -143,14 +178,32 @@ func (b *bridge) observe(ctx context.Context, connection string) {
 				if e != nil || n > j.seq {
 					return
 				}
-				full = n == 0 || !j.ack(n)
-				replay = !full
+				replay = j.resume(n)
+				full = !replay
+				if full && n < j.seq {
+					// History is gone. One gap elicits one resync. Sending an entire
+					// out-of-sequence snapshot would elicit a resync for every frame.
+					started = true
+					awaitingResync = true
+					last = time.Now()
+					j.seq++
+					j.pending = nil
+					j.minimum = j.seq + 1
+					if !write(fs.Object{"type": "snapshot.begin", "seq": strconv.FormatUint(j.seq, 10)}) {
+						return
+					}
+					continue
+				}
 			case "resync":
 				if f.Reason != "gap" && f.Reason != "epoch_changed" && f.Reason != "missing_snapshot" {
 					return
 				}
+				awaitingResync = false
 				full = true
 			case "ack":
+				if awaitingResync {
+					return
+				}
 				n, e := strconv.ParseUint(f.Through, 10, 64)
 				if !started || e != nil || n == 0 || n > j.seq {
 					return
@@ -187,7 +240,7 @@ func (b *bridge) observe(ctx context.Context, connection string) {
 				return
 			}
 		}
-		if len(j.pending) > 4096 {
+		if len(j.pending) > 4096 && j.pending[0]["type"] != "snapshot.begin" {
 			j.pending = nil
 			j.minimum = j.seq + 1
 			return
