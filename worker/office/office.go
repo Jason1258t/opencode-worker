@@ -145,7 +145,7 @@ func validatedConfig(cfg Config) (Config, error) {
 				return Config{}, ErrInvalid
 			}
 			switch m.Role {
-			case "contractor", "supervisor", "environment", "acceptance", "delivery", "maintenance", "curator", "publisher", "staff":
+			case "contractor", "supervisor", "environment", "acceptance", "delivery", "maintenance", "curator", "publisher", "staff", "researcher":
 			default:
 				return Config{}, ErrInvalid
 			}

@@ -56,7 +56,7 @@ if err != nil { return err }
 | delivery | acceptance → delivery | Нужен parent с pass и approved, те же SHA-256, попытка и задача. destination из destinations. Повторное поручение по тому же пакету и назначению не допускается |
 | cleanup | supervisor → maintenance | subject из caches. Задача необязательна |
 | documentation | supervisor → staff | subject указывает документ |
-| research | staff → другой staff | subject указывает вопрос |
+| research | staff → другой staff или researcher | Ручной обмен между сотрудниками сохраняется. Для [отдела исследований](../../research/README.md) subject выбирает разрешённую тему. Автоматический поиск выполняет только выделенный обработчик по привязке владельца. |
 | review | publisher → curator | subject идентифицирует правило. sources содержит от 2 до 32 ID активных записей одного проекта |
 
 Адресат берёт поручение через start, возвращает submit с text и идентификатором evidence либо deny с причиной. Инициатор принимает через approve или отклоняет через reject с причиной. Для отмены открытого ордера предусмотрен cancel с причиной. Ордер не наделяет дополнительными системными правами.

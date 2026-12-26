@@ -1,0 +1,26 @@
+{
+  "uid": -1,
+  "project": "site",
+  "supervisor": "supervisor",
+  "endpoint": "http://127.0.0.1:19088",
+  "bindings": [
+    {
+      "sender": "alice",
+      "actor": "scout",
+      "subject": "go-build",
+      "purpose": "project",
+      "query": "Go modules build reproducible documentation",
+      "domains": ["go.dev", "pkg.go.dev"],
+      "limit": 5
+    },
+    {
+      "sender": "alice",
+      "actor": "scout",
+      "subject": "model-cards",
+      "purpose": "model",
+      "query": "Hugging Face model cards evaluation limitations",
+      "domains": ["huggingface.co"],
+      "limit": 4
+    }
+  ]
+}
