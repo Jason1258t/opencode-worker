@@ -20,6 +20,8 @@
           "required": ["minFreeMiB"],
           "properties": {
             "minFreeMiB": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            "maxStateMiB": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            "maxHistoryMiB": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
             "psi": {
               "type": "object",
               "additionalProperties": false,
