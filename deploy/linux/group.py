@@ -180,6 +180,40 @@ def _inventory(root, flush, *, config):
     return evidence
 
 
+def trial_compatible(cold, tested, expected, layouts):
+    # Project offices are checked by their owner and never opened in a trial.
+    original = {k: v for k, v in expected.items() if not k.startswith("projects/")}
+    if layouts.keys() != original.keys():
+        return False
+    changed = {name for name in original if layouts[name] != original[name]}
+    if not changed:
+        return True
+    if changed != {"profiles.db"} or layouts["profiles.db"][0] != original["profiles.db"][0]:
+        return False
+
+    # Only gateway.Open's additive reason table is compatible with the
+    # previous preview. Match the precise sqlite_master text, index owner
+    # and old layout without applying any DDL to either closed database.
+    additions = [
+        ("table", "fs_inference_reason", "fs_inference_reason",
+         "CREATE TABLE fs_inference_reason (\n"
+         "   id text not null, harness text not null, observed integer not null, "
+         "reason text not null, primary key(id,harness))"),
+        ("index", "sqlite_autoindex_fs_inference_reason_1", "fs_inference_reason", None),
+    ]
+    query = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+
+    def profiles(folder):
+        uri = (folder / "profiles.db").as_uri() + "?mode=ro&immutable=1"
+        return closing(sqlite3.connect(uri, uri=True, timeout=5))
+
+    with profiles(cold) as old, profiles(tested) as new:
+        before = old.execute(query).fetchall()
+        allowed = sorted(before + additions, key=lambda row: row[:2])
+        return (new.execute(query).fetchall() == allowed
+                and new.execute("SELECT 1 FROM fs_inference_reason LIMIT 1").fetchone() is None)
+
+
 def verify_linux(root, receipt):
     verifier = runpy.run_path(str(HERE / "verify-preview.py"))
     verifier["verify"](root, receipt["source"], receipt["manifest"])
@@ -402,7 +436,7 @@ class Group:
         trial.rename(self.point / "test")
         sync(self.point)
         sync(self.root)
-        require(all(layouts.get(k) == v for k, v in expected.items() if not k.startswith("projects/")),
+        require(trial_compatible(self.point / "cold", self.point / "test/state", expected, layouts),
                 "migration needs an explicit compatibility plan")
 
     def update(self, op):
