@@ -25,6 +25,20 @@ go run ./cmd/forge-backend-shared -local-user -data-dir "$profile/data" -tasks p
 
 В этом режиме каталог задач принадлежит PostgreSQL. Локальная backend.db хранит проекции и команды. Для общего доступа к файлам нужен тот же каталог artifacts/. Не переключайте существующий профиль Worker на другой набор задач. При недоступности PostgreSQL автоматического перехода на SQLite нет. Проверка `go test -v -count=1 -run TestSharedProfile ./cmd/forge-backend-shared` использует настоящий Worker через Ports в тестовом процессе и HTTP-запросы панели. Драйвер PostgreSQL проверяется на локальном временном кластере с отдельными логинами для Backend и Worker.
 
+## Управление маршрутами
+
+Флаг `-connections` подключает одну библиотеку для профилей и [маршрутов API v1](../contracts/README.md#маршруты-моделей). Без библиотеки операции с маршрутами возвращают 503. В однопользовательском режиме оператор имеет все права. Для нескольких ролей настройте `Config.Allow` по явному списку разрешённых операций.
+
+- Для `listRoutes` Backend проверяет доступ к списку с пустым `Access.Route`, затем к каждому ID. Та же фильтрация действует для сокращённого списка в сводке офиса.
+- Для `saveRoute` и `deleteRoute` проверяется конкретный `Access.Route` из пути. Выдавайте каждое право отдельно от прав редактора подключений. При изменении адреса, модели, формата или ссылки на ключ понадобится заново проверить и сохранить маршрут с актуальной ревизией.
+- PUT и DELETE изменяют только библиотеку. Backend не запускает harness и не обращается к модели. Проверка пригодности для запуска остаётся в [шлюзе](../gateway/README.md).
+
+Проверка с временной SQLite и локальным HTTP из каталога backend
+
+```sh
+GOMAXPROCS=2 go test -p 1 -race -count=1 -run 'TestRoute|TestLibraryAPI|TestOperationsBoundary' .
+```
+
 ## Сводка офиса
 
 В forge-backend-shared настройка офиса независима от `-tasks`. Для локальной SQLite добавьте `-office-project site -office-roster PATH -office-dir DIR`. Для PostgreSQL замените `-office-dir` на `-office-dsn-env FS_OFFICE_READER_DB`. Передавать оба флага одновременно нельзя. Необязательный `-worker-profile PATH` добавляет список модулей из локального профиля Worker.

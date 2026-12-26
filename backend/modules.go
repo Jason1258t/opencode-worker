@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	ts "forge.local/contracts/taskservice/v1"
-	"forge.local/gateway"
 	"io"
 	"os"
+	"slices"
+
+	ts "forge.local/contracts/taskservice/v1"
+	"forge.local/gateway"
 )
 
 // Modules are enabled explicitly. Authorize these operations as installation-wide
@@ -40,6 +42,14 @@ func (q *request) modules() (any, error) {
 		if !q.allowed(Access{Operation: q.Operation, Project: field(v, "projectId")}) {
 			return nil, denied
 		}
+		// The dashboard must not reveal routes hidden from the library view.
+		if !q.allowed(Access{Operation: "listRoutes"}) {
+			v["routes"] = []any{}
+		} else {
+			v["routes"] = slices.DeleteFunc(v["routes"].([]any), func(item any) bool {
+				return !q.allowed(Access{Operation: "listRoutes", Route: field(item.(object), "id")})
+			})
+		}
 		return v, nil
 	}
 	if q.Operation == "analyticsSummary" {
@@ -64,9 +74,28 @@ func (q *request) modules() (any, error) {
 	if m.Library == nil {
 		return nil, ts.ErrUnavailable
 	}
+	if q.rev > 9007199254740991 {
+		return nil, invalid
+	}
 	var out any
 	var err error
 	switch q.Operation {
+	case "listRoutes":
+		items, e := m.Library.Routes(q)
+		if e != nil {
+			return nil, ts.ErrUnavailable
+		}
+		items = slices.DeleteFunc(items, func(route gateway.Route) bool {
+			return !q.allowed(Access{Operation: q.Operation, Route: route.ID})
+		})
+		out = object{"items": items}
+	case "saveRoute", "deleteRoute":
+		var in gateway.Route
+		if q.Operation == "saveRoute" && json.Unmarshal(encode(q.body), &in) != nil {
+			return nil, invalid
+		}
+		in.ID, in.Revision = q.Route, int64(q.rev)
+		out, err = m.Library.ChangeRoute(q, q.actor, q.key, in, q.Operation == "deleteRoute")
 	case "listConnections":
 		items, e := m.Library.List(q)
 		err = e
@@ -74,9 +103,6 @@ func (q *request) modules() (any, error) {
 	case "testConnection":
 		out, err = m.Library.Test(q, q.Connection, int64(q.body["revision"].(float64)))
 	case "saveConnection", "deleteConnection":
-		if q.rev > 9007199254740991 {
-			return nil, invalid
-		}
 		in := gateway.Fields{Revision: int64(q.rev)}
 		if q.Operation == "saveConnection" {
 			if json.Unmarshal(encode(q.body), &in) != nil || in.Revision != int64(q.rev) {
@@ -90,11 +116,11 @@ func (q *request) modules() (any, error) {
 	switch {
 	case errors.Is(err, gateway.ErrConflict):
 		return nil, ts.ErrConflict
-	case errors.Is(err, gateway.ErrMissing):
+	case errors.Is(err, gateway.ErrMissing), errors.Is(err, gateway.ErrRouteMissing):
 		return nil, ts.ErrNotFound
 	case errors.Is(err, gateway.ErrReuse):
 		return nil, ts.ErrKeyReuse
-	case errors.Is(err, gateway.ErrInvalid):
+	case errors.Is(err, gateway.ErrInvalid), errors.Is(err, gateway.ErrRoute):
 		return nil, invalid
 	}
 	return out, err

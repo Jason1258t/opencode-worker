@@ -182,6 +182,13 @@
     ],
     "artifacts": []
   },
+  "RouteFields": {
+    "harness": "opencode",
+    "connections": ["primary", "backup"],
+    "fallbackOnLimit": true,
+    "maxCalls": 3,
+    "timeoutSeconds": 60
+  },
   "Problem": {
     "code": "revision_conflict",
     "message": "Карточка изменилась",
