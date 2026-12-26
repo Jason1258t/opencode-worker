@@ -39,6 +39,7 @@ type Alias struct {
 	CanPublish bool   `json:"canPublish"`
 }
 type Access struct {
+	App *App `json:"app,omitempty"`
 	Alias
 	TokenFile  string `json:"tokenFile,omitempty"`
 	SSHKey     string `json:"sshKey,omitempty"`
@@ -79,6 +80,12 @@ func List() ([]Access, error) {
 			return nil, unavailable
 		}
 		seen[a.ID] = true
+		if a.App != nil {
+			if a.TokenFile != "" || a.SSHKey != "" || a.KnownHosts != "" || a.APISocket != "" || a.App.Validate() != nil {
+				return nil, unavailable
+			}
+			continue
+		}
 		if a.SSHKey != "" {
 			if !privateFile(a.SSHKey) || !privateFile(a.KnownHosts) {
 				return nil, unavailable
@@ -129,7 +136,7 @@ func (a Access) slug() string {
 	return strings.TrimSuffix(strings.TrimPrefix(a.Repository, "https://github.com/"), ".git")
 }
 
-// The trusted Git process gets a filename only. Disable credential storage,
+// Only the trusted Git process receives credentials. Disable storage,
 // inherited helpers, SSH agent forwarding, redirects and ambient Git settings.
 func (a Access) git(ctx context.Context, dir string, params ...string) (string, error) {
 	remote := a.Repository
@@ -138,6 +145,30 @@ func (a Access) git(ctx context.Context, dir string, params ...string) (string, 
 	if a.SSHKey != "" {
 		remote = "git@github.com:" + a.slug() + ".git"
 		env = append(env, "GIT_ALLOW_PROTOCOL=ssh", "FS_GIT_IDENTITY="+a.SSHKey, "FS_GIT_HOSTS="+a.KnownHosts, "GIT_SSH_VARIANT=ssh", `GIT_SSH_COMMAND=/usr/bin/ssh -F /dev/null -i "$FS_GIT_IDENTITY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$FS_GIT_HOSTS" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o ConnectTimeout=6`)
+	} else if a.App != nil {
+		env = append(env, "GIT_ALLOW_PROTOCOL=https")
+		scope := ""
+		for _, arg := range params {
+			switch arg {
+			case "ls-remote", "fetch":
+				scope = "read"
+			case "push":
+				scope = "push"
+			}
+		}
+		if scope != "" {
+			if scope == "push" && !a.CanPublish {
+				return "", ErrConflict
+			}
+			token, err := a.App.Token(ctx, a.slug(), scope)
+			if err != nil {
+				return "", err
+			}
+			// The helper runs in Git's minimal environment. Do not write the token to
+			// disk, the remote URL, a command argument or the contractor environment.
+			env = append(env, "FS_GIT_APP_TOKEN="+token)
+			argv = append(argv, "-c", `credential.helper=!f() { if test "$1" = get; then printf 'username=x-access-token\npassword=%s\n' "$FS_GIT_APP_TOKEN"; fi; }; f`)
+		}
 	} else {
 		env = append(env, "GIT_ALLOW_PROTOCOL=https", "FS_GIT_TOKEN_FILE="+a.TokenFile)
 		argv = append(argv, "-c", `credential.helper=!f() { if test "$1" = get; then printf 'username=x-access-token\npassword=%s\n' "$(cat "$FS_GIT_TOKEN_FILE")"; fi; }; f`)
@@ -179,15 +210,40 @@ func (a Access) branch(ctx context.Context, repo string, b Binding, base, commit
 	if base == b.Initial && out != "" || base != b.Initial && out != base+"\t"+target {
 		return "", ErrConflict
 	}
-	if !apply {
-		return "", nil
-	}
 	if parent, e := a.git(ctx, repo, "rev-parse", "--verify", commit+"^"); e != nil || parent != base {
 		return "", ErrConflict
 	}
 	// Pin the advertised old value in a pre-push check. The ordinary Git push
 	// itself is fast-forward only and the server atomically checks the old ref.
-	_, e = a.git(ctx, repo, "push", "--no-verify", "--porcelain", "--recurse-submodules=no", "@remote", commit+":"+target)
+	prior, e := a.pull(ctx, a.client(), b, base, false)
+	if e != nil {
+		return "", e
+	}
+	if (base == b.Initial) != (prior == "") {
+		return "", ErrConflict
+	}
+	if !apply {
+		return "", nil
+	}
+	expected := base
+	if base == b.Initial {
+		expected = strings.Repeat("0", 40)
+	}
+	hooks, e := os.MkdirTemp("", "forge-push-*")
+	if e != nil {
+		return "", unavailable
+	}
+	defer os.RemoveAll(hooks)
+	script := fmt.Sprintf(`#!/bin/sh
+read -r src new dst old || exit 1
+[ "$new" = "%s" ] && [ "$dst" = "%s" ] && [ "$old" = "%s" ] || exit 1
+if read -r extra; then exit 1; fi
+exit 0
+`, commit, target, expected)
+	if os.WriteFile(filepath.Join(hooks, "pre-push"), []byte(script), 0700) != nil {
+		return "", unavailable
+	}
+	_, e = a.git(ctx, repo, "-c", "core.hooksPath="+hooks, "push", "--porcelain", "--recurse-submodules=no", "@remote", commit+":"+target)
 	return "", e
 }
 
@@ -226,7 +282,20 @@ func (a Access) api(ctx context.Context, c *http.Client, query string, body []by
 	if e != nil {
 		return unavailable
 	}
-	if a.APISocket == "" {
+	if a.App != nil {
+		scope := "pr-read"
+		if method == "POST" {
+			if !a.CanPublish {
+				return ErrConflict
+			}
+			scope = "pr-write"
+		}
+		token, err := a.App.Token(ctx, a.slug(), scope)
+		if err != nil {
+			return err
+		}
+		r.Header.Set("Authorization", "Bearer "+token)
+	} else if a.APISocket == "" {
 		key, err := os.ReadFile(a.TokenFile)
 		if err != nil {
 			return unavailable
@@ -280,13 +349,33 @@ func (a Access) pull(ctx context.Context, c *http.Client, b Binding, commit stri
 	return "https://github.com/" + a.slug() + "/pull/" + strconv.Itoa(pr.Number) + " " + commit, nil
 }
 
+// The registrar records a second copy of the immutable destination when
+// creating the project. Changing only the delivery binding must not redirect
+// an already approved package.
+func (b Binding) registered(dir string) bool {
+	var record struct {
+		Profile     map[string]json.RawMessage
+		Key, Intent string
+	}
+	if strictjson.Read(filepath.Join(dir, "receipt.json"), &record) != nil {
+		return false
+	}
+	for k, expected := range map[string]string{"projectId": b.Project, "accessId": b.AccessID, "repository": b.Repository, "branch": b.Base, "remoteBranch": b.Head, "commit": b.Initial} {
+		var actual string
+		if expected == "" || json.Unmarshal(record.Profile[k], &actual) != nil || actual != expected {
+			return false
+		}
+	}
+	return true
+}
+
 // Run executes one phase of the caller's durable receipt protocol.
 func Run(ctx context.Context, action, project, repo, head, base, commit string, apply bool) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 	var b Binding
 	if !filepath.IsAbs(repo) || filepath.Base(repo) != "work.git" || filepath.Base(filepath.Dir(repo)) != project || !name.MatchString(project) || !sha.MatchString(base) || !sha.MatchString(commit) ||
-		strictjson.Read(filepath.Join(filepath.Dir(repo), "github.json"), &b) != nil || b.Project != project || b.Head != head || !ValidTarget(b.Base, head) || !sha.MatchString(b.Initial) {
+		strictjson.Read(filepath.Join(filepath.Dir(repo), "github.json"), &b) != nil || b.Project != project || b.Head != head || !ValidTarget(b.Base, head) || !sha.MatchString(b.Initial) || !b.registered(filepath.Dir(repo)) {
 		return "", ErrConflict
 	}
 	a, e := Lookup(b.AccessID, b.Repository)

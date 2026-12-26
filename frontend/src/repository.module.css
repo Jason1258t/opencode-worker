@@ -27,3 +27,18 @@
 .facts dd {
   margin: 0;
 }
+.guide {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.guide summary {
+  cursor: pointer;
+}
+.guide a {
+  color: inherit;
+  text-decoration: underline;
+}
+.guide p {
+  margin: 8px 0 0;
+}

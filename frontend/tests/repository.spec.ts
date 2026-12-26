@@ -86,6 +86,13 @@ test('repository · mobile, confirmed profile, task scope and project switch', a
   })
   await fill(page)
   const dialog = page.getByRole('dialog')
+  await dialog.getByText('Как подключить приватный репозиторий').click()
+  await expect(dialog.getByRole('link', { name: 'Создать GitHub App' })).toHaveAttribute(
+    'href',
+    /public=false.*contents=write&pull_requests=write/,
+  )
+  await expect(dialog).toContainText('Client ID')
+  await dialog.getByText('Как подключить приватный репозиторий').click()
   expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2)
   if (process.env.CAPTURE) await page.screenshot({ path: 'test-results/repo.png' })
   await connect(page).click()

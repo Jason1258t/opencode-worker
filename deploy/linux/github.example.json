@@ -1,0 +1,15 @@
+{
+  "accesses": [
+    {
+      "id": "office",
+      "repository": "https://github.com/owner/example.git",
+      "canPublish": true,
+      "app": {
+        "clientId": "Iv1.example",
+        "installationId": 1234,
+        "repositoryId": 5678,
+        "privateKey": "/etc/forge-spirits/github/app.pem"
+      }
+    }
+  ]
+}

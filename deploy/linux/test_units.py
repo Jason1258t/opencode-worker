@@ -45,3 +45,13 @@ class UnitsTest(unittest.TestCase):
             if "panel" in path.parent.name:
                 content += "Environment=FS_REPOSITORY_POLICY=/etc/forge-spirits/repositories.json\n"
             self.assertEqual(path.read_text(), content)
+
+    def test_github_access_only_for_registrar_and_publisher(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.render(FS_ENABLE_GITHUB="1")
+        path = self.render(FS_ENABLE_PROJECTS="1", FS_ENABLE_GITHUB="1")
+        files = list(path.glob("*.service.d/30-github.conf"))
+        self.assertEqual({f.parent.name for f in files},
+                         {"forge-spirits-office.service.d", "forge-spirits-panel.service.d"})
+        for f in files:
+            self.assertEqual(f.read_text(), "[Service]\nEnvironment=FS_GITHUB_POLICY=/etc/forge-spirits/github.json\n")

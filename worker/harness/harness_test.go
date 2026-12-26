@@ -32,6 +32,7 @@ func TestProfiles(t *testing.T) {
 			c := fixture(t, `
 test -z "${UPSTREAM_TOKEN-}${OPENAI_API_KEY-}"
 test -n "$HOME"
+test "$PYTHONDONTWRITEBYTECODE" = 1
 test "$(cat)" = "stdin-only"
 case "$*" in *stdin-only*|*private-local-token*) exit 7;; esac
 case "$*" in

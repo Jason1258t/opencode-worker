@@ -121,6 +121,18 @@ func TestRegistrationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	body["branch"] = "source"
+	card, e := tasks.Create(ctx, ts.Write{ActorID: "operator", IdempotencyKey: "new-card"}, "example", ts.Fields{Title: "test"})
+	must(e)
+	_, e = tasks.Enqueue(ctx, ts.Write{ActorID: "operator", IdempotencyKey: "enqueue"}, card.Key, card.Revision)
+	must(e)
+	if _, e = connect("while-busy"); !errors.Is(e, ts.ErrState) {
+		t.Fatal(e)
+	}
+	var unchanged registration
+	must(readRegistration(dir, &unchanged))
+	if unchanged.Profile.Revision != 2 {
+		t.Fatal("busy profile changed")
+	}
 	delete(body, "revision")
 	body["projectId"] = "other"
 	if _, e = connect("k"); !errors.Is(e, ts.ErrKeyReuse) {

@@ -92,3 +92,13 @@ EOF
     fi
   done
 fi
+
+if [[ ${FS_ENABLE_GITHUB:-0} == 1 ]]; then
+  [[ ${FS_ENABLE_PROJECTS:-0} == 1 ]] || { echo "GitHub requires projects" >&2; exit 2; }
+  for component in panel office; do
+    cat >"forge-spirits-$component.service.d/30-github.conf" <<EOF
+[Service]
+Environment=FS_GITHUB_POLICY=$c/github.json
+EOF
+  done
+fi

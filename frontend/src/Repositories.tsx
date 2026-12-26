@@ -184,6 +184,26 @@ function RepositoryForm({
                 <input name="branch" placeholder="release-1.0.0" required />
               </label>
             </div>
+            <details className={r.guide}>
+              <summary>Как подключить приватный репозиторий</summary>
+              <p>
+                <a
+                  href="https://github.com/settings/apps/new?public=false&request_oauth_on_install=false&webhook_active=false&contents=write&pull_requests=write"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Создать GitHub App
+                </a>{' '}
+                для личного аккаунта. Укажите имя и домашнюю страницу, затем установите приложение
+                только на нужные репозитории. Для доставки нужны права записи Contents и Pull requests.
+                Для чтения достаточно Contents с правом чтения.
+              </p>
+              <p>
+                Администратор указывает Client ID, ID установки, ID репозитория и путь к ключу в github.json на
+                сервере. Можно также использовать fine-grained token. Не вставляйте секреты в адрес
+                или описание задачи. После настройки откройте эту форму заново и выберите доступ.
+              </p>
+            </details>
             {accesses.length > 0 && (
               <label className={r.source}>
                 Доступ GitHub

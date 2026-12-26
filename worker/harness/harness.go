@@ -114,7 +114,7 @@ func (c Config) prepare(profile string) (*exec.Cmd, error) {
 			return nil, err
 		}
 	}
-	env := []string{"PATH=" + strings.Join(paths, string(os.PathListSeparator)), "HOME=" + home, "TMPDIR=" + tmp, "TERM=dumb", "NO_COLOR=1",
+	env := []string{"PATH=" + strings.Join(paths, string(os.PathListSeparator)), "HOME=" + home, "TMPDIR=" + tmp, "TERM=dumb", "NO_COLOR=1", "PYTHONDONTWRITEBYTECODE=1",
 		"XDG_CACHE_HOME=" + home + "/cache", "XDG_CONFIG_HOME=" + home + "/config", "XDG_DATA_HOME=" + home + "/data", "XDG_STATE_HOME=" + home + "/state"}
 	key := "FS_HARNESS_KEY=" + c.APIKey
 	var args []string
