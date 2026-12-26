@@ -30,7 +30,7 @@ func NewGate(stateDir string, profile Profile) (*Gate, error) {
 	}
 	local := LocalAdapters()
 	for _, step := range profile.Steps {
-		if local[step.Kind] == nil || step.Kind == "merge" && profile.Patch == nil {
+		if local[step.Kind] == nil || step.Kind == "merge" && profile.Patch == nil && profile.Chain == nil {
 			return nil, ErrUnsupported
 		}
 		if !localTarget(step.Target) {
@@ -54,33 +54,39 @@ func (g *Gate) Check(ctx context.Context, project, task, attempt, sha string) ([
 	if g.identity == "" || project != g.profile.ProjectID || !id.MatchString(task) || !digest.MatchString(sha) {
 		return nil, ErrDenied
 	}
-	p, err := g.profile.ForAttempt(attempt)
-	if err != nil {
-		return nil, err
+	p := g.profile
+	if p.Chain == nil {
+		var err error
+		p, err = p.ForAttempt(attempt)
+		if err != nil {
+			return nil, err
+		}
+	} else if !id.MatchString(attempt) {
+		return nil, ErrDenied
 	}
-	r, err := g.readRecord(ctx, attempt)
+	records, err := g.readJournal(ctx, attempt)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if err != nil || r == nil {
+	r, found := records[attempt]
+	if err != nil || !found {
 		return nil, err
 	}
-	if err := r.validateReview(p, task, attempt, sha); err != nil {
-		return nil, err
-	}
-	o := r.Delivery
-	if o == nil {
-		if len(r.Receipts) != 0 {
-			return nil, ErrConflict
+	if p.Chain != nil {
+		p, err = p.planForRecord(attempt, r)
+		if err != nil {
+			return nil, err
 		}
-		return nil, nil
 	}
-	if !o.authorizedPlan(p, p.Publisher) || o.AcceptanceID != attempt || o.SHA256 != sha || !r.Decision.At.Before(o.ExpiresAt) {
-		return nil, ErrDenied
-	}
-	n, err := r.confirmedPrefix(p)
-	if err != nil {
+	n, err := r.confirmations(p, task, attempt, sha)
+	if err != nil || n == 0 {
 		return nil, err
+	}
+	if p.Chain != nil {
+		if _, err := g.verifyChain(ctx, records, ""); err != nil {
+			return nil, err
+		}
+		return r.Receipts, nil
 	}
 	local := LocalAdapters()
 	for i, step := range p.Steps[:n] {
@@ -108,9 +114,26 @@ func (g *Gate) Check(ctx context.Context, project, task, attempt, sha string) ([
 	return r.Receipts, nil
 }
 
+func (r Record) confirmations(p Profile, task, attempt, sha string) (int, error) {
+	if err := r.validateReview(p, task, attempt, sha); err != nil {
+		return 0, err
+	}
+	o := r.Delivery
+	if o == nil {
+		if len(r.Receipts) != 0 {
+			return 0, ErrConflict
+		}
+		return 0, nil
+	}
+	if !o.authorizedPlan(p, p.Publisher) || o.AcceptanceID != attempt || o.SHA256 != sha || !r.Decision.At.Before(o.ExpiresAt) {
+		return 0, ErrDenied
+	}
+	return r.confirmedPrefix(p)
+}
+
 // Service publishes complete snapshots by rename. Reading a single descriptor
 // avoids waiting for the writer's flock (which may span an external action).
-func (g *Gate) readRecord(ctx context.Context, attempt string) (*Record, error) {
+func (g *Gate) readJournal(ctx context.Context, attempt string) (map[string]Record, error) {
 	if err := directory(g.dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -133,13 +156,13 @@ func (g *Gate) readRecord(ctx context.Context, attempt string) (*Record, error) 
 	if !info.Mode().IsRegular() {
 		return nil, ErrConflict
 	}
-	// Check cancellation between records and keep only the requested one.
+	// Check cancellation between records and retain history only for chains.
 	// Review and delivery IDs share a single namespace within each project.
 	dec := json.NewDecoder(f)
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return nil, ErrConflict
 	}
-	var result *Record
+	result := make(map[string]Record)
 	seen := make(map[string]bool)
 	for dec.More() {
 		if err := ctx.Err(); err != nil {
@@ -162,12 +185,12 @@ func (g *Gate) readRecord(ctx context.Context, attempt string) (*Record, error) 
 			}
 			seen[o.ID] = true
 		}
-		if key == attempt {
+		if key == attempt || g.ChainEnabled() {
 			// Reject duplicate or ignored fields in the writer's JSON record.
 			if !equal(raw, r) {
 				return nil, ErrConflict
 			}
-			result = &r
+			result[key] = r
 		}
 	}
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || dec.Decode(new(any)) != io.EOF {
@@ -186,11 +209,11 @@ func (r Record) validateReview(p Profile, task, attempt, sha string) error {
 		d.At.IsZero() || !d.At.Before(o.ExpiresAt) || strings.TrimSpace(d.Reason) == "" || len(d.Reason) > 512 {
 		return ErrConflict
 	}
-	if p.Patch == nil {
+	if p.Patch == nil && p.Chain == nil {
 		if d.Check != "sha256-v1" || d.Proof != nil {
 			return ErrConflict
 		}
-	} else if d.Check != "git-patch-v1" || d.Proof == nil || d.Proof.BaseCommit != p.Patch.BaseCommit ||
+	} else if d.Check != p.patchCheck() || d.Proof == nil || !p.matchesProof(d.Proof) ||
 		!fullOID.MatchString(d.Proof.Tree) || !fullOID.MatchString(d.Proof.Commit) {
 		return ErrConflict
 	}

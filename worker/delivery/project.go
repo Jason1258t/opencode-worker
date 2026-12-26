@@ -44,13 +44,17 @@ func (p PatchPolicy) valid() bool {
 type ProjectGit struct{}
 
 func projectHead(ctx context.Context, r Request) (repository, string, string, error) {
-	if r.Kind != "merge" || r.Patch == nil {
+	if r.Kind != "merge" || r.Patch == nil && r.verified == nil {
 		return "", "", "", ErrUnsupported
 	}
-	if !r.Patch.valid() {
+	if r.Patch != nil && (r.verified != nil || !r.Patch.valid()) {
 		return "", "", "", ErrDenied
 	}
-	repo, ref, err := openGit(ctx, r)
+	return branchHead(ctx, r.Step)
+}
+
+func branchHead(ctx context.Context, step Step) (repository, string, string, error) {
+	repo, ref, err := openGit(ctx, Request{Step: step})
 	if err != nil {
 		return "", "", "", err
 	}
@@ -85,7 +89,7 @@ func preparePatch(ctx context.Context, r Request, data []byte, review bool) (Pat
 	if err != nil {
 		return zero, err
 	}
-	if head != r.Patch.BaseCommit {
+	if head != r.baseCommit() {
 		return zero, ErrConflict
 	}
 	if kind, err := repo.git(ctx, nil, "cat-file", "-t", head); err != nil || kind != "commit\n" {
@@ -118,7 +122,7 @@ func preparePatch(ctx context.Context, r Request, data []byte, review bool) (Pat
 		return zero, err
 	}
 	tree = strings.TrimSpace(tree)
-	if err = checkFiles(ctx, repo, env, r.Patch, tree); err != nil {
+	if err = r.checkTree(ctx, repo, env, tree); err != nil {
 		return zero, err
 	}
 	body := patchCommit(tree, head, r.SHA256)
@@ -127,6 +131,23 @@ func preparePatch(ctx context.Context, r Request, data []byte, review bool) (Pat
 		return zero, err
 	}
 	return PatchProof{head, tree, strings.TrimSpace(oid)}, nil
+}
+
+func (r Request) baseCommit() string {
+	if r.verified != nil {
+		return r.verified.base
+	}
+	return r.Patch.BaseCommit
+}
+
+func (r Request) checkTree(ctx context.Context, repo repository, env []string, tree string) error {
+	if r.verified == nil {
+		return checkFiles(ctx, repo, env, r.Patch, tree)
+	}
+	if tree != r.verified.tree {
+		return ErrConflict
+	}
+	return nil
 }
 
 // Raw NUL-separated paths avoid quoting, pathspec expansion and ambiguous
@@ -191,7 +212,7 @@ func (ProjectGit) Inspect(ctx context.Context, r Request) (string, error) {
 		return "", err
 	}
 	proof := r.Proof
-	if proof == nil || proof.BaseCommit != r.Patch.BaseCommit || !fullOID.MatchString(proof.Tree) || !fullOID.MatchString(proof.Commit) {
+	if proof == nil || proof.BaseCommit != r.baseCommit() || !fullOID.MatchString(proof.Tree) || !fullOID.MatchString(proof.Commit) {
 		return "", ErrDenied
 	}
 	if head == proof.BaseCommit {
@@ -200,15 +221,25 @@ func (ProjectGit) Inspect(ctx context.Context, r Request) (string, error) {
 	if head != proof.Commit {
 		return "", ErrConflict
 	}
-	body, err := repo.git(ctx, nil, "cat-file", "commit", head)
-	if err != nil {
+	if r.verified != nil {
+		if err := verifyObjects(ctx, repo, proof.BaseCommit, []chainLink{{*proof, r.SHA256}}); err != nil {
+			return "", err
+		}
+	} else {
+		body, err := repo.git(ctx, nil, "cat-file", "commit", head)
+		if err != nil {
+			return "", err
+		}
+		if body != patchCommit(proof.Tree, proof.BaseCommit, r.SHA256) {
+			return "", ErrConflict
+		}
+	}
+	if err = r.checkTree(ctx, repo, nil, proof.Tree); err != nil {
 		return "", err
 	}
-	if body != patchCommit(proof.Tree, proof.BaseCommit, r.SHA256) {
-		return "", ErrConflict
-	}
-	if err = checkFiles(ctx, repo, nil, r.Patch, proof.Tree); err != nil {
-		return "", err
-	}
-	return ref + " " + head + " tree " + proof.Tree + " sha256 " + r.SHA256, nil
+	return proof.evidence(ref, r.SHA256), nil
+}
+
+func (p PatchProof) evidence(ref, sha string) string {
+	return ref + " " + p.Commit + " tree " + p.Tree + " sha256 " + sha
 }

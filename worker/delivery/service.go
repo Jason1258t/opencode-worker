@@ -37,6 +37,8 @@ type Step struct {
 
 // Steps are mandatory and ordered. Omitted kinds are forbidden.
 type Profile struct {
+	Chain     *ChainPolicy `json:"chain,omitempty"`
+	verified  *verifiedTree
 	Patch     *PatchPolicy `json:"patch,omitempty"`
 	Version   int          `json:"version"`
 	ProjectID string       `json:"projectId"`
@@ -87,6 +89,7 @@ type Request struct {
 	OperationID, ProjectID, SHA256 string
 	Patch                          *PatchPolicy
 	Proof                          *PatchProof
+	verified                       *verifiedTree
 }
 
 // Inspect returns empty evidence only for authoritative absence. Return
@@ -104,6 +107,9 @@ type Service struct {
 
 func (p Profile) fingerprint() string {
 	data, _ := json.Marshal(p)
+	if v := p.verified; v != nil {
+		return sum([]byte(sum(data) + "/" + v.attempt + "/" + v.base + "/" + v.tree))
+	}
 	return sum(data)
 }
 
@@ -111,6 +117,12 @@ func sum(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
 func (p Profile) valid(allowTemplates bool) bool {
 	if p.Version != 1 || !id.MatchString(p.ProjectID) || !id.MatchString(p.Reviewer) || !id.MatchString(p.Publisher) || len(p.Steps) == 0 {
+		return false
+	}
+	if p.Chain != nil {
+		return p.validChain(allowTemplates)
+	}
+	if p.verified != nil {
 		return false
 	}
 	seen := map[string]bool{}
@@ -170,9 +182,12 @@ func snapshot(path, want string) ([]byte, error) {
 	return b, nil
 }
 
-// Review requires an explicit human verdict in addition to the integrity check.
+// Review records a verdict from the authorized reviewer and verifies the package.
 func (s Service) Review(p Profile, o AcceptanceOrder, actor, path string, accept bool, reason string) (Record, error) {
 	if !o.authorized(p, actor, p.Reviewer) || o.TaskID != "" && !id.MatchString(o.TaskID) || o.AttemptID != "" && !id.MatchString(o.AttemptID) || strings.TrimSpace(reason) == "" || len(reason) > 512 {
+		return Record{}, ErrDenied
+	}
+	if p.Chain != nil && (o.ID != p.verified.attempt || o.AttemptID != o.ID || o.TaskID == "") {
 		return Record{}, ErrDenied
 	}
 	data, err := snapshot(path, o.SHA256)
@@ -181,8 +196,8 @@ func (s Service) Review(p Profile, o AcceptanceOrder, actor, path string, accept
 	}
 	return s.withRecord(p.ProjectID, o.ID, func(r *Record, save func() error) error {
 		d := Decision{Order: o, ProfileSHA256: p.fingerprint(), Accepted: accept, Reason: reason, Check: "sha256-v1", At: time.Now().UTC()}
-		if accept && p.Patch != nil {
-			d.Check = "git-patch-v1"
+		if accept && (p.Patch != nil || p.Chain != nil) {
+			d.Check = p.patchCheck()
 			d.Proof = r.Decision.Proof
 		}
 		if r.Decision.Order.ID != "" {
@@ -195,11 +210,21 @@ func (s Service) Review(p Profile, o AcceptanceOrder, actor, path string, accept
 		if !d.At.Before(o.ExpiresAt) {
 			return ErrDenied
 		}
-		if accept && p.Patch != nil {
+		if accept && (p.Patch != nil || p.Chain != nil) {
 			ctx, cancel := context.WithDeadline(context.Background(), o.ExpiresAt)
 			defer cancel()
+			if p.Chain != nil {
+				g := Gate{dir: s.StateDir, profile: p}
+				_, base, err := g.NextBase(ctx, p.ProjectID, p.Chain.BaseCommit)
+				if err != nil {
+					return err
+				}
+				if base != p.verified.base {
+					return ErrConflict
+				}
+			}
 			i := slices.IndexFunc(p.Steps, func(s Step) bool { return s.Kind == "merge" })
-			req := Request{Step: p.Steps[i], ProjectID: p.ProjectID, SHA256: o.SHA256, Patch: p.Patch}
+			req := Request{Step: p.Steps[i], ProjectID: p.ProjectID, SHA256: o.SHA256, Patch: p.Patch, verified: p.verified}
 			proof, err := preparePatch(ctx, req, data, true)
 			if err != nil {
 				return err
@@ -240,6 +265,9 @@ func (o DeliveryOrder) authorizedPlan(p Profile, actor string) bool {
 	if !o.authorized(p, actor, p.Publisher) || !id.MatchString(o.AcceptanceID) || o.ID == o.AcceptanceID || len(o.Actions) != len(p.Steps) {
 		return false
 	}
+	if p.Chain != nil && p.verified.attempt != o.AcceptanceID {
+		return false
+	}
 	for i, step := range p.Steps {
 		if o.Actions[i] != step.Kind {
 			return false
@@ -267,6 +295,24 @@ func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, pat
 		}
 		if r.Delivery != nil && !equal(*r.Delivery, o) {
 			return ErrConflict
+		}
+		if p.Chain != nil {
+			g := Gate{dir: s.StateDir, profile: p}
+			records, err := g.readJournal(ctx, o.AcceptanceID)
+			if err != nil {
+				return err
+			}
+			if !equal(records[o.AcceptanceID], *r) {
+				return ErrConflict
+			}
+			if _, err := g.verifyChain(ctx, records, o.AcceptanceID); err != nil {
+				return err
+			}
+			// A later confirmed commit may now be the tip. The full chain
+			// check also verified this exact historical delivery.
+			if readOnly && r.Delivery != nil && r.Receipts[0].Status == "confirmed" {
+				return nil
+			}
 		}
 		var data []byte
 		if !readOnly {
@@ -317,6 +363,7 @@ func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, pat
 			if step.Kind == "merge" {
 				req.Proof = d.Proof
 				req.Patch = p.Patch
+				req.verified = p.verified
 			}
 			if err := advance(ctx, a, req, receipt, data, expires, save); err != nil {
 				return err

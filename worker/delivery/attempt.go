@@ -11,6 +11,10 @@ const attemptToken = "{attempt}"
 
 func (p Profile) clone() Profile {
 	p.Steps = slices.Clone(p.Steps)
+	if p.Chain != nil {
+		chain := *p.Chain
+		p.Chain = &chain
+	}
 	if patch := p.Patch; patch != nil {
 		p.Patch = &PatchPolicy{BaseCommit: patch.BaseCommit, Files: maps.Clone(patch.Files)}
 	}
@@ -69,7 +73,7 @@ func validAttemptRef(ref string) bool {
 // ForAttempt returns an independent, concrete plan without accessing the
 // filesystem. Pass this same plan to Review, Deliver and Reconcile.
 func (p Profile) ForAttempt(attempt string) (Profile, error) {
-	if !id.MatchString(attempt) || !p.valid(true) {
+	if p.Chain != nil || !id.MatchString(attempt) || !p.valid(true) {
 		return Profile{}, ErrDenied
 	}
 	p = p.clone()
