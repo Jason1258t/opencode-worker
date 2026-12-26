@@ -15,6 +15,7 @@ import (
 	"time"
 
 	ts "forge.local/contracts/taskservice/v1"
+	"forge.local/worker/gitremote"
 )
 
 var sourcePath = regexp.MustCompile("^/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$")
@@ -81,7 +82,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return b.data.Write(p)
 }
 
-func snapshot(ctx context.Context, dir, source, protocol, branch string) (string, error) {
+func snapshot(ctx context.Context, dir, source, protocol, branch string, access *gitremote.Access) (string, error) {
 	// No ambient credentials, proxy, filters, hooks, submodules or redirects.
 	git := func(args ...string) (string, error) {
 		args = append([]string{"-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "credential.helper=", "-c", "core.fsmonitor=false", "-c", "transfer.fsckObjects=true"}, args...)
@@ -105,7 +106,11 @@ func snapshot(ctx context.Context, dir, source, protocol, branch string) (string
 	if _, e := git("init", "--template=", "--quiet", "repo"); e != nil {
 		return "", e
 	}
-	if _, e := git("-C", "repo", "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", source, "refs/heads/"+branch+":refs/heads/source"); e != nil {
+	if access != nil {
+		if e := access.Fetch(ctx, filepath.Join(dir, "repo"), branch); e != nil {
+			return "", ts.ErrUnavailable
+		}
+	} else if _, e := git("-C", "repo", "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", source, "refs/heads/"+branch+":refs/heads/source"); e != nil {
 		return "", e
 	}
 	sha, e := git("-C", "repo", "rev-parse", "--verify", "refs/heads/source^{commit}")

@@ -97,7 +97,7 @@ func (c Config) Project(dir, id string) (Execution, error) {
 	if err != nil || string(data) != "v1\n" {
 		return Execution{}, errProject
 	}
-	raw, _, err := projectFile(filepath.Join(base, "contractor.json"))
+	raw, err := activeContractor(base)
 	if err != nil {
 		return Execution{}, errProject
 	}

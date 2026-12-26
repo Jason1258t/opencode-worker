@@ -1,0 +1,303 @@
+// Package gitremote implements operator-scoped GitHub access for the
+// repository registrar and the delivery service. No credential enters a job.
+package gitremote
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"forge.local/worker/strictjson"
+)
+
+var (
+	ErrConflict = errors.New("github: conflicting destination")
+	unavailable = errors.New("github: unavailable or unauthorized")
+	ownerRepo   = regexp.MustCompile(`^https://github\.com/([a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99})\.git$`)
+	name        = regexp.MustCompile("^[a-z][a-z0-9_-]{0,40}$")
+	ref         = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$`)
+	sha         = regexp.MustCompile("^[0-9a-f]{40}$")
+)
+
+type Alias struct {
+	ID         string `json:"id"`
+	Repository string `json:"repository"`
+	CanPublish bool   `json:"canPublish"`
+}
+type Access struct {
+	Alias
+	TokenFile  string `json:"tokenFile,omitempty"`
+	SSHKey     string `json:"sshKey,omitempty"`
+	KnownHosts string `json:"knownHosts,omitempty"`
+	APISocket  string `json:"apiSocket,omitempty"`
+}
+type Binding struct {
+	Project    string `json:"project"`
+	AccessID   string `json:"accessId"`
+	Repository string `json:"repository"`
+	Base       string `json:"base"`
+	Head       string `json:"head"`
+	Initial    string `json:"initial"`
+}
+
+func privateFile(path string) bool {
+	s, e := os.Lstat(path)
+	if e != nil || !s.Mode().IsRegular() || !filepath.IsAbs(path) || s.Mode().Perm()&0077 != 0 || s.Size() == 0 || s.Size() > 16384 {
+		return false
+	}
+	stat, ok := s.Sys().(*syscall.Stat_t)
+	return ok && int(stat.Uid) == os.Geteuid() && stat.Nlink == 1
+}
+func List() ([]Access, error) {
+	var p struct {
+		Accesses []Access `json:"accesses"`
+	}
+	path := os.Getenv("FS_GITHUB_POLICY")
+	if path == "" {
+		return nil, nil
+	}
+	if !filepath.IsAbs(path) || strictjson.Read(path, &p) != nil {
+		return nil, unavailable
+	}
+	seen := map[string]bool{}
+	for _, a := range p.Accesses {
+		if !name.MatchString(a.ID) || seen[a.ID] || !ownerRepo.MatchString(a.Repository) || strings.Contains(a.Repository, "..") {
+			return nil, unavailable
+		}
+		seen[a.ID] = true
+		if a.SSHKey != "" {
+			if !privateFile(a.SSHKey) || !privateFile(a.KnownHosts) {
+				return nil, unavailable
+			}
+		} else if a.TokenFile == "" || a.KnownHosts != "" {
+			return nil, unavailable
+		}
+		if a.TokenFile != "" && !privateFile(a.TokenFile) {
+			return nil, unavailable
+		}
+		if a.APISocket != "" && (!filepath.IsAbs(a.APISocket) || a.TokenFile != "") {
+			return nil, unavailable
+		}
+		if a.CanPublish && a.TokenFile == "" && a.APISocket == "" {
+			return nil, unavailable
+		}
+	}
+	return p.Accesses, nil
+}
+func Lookup(id, repository string) (Access, error) {
+	all, e := List()
+	if e != nil {
+		return Access{}, e
+	}
+	for _, a := range all {
+		if a.ID == id && a.Repository == repository {
+			return a, nil
+		}
+	}
+	return Access{}, unavailable
+}
+func validRef(v string) bool {
+	if !ref.MatchString(v) || v == "HEAD" || strings.HasPrefix(v, "refs/") || strings.Contains(v, "..") || strings.HasSuffix(v, ".") {
+		return false
+	}
+	for _, part := range strings.Split(v, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+func ValidTarget(base, head string) bool {
+	return validRef(base) && validRef(head) && strings.HasPrefix(head, "forge/") && head != base
+}
+
+func (a Access) slug() string {
+	return strings.TrimSuffix(strings.TrimPrefix(a.Repository, "https://github.com/"), ".git")
+}
+
+// The trusted Git process gets a filename only. Disable credential storage,
+// inherited helpers, SSH agent forwarding, redirects and ambient Git settings.
+func (a Access) git(ctx context.Context, dir string, params ...string) (string, error) {
+	remote := a.Repository
+	env := []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "LANG=C"}
+	argv := []string{"-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "credential.helper=", "-c", "core.fsmonitor=false", "-c", "transfer.fsckObjects=true", "-c", "push.followTags=false"}
+	if a.SSHKey != "" {
+		remote = "git@github.com:" + a.slug() + ".git"
+		env = append(env, "GIT_ALLOW_PROTOCOL=ssh", "FS_GIT_IDENTITY="+a.SSHKey, "FS_GIT_HOSTS="+a.KnownHosts, "GIT_SSH_VARIANT=ssh", `GIT_SSH_COMMAND=/usr/bin/ssh -F /dev/null -i "$FS_GIT_IDENTITY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$FS_GIT_HOSTS" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o ConnectTimeout=6`)
+	} else {
+		env = append(env, "GIT_ALLOW_PROTOCOL=https", "FS_GIT_TOKEN_FILE="+a.TokenFile)
+		argv = append(argv, "-c", `credential.helper=!f() { if test "$1" = get; then printf 'username=x-access-token\npassword=%s\n' "$(cat "$FS_GIT_TOKEN_FILE")"; fi; }; f`)
+	}
+	for i, arg := range params {
+		if arg == "@remote" {
+			params[i] = remote
+		}
+	}
+	cmd := exec.CommandContext(ctx, "/usr/bin/git", append(argv, params...)...)
+	cmd.Env = env
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	out, e := cmd.Output()
+	if e != nil {
+		return "", unavailable
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+func (a Access) Fetch(ctx context.Context, repo, branch string) error {
+	if !validRef(branch) {
+		return ErrConflict
+	}
+	_, e := a.git(ctx, repo, "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", "@remote", "refs/heads/"+branch+":refs/heads/source")
+	return e
+}
+
+func (a Access) branch(ctx context.Context, repo string, b Binding, base, commit string, apply bool) (string, error) {
+	target := "refs/heads/" + b.Head
+	out, e := a.git(ctx, repo, "ls-remote", "--heads", "@remote", target)
+	if e != nil {
+		return "", e
+	}
+	if out == commit+"\t"+target {
+		return target + " " + commit, nil
+	}
+	if base == b.Initial && out != "" || base != b.Initial && out != base+"\t"+target {
+		return "", ErrConflict
+	}
+	if !apply {
+		return "", nil
+	}
+	if parent, e := a.git(ctx, repo, "rev-parse", "--verify", commit+"^"); e != nil || parent != base {
+		return "", ErrConflict
+	}
+	// Pin the advertised old value in a pre-push check. The ordinary Git push
+	// itself is fast-forward only and the server atomically checks the old ref.
+	_, e = a.git(ctx, repo, "push", "--no-verify", "--porcelain", "--recurse-submodules=no", "@remote", commit+":"+target)
+	return "", e
+}
+
+type point struct {
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	Repo struct {
+		FullName string `json:"full_name"`
+	} `json:"repo"`
+}
+type pull struct {
+	Number     int    `json:"number"`
+	State      string `json:"state"`
+	Head, Base point
+}
+
+func (a Access) client() *http.Client {
+	t := &http.Transport{TLSHandshakeTimeout: 6 * time.Second, ResponseHeaderTimeout: 10 * time.Second, DisableKeepAlives: true}
+	if a.APISocket != "" {
+		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", a.APISocket)
+		}
+	}
+	return &http.Client{Transport: t, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+func (a Access) api(ctx context.Context, c *http.Client, query string, body []byte, result any) error {
+	origin := "https://api.github.com"
+	if a.APISocket != "" {
+		origin = "http://localhost"
+	}
+	method := "GET"
+	if body != nil {
+		method = "POST"
+	}
+	r, e := http.NewRequestWithContext(ctx, method, origin+"/repos/"+a.slug()+"/pulls"+query, bytes.NewReader(body))
+	if e != nil {
+		return unavailable
+	}
+	if a.APISocket == "" {
+		key, err := os.ReadFile(a.TokenFile)
+		if err != nil {
+			return unavailable
+		}
+		r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(key)))
+	}
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Accept", "application/vnd.github+json")
+	res, e := c.Do(r)
+	if e != nil {
+		return unavailable
+	}
+	defer res.Body.Close()
+	if method == "POST" && res.StatusCode != 201 || method == "GET" && res.StatusCode != 200 {
+		return unavailable
+	}
+	raw, e := io.ReadAll(io.LimitReader(res.Body, 2<<20))
+	if e != nil || json.Unmarshal(raw, result) != nil {
+		return unavailable
+	}
+	return nil
+}
+func (a Access) pull(ctx context.Context, c *http.Client, b Binding, commit string, apply bool) (string, error) {
+	owner, _, _ := strings.Cut(a.slug(), "/")
+	q := url.Values{"head": {owner + ":" + b.Head}, "base": {b.Base}, "state": {"all"}, "per_page": {"2"}}
+	var prs []pull
+	if e := a.api(ctx, c, "?"+q.Encode(), nil, &prs); e != nil {
+		return "", e
+	}
+	if prs == nil || len(prs) > 1 {
+		return "", ErrConflict
+	}
+	var pr pull
+	if len(prs) == 0 {
+		if !apply {
+			return "", nil
+		}
+		data, _ := json.Marshal(map[string]string{"title": "Forge Spirits · " + b.Project, "head": b.Head, "base": b.Base, "body": "Automated delivery for " + b.Project + ". Subsequent verified commits continue on this branch."})
+		if e := a.api(ctx, c, "", data, &pr); e != nil {
+			return "", e
+		}
+	} else {
+		pr = prs[0]
+	}
+	if pr.Number <= 0 || pr.State != "open" || pr.Head.Ref != b.Head || pr.Head.Repo.FullName != a.slug() || pr.Base.Ref != b.Base || pr.Base.Repo.FullName != a.slug() {
+		return "", ErrConflict
+	}
+	if pr.Head.SHA != commit {
+		return "", unavailable
+	}
+	return "https://github.com/" + a.slug() + "/pull/" + strconv.Itoa(pr.Number) + " " + commit, nil
+}
+
+// Run executes one phase of the caller's durable receipt protocol.
+func Run(ctx context.Context, action, project, repo, head, base, commit string, apply bool) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
+	defer cancel()
+	var b Binding
+	if !filepath.IsAbs(repo) || filepath.Base(repo) != "work.git" || filepath.Base(filepath.Dir(repo)) != project || !name.MatchString(project) || !sha.MatchString(base) || !sha.MatchString(commit) ||
+		strictjson.Read(filepath.Join(filepath.Dir(repo), "github.json"), &b) != nil || b.Project != project || b.Head != head || !ValidTarget(b.Base, head) || !sha.MatchString(b.Initial) {
+		return "", ErrConflict
+	}
+	a, e := Lookup(b.AccessID, b.Repository)
+	if e != nil || !a.CanPublish {
+		return "", unavailable
+	}
+	switch action {
+	case "branch":
+		return a.branch(ctx, repo, b, base, commit, apply)
+	case "pull_request":
+		return a.pull(ctx, a.client(), b, commit, apply)
+	}
+	return "", fmt.Errorf("%w: invalid action", ErrConflict)
+}

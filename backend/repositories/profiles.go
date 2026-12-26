@@ -21,6 +21,7 @@ import (
 	"forge.local/gateway"
 	"forge.local/worker/config"
 	"forge.local/worker/delivery"
+	"forge.local/worker/gitremote"
 	"forge.local/worker/office"
 	"forge.local/worker/strictjson"
 )
@@ -48,16 +49,19 @@ type policy struct {
 	Environments []preset          `json:"environments"`
 }
 type input struct {
-	ProjectID   string   `json:"projectId"`
-	Repository  string   `json:"repository"`
-	Branch      string   `json:"branch"`
-	Environment string   `json:"environment"`
-	Check       string   `json:"check"`
-	Route       string   `json:"route"`
-	Paths       []string `json:"paths"`
-	Timeout     int      `json:"timeoutSeconds"`
+	AccessID     string   `json:"accessId,omitempty"`
+	RemoteBranch string   `json:"remoteBranch,omitempty"`
+	ProjectID    string   `json:"projectId"`
+	Repository   string   `json:"repository"`
+	Branch       string   `json:"branch"`
+	Environment  string   `json:"environment"`
+	Check        string   `json:"check"`
+	Route        string   `json:"route"`
+	Paths        []string `json:"paths"`
+	Timeout      int      `json:"timeoutSeconds"`
 }
 type profile struct {
+	Revision uint64 `json:"revision,omitempty"`
 	input
 	Commit   string `json:"commit"`
 	Delivery string `json:"deliveryBranch"`
@@ -68,6 +72,7 @@ type registration struct {
 	Key, Intent string
 }
 type registry interface {
+	WhileIdle(context.Context, string, func() error) error
 	RegisterProject(context.Context, ts.Write, string, string) (ts.Project, error)
 	ProjectRoot(context.Context, string) (string, error)
 }
@@ -172,7 +177,7 @@ func (s *Store) List(ctx context.Context) (any, error) {
 			continue
 		}
 		var rec registration
-		if strictjson.Read(filepath.Join(dir, "receipt.json"), &rec) != nil || rec.Profile.ProjectID != d.Name() || !ready(dir) {
+		if readRegistration(dir, &rec) != nil || rec.Profile.ProjectID != d.Name() || !ready(dir) {
 			return nil, ts.ErrState
 		}
 		root, e := s.tasks.ProjectRoot(ctx, d.Name())
@@ -185,7 +190,15 @@ func (s *Store) List(ctx context.Context) (any, error) {
 	for _, p := range s.cfg.Environments {
 		envs = append(envs, p.environment)
 	}
-	return map[string]any{"items": items, "environments": envs}, nil
+	aliases := []gitremote.Alias{}
+	accesses, err := gitremote.List()
+	if err != nil {
+		return nil, ts.ErrUnavailable
+	}
+	for _, a := range accesses {
+		aliases = append(aliases, a.Alias)
+	}
+	return map[string]any{"items": items, "environments": envs, "accesses": aliases}, nil
 }
 
 func ready(dir string) bool {
@@ -228,10 +241,14 @@ func put(dir, name string, v any) error {
 
 func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]any) (any, error) {
 	raw, e := json.Marshal(body)
-	var in input
-	if actor == "" || key == "" || e != nil || json.Unmarshal(raw, &in) != nil || !in.valid() {
+	var request struct {
+		input
+		Revision uint64 `json:"revision,omitempty"`
+	}
+	if actor == "" || key == "" || e != nil || json.Unmarshal(raw, &request) != nil || !request.valid() {
 		return nil, ts.ErrInvalidRequest
 	}
+	in := request.input
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	// Serialize registration across operator sessions, including after a
@@ -245,7 +262,7 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 		return nil, ts.ErrUnavailable
 	}
 	token := digest([]string{actor, key})
-	intent := digest(in)
+	intent := digest(request)
 	keyFile := ".request-" + token
 	prior, e := os.ReadFile(filepath.Join(s.root, keyFile))
 	if e == nil && string(prior) != intent {
@@ -257,8 +274,11 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 	dir := filepath.Join(s.root, in.ProjectID)
 	repo := filepath.Join(dir, "repo")
 	var rec registration
+	if request.Revision != 0 {
+		return s.edit(ctx, dir, in, request.Revision, token, intent)
+	}
 	if _, e = os.Lstat(dir); e == nil {
-		if !privateDirectory(dir) || strictjson.Read(filepath.Join(dir, "receipt.json"), &rec) != nil || rec.Intent != intent || digest(rec.Profile.input) != intent || !commitID.MatchString(rec.Profile.Commit) {
+		if !privateDirectory(dir) || readRegistration(dir, &rec) != nil || rec.Profile.Revision != 1 || rec.Intent != intent || digest(rec.Profile.input) != intent || !commitID.MatchString(rec.Profile.Commit) {
 			return nil, ts.ErrState
 		}
 	} else if errors.Is(e, os.ErrNotExist) {
@@ -269,6 +289,10 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 			return nil, ts.ErrState
 		}
 		p, e := s.selectPreset(ctx, in)
+		if e != nil {
+			return nil, e
+		}
+		access, e := checkAccess(in)
 		if e != nil {
 			return nil, e
 		}
@@ -285,11 +309,11 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 			return nil, e
 		}
 		defer os.RemoveAll(stage)
-		sha, e := snapshot(ctx, stage, source, protocol, in.Branch)
+		sha, e := snapshot(ctx, stage, source, protocol, in.Branch, access)
 		if e != nil {
 			return nil, e
 		}
-		rec = registration{profile{in, sha, "work", "ready"}, token, intent}
+		rec = registration{profile{1, in, sha, "work", "ready"}, token, intent}
 		if e = s.writeProfiles(stage, dir, p, rec); e != nil {
 			return nil, e
 		}
@@ -334,7 +358,7 @@ func (s *Store) Connect(ctx context.Context, actor, key string, body map[string]
 	return rec.Profile, nil
 }
 
-func (s *Store) writeProfiles(stage, dir string, p preset, rec registration) error {
+func (s *Store) contractor(stage, dir string, p preset, rec registration) (map[string]any, error) {
 	in := rec.Profile
 	argv := []string{s.cfg.Harness, "-isolate", "-binary", p.Binary, "-db", s.db, "-route", in.Route, "-require-catalog", "-timeout", fmt.Sprintf("%ds", in.Timeout-10)}
 	if p.Instructions != "" {
@@ -349,7 +373,7 @@ func (s *Store) writeProfiles(stage, dir string, p preset, rec registration) err
 		for _, path := range tests {
 			info, e := os.Lstat(filepath.Join(stage, "repo", path))
 			if e != nil || !info.Mode().IsRegular() || slices.Contains(in.Paths, path) {
-				return ts.ErrInvalidRequest
+				return nil, ts.ErrInvalidRequest
 			}
 		}
 	}
@@ -358,14 +382,33 @@ func (s *Store) writeProfiles(stage, dir string, p preset, rec registration) err
 		verify = append(verify, "-path", path)
 	}
 	contractor := map[string]any{"version": 1, "projectId": in.ProjectID, "repository": filepath.Join(dir, "repo"), "commit": in.Commit, "isolation": "trusted", "timeoutMs": in.Timeout * 1000, "paths": in.Paths, "argv": argv, "verifyArgv": verify, "envAllow": p.EnvAllow}
+	return contractor, nil
+}
+func (s *Store) writeProfiles(stage, dir string, p preset, rec registration) error {
+	in := rec.Profile
+	contractor, e := s.contractor(stage, dir, p, rec)
+	if e != nil {
+		return e
+	}
 	plan := delivery.Profile{Version: 1, ProjectID: in.ProjectID, Reviewer: "qa", Publisher: "release", Chain: &delivery.ChainPolicy{BaseCommit: in.Commit}, Steps: []delivery.Step{{Kind: "merge", Target: filepath.Join(dir, "work.git"), Ref: "work"}}}
+	destination := "staging"
+	if in.RemoteBranch != "" {
+		destination = "github"
+		for _, kind := range []string{"branch", "pull_request"} {
+			plan.Steps = append(plan.Steps, delivery.Step{Kind: kind, Target: plan.Steps[0].Target, Ref: in.RemoteBranch})
+		}
+		binding := gitremote.Binding{Project: in.ProjectID, AccessID: in.AccessID, Repository: in.Repository, Base: in.Branch, Head: in.RemoteBranch, Initial: in.Commit}
+		if e := put(stage, "github.json", binding); e != nil {
+			return e
+		}
+	}
 	if _, err := delivery.NewGate(dir, plan); err != nil {
 		return err
 	}
-	roster := office.Config{Policies: map[string]office.Policy{in.ProjectID: {Destinations: []string{"staging"}}}, Projects: map[string]map[string]office.Member{in.ProjectID: {
+	roster := office.Config{Policies: map[string]office.Policy{in.ProjectID: {Destinations: []string{destination}}}, Projects: map[string]map[string]office.Member{in.ProjectID: {
 		"coder": {Department: "engineering", Role: "contractor"}, "qa": {Department: "checks", Role: "acceptance"}, "release": {Department: "operations", Role: "delivery"}, "supervisor": {Department: "operations", Role: "supervisor"},
 	}}}
-	dispatch := map[string]string{"project": in.ProjectID, "contractor": "coder", "destination": "staging"}
+	dispatch := map[string]string{"project": in.ProjectID, "contractor": "coder", "destination": destination}
 	for filename, obj := range map[string]any{"receipt.json": rec, "contractor.json": contractor, "delivery.json": plan, "dispatch.json": dispatch, "roster.json": roster} {
 		if err := put(stage, filename, obj); err != nil {
 			return err

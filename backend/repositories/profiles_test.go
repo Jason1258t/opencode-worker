@@ -102,6 +102,26 @@ func TestRegistrationRecovery(t *testing.T) {
 	if strings.Contains(string(raw), base) || !strings.Contains(string(raw), sha) {
 		t.Fatal(string(raw))
 	}
+	body["revision"] = 1
+	body["timeoutSeconds"] = 200
+	for i := 0; i < 2; i++ {
+		s = open()
+		edited, err := connect("edit1")
+		must(err)
+		if edited.(profile).Revision != 2 || edited.(profile).Commit != sha || reg.writes != 1 {
+			t.Fatal("not idempotent")
+		}
+	}
+	if _, err := connect("stale"); !errors.Is(err, ts.ErrState) {
+		t.Fatal(err)
+	}
+	body["revision"] = 2
+	body["branch"] = "other"
+	if _, err := connect("move"); !errors.Is(err, ts.ErrState) {
+		t.Fatal(err)
+	}
+	body["branch"] = "source"
+	delete(body, "revision")
 	body["projectId"] = "other"
 	if _, e = connect("k"); !errors.Is(e, ts.ErrKeyReuse) {
 		t.Fatal(e)
