@@ -79,6 +79,23 @@ func TestModelMatrixAPI(t *testing.T) {
 			t.Fatal(tc, code)
 		}
 	}
+	// The collection and the matrix must respect the same per-connection grants.
+	all := p.get("/connections", "ConnectionPage")["items"].([]any)
+	if len(all) != 3 || all[0].(object)["id"] != "a" {
+		t.Fatal("owner should see all configured connections")
+	}
+	code, body, err := p.call("reader", origin, "GET", "/connections", "", "", nil)
+	must(t, err)
+	connections, err := decode(body, "ConnectionPage")
+	must(t, err)
+	if code != 200 || !reflect.DeepEqual(connections["items"], all[:1]) {
+		t.Fatal("reader should only see the granted connection")
+	}
+	code, _, err = p.call("writer", origin, "GET", "/connections", "", "", nil)
+	must(t, err)
+	if code != 403 {
+		t.Fatal("writer should not have collection access", code)
+	}
 	before := p.get(path, "ModelMatrix")["items"].([]any)
 	if len(before) != 3 || before[0].(object)["observedAt"] != nil || before[0].(object)["status"] != "unknown" || requests.Load() != 0 {
 		t.Fatal(before, requests.Load())
@@ -140,7 +157,7 @@ func TestModelMatrixAPI(t *testing.T) {
 			t.Fatal(item)
 		}
 	}
-	code, body, err := p.call("reader", origin, "GET", path, "", "", nil)
+	code, body, err = p.call("reader", origin, "GET", path, "", "", nil)
 	must(t, err)
 	view, err := decode(body, "ModelMatrix")
 	must(t, err)
