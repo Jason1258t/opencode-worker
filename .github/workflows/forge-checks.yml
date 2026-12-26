@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.1'
+          go-version: '1.27.5'
           cache: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -57,8 +57,7 @@ jobs:
           echo "FS_TEST_RECOVERY=1" >> "$GITHUB_ENV"
       - name: Install disposable JetStream for packaged recovery tests
         run: |
-          # Only the disposable broker requires the newer compiler.
-          GOTOOLCHAIN=go1.27.5 go install github.com/nats-io/nats-server/v2@v2.15.4
+          go install github.com/nats-io/nats-server/v2@v2.15.4
           test -x "$(go env GOPATH)/bin/nats-server"
           echo "FS_TEST_NATS_SERVER=$(go env GOPATH)/bin/nats-server" >> "$GITHUB_ENV"
       - name: Check panel schema, tests and API build
@@ -109,6 +108,20 @@ jobs:
           pin=$(shasum -a 256 "$out/$name/SHA256SUMS" | cut -d' ' -f1)
           python3 -IBu "$out/$name/integration/upgrade/outage.py" --bundle "$out/$name" --pin "$pin" --nats "$FS_TEST_NATS_SERVER"
 
+      - name: Check published advisories for the packaged programs and panel lock
+        if: github.event_name == 'push'
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          case "$RUNNER_OS" in
+            Linux) target=linux-amd64 ;;
+            macOS) target=darwin-arm64 ;;
+            *) exit 1 ;;
+          esac
+          slot="$RUNNER_TEMP/preview/forge-spirits-preview-$GITHUB_SHA-$target"
+          pin=$(shasum -a 256 "$slot/SHA256SUMS" | cut -d' ' -f1)
+          python3 -IB scripts/check-advisories.py --bundle "$slot" --manifest-sha256 "$pin" \
+            --govulncheck "$(go env GOPATH)/bin/govulncheck"
+
   browser:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -118,7 +131,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.1'
+          go-version: '1.27.5'
           cache: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
