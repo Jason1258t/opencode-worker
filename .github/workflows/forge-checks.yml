@@ -77,6 +77,17 @@ jobs:
       - name: Restore both local Git chains
         if: runner.os == 'Linux'
         run: python3 -I -B -u integration/chain/run.py --restore
+      - name: Check the Linux preview against its source and manifest
+        if: runner.os == 'Linux'
+        run: |
+          out="$RUNNER_TEMP/preview"
+          scripts/preview.sh linux-amd64 "$out"
+          (cd "$out" && sha256sum -c SHA256SUMS)
+          name="forge-spirits-preview-$GITHUB_SHA-linux-amd64"
+          pin=$(tar -xOzf "$out/$name.tar.gz" "$name/SHA256SUMS" | sha256sum | cut -d' ' -f1)
+          tar --no-same-owner -xzf "$out/$name.tar.gz" -C "$out"
+          python3 -IB deploy/linux/verify-preview.py "$out/$name" --source "$GITHUB_SHA" --manifest-sha256 "$pin"
+          grep -Fx "tree=$(git rev-parse 'HEAD^{tree}')" "$out/$name/BUILD"
 
   browser:
     runs-on: ubuntu-24.04

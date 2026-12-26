@@ -37,6 +37,8 @@ mkdir "$bundle"
 )
 # Never bundle untracked operator profiles or the host's data directory.
 cp -R deploy "$bundle/"
+mkdir -p "$bundle/docs/github-app"
+cp docs/github-app/acceptance.png docs/github-app/acceptance.svg "$bundle/docs/github-app/"
 cp README.md "$bundle/"
 # Include user and operations guides with their relative paths intact.
 find . -type f -name '*.md' ! -name AGENTS.md ! -name SKILL.md -print >"$tmp/guides"
