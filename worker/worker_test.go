@@ -72,7 +72,11 @@ func TestRecoveryAfterCommit(t *testing.T) {
 	if !w.Status().Paused || w.durable.Attempts[0].Due != first.Due || w.durable.Attempts[0].Workspace != first.Workspace {
 		t.Fatal("changed budget or workspace")
 	}
-	time.Sleep(time.Until(first.Due) + 100*time.Millisecond)
+	// Both attempts must be due. Under load the second start may lag
+	// the first by more than a fixed scheduling allowance.
+	for _, a := range w.durable.Attempts {
+		time.Sleep(time.Until(a.Due))
+	}
 	must(t, w.tick(ctx))
 	if remote.calls != 2 || w.durable.Attempts[0].Status != "unknown" {
 		t.Fatal(remote.calls)

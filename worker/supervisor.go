@@ -87,7 +87,7 @@ func (a *attempt) hold(w *Worker) error {
 }
 func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	if a.Stage == "interrupted" {
-		return nil
+		return a.recoverUnstarted(ctx, w)
 	}
 	if a.Git != nil && a.Stage == "running" {
 		return s.poll(w, a)
@@ -103,6 +103,9 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		var ok bool
 		binding, ok = a.binding(ctx, w)
 		if !ok {
+			if ctx.Err() != nil && a.unstarted() {
+				return a.hold(w)
+			}
 			if a.Git.DeliveryID != "" || s.projectsDir != "" {
 				return a.interrupt(w)
 			}
@@ -123,6 +126,9 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	r, e := w.provisioner.execution.Lookup(ctx, c.Key, c.Generation, c.AttemptID)
 	if e != nil {
 		return a.hold(w)
+	}
+	if r.Status == "unknown" && a.unstarted() {
+		return a.interrupt(w)
 	}
 	if r.Status == "absent" && a.Stage == "claim" {
 		a.Stage = "absent"

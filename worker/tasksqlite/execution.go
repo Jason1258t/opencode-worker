@@ -159,3 +159,36 @@ func (s *Store) Lookup(ctx context.Context, k t.Key, generation uint64, attempt 
 	}
 	return r, nil
 }
+
+// FailUnstarted is a local recovery capability for the exclusive worker.
+// The caller proves no launch from its checkpoint. The store can only
+// fail this exact expired claim. It cannot grant work or unblock dependants.
+func (s *Store) FailUnstarted(ctx context.Context, w t.Write, c t.Claim) (t.Task, error) {
+	if s.owner == "" || !s.authorized(w, c) {
+		return t.Task{}, t.ErrState
+	}
+	return write(ctx, s, w, []any{"fail-unstarted", c}, func(tx *sql.Tx) (t.Task, error) {
+		g, o, err := readGrant(ctx, tx, c.AttemptID)
+		if err != nil {
+			return t.Task{}, err
+		}
+		if g.Claim != c || o != nil || g.Fence == "" || g.ValidUntil.IsZero() || time.Now().Before(g.ValidUntil) {
+			return t.Task{}, t.ErrState
+		}
+		cards, err := load(tx, c.ProjectID)
+		if err != nil {
+			return t.Task{}, err
+		}
+		v := cards[c.TaskID]
+		if v.Status != "running" || v.Revision != c.ExpectedRevision+1 || v.Generation != c.Generation {
+			return t.Task{}, t.ErrState
+		}
+		raw, _ := json.Marshal(t.Outcome{Status: "failed", ReportID: "r" + c.AttemptID})
+		if _, err = tx.Exec("UPDATE grants SET outcome=? WHERE attempt=?", raw, c.AttemptID); err != nil {
+			return t.Task{}, err
+		}
+		v.Status = "failed"
+		v.Revision++
+		return v, cards.persist(tx, v, false)
+	})
+}
