@@ -1,0 +1,16 @@
+apiVersion: forge.spirits/v1
+worker:
+  id: home
+  dataDir: ./data
+  maxContractors: 2
+  initiallyPaused: false
+tasks:
+  driver: sqlite
+  path: tasks.db
+history:
+  driver: sqlite
+  path: history.db
+artifacts:
+  driver: local
+  directory: artifacts
+modules: []
