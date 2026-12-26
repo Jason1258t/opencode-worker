@@ -98,6 +98,29 @@ export const observations: Observation[] = [
     failed: 2,
   },
 ]
+export function seedChecks(connections: Connection[]): ModelEntry[] {
+  const now = Date.now()
+  const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString()
+  return connections
+    .filter((c) => c.enabled)
+    .map((c) => ({
+      connectionId: c.id,
+      model: c.model,
+      harnesses: c.harnesses,
+      enabled: c.enabled,
+      observedAt: c.id === 'forge' ? at(-1440) : at(-30),
+      status: c.id === 'forge' ? 'stale' : 'listed',
+      detail: c.id === 'forge' ? 'Нужна новая проверка.' : 'Модель найдена в каталоге.',
+      inference:
+        c.id === 'forge'
+          ? [
+              { harness: 'opencode', status: 'success', observedAt: at(-5), retryAfter: null },
+              { harness: 'deepseek', status: 'unknown', observedAt: at(-8), retryAfter: null },
+            ]
+          : [{ harness: 'claude-code', status: 'error', observedAt: at(-2), retryAfter: at(28) }],
+    }))
+}
+
 export function demoMatrix(items: Connection[], checks: ModelEntry[]) {
   return {
     items: items.map(({ id, model, enabled, harnesses }) => {
@@ -107,6 +130,7 @@ export function demoMatrix(items: Connection[], checks: ModelEntry[]) {
         model,
         enabled,
         harnesses,
+        inference: checked?.inference,
         observedAt: checked?.observedAt ?? null,
         status: !enabled ? 'disabled' : (checked?.status ?? 'unknown'),
         detail:
@@ -152,9 +176,11 @@ export function routeLibrary(
         : 'Переменная окружения не задана на сервере.',
       latencyMs: ok ? 143 : 0,
     }
+    const inference = checks.find((x) => x.connectionId === id)?.inference
     forget()
     checks.push({
       connectionId: id,
+      inference,
       model: old.model,
       harnesses: old.harnesses,
       enabled: old.enabled,

@@ -1,10 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Check, FlaskConical, Minus, RefreshCw, Search, Table2 } from 'lucide-react'
 import { api } from './api'
 import { harnessName, harnessNames, type Connection } from './library'
 import { HarnessSelect, ModuleError, useCatalogProbe } from './libraryUi'
-import { catalogStates, type ModelEntry } from './matrix'
+import { catalogStates, inferenceStates, routeView, type ModelEntry } from './matrix'
 import { demo, Problem } from './types'
 import { ErrorBox, Loading, Select } from './ui'
 import s from './style.module.css'
@@ -40,18 +40,61 @@ function Probe({ item, detail }: { item?: Connection; detail: string }) {
 
 const when = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'medium' })
 
+function LocalTime({ value }: { value: string }) {
+  return (
+    <time dateTime={value} title={value}>
+      {when.format(new Date(value))}
+    </time>
+  )
+}
+
+function Calls({ calls }: Pick<ReturnType<typeof routeView>, 'calls'>) {
+  if (!calls.length) return <span data-color="muted">Нет наблюдений</span>
+  return calls.map((call) => {
+    const [label, color] = inferenceStates[call.status]
+    return (
+      <div key={call.harness} className={c.call}>
+        <div>
+          <b>{harnessName(call.harness)}</b> <strong data-color={color}>{label}</strong>
+        </div>
+        <LocalTime value={call.observedAt} />
+        {call.retryAfter && (
+          <div className={c.retry} data-color={call.excluded ? 'orange' : 'muted'}>
+            {call.excluded ? 'Исключён до' : 'Срок исключения истёк'}{' '}
+            <LocalTime value={call.retryAfter} />
+          </div>
+        )}
+      </div>
+    )
+  })
+}
+
+// Expire a displayed exclusion locally without polling or retrying a model call.
+function useExclusionClock(rows: ModelEntry[]) {
+  const [, tick] = useState(0)
+  const now = Date.now()
+  let next = Infinity
+  for (const row of rows) {
+    for (const call of row.inference ?? []) {
+      if (!call.retryAfter) continue
+      const end = Date.parse(call.retryAfter)
+      if (end > now) next = Math.min(next, end)
+    }
+  }
+  useEffect(() => {
+    if (!Number.isFinite(next)) return
+    const timer = setTimeout(() => tick((n) => n + 1), Math.min(next - Date.now(), 2_147_483_647))
+    return () => clearTimeout(timer)
+  }, [next, now])
+  return now
+}
+
 function Catalog({ row }: { row: ModelEntry }) {
   const [label, color] = catalogStates[row.status]
   return (
     <>
       <strong data-color={color}>{label}</strong>
-      {row.observedAt ? (
-        <time dateTime={row.observedAt} title={row.observedAt}>
-          {when.format(new Date(row.observedAt))}
-        </time>
-      ) : (
-        <small>Нет времени проверки</small>
-      )}
+      {row.observedAt ? <LocalTime value={row.observedAt} /> : <small>Нет времени проверки</small>}
       {row.detail && <p>{row.detail}</p>}
     </>
   )
@@ -63,18 +106,24 @@ export function ModelMatrix() {
   const [text, search] = useState('')
   const [cli, choose] = useState('')
   const [status, filter] = useState('')
+  const [outcome, setOutcome] = useState('')
   const rows = matrix.data ?? []
-  const columns = Array.from(
+  const now = useExclusionClock(rows)
+  const harnesses = Array.from(
     new Set([...Object.keys(harnessNames), ...rows.flatMap((row) => row.harnesses)]),
   )
-  const visible = rows.filter(
-    (row) =>
-      (!cli || row.harnesses.includes(cli)) &&
-      (!status || row.status === status) &&
-      [row.connectionId, row.model].some((value) =>
-        value.toLowerCase().includes(text.trim().toLowerCase()),
-      ),
-  )
+  const visible = rows
+    .filter(
+      (row) =>
+        (!cli || row.harnesses.includes(cli)) &&
+        (!status || row.status === status) &&
+        [row.connectionId, row.model].some((value) =>
+          value.toLowerCase().includes(text.trim().toLowerCase()),
+        ),
+    )
+    .map((row) => routeView(row, cli, now))
+    .filter((view) => !outcome || (outcome === 'success' ? view.successful : view.excluded))
+    .sort((a, b) => a.priority - b.priority || b.lastSuccess - a.lastSuccess)
   function refresh() {
     void matrix.refetch()
     void library.refetch()
@@ -97,7 +146,7 @@ export function ModelMatrix() {
           Обновить матрицу
         </button>
       </div>
-      <div className={c.filters}>
+      <div className={`${c.filters} ${c.matrixFilters}`}>
         <label className={s.search}>
           <Search />
           <input
@@ -108,7 +157,7 @@ export function ModelMatrix() {
             onChange={(e) => search(e.target.value)}
           />
         </label>
-        <HarnessSelect value={cli} change={choose} options={columns} />
+        <HarnessSelect value={cli} change={choose} options={harnesses} />
         <Select
           label="Состояние каталога"
           value={status}
@@ -121,6 +170,18 @@ export function ModelMatrix() {
               {label}
             </option>
           ))}
+        </Select>
+        <Select
+          label="Вызовы модели"
+          value={outcome}
+          onChange={setOutcome}
+          content={
+            outcome === 'success' ? 'С успехом' : outcome === 'excluded' ? 'Исключены' : 'Все вызовы'
+          }
+        >
+          <option value="">Все вызовы</option>
+          <option value="success">С успехом</option>
+          <option value="excluded">Исключены</option>
         </Select>
       </div>
       {matrix.error ? (
@@ -138,6 +199,7 @@ export function ModelMatrix() {
                 search('')
                 choose('')
                 filter('')
+                setOutcome('')
               }}
             >
               Сбросить фильтры
@@ -149,8 +211,8 @@ export function ModelMatrix() {
       ) : (
         <>
           <p className={c.legend}>
-            Время местное. Обновление читает сохранённые данные. Проверка запрашивает каталог без
-            генерации.
+            Сначала идут подключения с успешным вызовом выбранного CLI, от новых к старым. Исключённые и
+            выключенные — в конце. Сортировка не меняет маршруты. Время местное.
           </p>
           {library.error && <ErrorBox error={library.error} retry={library.refetch} />}
           <div className={c.matrix}>
@@ -158,17 +220,13 @@ export function ModelMatrix() {
               <thead>
                 <tr>
                   <th scope="col">Модель и подключение</th>
-                  {columns.map((h) => (
-                    <th key={h} scope="col">
-                      {harnessName(h)}
-                    </th>
-                  ))}
+                  <th scope="col">Совместимость</th>
                   <th scope="col">Каталог и время проверки</th>
-                  <th scope="col">Проверка</th>
+                  <th scope="col">Последний вызов модели по CLI</th>
                 </tr>
               </thead>
               <tbody>
-                {visible.map((row) => {
+                {visible.map(({ row, calls }) => {
                   const item = library.error
                     ? undefined
                     : library.data?.find((x) => x.id === row.connectionId && x.model === row.model)
@@ -179,29 +237,39 @@ export function ModelMatrix() {
                         <code>{row.connectionId}</code>
                         <small>{row.enabled ? 'Подключение включено' : 'Подключение выключено'}</small>
                       </th>
-                      {columns.map((h) => {
-                        const supported = row.harnesses.includes(h)
-                        const Icon = supported ? Check : Minus
-                        return (
-                          <td key={h} className={c.compatible}>
-                            <span>{harnessName(h)}</span>
-                            <Icon
-                              role="img"
-                              aria-label={supported ? 'Совместимо' : 'Несовместимо'}
-                              data-color={supported ? 'green' : 'muted'}
-                            />
-                          </td>
-                        )
-                      })}
-                      <td className={c.catalog}>
-                        <Catalog row={row} />
+                      <td className={c.compatible}>
+                        <span className={c.mobileTitle}>Совместимость</span>
+                        <div>
+                          {harnesses.map((h) => {
+                            const supported = row.harnesses.includes(h)
+                            const Icon = supported ? Check : Minus
+                            return (
+                              <span key={h} data-selected={h === cli}>
+                                <span>{harnessName(h)}</span>
+                                <Icon
+                                  role="img"
+                                  aria-label={supported ? 'Совместимо' : 'Несовместимо'}
+                                  data-color={supported ? 'green' : 'muted'}
+                                />
+                              </span>
+                            )
+                          })}
+                        </div>
                       </td>
-                      <td className={c.probe}>
-                        {library.isPending ? (
-                          <Loading />
-                        ) : (
-                          <Probe key={item?.revision} item={item} detail={row.detail} />
-                        )}
+                      <td className={c.catalog}>
+                        <span className={c.mobileTitle}>Каталог и время проверки</span>
+                        <Catalog row={row} />
+                        <div className={c.probe}>
+                          {library.isPending ? (
+                            <Loading />
+                          ) : (
+                            <Probe key={item?.revision} item={item} detail={row.detail} />
+                          )}
+                        </div>
+                      </td>
+                      <td className={c.inference}>
+                        <span className={c.mobileTitle}>Последний вызов модели по CLI</span>
+                        <Calls calls={calls} />
                       </td>
                     </tr>
                   )

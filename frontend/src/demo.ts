@@ -1,7 +1,13 @@
-import type { ModelEntry } from './matrix'
 import type { Route } from './routeSettings'
 import { demoOffice } from './demoOffice'
-import { seedLibrary, demoMatrix, routeLibrary, operatorRoutes, observations } from './demoLibrary'
+import {
+  seedChecks,
+  seedLibrary,
+  demoMatrix,
+  routeLibrary,
+  operatorRoutes,
+  observations,
+} from './demoLibrary'
 import fixture from '../../contracts/fixtures/panel.json'
 import live from '../../contracts/fixtures/live-stream.json'
 import {
@@ -127,12 +133,13 @@ function seed(empty: boolean) {
     for (const task of tasks) if (task.status === 'running') task.status = 'queued'
     attempts.splice(0, attempts.length, ...attempts.filter((a) => a.status !== 'running'))
   }
+  const connections = seedLibrary()
   return {
     tasks,
     workers,
     attempts,
-    connections: seedLibrary(),
-    checks: [] as ModelEntry[],
+    connections,
+    checks: seedChecks(connections),
     routes: [] as Route[],
     seq: 10,
     changes: [] as {

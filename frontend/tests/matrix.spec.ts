@@ -170,13 +170,17 @@ test('matrix · demo check in library updates matrix and changing the connection
   await expect(card).toContainText('Проверка пройдена')
   await button(page, 'Матрица моделей').click()
   await expect(table(page)).toContainText('В каталоге')
+  await expect(table(page)).toContainText('Успешно')
+  await expect(table(page)).toContainText('Исключён до')
   await button(page, 'Библиотека').click()
   await card.getByRole('button', { name: 'Изменить' }).click()
   await page.getByLabel('Модель', { exact: true }).fill('updated')
   await button(page, 'Сохранить').click()
   await expect(card).toContainText('updated')
   await button(page, 'Матрица моделей').click()
-  await expect(table(page).getByRole('row').filter({ hasText: 'updated' })).toContainText('Нет данных')
+  const updated = table(page).getByRole('row').filter({ hasText: 'updated' })
+  await expect(updated).toContainText('Нет данных')
+  await expect(updated).toContainText('Нет наблюдений')
 })
 
 test('matrix · lost probe reply triggers readback without another test or fabricated success', async ({
@@ -206,4 +210,93 @@ test('matrix · lost probe reply triggers readback without another test or fabri
   await button(page, 'Обновить матрицу').click()
   await expect(button(page, 'Обновить матрицу')).toBeEnabled()
   expect(checks).toBe(1)
+})
+
+test('matrix · last calls, CLI-specific ordering, exclusions and legacy rows', async ({ page }) => {
+  const success = { harness: 'opencode', status: 'success' as const, observedAt: time, retryAfter: null }
+  const retryAfter = '2026-12-25T10:16:00Z'
+  await page.clock.install({ time: new Date('2026-12-25T10:13:00Z') })
+  const items: ModelEntry[] = [
+    { ...entry, connectionId: 'off', enabled: false, status: 'disabled', inference: [success] },
+    { ...entry, connectionId: 'legacy', status: 'listed', observedAt: time, detail: 'Модель найдена' },
+    { ...entry, connectionId: 'slow', inference: [{ ...success, status: 'error', retryAfter }] },
+    { ...entry, connectionId: 'older', inference: [success] },
+    {
+      ...entry,
+      status: 'stale',
+      detail: 'Проверьте каталог',
+      observedAt: time,
+      harnesses: profile.harnesses,
+      inference: [
+        { ...success, harness: 'deepseek', observedAt: '2026-12-25T10:12:00Z' },
+        { ...success, status: 'unknown', retryAfter },
+      ],
+    },
+  ]
+  let reads = 0
+  await page.route('**/api/v1/model-matrix', (r) => {
+    reads++
+    return r.fulfill({ json: { items } })
+  })
+  await open(page)
+  const matrix = table(page)
+  const ids = matrix.locator('tbody code')
+  await expect(ids).toHaveText(['writer', 'older', 'legacy', 'slow', 'off'])
+  const writer = matrix.getByRole('row').filter({ hasText: 'writer' })
+  await expect(writer).toContainText('Данные устарели')
+  await expect(writer).toContainText('Успешно')
+  await expect(writer).toContainText('Исход неизвестен')
+  await expect(writer).toContainText(/Исключён до 25\.12\.(20)?26, 13:16:00/)
+  await expect(matrix.getByRole('row').filter({ hasText: 'legacy' })).toContainText('Нет наблюдений')
+  await expect(matrix).toContainText('Ошибка')
+  await page.setViewportSize({ width: 320, height: 760 })
+  for (const element of [page.getByRole('main'), matrix, writer]) {
+    expect(await element.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2)
+  }
+  await page.getByLabel('Состояние каталога').selectOption('stale')
+  for (const label of ['Фильтр по harness', 'Состояние каталога', 'Вызовы модели']) {
+    const overflow = await page.getByLabel(label).evaluate((el) => {
+      const field = el.closest('label')!
+      return field.scrollWidth - field.clientWidth
+    })
+    expect(overflow).toBeLessThan(2)
+  }
+  await page.getByLabel('Состояние каталога').selectOption('')
+  const outcome = page.getByLabel('Вызовы модели')
+  await outcome.selectOption('success')
+  await expect(ids).toHaveText(['writer', 'older'])
+  await page.getByLabel('Фильтр по harness').selectOption('opencode')
+  await expect(ids).toHaveText(['older'])
+  await outcome.selectOption('excluded')
+  await expect(ids).toHaveText(['slow', 'writer'])
+  await expect(writer).not.toContainText('Успешно')
+  await page.clock.fastForward(180001)
+  await expect(page.getByText('Нет совпадений')).toBeVisible()
+  await outcome.selectOption('')
+  await expect(writer).toContainText('Срок исключения истёк')
+  await expect(writer).toContainText('Исход неизвестен')
+  expect(reads).toBe(1)
+})
+
+test('matrix · malformed inference hides the previous success until a valid refresh', async ({
+  page,
+}) => {
+  let reads = 0
+  await page.route('**/api/v1/model-matrix', (r) => {
+    const call = {
+      harness: 'opencode',
+      status: 'success',
+      observedAt: time,
+      retryAfter: ++reads === 2 ? 'bad' : null,
+    }
+    return r.fulfill({ json: { items: [reads > 2 ? entry : { ...entry, inference: [call] }] } })
+  })
+  await open(page)
+  await expect(table(page)).toContainText('Успешно')
+  await button(page, 'Обновить матрицу').click()
+  await expect(page.getByRole('alert')).toContainText('Некорректный ответ')
+  await expect(table(page)).toHaveCount(0)
+  await button(page, 'Повторить').click()
+  await expect(table(page)).toContainText('Нет наблюдений')
+  await expect(table(page)).not.toContainText('Успешно')
 })
