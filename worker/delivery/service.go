@@ -236,14 +236,25 @@ func (s Service) Reconcile(ctx context.Context, p Profile, o DeliveryOrder, acto
 	return s.run(ctx, p, o, actor, "", true)
 }
 
-func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, path string, readOnly bool) (Record, error) {
+func (o DeliveryOrder) authorizedPlan(p Profile, actor string) bool {
 	if !o.authorized(p, actor, p.Publisher) || !id.MatchString(o.AcceptanceID) || o.ID == o.AcceptanceID || len(o.Actions) != len(p.Steps) {
-		return Record{}, ErrDenied
+		return false
 	}
 	for i, step := range p.Steps {
 		if o.Actions[i] != step.Kind {
-			return Record{}, ErrDenied
+			return false
 		}
+	}
+	return true
+}
+
+func (o DeliveryOrder) operationID(kind string) string {
+	return sum([]byte(o.ProjectID + "/" + o.AcceptanceID + "/" + o.ID + "/" + kind))
+}
+
+func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, path string, readOnly bool) (Record, error) {
+	if !o.authorizedPlan(p, actor) {
+		return Record{}, ErrDenied
 	}
 	return s.withRecord(p.ProjectID, o.AcceptanceID, func(r *Record, save func() error) error {
 		d := r.Decision
@@ -274,7 +285,7 @@ func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, pat
 			}
 			r.Delivery = &o
 			for _, step := range p.Steps {
-				key := sum([]byte(p.ProjectID + "/" + o.AcceptanceID + "/" + o.ID + "/" + step.Kind))
+				key := o.operationID(step.Kind)
 				r.Receipts = append(r.Receipts, st.Receipt{Kind: step.Kind, OperationID: key, Status: "pending"})
 			}
 			if err := save(); err != nil {
