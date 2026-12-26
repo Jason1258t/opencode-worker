@@ -1334,9 +1334,9 @@ dialog > p {
 .pending code {
   overflow-wrap: anywhere;
 }
-@media (max-width: 1300px) {
+@media (max-width: 1320px) {
   .header nav {
-    gap: 6px;
+    gap: 4px;
     margin-left: 0;
   }
   .header nav button {
@@ -1345,14 +1345,14 @@ dialog > p {
     font-size: 13px;
   }
   .header {
-    gap: 12px;
+    gap: 10px;
   }
   .header .select:first-of-type {
     max-width: 165px;
     padding-left: 12px;
   }
 }
-@media (max-width: 1130px) {
+@media (max-width: 1180px) {
   .header nav button svg {
     display: none;
   }
@@ -1363,7 +1363,11 @@ dialog > p {
     max-width: 145px;
   }
 }
-@media (max-width: 920px) {
+@media (max-width: 970px) {
+  .header nav button {
+    padding-inline: 3px;
+    font-size: 12px;
+  }
   .header .brand span {
     display: none;
   }
@@ -1385,5 +1389,11 @@ dialog > p {
   .header .select:first-of-type {
     max-width: 34vw;
     padding-left: 4px;
+  }
+}
+@media (max-width: 390px) {
+  .header nav button {
+    font-size: clamp(10px, 2.77vw, 11px);
+    letter-spacing: -0.25px;
   }
 }

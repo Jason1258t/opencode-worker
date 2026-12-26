@@ -1,3 +1,4 @@
+import { operationsSnapshot, type Operations } from './operations'
 import {
   connection,
   observation,
@@ -159,6 +160,7 @@ const task = (p: string, t: string) => tasks(p) + '/' + id(t)
 const worker = (w: string) => '/workers/' + id(w)
 export const commandSlot = (w: string) => 'forge:' + mode + worker(w) + '/commands'
 export const api = {
+  operationsSummary: async () => operationsSnapshot(await read<Operations>('/operations')),
   connections: async () => (await read<{ items: Connection[] }>('/connections')).items.map(connection),
   analytics: async () => (await read<{ items: Observation[] }>('/analytics')).items.map(observation),
   saveConnection: async (name: string, config: Settings) =>

@@ -1,3 +1,4 @@
+import { demoOffice } from './demoOffice'
 import { seedLibrary, routeLibrary, observations } from './demoLibrary'
 import fixture from '../../contracts/fixtures/panel.json'
 import live from '../../contracts/fixtures/live-stream.json'
@@ -289,6 +290,7 @@ export function createDemo(
     const [, kind, p, resource, t, action] = path.split('/')
     if (kind === 'connections')
       return routeLibrary((db.connections ??= seedLibrary()), p, resource, write)
+    if (kind === 'operations' && !write) return demoOffice(scenario === 'empty')
     if (kind === 'analytics') return { items: observations }
     if (kind === 'projects') {
       if (!p) return page(projects)

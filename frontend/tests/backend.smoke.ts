@@ -23,3 +23,12 @@ test('Go Backend · empty project, create, queue and observe project stream in a
   await expect(observer.getByRole('article')).toContainText('В очереди')
   await expect(observer.getByRole('article')).toContainText('Поколение очереди 1')
 })
+
+test('Go Backend · office is unavailable without an operations provider', async ({ page }) => {
+  await page.goto('/')
+  const response = page.waitForResponse((r) => r.url().endsWith('/api/v1/operations'))
+  await page.getByRole('button', { name: 'Офис', exact: true }).click()
+  expect([404, 503]).toContain((await response).status())
+  await expect(page.getByText('Модуль недоступен')).toBeVisible({ timeout: 10000 })
+  await expect(page.getByText('ORD-217')).toHaveCount(0)
+})

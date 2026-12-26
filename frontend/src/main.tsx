@@ -1,7 +1,17 @@
+import { Office } from './Office'
 import { createRoot } from 'react-dom/client'
 import { useEffect, useState } from 'react'
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
-import { FlaskConical, Layers3, ListTodo, Plus, Users, Network, ChartNoAxesColumn } from 'lucide-react'
+import {
+  Building2,
+  FlaskConical,
+  Layers3,
+  ListTodo,
+  Plus,
+  Users,
+  Network,
+  ChartNoAxesColumn,
+} from 'lucide-react'
 import '@fontsource-variable/manrope'
 import '@fontsource/ibm-plex-mono/latin-400.css'
 import '@fontsource/ibm-plex-mono/cyrillic-400.css'
@@ -99,7 +109,7 @@ function Workspace({
   select: (id: string) => void
 }) {
   const p = project?.projectId ?? ''
-  const [section, view] = useState<'tasks' | 'workers' | 'connections' | 'analytics'>('tasks')
+  const [section, view] = useState<'tasks' | 'workers' | 'connections' | 'analytics' | 'office'>('tasks')
   const workspace = section === 'tasks' || section === 'workers'
   const client = useQueryClient()
   const tasks = useQuery({
@@ -236,6 +246,10 @@ function Workspace({
             <Users />
             Исполнители
           </button>
+          <button aria-pressed={section === 'office'} onClick={() => view('office')}>
+            <Building2 />
+            Офис
+          </button>
           <button aria-pressed={section === 'connections'} onClick={() => view('connections')}>
             <Network />
             Подключения
@@ -274,7 +288,9 @@ function Workspace({
         )}
       </header>
       <Pending />
-      {section === 'connections' ? (
+      {section === 'office' ? (
+        <Office />
+      ) : section === 'connections' ? (
         <Connections />
       ) : section === 'analytics' ? (
         <Analytics />
