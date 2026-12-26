@@ -1,5 +1,5 @@
 #!/bin/sh
-# Real local CLIs. Two disposable databases, no hosted provider.
+# Real local CLIs. Three disposable databases, no hosted provider.
 set -eu
 cd "$(dirname "$0")"
 umask 077
@@ -18,6 +18,15 @@ sql(){ psql -X -q -v ON_ERROR_STOP=1 -U admin -h "$profile" "$@"; }
 sql postgres -c 'create role anon nologin; create role authenticated nologin'
 sql postgres -c 'create database tasks'
 sql postgres -c 'create database stats'
+sql postgres -c 'create database office'
+sql office -f ../worker/office/postgres.sql
+sql office <<'SQL'
+create role fs_office login;
+grant forge_office_runtime to fs_office;
+create role fs_office_panel login;
+grant forge_office_reader to fs_office_panel;
+SQL
+export FS_OFFICE_PANEL_DB="host=$profile user=fs_office_panel dbname=office sslmode=disable"
 sql tasks -f ../taskpg/schema.sql
 sql stats -f ../analytics/schema.sql
 sql tasks -f supabase/tasks-v1.sql
@@ -47,3 +56,7 @@ git -C "$profile/project" add README
 git -C "$profile/project" -c user.email=fixture@invalid -c user.name=Fixture -c commit.gpgsign=false commit -qm fixture
 export FS_OPENCODE="$(command -v opencode)"
 node project.cjs "$profile"
+test ! -e "$profile/office/office.db"
+approved=$(sql office -Atc "select count(*) from forge_office.orders where body->>'state'='approved'")
+test "$approved" = 2
+echo 'PASS PostgreSQL Office runtime and separate dashboard reader, no SQLite fallback'

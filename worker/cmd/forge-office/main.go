@@ -31,6 +31,8 @@ func decode(in io.Reader, into any, limit int64) error {
 
 func run(args []string, in io.Reader, out io.Writer) error {
 	flags := flag.NewFlagSet("forge-office", flag.ContinueOnError)
+	var db ledger
+	flags.Func("office-dsn-env", "environment variable name for the PostgreSQL office runtime DSN", db.selectPostgres)
 	dir := flags.String("dir", "", "private office directory")
 	cfg := flags.String("config", "", "operator roster JSON")
 	prompt := flags.Bool("prompt", false, "emit just one running assignment for forge-harness stdin")
@@ -44,11 +46,14 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	if flags.NArg() != 0 || *dir == "" || *actor == "" || *cfg == "" {
 		return office.ErrInvalid
 	}
+	if err := db.validate(); err != nil {
+		return err
+	}
 	if *plan != "" {
 		if *prompt || (*interval != 0 && *interval < time.Second) || (*cache != "" && *interval != 0) {
 			return office.ErrInvalid
 		}
-		return dispatchLoop(*dir, *cfg, *plan, *actor, *cache, *interval, in, out)
+		return db.dispatchLoop(*dir, *cfg, *plan, *actor, *cache, *interval, in, out)
 	}
 	if *interval != 0 || *cache != "" {
 		return office.ErrInvalid
@@ -72,16 +77,16 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	} else if err = decode(in, &req, 64<<10); err != nil {
 		return err
 	}
-	store, err := office.Open(*dir, settings)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	store, err := db.open(ctx, *dir, settings)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
 	result, err := store.Do(ctx, *actor, req)
 	if err != nil {
-		return err
+		return db.safe(err)
 	}
 	if *prompt {
 		if result.Context == nil || len(result.Context.Work) != 1 {

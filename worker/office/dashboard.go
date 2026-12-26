@@ -11,7 +11,11 @@ func (s *Store) Dashboard(ctx context.Context, project string) ([]Order, error) 
 	if _, ok := s.cfg.Projects[project]; !ok {
 		return nil, ErrDenied
 	}
-	rows, err := s.db.QueryContext(ctx, "select body from orders where project=? order by rowid desc limit 200", project)
+	q := "select body from orders where project=$1 order by rowid desc limit 200"
+	if s.reader {
+		q = "select body from dashboard where project=$1 order by rowid desc limit 200"
+	}
+	rows, err := s.db.QueryContext(ctx, q, project)
 	if err != nil {
 		return nil, err
 	}

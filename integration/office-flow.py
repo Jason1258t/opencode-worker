@@ -28,15 +28,20 @@ def run(root):
                GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     tools = Path.cwd()
     ledger = root / "office"
+    storage = []
     if len(sys.argv) == 5:
         folder = Path(sys.argv[1]).resolve().parent
         check(folder.parent == Path("/tmp").resolve() and folder.name.startswith("forgeproject.") and
               folder.stat().st_uid == os.getuid() and folder.stat().st_mode & 0o077 == 0,
               "expected private project test directory")
         ledger = folder / "office"
+        storage = ["-office-dsn-env", "FS_OFFICE_DB"]
 
     def call(*args, stdin=b"", code=0, discard=False, expected_error=None):
-        result = subprocess.run(args, cwd=root, env=env, input=stdin,
+        child = env
+        if storage and args[0] == tools / "forge-office":
+            child = dict(env, FS_OFFICE_DB=f"host={folder} user=fs_office dbname=office sslmode=disable")
+        result = subprocess.run(args, cwd=root, env=child, input=stdin,
                                 stdout=subprocess.DEVNULL if discard else subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=30)
         check(result.returncode == code,
@@ -53,7 +58,7 @@ def run(root):
         req = dict(project="site", action=action, id=order_id, **kwargs)
         if action != "show":
             req["key"] = f"{order_id}-{action}"
-        data = call(tools / "forge-office", "-dir", ledger,
+        data = call(tools / "forge-office", "-dir", ledger, *storage,
                     "-config", tools / "roster.json", "-actor", actor,
                     stdin=json.dumps(req).encode(), code=code,
                     expected_error=b"office: access denied" if code else None)

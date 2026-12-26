@@ -25,6 +25,28 @@ go run ./cmd/forge-backend-shared -local-user -data-dir "$profile/data" -tasks p
 
 В этом режиме каталог задач принадлежит PostgreSQL. Локальная backend.db хранит проекции и команды. Для общего доступа к файлам нужен тот же каталог artifacts/. Не переключайте существующий профиль Worker на другой набор задач. При недоступности PostgreSQL автоматического перехода на SQLite нет. Проверка `go test -v -count=1 -run TestSharedProfile ./cmd/forge-backend-shared` использует настоящий Worker через Ports в тестовом процессе и HTTP-запросы панели. Драйвер PostgreSQL проверяется на локальном временном кластере с отдельными логинами для Backend и Worker.
 
+## Сводка офиса
+
+В forge-backend-shared настройка офиса независима от `-tasks`. Для локальной SQLite добавьте `-office-project site -office-roster PATH -office-dir DIR`. Для PostgreSQL замените `-office-dir` на `-office-dsn-env FS_OFFICE_READER_DB`. Передавать оба флага одновременно нельзя. Необязательный `-worker-profile PATH` добавляет список модулей из локального профиля Worker.
+
+Из каталога backend после установки [схемы Office](../worker/office/postgres.sql) и настройки переменной окружения службы
+
+```sh
+go run ./cmd/forge-backend-shared -local-user -data-dir "$profile/data" \
+  -tasks sqlite -office-project site -office-roster ../worker/office/example.json \
+  -office-dsn-env FS_OFFICE_READER_DB
+```
+
+В переменной должен находиться DSN отдельного логина с ролью `forge_office_reader`. Укажите Unix-сокет или TCP с `sslmode=verify-full` и доверенным сертификатом. Передавайте только имя переменной в аргументах. Для [forge-office](../worker/cmd/forge-office/README.md) используйте отдельное окружение с ролью `forge_office_runtime`. Backend не получает секрет исполнителя. При ошибке подключения запуск прерывается. Перехода на локальный журнал нет.
+
+В `GET /api/v1/operations` возвращаются до 200 последних поручений выбранного проекта с ID, типом, адресатом, статусом и сроком. Тексты, история и личные заметки остаются вне панели. Фильтр проекта применяется в приложении. Роль БД имеет доступ к проекции всех проектов этой установки. Для независимых границ доверия разделяйте базы. После изменения состава или правил перезапустите Backend.
+
+Локальная сквозная проверка из backend требует initdb и pg_ctl в PATH. Она создаёт одноразовый кластер на закрытом Unix-сокете, собирает CLI, выдаёт поручение, проверяет повтор, запуск, подготовку промпта, диспетчер и кеш. Через HTTP проверяет доступ отдельной роли только к сводке.
+
+```sh
+FS_TEST_INITDB=1 go test -count=1 -race -v -run TestOffice ./cmd/forge-backend-shared
+```
+
 ## Локальный запуск без Worker и Frontend
 
 Из `backend/` выполните

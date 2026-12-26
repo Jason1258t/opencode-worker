@@ -47,7 +47,7 @@ func (x *session) participant(o *Order) bool {
 
 func (x *session) get(id string) (*Order, error) {
 	var b []byte
-	err := x.QueryRow("select body from orders where project=? and id=? and (sender=? or recipient=?)", x.project, id, x.actor, x.actor).Scan(&b)
+	err := x.QueryRow("select body from orders where project=$1 and id=$2 and (sender=$3 or recipient=$4)", x.project, id, x.actor, x.actor).Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrDenied
 	}
@@ -65,7 +65,7 @@ func (x *session) get(id string) (*Order, error) {
 }
 
 func (x *session) inbox() ([]Order, error) {
-	rows, err := x.Query("select body from orders where project=? and recipient=? order by priority desc,rowid", x.project, x.actor)
+	rows, err := x.Query("select body from orders where project=$1 and recipient=$2 order by priority desc,rowid", x.project, x.actor)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +145,7 @@ func (x *session) issue(r Request) (*Order, error) {
 			parent.Attempt != r.Attempt || parent.Task != r.Task {
 			return nil, ErrDenied
 		}
-		res, err := x.Exec("insert into deliveries values(?,?,?,?) on conflict do nothing", x.project, r.Subject, r.Destination, r.ID)
+		res, err := x.Exec("insert into deliveries values($1,$2,$3,$4) on conflict do nothing", x.project, r.Subject, r.Destination, r.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -166,7 +166,7 @@ func (x *session) issue(r Request) (*Order, error) {
 			}
 			seen[id] = true
 			var one int
-			err := x.QueryRow("select 1 from notes where project=? and id=? and archived='' and scope!='instruction'", x.project, id).Scan(&one)
+			err := x.QueryRow("select 1 from notes where project=$1 and id=$2 and archived='' and scope!='instruction'", x.project, id).Scan(&one)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, ErrDenied
 			}
@@ -189,7 +189,7 @@ func (x *session) issue(r Request) (*Order, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, err := x.Exec("insert into orders values(?,?,?,?,?,?) on conflict(project,id) do nothing", x.project, o.ID, x.actor, o.Target, o.Priority, string(b))
+	res, err := x.Exec("insert into orders values($1,$2,$3,$4,$5,$6) on conflict(project,id) do nothing", x.project, o.ID, x.actor, o.Target, o.Priority, string(b))
 	if err != nil {
 		return nil, err
 	}
@@ -233,13 +233,15 @@ func (x *session) step(r Request) (*Order, error) {
 		if o.State != "issued" {
 			return nil, ErrConflict
 		}
-		// This check also applies to manual starts. The immediate transaction
-		// holds the write lock until the running state is committed.
+		// Manual starts and dispatcher reservations share the same exclusion rule.
 		if o.Kind == "cleanup" || o.Kind == "capability" {
+			if e := x.resource(o.Kind + "/" + o.Subject); e != nil {
+				return nil, e
+			}
 			var held bool
-			err := x.QueryRow(`select exists(select 1 from orders where project=? and id<>?
-			 and json_extract(body,'$.kind')=? and json_extract(body,'$.subject')=?
-			 and json_extract(body,'$.state') in ('running','unknown'))`,
+			err := x.QueryRow(`select exists(select 1 from orders where project=$1 and id<>$2
+			 and (body->>'kind')=$3 and (body->>'subject')=$4
+			 and (body->>'state') in ('running','unknown'))`,
 				x.project, o.ID, o.Kind, o.Subject).Scan(&held)
 			if err != nil {
 				return nil, err
@@ -323,6 +325,6 @@ func (x *session) step(r Request) (*Order, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = x.Exec("update orders set body=? where project=? and id=?", string(b), x.project, o.ID)
+	_, err = x.Exec("update orders set body=$1 where project=$2 and id=$3", string(b), x.project, o.ID)
 	return o, err
 }

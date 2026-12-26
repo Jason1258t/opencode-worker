@@ -64,13 +64,21 @@ func (s *Store) matchesReceipt(p Plan, id, operation string, raw []byte, r dispa
 // This INSERT is committed separately, before the state transition. A second
 // result must never overwrite the first, even if a process restarts.
 func (s *Store) recordReceipt(ctx context.Context, p Plan, j Job, f Finding) error {
-	release, e := writer(ctx, s.dir)
+	release, e := s.writeTurn(ctx)
 	if e != nil {
 		return e
 	}
 	defer release()
+	tx, e := s.db.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	if e = s.lockOrder(ctx, tx, p.Project, j.ID); e != nil {
+		return e
+	}
 	var raw []byte
-	if err := s.db.QueryRowContext(ctx, "select body from orders where project=? and id=?", p.Project, j.ID).Scan(&raw); err != nil {
+	if err := tx.QueryRowContext(ctx, "select body from orders where project=$1 and id=$2", p.Project, j.ID).Scan(&raw); err != nil {
 		return err
 	}
 	r := dispatchReceipt{Version: 1, Supervisor: p.Supervisor, Owner: s.cfg.Projects[p.Project][p.Supervisor], Adapter: p.adapterFor(j), Job: j, OrderHash: sha256.Sum256(raw), Finding: f}
@@ -82,9 +90,12 @@ func (s *Store) recordReceipt(ctx context.Context, p Plan, j Job, f Finding) err
 		return ErrInvalid
 	}
 	sum := sha256.Sum256(payload)
-	_, err = s.db.ExecContext(ctx, `insert into office_dispatch_receipts(operation,project,order_id,payload,checksum) values(?,?,?,?,?)`,
+	_, err = tx.ExecContext(ctx, `insert into office_dispatch_receipts(operation,project,order_id,payload,checksum) values($1,$2,$3,$4,$5)`,
 		j.Operation, p.Project, j.ID, payload, sum[:])
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) submitFinding(ctx context.Context, j Job, f Finding) (Result, error) {
@@ -94,7 +105,7 @@ func (s *Store) submitFinding(ctx context.Context, j Job, f Finding) (Result, er
 func (s *Store) recoverReceipts(ctx context.Context, p Plan) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `select r.operation,r.order_id,r.payload,r.checksum,o.body
  from office_dispatch_receipts r join orders o on o.project=r.project and o.id=r.order_id
- where r.project=? and json_extract(o.body,'$.state')='unknown'
+ where r.project=$1 and (o.body->>'state')='unknown'
  and length(r.payload) between 1 and 32768 and length(r.checksum)=32 order by r.rowid`, p.Project)
 	if err != nil {
 		return nil, err

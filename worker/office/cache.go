@@ -24,7 +24,7 @@ func identity(fi os.FileInfo) (string, bool) {
 }
 
 func (s *Store) cacheLock(project, name string, mode int) (*os.File, error) {
-	if !idPattern.MatchString(name) || !s.cfg.Policies[project].permits("cleanup", name, "") {
+	if s.reader || !idPattern.MatchString(name) || !s.cfg.Policies[project].permits("cleanup", name, "") {
 		return nil, ErrDenied
 	}
 	dir := s.dir
@@ -86,12 +86,12 @@ func (s *Store) PutCache(ctx context.Context, project, name string, data []byte)
 	if !ok {
 		return "", ErrDenied
 	}
-	release, e := writer(ctx, s.dir)
+	release, e := s.writeTurn(ctx)
 	if e != nil {
 		return "", e
 	}
 	defer release()
-	_, e = s.db.ExecContext(ctx, "insert into cache_objects values(?,?,?,?,?)", project, name, key, len(data), token)
+	_, e = s.db.ExecContext(ctx, "insert into cache_objects values($1,$2,$3,$4,$5)", project, name, key, len(data), token)
 	return key, e
 }
 
@@ -108,7 +108,7 @@ func (s *Store) cleanup(ctx context.Context, j Job) (Finding, error) {
 	}
 	defer lock.Close()
 	// Iterate only entries positively registered as disposable by PutCache.
-	rows, e := s.db.QueryContext(ctx, "select name,size,identity from cache_objects where project=? and cache=? order by rowid limit 256", j.Project, j.Subject)
+	rows, e := s.db.QueryContext(ctx, "select name,size,identity from cache_objects where project=$1 and cache=$2 order by rowid limit 256", j.Project, j.Subject)
 	if e != nil {
 		return Finding{}, e
 	}
@@ -161,7 +161,7 @@ func (s *Store) cleanup(ctx context.Context, j Job) (Finding, error) {
 		if errors.Join(re, f.Close()) != nil || n != o.size || fmt.Sprintf("%x", h.Sum(nil)) != o.name {
 			continue
 		}
-		release, e := writer(ctx, s.dir)
+		release, e := s.writeTurn(ctx)
 		if e != nil {
 			return Finding{}, e
 		}
@@ -179,7 +179,7 @@ func (s *Store) cleanup(ctx context.Context, j Job) (Finding, error) {
 			return Finding{}, ctx.Err()
 		}
 		if e = os.Remove(path); e == nil {
-			_, e = s.db.ExecContext(ctx, "delete from cache_objects where project=? and cache=? and name=?", j.Project, j.Subject, o.name)
+			_, e = s.db.ExecContext(ctx, "delete from cache_objects where project=$1 and cache=$2 and name=$3", j.Project, j.Subject, o.name)
 		}
 		release()
 		if e != nil {

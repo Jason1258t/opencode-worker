@@ -36,12 +36,12 @@ func operatorConfig(path string, dst any) error {
 	return decode(f, dst, 1<<20)
 }
 
-func dispatchLoop(dir, config, path, actor, cache string, interval time.Duration, in io.Reader, out io.Writer) error {
+func (db ledger) dispatchLoop(dir, config, path, actor, cache string, interval time.Duration, in io.Reader, out io.Writer) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	for {
 		pass, stop := context.WithTimeout(ctx, 60*time.Second)
-		err := dispatchPass(pass, dir, config, path, actor, cache, in, out)
+		err := db.dispatchPass(pass, dir, config, path, actor, cache, in, out)
 		stop()
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -57,7 +57,7 @@ func dispatchLoop(dir, config, path, actor, cache string, interval time.Duration
 	}
 }
 
-func dispatchPass(ctx context.Context, dir, config, path, actor, cache string, in io.Reader, out io.Writer) error {
+func (db ledger) dispatchPass(ctx context.Context, dir, config, path, actor, cache string, in io.Reader, out io.Writer) error {
 	var plan operatorPlan
 	var roster office.Config
 	if err := operatorConfig(path, &plan); err != nil {
@@ -69,7 +69,7 @@ func dispatchPass(ctx context.Context, dir, config, path, actor, cache string, i
 	if plan.UID == nil || *plan.UID != os.Geteuid() || plan.Supervisor != actor || roster.Projects[plan.Project][actor].Role != "supervisor" {
 		return office.ErrDenied
 	}
-	s, err := office.Open(dir, roster)
+	s, err := db.open(ctx, dir, roster)
 	if err != nil {
 		return err
 	}
@@ -81,13 +81,13 @@ func dispatchPass(ctx context.Context, dir, config, path, actor, cache string, i
 		}
 		key, e := s.PutCache(ctx, plan.Project, cache, data)
 		if e != nil {
-			return e
+			return db.safe(e)
 		}
 		return json.NewEncoder(out).Encode(map[string]string{"sha256": key})
 	}
 	result, err := s.Dispatch(ctx, actor, plan.Plan, s.LocalAdapters())
 	if err != nil {
-		return err
+		return db.safe(err)
 	}
 	return json.NewEncoder(out).Encode(result)
 }

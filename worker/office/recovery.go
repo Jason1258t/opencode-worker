@@ -42,7 +42,7 @@ func (x *session) recovery(after string) (*RecoveryPage, error) {
 	if after != "" && !idPattern.MatchString(after) {
 		return nil, ErrInvalid
 	}
-	rows, e := x.Query(`select body from orders where project=? and id>? and json_extract(body,'$.state') in ('issued','running','unknown','submitted') order by id limit 201`, x.project, after)
+	rows, e := x.Query(`select body from orders where project=$1 and id>$2 and (body->>'state') in ('issued','running','unknown','submitted') order by id limit 201`, x.project, after)
 	if e != nil {
 		return nil, e
 	}

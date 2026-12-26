@@ -26,12 +26,15 @@ import (
 	"forge.local/backend/operations"
 	"forge.local/blobhttp"
 	ts "forge.local/contracts/taskservice/v1"
+	"forge.local/gateway"
 	"forge.local/taskpg"
 	"forge.local/worker/localstore"
 	"forge.local/worker/tasksqlite"
 )
 
 type settings struct {
+	officePG                                                                                   bool
+	officeDSNEnv                                                                               string
 	officeDir, roster, officeProject, workerProfile                                            string
 	connections, analytics, storage                                                            string
 	data, driver, project, root, worker, addr, origin, grpc, events, ca, cert, key, clientCert string
@@ -57,7 +60,8 @@ func main() {
 	flag.StringVar(&o.connections, "connections", "", "private model connection library path")
 	flag.StringVar(&o.analytics, "analytics", "", "JSON summary exported by forge-analytics")
 	flag.StringVar(&o.storage, "artifacts", "local", "local or supabase-storage")
-	flag.StringVar(&o.officeDir, "office-dir", "", "private office ledger directory")
+	flag.StringVar(&o.officeDir, "office-dir", "", "private SQLite office ledger directory")
+	flag.Func("office-dsn-env", "environment variable name for the PostgreSQL office dashboard reader DSN", o.selectPostgresOffice)
 	flag.StringVar(&o.roster, "office-roster", "", "trusted office roster JSON")
 	flag.StringVar(&o.officeProject, "office-project", "", "single project authorized for operations")
 	flag.StringVar(&o.workerProfile, "worker-profile", "", "optional local worker YAML for module inventory")
@@ -152,6 +156,25 @@ func (o settings) open(ctx context.Context) (service, error) {
 		return nil, errors.New("unsupported TaskService driver")
 	}
 }
+func (o *settings) selectPostgresOffice(name string) error {
+	o.officePG = true
+	o.officeDSNEnv = name
+	return nil
+}
+
+func (o settings) openOffice(ctx context.Context, lib *gateway.Library) (*operations.Source, error) {
+	if o.officePG || o.officeDSNEnv != "" {
+		if o.officeDir != "" {
+			return nil, errors.New("-office-dir and -office-dsn-env are mutually exclusive")
+		}
+		return operations.OpenPostgres(ctx, o.officeProject, o.roster, o.workerProfile, o.officeDSNEnv, lib)
+	}
+	if o.officeDir == "" && o.roster == "" && o.officeProject == "" && o.workerProfile == "" {
+		return nil, nil
+	}
+	return operations.Open(o.officeProject, o.officeDir, o.roster, o.workerProfile, lib)
+}
+
 func (o settings) run(ctx context.Context) error {
 	cfg, transport, err := o.config()
 	if err != nil {
@@ -182,11 +205,11 @@ func (o settings) run(ctx context.Context) error {
 		defer lib.Close()
 		cfg.Modules.Library = lib
 	}
-	if o.officeDir != "" || o.roster != "" || o.officeProject != "" || o.workerProfile != "" {
-		source, e := operations.Open(o.officeProject, o.officeDir, o.roster, o.workerProfile, cfg.Modules.Library)
-		if e != nil {
-			return e
-		}
+	source, e := o.openOffice(ctx, cfg.Modules.Library)
+	if e != nil {
+		return e
+	}
+	if source != nil {
 		defer source.Close()
 		cfg.Modules.Operations = source.Snapshot
 	}

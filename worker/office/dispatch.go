@@ -91,6 +91,9 @@ func (s *Store) validatePlan(principal string, p Plan, adapters map[string]Adapt
 // dispatch. The caller must reload the operator policy between passes.
 func (s *Store) Dispatch(ctx context.Context, principal string, p Plan, adapters map[string]Adapter) (DispatchResult, error) {
 	var result DispatchResult
+	if s.reader {
+		return result, ErrDenied
+	}
 	bindings, err := s.validatePlan(principal, p, adapters)
 	if err != nil {
 		return result, err
@@ -158,7 +161,10 @@ func (s *Store) Dispatch(ctx context.Context, principal string, p Plan, adapters
 }
 
 func (s *Store) reserve(ctx context.Context, p Plan, bindings map[bindingKey]Adapter) (Job, Adapter, error) {
-	release, e := writer(ctx, s.dir)
+	if len(bindings) == 0 {
+		return Job{}, nil, nil
+	}
+	release, e := s.writeTurn(ctx)
 	if e != nil {
 		return Job{}, nil, e
 	}
@@ -170,14 +176,33 @@ func (s *Store) reserve(ctx context.Context, p Plan, bindings map[bindingKey]Ada
 	defer tx.Rollback()
 	// Do not bypass an unresolved side effect with a fresh order ID. Read-only
 	// documentation audits may still run while a maintenance operation is held.
-	rows, e := tx.QueryContext(ctx, `select o.body from orders o
- where o.project=? and json_extract(o.body,'$.state')='issued'
- and (json_extract(o.body,'$.kind') not in ('cleanup','capability') or not exists(
+	query := `select o.body from orders o
+ where o.project=$1 and (o.body->>'state')='issued'
+ and ((o.body->>'kind') not in ('cleanup','capability') or not exists(
  select 1 from orders held where held.project=o.project
- and json_extract(held.body,'$.kind')=json_extract(o.body,'$.kind')
- and json_extract(held.body,'$.subject')=json_extract(o.body,'$.subject')
- and json_extract(held.body,'$.state') in ('running','unknown')))
- order by o.priority desc,o.rowid`, p.Project)
+ and (held.body->>'kind')=(o.body->>'kind')
+ and (held.body->>'subject')=(o.body->>'subject')
+ and (held.body->>'state') in ('running','unknown')))`
+	args := []any{p.Project}
+	if s.pg {
+		// Select exactly one authorized, available candidate. A busy higher
+		// priority order must not stall unrelated workers or lock the whole inbox.
+		allowed, _ := json.Marshal(p.Bindings)
+		members, _ := json.Marshal(s.cfg.Projects[p.Project])
+		query += `
+ and o.sender<>o.recipient and (o.body->>'deadline')::timestamptz > $2
+ and (o.body->>'kind' not in ('cleanup','documentation') or o.sender=$3)
+ and $4::jsonb->o.sender = o.body::jsonb->'senderRole'
+ and $4::jsonb->o.recipient = o.body::jsonb->'targetRole'
+ and exists(select from jsonb_array_elements($5::jsonb) b
+ where b->>'actor'=o.recipient and b->>'kind'=o.body->>'kind' and b->>'subject'=o.body->>'subject')`
+		args = append(args, s.now(), p.Supervisor, string(members), string(allowed))
+	}
+	query += " order by o.priority desc,o.rowid"
+	if s.pg {
+		query += " limit 1 for update of o skip locked"
+	}
+	rows, e := tx.QueryContext(ctx, query, args...)
 	if e != nil {
 		return Job{}, nil, e
 	}
@@ -211,6 +236,9 @@ func (s *Store) reserve(ctx context.Context, p Plan, bindings map[bindingKey]Ada
 	op := fmt.Sprintf("%x", sha256.Sum256([]byte(p.Project+"/"+o.ID)))
 	for _, action := range []string{"start", "unknown"} {
 		if _, e = x.step(Request{ID: o.ID, Action: action, Evidence: op}); e != nil {
+			if s.pg && action == "start" && errors.Is(e, ErrConflict) {
+				return Job{}, nil, nil
+			}
 			return Job{}, nil, e
 		}
 	}
@@ -224,7 +252,7 @@ func (s *Store) audit(ctx context.Context, j Job) (Finding, error) {
 	if j.Kind != "documentation" {
 		return Finding{}, ErrDenied
 	}
-	rows, err := s.db.QueryContext(ctx, "select body from orders where project=?", j.Project)
+	rows, err := s.db.QueryContext(ctx, "select body from orders where project=$1", j.Project)
 	if err != nil {
 		return Finding{}, err
 	}

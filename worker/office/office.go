@@ -1,4 +1,4 @@
-// Package office is a local, policy-bound order ledger. The caller authenticates
+// Package office is a policy-bound order ledger. The caller authenticates
 // the actor and supplies the trusted roster. Agents never receive the ledger path.
 package office
 
@@ -103,10 +103,11 @@ func validText(v string, n int) bool {
 }
 
 type Store struct {
-	dir string
-	cfg Config
-	db  *sql.DB
-	now func() time.Time
+	dir        string
+	cfg        Config
+	db         *sql.DB
+	pg, reader bool
+	now        func() time.Time
 }
 
 const schema = coreSchema + receiptSchema
@@ -129,26 +130,24 @@ create table if not exists notes(
 create index if not exists visible on notes(project, archived, scope, department, author);
 `
 
-// Open expects a private operator-owned directory. Reopen with a new roster
-// after a membership change. Never leave the old instance available to callers.
-func Open(dir string, cfg Config) (*Store, error) {
-	if dir == "" || len(cfg.Projects) == 0 {
-		return nil, ErrInvalid
+func validatedConfig(cfg Config) (Config, error) {
+	if len(cfg.Projects) == 0 {
+		return Config{}, ErrInvalid
 	}
 	projects := make(map[string]map[string]Member)
 	for p, members := range cfg.Projects {
 		if !idPattern.MatchString(p) {
-			return nil, ErrInvalid
+			return Config{}, ErrInvalid
 		}
 		projects[p] = make(map[string]Member)
 		for id, m := range members {
 			if !idPattern.MatchString(id) || !idPattern.MatchString(m.Department) {
-				return nil, ErrInvalid
+				return Config{}, ErrInvalid
 			}
 			switch m.Role {
 			case "contractor", "supervisor", "environment", "acceptance", "delivery", "maintenance", "curator", "publisher", "staff":
 			default:
-				return nil, ErrInvalid
+				return Config{}, ErrInvalid
 			}
 			projects[p][id] = m
 		}
@@ -157,18 +156,31 @@ func Open(dir string, cfg Config) (*Store, error) {
 	policies := make(map[string]Policy)
 	for project, policy := range cfg.Policies {
 		if _, ok := projects[project]; !ok {
-			return nil, ErrInvalid
+			return Config{}, ErrInvalid
 		}
 		for _, ids := range [][]string{policy.Capabilities, policy.Destinations, policy.Caches} {
 			for _, id := range ids {
 				if !refPattern.MatchString(id) {
-					return nil, ErrInvalid
+					return Config{}, ErrInvalid
 				}
 			}
 		}
 		policies[project] = Policy{slices.Clone(policy.Capabilities), slices.Clone(policy.Destinations), slices.Clone(policy.Caches)}
 	}
 	cfg.Policies = policies
+	return cfg, nil
+}
+
+// Open expects a private operator-owned directory. Reopen with a new roster
+// after a membership change. Never leave the old instance available to callers.
+func Open(dir string, cfg Config) (*Store, error) {
+	if dir == "" || len(cfg.Projects) == 0 {
+		return nil, ErrInvalid
+	}
+	cfg, err := validatedConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -185,6 +197,9 @@ func Open(dir string, cfg Config) (*Store, error) {
 		return nil, err
 	}
 	defer release()
+	if _, err = os.Lstat(filepath.Join(abs, "office.authority")); !os.IsNotExist(err) {
+		return nil, ErrDenied
+	}
 	path := filepath.Join(abs, "office.db")
 	info, err := os.Lstat(path)
 	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
@@ -243,6 +258,9 @@ type session struct {
 // Do handles one operation. Deduplication and mutations commit together.
 // A repeated intent reads the current state subject to current permissions.
 func (s *Store) Do(ctx context.Context, actor string, r Request) (Result, error) {
+	if s.reader {
+		return Result{}, ErrDenied
+	}
 	member, ok := s.cfg.Projects[r.Project][actor]
 	if !ok {
 		return Result{}, ErrDenied
@@ -255,7 +273,7 @@ func (s *Store) Do(ctx context.Context, actor string, r Request) (Result, error)
 	case "search", "export", "assignment", "recovery", "context", "inbox", "show":
 		readOnly = true
 	default:
-		release, e := writer(ctx, s.dir)
+		release, e := s.writeTurn(ctx)
 		if e != nil {
 			return Result{}, e
 		}
@@ -293,8 +311,11 @@ func (s *Store) Do(ctx context.Context, actor string, r Request) (Result, error)
 			return Result{}, ErrInvalid
 		}
 		hash := sha256.Sum256(body)
+		if e = x.resource("intent/" + actor + "/" + r.Key); e != nil {
+			return Result{}, e
+		}
 		var old []byte
-		e = tx.QueryRow("select fingerprint from intents where project=? and actor=? and key=?", r.Project, actor, r.Key).Scan(&old)
+		e = tx.QueryRow("select fingerprint from intents where project=$1 and actor=$2 and key=$3", r.Project, actor, r.Key).Scan(&old)
 		if e == nil {
 			if len(old) != 32 || [32]byte(old) != hash {
 				return Result{}, ErrKeyReuse
@@ -314,7 +335,7 @@ func (s *Store) Do(ctx context.Context, actor string, r Request) (Result, error)
 		if !errors.Is(e, sql.ErrNoRows) {
 			return Result{}, e
 		}
-		if _, e = tx.Exec("insert into intents values(?,?,?,?)", r.Project, actor, r.Key, hash[:]); e != nil {
+		if _, e = tx.Exec("insert into intents values($1,$2,$3,$4)", r.Project, actor, r.Key, hash[:]); e != nil {
 			return Result{}, e
 		}
 		switch r.Action {
@@ -323,6 +344,10 @@ func (s *Store) Do(ctx context.Context, actor string, r Request) (Result, error)
 		case "issue":
 			result.Order, err = x.issue(r)
 		default:
+			if e = s.lockOrder(ctx, tx, r.Project, r.ID); e != nil {
+				return Result{}, e
+			}
+			x.at = s.now()
 			result.Order, err = x.step(r)
 		}
 	}

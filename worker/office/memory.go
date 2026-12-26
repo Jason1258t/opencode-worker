@@ -36,7 +36,7 @@ func (x *session) remember(r Request) error {
 		return ErrDenied
 	}
 	res, err := x.Exec(`insert into notes(project,id,author,department,role,scope,text,evidence,exception,created)
- values(?,?,?,?,?,?,?,?,?,?) on conflict(project,id) do nothing`, x.project, r.ID, x.actor, x.member.Department, x.member.Role, r.Scope, r.Text, r.Evidence, r.Exception, x.at.Format(time.RFC3339Nano))
+ values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict(project,id) do nothing`, x.project, r.ID, x.actor, x.member.Department, x.member.Role, r.Scope, r.Text, r.Evidence, r.Exception, x.at.Format(time.RFC3339Nano))
 	if err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ func (x *session) reviewSources(o *Order) ([]Note, error) {
 	var notes []Note
 	for _, id := range o.Sources {
 		var n Note
-		err := x.QueryRow(`select id,scope,text,evidence,exception,created from notes where project=? and id=?
+		err := x.QueryRow(`select id,scope,text,evidence,exception,created from notes where project=$1 and id=$2
    and archived='' and scope!='instruction'`, x.project, id).Scan(&n.ID, &n.Scope, &n.Text, &n.Evidence, &n.Exception, &n.Created)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrConflict
@@ -111,9 +111,9 @@ func (x *session) search(r Request) ([]Note, error) {
 	}
 	// No unscoped full-text lookup. Filter by ACL before matching or budgeting.
 	rows, err := x.Query(`select id,scope,text,evidence,exception,created from notes
- where project=? and archived='' and (scope in ('project','instruction') or
- (scope='department' and department=?) or
- (scope='personal' and department=? and role=? and author=?))
+ where project=$1 and archived='' and (scope in ('project','instruction') or
+ (scope='department' and department=$2) or
+ (scope='personal' and department=$3 and role=$4 and author=$5))
  order by (scope='instruction') desc,rowid desc`, x.project, x.member.Department, x.member.Department, x.member.Role, x.actor)
 	if err != nil {
 		return nil, err
@@ -131,7 +131,7 @@ func (x *session) search(r Request) ([]Note, error) {
 
 func (x *session) activeRule(subject string) (string, error) {
 	var id string
-	err := x.QueryRow("select id from notes where project=? and scope='instruction' and archived='' and evidence=?", x.project, "rule:"+subject).Scan(&id)
+	err := x.QueryRow("select id from notes where project=$1 and scope='instruction' and archived='' and evidence=$2", x.project, "rule:"+subject).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -139,6 +139,9 @@ func (x *session) activeRule(subject string) (string, error) {
 }
 
 func (x *session) publish(o *Order) error {
+	if err := x.resource("instructions"); err != nil {
+		return err
+	}
 	if !x.cfg.Memory {
 		return ErrDisabled
 	}
@@ -168,23 +171,26 @@ func (x *session) publish(o *Order) error {
 	// notes are retired. Unique findings and exceptions remain visible.
 	for _, n := range notes {
 		if !n.Exception && counts[n.Text] >= 2 {
-			if _, err = x.Exec("update notes set archived=? where project=? and id=?", o.ID, x.project, n.ID); err != nil {
+			if _, err = x.Exec("update notes set archived=$1 where project=$2 and id=$3", o.ID, x.project, n.ID); err != nil {
 				return err
 			}
 		}
 	}
 	if current != "" {
-		if _, err = x.Exec("update notes set archived=? where project=? and id=?", o.ID, x.project, current); err != nil {
+		if _, err = x.Exec("update notes set archived=$1 where project=$2 and id=$3", o.ID, x.project, current); err != nil {
 			return err
 		}
 	}
 	last := o.History[len(o.History)-1]
 	_, err = x.Exec(`insert into notes(project,id,author,department,role,scope,text,evidence,exception,created)
- values(?,?,?,?,?,'instruction',?,?,0,?)`, x.project, "rule."+o.ID, x.actor, x.member.Department, x.member.Role, last.Text, "rule:"+o.Subject, x.at.Format(time.RFC3339Nano))
+ values($1,$2,$3,$4,$5,'instruction',$6,$7,false,$8)`, x.project, "rule."+o.ID, x.actor, x.member.Department, x.member.Role, last.Text, "rule:"+o.Subject, x.at.Format(time.RFC3339Nano))
 	return err
 }
 
 func (x *session) rollback(o *Order) error {
+	if err := x.resource("instructions"); err != nil {
+		return err
+	}
 	if !x.cfg.Memory {
 		return ErrDisabled
 	}
@@ -195,10 +201,10 @@ func (x *session) rollback(o *Order) error {
 	if active != "rule."+o.ID {
 		return ErrConflict
 	}
-	if _, err = x.Exec("update notes set archived='withdrawn.'||id where project=? and id=?", x.project, active); err != nil {
+	if _, err = x.Exec("update notes set archived='withdrawn.'||id where project=$1 and id=$2", x.project, active); err != nil {
 		return err
 	}
-	_, err = x.Exec("update notes set archived='' where project=? and archived=?", x.project, o.ID)
+	_, err = x.Exec("update notes set archived='' where project=$1 and archived=$2", x.project, o.ID)
 	return err
 }
 

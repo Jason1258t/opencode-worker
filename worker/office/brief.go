@@ -35,7 +35,7 @@ func (x *session) brief() (*Brief, error) {
 		return nil, ErrDenied
 	}
 	b := &Brief{Member: x.member, Skill: string(data), Work: []Assignment{}}
-	rows, err := x.Query("select body from orders where project=? and (recipient=? or sender=?) order by priority desc,rowid", x.project, x.actor, x.actor)
+	rows, err := x.Query("select body from orders where project=$1 and (recipient=$2 or sender=$3) order by priority desc,rowid", x.project, x.actor, x.actor)
 	if err != nil {
 		return nil, err
 	}

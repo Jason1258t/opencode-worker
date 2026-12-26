@@ -55,7 +55,7 @@ func run() error {
 		check(e)
 		defer lib.Close()
 		modules = backend.Modules{Library: lib, AnalyticsFile: path("panel.json")}
-		ops, e := operations.Open("site", path("office"), "../worker/office/example.json", path("worker.yaml"), lib)
+		ops, e := operations.OpenPostgres(context.Background(), "site", "../worker/office/example.json", path("worker.yaml"), "FS_OFFICE_PANEL_DB", lib)
 		check(e)
 		defer ops.Close()
 		modules.Operations = ops.Snapshot
