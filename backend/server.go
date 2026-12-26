@@ -24,7 +24,7 @@ import (
 
 // Access identifies the object being authorized. Empty fields denote collection access.
 type Access struct {
-	Operation, Project, Task, Worker, Attempt, Session, Report, Artifact, Command, Action string
+	Operation, Project, Task, Worker, Attempt, Session, Report, Artifact, Command, Action, Connection string
 }
 type Enrollment struct {
 	Name, AuthorityID string
@@ -33,6 +33,7 @@ type Enrollment struct {
 }
 type Config struct {
 	Database, Origin string
+	Modules          Modules
 	Authenticate     func(*http.Request) string
 	Allow            func(actor string, access Access) bool
 	Workers          map[string]Enrollment

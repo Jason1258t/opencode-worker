@@ -1,0 +1,25 @@
+{
+  "memory": true,
+  "obsidian": true,
+  "policies": {
+    "site": {
+      "capabilities": ["browser"],
+      "destinations": ["staging"],
+      "caches": ["go-cache", "cache"]
+    }
+  },
+  "projects": {
+    "site": {
+      "coder": {"department": "engineering", "role": "contractor"},
+      "qa": {"department": "checks", "role": "acceptance"},
+      "release": {"department": "operations", "role": "delivery"},
+      "browser": {"department": "operations", "role": "environment"},
+      "supervisor": {"department": "operations", "role": "supervisor"},
+      "janitor": {"department": "operations", "role": "maintenance"},
+      "alice": {"department": "docs", "role": "staff"},
+      "bob": {"department": "docs", "role": "staff"},
+      "librarian": {"department": "knowledge", "role": "curator"},
+      "editor": {"department": "knowledge", "role": "publisher"}
+    }
+  }
+}

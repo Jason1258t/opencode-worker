@@ -44,6 +44,8 @@ func run() error {
 	keyPath := flag.String("key", "", "server private key PEM")
 	control := flag.String("grpc", "127.0.0.1:8443", "gRPC listener")
 	events := flag.String("events", "127.0.0.1:8444", "internal WSS listener")
+	library := flag.String("connections", "", "optional private connection library SQLite file")
+	summary := flag.String("analytics", "", "optional analytics summary JSON file")
 	flag.Parse()
 	if *origin == "" {
 		*origin = "http://" + *addr
@@ -92,6 +94,15 @@ func run() error {
 			return err
 		}
 		f.Close()
+	}
+	cfg.Modules.AnalyticsFile = *summary
+	if *library != "" {
+		lib, e := backend.OpenConnections(*library)
+		if e != nil {
+			return e
+		}
+		defer lib.Close()
+		cfg.Modules.Library = lib
 	}
 	app, err := backend.New(cfg, tasks, tasks)
 	if err != nil {

@@ -97,7 +97,7 @@ func (s *Server) Panel() http.Handler {
 				}
 			}
 			param := func(k string) string { return chi.URLParam(r, k) }
-			a := Access{Operation: op, Project: param("projectId"), Task: param("taskId"), Worker: param("workerId"), Attempt: param("attemptId"), Session: param("sessionId"), Report: param("reportId"), Command: param("commandId"), Artifact: param("artifactId")}
+			a := Access{Operation: op, Connection: param("connectionId"), Project: param("projectId"), Task: param("taskId"), Worker: param("workerId"), Attempt: param("attemptId"), Session: param("sessionId"), Report: param("reportId"), Command: param("commandId"), Artifact: param("artifactId")}
 			q := &request{Context: r.Context(), Server: s, Access: a, actor: actor}
 			if op == "subscribe" {
 				q.stream(w, r)
@@ -117,6 +117,8 @@ func (s *Server) Panel() http.Handler {
 			var data any
 			var err error
 			switch op {
+			case "listConnections", "saveConnection", "deleteConnection", "testConnection", "analyticsSummary":
+				data, err = q.modules()
 			case "listProjects", "listTasks", "getTask", "createTask", "replaceTaskFields", "deleteTask", "enqueueTask":
 				data, err = q.tasks()
 			case "submitCommand", "getCommand":
@@ -145,6 +147,11 @@ func (s *Server) Panel() http.Handler {
 			w.Write(b)
 		})
 	}
+	route("GET", "/connections", "listConnections", "ConnectionPage", 200)
+	route("PUT", "/connections/{connectionId}", "saveConnection", "Connection", 200)
+	route("DELETE", "/connections/{connectionId}", "deleteConnection", "", 204)
+	route("POST", "/connections/{connectionId}/test", "testConnection", "ProbeResult", 200)
+	route("GET", "/analytics", "analyticsSummary", "AnalyticsSummary", 200)
 	const tasks = "/projects/{projectId}/tasks"
 	const task = tasks + "/{taskId}"
 	const worker = "/workers/{workerId}"
@@ -193,7 +200,7 @@ func (q *request) parse(r *http.Request) error {
 	}
 	if r.Method == "PUT" || r.Method == "DELETE" {
 		tag := r.Header.Get("If-Match")
-		if len(r.Header.Values("If-Match")) != 1 || !matchPattern.MatchString(tag) {
+		if len(r.Header.Values("If-Match")) != 1 || (!matchPattern.MatchString(tag) && !(q.Operation == "saveConnection" && tag == `"0"`)) {
 			return invalid
 		}
 		var err error
@@ -218,6 +225,10 @@ func (q *request) parse(r *http.Request) error {
 	}
 	model := "TaskFields"
 	switch q.Operation {
+	case "saveConnection":
+		model = "ConnectionFields"
+	case "testConnection":
+		model = "ProbeRequest"
 	case "enqueueTask":
 		model = "QueueRequest"
 	case "submitCommand":

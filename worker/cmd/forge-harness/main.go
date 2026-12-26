@@ -1,0 +1,123 @@
+// Run one trusted agent CLI through a disposable, connection-bound local relay.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"forge.local/analytics"
+	"forge.local/gateway"
+	"forge.local/worker/harness"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func main() {
+	if e := run(); e != nil {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
+}
+func run() error {
+	path := flag.String("db", "", "connection library path")
+	routes := flag.String("connection", "", "ordered comma-separated connection IDs")
+	id := flag.String("harness", "", "opencode | deepseek | claude-code | codex")
+	binary := flag.String("binary", "", "absolute CLI path override")
+	dir := flag.String("dir", ".", "trusted workspace")
+	analyticsPath := flag.String("analytics", "", "optional local analytics database")
+	summary := flag.String("summary", "", "optional atomic panel summary path")
+	origin := flag.String("origin", "live", "live | demo | benchmark")
+	timeout := flag.Duration("timeout", 10*time.Minute, "whole session deadline")
+	budget := flag.Int64("max-calls", 20, "maximum upstream POST requests")
+	skill := flag.String("instructions", "", "trusted instructions file outside project")
+	flag.Parse()
+	if *path == "" || *routes == "" || *id == "" || flag.NArg() != 0 || *timeout <= 0 || *budget < 1 || (*origin != "live" && *origin != "demo" && *origin != "benchmark") || *summary != "" && *analyticsPath == "" {
+		return errors.New("usage: forge-harness -db PATH -connection ID -harness NAME [options] < task.txt")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	lib, err := gateway.Open(*path)
+	if err != nil {
+		return err
+	}
+	defer lib.Close()
+	c, err := lib.Select(ctx, *id, strings.Split(*routes, ","))
+	if err != nil {
+		return err
+	}
+	var stats *analytics.Store
+	if *analyticsPath != "" {
+		if *analyticsPath == *summary || *path == *summary || *analyticsPath == *path {
+			return errors.New("separate library, analytics and summary paths required")
+		}
+		stats, err = analytics.Open(*analyticsPath)
+		if err != nil {
+			return err
+		}
+		defer stats.Close()
+	}
+	read := func(r io.Reader) (string, error) {
+		b, e := io.ReadAll(io.LimitReader(r, (1<<20)+1))
+		if e != nil || len(b) > 1<<20 || strings.TrimSpace(string(b)) == "" {
+			return "", errors.New("expected nonempty input of at most 1 MiB")
+		}
+		return string(b), nil
+	}
+	prompt, err := read(os.Stdin)
+	if err != nil {
+		return err
+	}
+	if *skill != "" {
+		f, e := os.Open(*skill)
+		if e != nil {
+			return e
+		}
+		instructions, e := read(f)
+		f.Close()
+		if e != nil {
+			return e
+		}
+		prompt = instructions + "\n\n--- TASK ---\n" + prompt
+	}
+	observe := func(o gateway.Observation) {
+		if stats == nil {
+			return
+		}
+		recordCtx, finish := context.WithTimeout(context.Background(), 2*time.Second)
+		defer finish()
+		event := analytics.Event{ID: "req-" + o.RequestID, Origin: *origin, Model: c.Model, Harness: *id, Kind: "request", RequestID: o.RequestID}
+		if e := stats.Record(recordCtx, event); e != nil {
+			fmt.Fprintln(os.Stderr, "analytics request not saved")
+			return
+		}
+		event.ID = "call-" + o.CallID
+		event.Kind = "call"
+		event.CallID = o.CallID
+		event.Outcome = o.Outcome
+		event.TTFTMs = o.TTFTMs
+		event.OutputTokens = o.OutputTokens
+		if e := stats.Record(recordCtx, event); e != nil {
+			fmt.Fprintln(os.Stderr, "analytics call not saved")
+		}
+	}
+	relay, err := gateway.Start(ctx, c, *budget, observe)
+	if err != nil {
+		return err
+	}
+	cfg := harness.Config{ID: *id, Binary: *binary, Dir: *dir, Model: c.Model, Format: c.Format, BaseURL: relay.BaseURL, APIKey: relay.Token}
+	err = harness.Run(ctx, cfg, prompt, os.Stdout, os.Stderr)
+	relay.Close()
+	if stats != nil && *summary != "" {
+		if e := stats.Export(context.Background(), *summary); e != nil {
+			fmt.Fprintln(os.Stderr, "analytics export failed")
+		}
+	}
+	return err
+}
