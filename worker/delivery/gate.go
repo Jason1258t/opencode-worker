@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,7 +25,7 @@ type Gate struct {
 // exist yet. No directory, lock file or destination is created.
 func NewGate(stateDir string, profile Profile) (*Gate, error) {
 	dir := filepath.Clean(stateDir)
-	if dir == "/" || !filepath.IsAbs(stateDir) || strings.ContainsRune(stateDir, 0) || !profile.valid() {
+	if dir == "/" || !filepath.IsAbs(stateDir) || strings.ContainsRune(stateDir, 0) || !profile.valid(true) {
 		return nil, ErrDenied
 	}
 	local := LocalAdapters()
@@ -34,14 +33,11 @@ func NewGate(stateDir string, profile Profile) (*Gate, error) {
 		if local[step.Kind] == nil || step.Kind == "merge" && profile.Patch == nil {
 			return nil, ErrUnsupported
 		}
-		if !filepath.IsAbs(step.Target) || filepath.Clean(step.Target) != step.Target || step.Target == "/" || strings.ContainsRune(step.Target, 0) {
+		if !localTarget(step.Target) {
 			return nil, ErrDenied
 		}
 	}
-	profile.Steps = slices.Clone(profile.Steps)
-	if p := profile.Patch; p != nil {
-		profile.Patch = &PatchPolicy{BaseCommit: p.BaseCommit, Files: maps.Clone(p.Files)}
-	}
+	profile = profile.clone()
 	identity := sum([]byte("delivery-v1\x00" + dir + "\x00" + profile.fingerprint()))
 	return &Gate{dir: dir, profile: profile, identity: identity}, nil
 }
@@ -55,9 +51,12 @@ func (g *Gate) Check(ctx context.Context, project, task, attempt, sha string) ([
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p := g.profile
-	if g.identity == "" || project != p.ProjectID || !id.MatchString(task) || !id.MatchString(attempt) || !digest.MatchString(sha) {
+	if g.identity == "" || project != g.profile.ProjectID || !id.MatchString(task) || !digest.MatchString(sha) {
 		return nil, ErrDenied
+	}
+	p, err := g.profile.ForAttempt(attempt)
+	if err != nil {
+		return nil, err
 	}
 	r, err := g.readRecord(ctx, attempt)
 	if ctx.Err() != nil {

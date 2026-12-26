@@ -109,7 +109,7 @@ func (p Profile) fingerprint() string {
 
 func sum(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
-func (p Profile) valid() bool {
+func (p Profile) valid(allowTemplates bool) bool {
 	if p.Version != 1 || !id.MatchString(p.ProjectID) || !id.MatchString(p.Reviewer) || !id.MatchString(p.Publisher) || len(p.Steps) == 0 {
 		return false
 	}
@@ -134,7 +134,7 @@ func (p Profile) valid() bool {
 		default:
 			return false
 		}
-		if seen[step.Kind] || strings.TrimSpace(step.Target) == "" {
+		if seen[step.Kind] || strings.TrimSpace(step.Target) == "" || !step.validDestination(allowTemplates) {
 			return false
 		}
 		seen[step.Kind] = true
@@ -143,7 +143,7 @@ func (p Profile) valid() bool {
 }
 
 func (o Order) authorized(p Profile, actor, role string) bool {
-	return p.valid() && o.ProjectID == p.ProjectID && o.Owner == role && actor == role && id.MatchString(o.ID) && digest.MatchString(o.SHA256)
+	return p.valid(false) && o.ProjectID == p.ProjectID && o.Owner == role && actor == role && id.MatchString(o.ID) && digest.MatchString(o.SHA256)
 }
 
 // Read once into a private snapshot. No adapter ever reopens the input path.

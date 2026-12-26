@@ -29,7 +29,7 @@ func (p PatchPolicy) valid() bool {
 		return false
 	}
 	for name, expected := range p.Files {
-		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\x00\\") || (!digest.MatchString(expected) && expected != "deleted") {
+		if !fs.ValidPath(name) || name == "." || strings.Contains(name, attemptToken) || strings.ContainsAny(name, "\x00\\") || (!digest.MatchString(expected) && expected != "deleted") {
 			return false
 		}
 		for _, segment := range strings.Split(name, "/") {
