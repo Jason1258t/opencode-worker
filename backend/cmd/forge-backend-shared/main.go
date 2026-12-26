@@ -103,7 +103,7 @@ func (o settings) config() (backend.Config, *tls.Config, error) {
 	cfg := backend.Config{Database: filepath.Join(o.data, "backend.db"), Origin: o.origin,
 		Blobs: localstore.Blobs{Directory: filepath.Join(o.data, "artifacts")},
 		Authenticate: func(r *http.Request) string {
-			if o.localPeer(r) && (r.Host == o.addr || r.Host == u.Host) {
+			if o.localPeer(r) && (r.Host == o.addr || r.Host == u.Host) && validAccess(r) {
 				return "local-panel"
 			}
 			return ""

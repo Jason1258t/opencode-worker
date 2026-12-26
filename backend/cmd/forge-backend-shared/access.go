@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -39,25 +40,59 @@ func localWhois() *http.Client {
 	}}
 }
 
-func (o settings) authorized(r *http.Request, ids *http.Client) bool {
+type accessKey struct{}
+
+// A grant belongs to one HTTP request, including its upgraded WebSocket.
+// Only the verified peer identity is retained after stripping proxy headers.
+type accessGrant struct {
+	ids               *http.Client
+	addr, node, login string
+	mu                sync.Mutex
+	until             time.Time
+}
+
+func validAccess(r *http.Request) bool {
+	grant, _ := r.Context().Value(accessKey{}).(*accessGrant)
+	if grant != nil {
+		return grant.valid(r.Context())
+	}
+	// The access socket cannot inherit operator access without a verified peer.
+	addr, _ := r.Context().Value(http.LocalAddrContextKey).(*net.UnixAddr)
+	return addr == nil || addr.Name != accessPath
+}
+
+func (o settings) peerGrant(r *http.Request, ids *http.Client) *accessGrant {
 	for _, k := range []string{"X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-For", "Tailscale-User-Login"} {
 		if len(r.Header.Values(k)) != 1 {
-			return false
+			return nil
 		}
 	}
 	if r.Header.Get("X-Forwarded-Host") != o.accessHost || r.Header.Get("X-Forwarded-Proto") != "https" || r.Header.Get("Tailscale-User-Login") == "" {
-		return false
+		return nil
 	}
 	ip, e := netip.ParseAddr(r.Header.Get("X-Forwarded-For"))
 	if e != nil || ip.Zone() != "" || !(netip.MustParsePrefix("100.64.0.0/10").Contains(ip) || netip.MustParsePrefix("fd7a:115c:a1e0::/48").Contains(ip)) {
+		return nil
+	}
+	return &accessGrant{ids: ids, addr: netip.AddrPortFrom(ip, 1).String(), node: o.accessNode, login: r.Header.Get("Tailscale-User-Login")}
+}
+
+func (g *accessGrant) valid(ctx context.Context) bool {
+	// Authenticate runs before upgrade, on idle ticks and before streaming
+	// events. Share a bounded positive result only within this subscription.
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if ctx.Err() != nil {
 		return false
 	}
-	addr := netip.AddrPortFrom(ip, 1).String()
-	req, e := http.NewRequestWithContext(r.Context(), "GET", "http://local-tailscaled.sock/localapi/v0/whois?addr="+url.QueryEscape(addr), nil)
+	if time.Now().Before(g.until) {
+		return true
+	}
+	req, e := http.NewRequestWithContext(ctx, "GET", "http://local-tailscaled.sock/localapi/v0/whois?addr="+url.QueryEscape(g.addr), nil)
 	if e != nil {
 		return false
 	}
-	resp, e := ids.Do(req)
+	resp, e := g.ids.Do(req)
 	if e != nil {
 		return false
 	}
@@ -70,7 +105,11 @@ func (o settings) authorized(r *http.Request, ids *http.Client) bool {
 		UserProfile struct{ LoginName string }
 	}
 	data, e := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return e == nil && json.Unmarshal(data, &w) == nil && w.Node.StableID == o.accessNode && w.UserProfile.LoginName == r.Header.Get("Tailscale-User-Login")
+	if e != nil || json.Unmarshal(data, &w) != nil || w.Node.StableID != g.node || w.UserProfile.LoginName != g.login {
+		return false
+	}
+	g.until = time.Now().Add(time.Second)
+	return true
 }
 
 func (o settings) privatePanel(next http.Handler, ids *http.Client, localOrigin string) http.Handler {
@@ -79,7 +118,8 @@ func (o settings) privatePanel(next http.Handler, ids *http.Client, localOrigin 
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		origins := r.Header.Values("Origin")
 		require := r.Method != "GET" && r.Method != "HEAD" || r.URL.Path == "/api/v1/events" || len(origins) != 0
-		if (require && (len(origins) != 1 || origins[0] != "https://"+o.accessHost)) || !o.authorized(r, ids) {
+		grant := o.peerGrant(r, ids)
+		if (require && (len(origins) != 1 || origins[0] != "https://"+o.accessHost)) || grant == nil || !grant.valid(r.Context()) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
@@ -92,6 +132,6 @@ func (o settings) privatePanel(next http.Handler, ids *http.Client, localOrigin 
 		for _, k := range []string{"X-Forwarded-Host", "X-Forwarded-For", "X-Forwarded-Proto", "Tailscale-User-Login", "Tailscale-User-Name", "Tailscale-User-Profile-Pic", "Forwarded"} {
 			r.Header.Del(k)
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), accessKey{}, grant)))
 	})
 }
