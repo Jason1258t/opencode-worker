@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ type Config struct {
 }
 
 const (
+	linuxHome = "/home/forge"
 	chat      = "openai-chat"
 	responses = "openai-responses"
 	messages  = "anthropic-messages"
@@ -88,7 +90,11 @@ func writeJSON(path string, value any) error {
 	return os.WriteFile(path, data, 0600)
 }
 
-func (c Config) prepare(home string) (*exec.Cmd, error) {
+func (c Config) prepare(profile string) (*exec.Cmd, error) {
+	home := profile
+	if c.Isolate && runtime.GOOS == "linux" {
+		home = linuxHome
+	}
 	bin := c.Binary
 	if bin == "" {
 		bin = binaries[c.ID]
@@ -104,7 +110,7 @@ func (c Config) prepare(home string) (*exec.Cmd, error) {
 	if c.Isolate && c.ID == "codex" {
 		// Codex refuses to install its helpers when CODEX_HOME is under TMPDIR.
 		tmp = filepath.Join(home, "tmp")
-		if err := os.Mkdir(tmp, 0700); err != nil {
+		if err := os.Mkdir(filepath.Join(profile, "tmp"), 0700); err != nil {
 			return nil, err
 		}
 	}
@@ -149,7 +155,7 @@ func (c Config) prepare(home string) (*exec.Cmd, error) {
 			}}}},
 			{"id": "agent-default-model", "config": map[string]string{"provider": "forge", "model": c.Model}},
 		}
-		if err := writeJSON(path, patch); err != nil {
+		if err := writeJSON(filepath.Join(profile, "route.yml"), patch); err != nil {
 			return nil, err
 		}
 		env = append(env, key, "DSH_HOME="+home+"/dsh", "DSH_TELEMETRY_MODE=DISABLED")
@@ -169,7 +175,7 @@ wire_api="responses"
 request_max_retries=0
 stream_max_retries=0
 `
-		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(profile, "config.toml"), []byte(config), 0600); err != nil {
 			return nil, err
 		}
 		env = append(env, key, "CODEX_HOME="+home)
@@ -212,26 +218,11 @@ func Run(ctx context.Context, c Config, prompt string, stdout, stderr io.Writer)
 		return err
 	}
 	if c.Isolate {
-		base := c.BaseURL
-		if c.ID == "opencode" {
-			server, stop, err := openCodeServer(ctx, cmd, c.BaseURL, home)
-			if err != nil {
-				return err
-			}
-			defer stop()
-			base = server
-			cmd.Args = append([]string{cmd.Args[0], "run", "--server", server}, cmd.Args[3:]...)
-			clientEnv := []string{}
-			for _, e := range cmd.Env {
-				if !strings.HasPrefix(e, "FS_HARNESS_KEY=") {
-					clientEnv = append(clientEnv, e)
-				}
-			}
-			cmd.Env = clientEnv
-		}
-		if err := isolate(cmd, base, home, "", c.ID); err != nil {
+		cleanup, err := c.isolateCLI(ctx, cmd, home)
+		if err != nil {
 			return err
 		}
+		defer cleanup()
 	}
 	cmd.Stdin = strings.NewReader(prompt)
 	if stdout == nil {

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -80,6 +82,13 @@ func TestLocalCLI(t *testing.T) {
 				conn := gateway.Connection{ID: "forge", Fields: gateway.Fields{
 					Name: "Fixture", BaseURL: url, Format: format, Model: "fixture", Enabled: true, KeyRef: "env:UPSTREAM",
 				}}
+				if bin := os.Getenv("FORGE_TEST_HARNESS_BIN"); bin != "" {
+					checkHarnessBinary(t, bin, id, conn, key)
+					if calls.Load() != 1 {
+						t.Fatalf("unexpected upstream calls: %d", calls.Load())
+					}
+					return
+				}
 				var complete atomic.Bool
 				relay, err := gateway.Start(t.Context(), conn, 1, func(o gateway.Observation) {
 					complete.Store(o.Outcome == "success" && o.TTFTMs != nil && o.RequestID != "" && o.CallID != "")
@@ -105,6 +114,43 @@ func TestLocalCLI(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Exercise the installed entry point, including its own relay and library,
+// without sharing a real user database or credentials with the subprocess.
+func checkHarnessBinary(t *testing.T, bin, id string, conn gateway.Connection, key string) {
+	t.Helper()
+	if !filepath.IsAbs(bin) {
+		t.Fatal("expected absolute forge-harness binary path")
+	}
+	db := filepath.Join(t.TempDir(), "library.db")
+	lib, err := gateway.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = lib.Change(t.Context(), "fixture", "save-fixture", conn.ID, conn.Fields, false)
+	lib.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	args := []string{"-isolate", "-db", db, "-connection", conn.ID, "-harness", id, "-max-calls", "1", "-timeout", "30s", "-origin", "demo", "-dir", t.TempDir()}
+	if dsh := os.Getenv("FORGE_TEST_DSH"); id == "deepseek" && dsh != "" {
+		args = append(args, "-binary", dsh)
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "UPSTREAM=" + key, "UPSTREAM_BASE_URL=" + conn.BaseURL}
+	cmd.Stdin = strings.NewReader("Reply using the test server.")
+	var out, diag bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &diag
+	err = cmd.Run()
+	if strings.Contains(out.String()+diag.String(), key) {
+		t.Fatal("upstream credential in command output")
+	}
+	if err != nil || !strings.Contains(out.String(), "LOCAL_OK") {
+		t.Fatalf("forge-harness: %v diag=%q", err, diag.String()[:min(diag.Len(), 500)])
 	}
 }
 
