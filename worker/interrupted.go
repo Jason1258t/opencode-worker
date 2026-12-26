@@ -48,6 +48,24 @@ func (a *attempt) lostProcess() bool {
 		g.PreliminaryID == "" && len(g.Receipts) == 0
 }
 
+func (a attempt) stoppedProcess(ctx context.Context, w *Worker) (int, error) {
+	var pgid int
+	err := w.state.QueryRowContext(ctx, "SELECT pgid FROM process_group WHERE attempt=?", a.Claim.AttemptID).Scan(&pgid)
+	if err != nil {
+		return 0, ErrBusy
+	}
+	if g := a.Git.Guard; g != nil {
+		if !g.Idle(a.Workspace, pgid) {
+			return 0, ErrBusy
+		}
+	} else if pgid <= 1 || pgid > 1<<31-1 || syscall.Kill(-pgid, 0) != syscall.ESRCH {
+		// Pre-upgrade attempts have no launch gate. Never trust a missing
+		// process group or zero, which can include a live tool.
+		return 0, ErrBusy
+	}
+	return pgid, nil
+}
+
 func (a attempt) inspectProcess(ctx context.Context, w *Worker) (Object, error) {
 	c := a.Claim
 	if !a.lostProcess() || c.WorkerID != w.cfg.Worker.ID || w.supervisor.jobs[c.AttemptID] != nil || w.supervisor.deliveries[c.AttemptID] != nil {
@@ -60,11 +78,9 @@ func (a attempt) inspectProcess(ctx context.Context, w *Worker) (Object, error) 
 	if filepath.Dir(a.Workspace) != w.cfg.Worker.DataDir || !strings.HasPrefix(filepath.Base(a.Workspace), "work-"+c.AttemptID+"-") || Private(a.Workspace, os.ModeDir) != nil {
 		return nil, ErrForbidden
 	}
-	var pgid int
-	err := w.state.QueryRowContext(ctx, "SELECT pgid FROM process_group WHERE attempt=?", c.AttemptID).Scan(&pgid)
-	// Never signal a possibly reused PID. Zero means Start was in flight.
-	if err != nil || pgid <= 1 || pgid > 1<<31-1 || syscall.Kill(-pgid, 0) != syscall.ESRCH {
-		return nil, ErrBusy
+	pgid, err := a.stoppedProcess(ctx, w)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := w.ports.Reports.Get(ctx, c.ProjectID, "r"+c.AttemptID); !os.IsNotExist(err) {
 		return nil, t.ErrUnknown
@@ -97,7 +113,12 @@ func (a attempt) inspectProcess(ctx context.Context, w *Worker) (Object, error) 
 	}
 	view := a.view()
 	view["proof"] = fmt.Sprintf("crash-%x", sha256.Sum256(data))
-	view["processGroup"], view["workspace"], view["workspaceSHA256"] = pgid, a.Workspace, seal
+	if pgid == runner.Preparing {
+		view["launchState"] = "before-permit"
+	} else {
+		view["processGroup"] = pgid
+	}
+	view["workspace"], view["workspaceSHA256"] = a.Workspace, seal
 	view["baseCommit"], view["resolutionPending"] = a.Git.Commit, pending
 	return view, nil
 }
@@ -178,6 +199,9 @@ func (a *attempt) reconcileInterrupted(ctx context.Context, w *Worker, q Request
 	*a = end
 	if err := a.close(w); err != nil {
 		return nil, t.ErrUnknown
+	}
+	if a.Git.Guard != nil {
+		a.Git.Guard.Remove(a.Workspace)
 	}
 	return a.view(), nil
 }

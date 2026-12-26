@@ -13,6 +13,7 @@ import (
 	st "forge.local/contracts/storage/v1"
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/worker/config"
+	"forge.local/worker/internal/runner"
 	"forge.local/worker/tasksqlite"
 )
 
@@ -51,6 +52,12 @@ func (s *interruptedReplyLost) InterruptedOutcome(ctx context.Context, c ts.Clai
 // Lose the failure response and its immediate readback. The next daemon
 // must inspect the same decision and never send a second write.
 func TestInterruptedSQLiteLostReply(t *testing.T) {
+	for _, guarded := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy", true: "before-permit"}[guarded], func(t *testing.T) { checkInterruptedSQLiteLostReply(t, guarded) })
+	}
+}
+
+func checkInterruptedSQLiteLostReply(t *testing.T, guarded bool) {
 	ctx, dir := t.Context(), newProjectDir(t)
 	p, _ := makeProject(t, dir, "alpha")
 	must(t, os.WriteFile(filepath.Join(dir, "alpha", "READY"), []byte("v1\n"), 0600))
@@ -114,8 +121,24 @@ func TestInterruptedSQLiteLostReply(t *testing.T) {
 	_, err = w.state.Exec("INSERT INTO process_group VALUES(?,0)", c.AttemptID)
 	must(t, err)
 	refuse(inspect, ErrBusy)
-	_, err = w.state.Exec("UPDATE process_group SET pgid=2147483647")
+	_, err = w.state.Exec("UPDATE process_group SET pgid=?", runner.Preparing)
 	must(t, err)
+	refuse(inspect, ErrBusy)
+	if guarded {
+		a.Git.Guard, err = runner.NewGuard(a.Workspace)
+		must(t, err)
+		a.Stage, a.Status = "running", "running"
+		must(t, w.save())
+		w.Close()
+		w = open()
+		a = w.durable.Attempts[0]
+		if a.Stage != "interrupted" || a.Status != "unknown" || w.Status().Reserved != 1 || len(w.supervisor.jobs) != 0 {
+			t.Fatal("lost reservation or replayed launch after restart")
+		}
+	} else {
+		_, err = w.state.Exec("UPDATE process_group SET pgid=2147483647")
+		must(t, err)
+	}
 	refuse(inspect, ts.ErrState)
 	g.ValidUntil = time.Now().Add(-time.Minute)
 	data, err := json.Marshal(g)
@@ -148,6 +171,11 @@ func TestInterruptedSQLiteLostReply(t *testing.T) {
 	gate.found = false
 	snap, err := w.Local(ctx, inspect)
 	must(t, err)
+	if guarded {
+		if snap.(Object)["launchState"] != "before-permit" || snap.(Object)["processGroup"] != nil {
+			t.Fatal("not a real process group", snap)
+		}
+	}
 	resolve := inspect
 	resolve.Op = "attempt resolve"
 	resolve.Key = snap.(Object)["proof"].(string)

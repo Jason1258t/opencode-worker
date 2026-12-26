@@ -131,14 +131,6 @@ func (b *limited) Write(p []byte) (int, error) {
 	return b.buffer.Write(p)
 }
 
-type processJournalKey struct{}
-
-// WithProcessJournal brackets each Start with a durable "starting" marker
-// and its actual process group. A lost Start reply must never look idle.
-func WithProcessJournal(ctx context.Context, write func(int) error) context.Context {
-	return context.WithValue(ctx, processJournalKey{}, write)
-}
-
 func run(ctx context.Context, dir, home string, argv []string, input []byte, git bool, extra ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
@@ -156,21 +148,12 @@ func run(ctx context.Context, dir, home string, argv []string, input []byte, git
 		cmd.Stdout = io.Discard
 	}
 	cmd.Stderr = io.Discard
-	write, _ := ctx.Value(processJournalKey{}).(func(int) error)
-	if write != nil {
-		if err := write(0); err != nil {
-			return nil, err
-		}
+	if j, ok := ctx.Value(processJournalKey{}).(*journal); ok {
+		err := j.run(ctx, cmd)
+		return out.buffer.Bytes(), err
 	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
-	}
-	if write != nil {
-		if err := write(cmd.Process.Pid); err != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			_ = cmd.Wait()
-			return nil, err
-		}
 	}
 	err := cmd.Wait()
 	// Reap stragglers from a trusted tool that returned before its children.
