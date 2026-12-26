@@ -1,0 +1,191 @@
+package delivery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"forge.local/worker/gitremote"
+)
+
+func remoteFixture(t *testing.T) (fixture, *Gate) {
+	t.Helper()
+	f, _, repo, _ := chainFixture(t)
+	for _, action := range []string{"branch", "pull_request"} {
+		f.profile.Steps = append(f.profile.Steps, Step{action, repo, "forge/issue-5"})
+		f.order.Actions = append(f.order.Actions, action)
+	}
+	return f, f.gate(t)
+}
+
+// Probe the adapter boundary without making a network request. A single PR
+// follows the head of both commits, so only the first task may create it.
+func TestRemoteChainRecoveryAndNextTask(t *testing.T) {
+	f, g := remoteFixture(t)
+	root := f.profile.Chain.BaseCommit
+	first := chainCandidate(t, f, root, "run1")
+	var pushes, creates int
+	var published string
+	adapter := remoteGit{func(ctx context.Context, action, project, repo, head, parent, commit string, apply bool) (string, error) {
+		if ctx.Err() != nil || project != "site" || repo != f.profile.Steps[0].Target || head != "forge/issue-5" ||
+			git(t, repo, "rev-parse", "main") != commit+"\n" || git(t, repo, "rev-parse", "main^") != parent+"\n" {
+			t.Fatal("wrong commit or target")
+		}
+		if action == "branch" {
+			if apply {
+				if published != "" && published != parent {
+					t.Fatal("repeat push")
+				}
+				pushes++
+				published = commit
+			}
+			if published == commit {
+				return "refs/heads/" + head + " " + commit, nil
+			}
+			return "", nil
+		}
+		if action != "pull_request" || published != commit {
+			t.Fatal("PR before push")
+		}
+		if apply {
+			creates++
+		}
+		if creates > 0 {
+			return "https://github.com/test/project/pull/42 " + commit, nil
+		}
+		return "", nil
+	}}
+	checkBlocked := func() {
+		t.Helper()
+		first.checkGate(t, g, Record{})
+		_, _, err := g.NextBase(t.Context(), "site", root)
+		want(t, err, ErrUnknown)
+		_, base, err := g.CurrentBase(t.Context(), "site", root, "run1")
+		must(t, err)
+		if base != root {
+			t.Fatal("advanced running base")
+		}
+	}
+	first.accept(t)
+	// Local-only service must not write even the first step of this plan.
+	_, err := first.deliver()
+	want(t, err, ErrUnsupported)
+	if git(t, f.profile.Steps[0].Target, "rev-parse", "main") != root+"\n" {
+		t.Fatal("premature local merge")
+	}
+	first.Adapters["branch"] = &lost{Adapter: adapter}
+	first.Adapters["pull_request"] = adapter
+	r, err := first.deliver()
+	want(t, err, ErrUnknown)
+	if r.Receipts[1].Status != "unknown" || r.Receipts[2].Status != "pending" || pushes != 1 || creates != 0 {
+		t.Fatal(r)
+	}
+	checkBlocked()
+	restart := func() {
+		first.Service = Service{StateDir: f.StateDir, Adapters: ChainAdapters(f.profile)}
+		first.Adapters["branch"] = adapter
+		first.Adapters["pull_request"] = adapter
+		g = f.gate(t)
+	}
+	restart()
+	rec := func() Record {
+		t.Helper()
+		r, err := first.Reconcile(t.Context(), first.profile, first.order, "ops")
+		must(t, err)
+		return r
+	}
+	r = rec()
+	if r.Receipts[1].Status != "confirmed" || r.Receipts[2].Status != "pending" || creates != 0 {
+		t.Fatal("read-only reconciliation created PR")
+	}
+	checkBlocked()
+	first.Adapters["pull_request"] = &lost{Adapter: adapter}
+	_, err = first.deliver()
+	want(t, err, ErrUnknown)
+	checkBlocked()
+	restart()
+	must(t, os.Remove(first.path))
+	one := rec()
+	if pushes != 1 || creates != 1 || one.Receipts[2].Kind != "pull_request" || one.Receipts[2].Status != "confirmed" {
+		t.Fatal(one)
+	}
+	checkFinal := func(task fixture, r Record) {
+		t.Helper()
+		r.Receipts[2].Kind = "pr"
+		task.checkGate(t, g, r)
+		r.Receipts[2].Kind = "pull_request"
+	}
+	checkFinal(first, one)
+	_, base, err := g.NextBase(t.Context(), "site", root)
+	must(t, err)
+	if base != published {
+		t.Fatal("unconfirmed base")
+	}
+	second := chainCandidate(t, f, base, "run2")
+	second.Adapters = first.Adapters
+	second.accept(t)
+	two, err := second.deliver()
+	must(t, err)
+	if pushes != 2 || creates != 1 || two.Decision.Proof.BaseCommit != one.Decision.Proof.Commit {
+		t.Fatal("wrong second commit")
+	}
+	checkFinal(second, two)
+	checkFinal(first, one)
+	if !equal(rec(), one) {
+		t.Fatal("historical PR reinterpreted at new head")
+	}
+
+	original, err := os.ReadFile(first.journal())
+	must(t, err)
+	for _, i := range []int{1, 2} {
+		var records map[string]Record
+		must(t, json.Unmarshal(original, &records))
+		records["run2"].Receipts[i].Evidence = one.Receipts[i].Evidence
+		raw, err := json.Marshal(records)
+		must(t, err)
+		must(t, os.WriteFile(first.journal(), raw, 0600))
+		_, _, err = g.NextBase(t.Context(), "site", root)
+		want(t, err, ErrConflict)
+	}
+}
+
+func TestRemoteChainRejectsInvalidDestinations(t *testing.T) {
+	f, _ := remoteFixture(t)
+	for _, change := range []func([]Step){
+		func(s []Step) { s[2].Ref = "forge/other" },
+		func(s []Step) { s[1].Ref = "forge/other" },
+		func(s []Step) { s[1].Target += "/outside" },
+		func(s []Step) { s[2].Target += "/outside" },
+		func(s []Step) { s[1], s[2] = s[2], s[1] },
+		func(s []Step) { s[1].Ref = "main"; s[2].Ref = "main" },
+		func(s []Step) { s[1].Ref = "forge/../main"; s[2].Ref = s[1].Ref },
+		func(s []Step) { s[1].Ref = "forge/{attempt}"; s[2].Ref = s[1].Ref },
+	} {
+		p := f.profile.clone()
+		change(p.Steps)
+		_, err := NewGate(f.StateDir, p)
+		want(t, err, ErrDenied)
+	}
+	missing := f.profile.clone()
+	missing.Steps = missing.Steps[:2]
+	if _, err := NewGate(f.StateDir, missing); err == nil {
+		t.Fatal("missing PR")
+	}
+	if _, ok := ChainAdapters(f.profile)["branch"].(remoteGit); !ok {
+		t.Fatal("no remote adapter")
+	}
+	r := Request{Step: f.profile.Steps[2], Proof: &PatchProof{Commit: strings.Repeat("a", 40)}, verified: &verifiedTree{}}
+	for _, evidence := range []string{"https://example.org/o/r/pull/1 " + r.Proof.Commit, "https://github.com/o/r/pull/1 " + strings.Repeat("b", 40), ""} {
+		a := remoteGit{func(context.Context, string, string, string, string, string, string, bool) (string, error) {
+			if evidence == "" {
+				return "", errors.Join(gitremote.ErrConflict, errors.New("changed"))
+			}
+			return evidence, nil
+		}}
+		_, err := a.Inspect(t.Context(), r)
+		want(t, err, ErrConflict)
+	}
+}

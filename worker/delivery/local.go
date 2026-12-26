@@ -166,7 +166,7 @@ func commit(tree, sha string) string {
 }
 
 func (LocalGit) Apply(ctx context.Context, r Request, data []byte) error {
-	if r.Kind == "merge" {
+	if r.Kind == "merge" || r.verified != nil {
 		return ErrDenied
 	}
 	if sum(data) != r.SHA256 {
@@ -201,7 +201,7 @@ func exitCode(err error, n int) bool {
 }
 
 func (LocalGit) Inspect(ctx context.Context, r Request) (string, error) {
-	if r.Kind == "merge" {
+	if r.Kind == "merge" || r.verified != nil {
 		return "", ErrDenied
 	}
 	repo, ref, err := openGit(ctx, r)

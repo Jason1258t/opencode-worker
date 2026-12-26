@@ -60,7 +60,7 @@ func loadProject(dir, id string) (project, bool) {
 	if p.policy.Project != id || p.profile.ProjectID != id ||
 		len(p.roster.Projects) != 1 || p.roster.Projects[id] == nil ||
 		len(p.roster.Policies) != 1 || len(p.roster.Policies[id].Destinations) == 0 ||
-		p.profile.Chain == nil || len(p.profile.Steps) != 1 || p.profile.Steps[0].Target != repo {
+		p.profile.Chain == nil || len(p.profile.Steps) != 1 && !p.profile.RemoteChain() || p.profile.Steps[0].Target != repo {
 		return project{}, false
 	}
 	if _, ok := trusted(repo, os.ModeDir); !ok {

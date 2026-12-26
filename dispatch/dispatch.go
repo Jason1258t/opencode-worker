@@ -59,8 +59,12 @@ func New(p Policy, roster office.Config, profile delivery.Profile, state string,
 	if p.ContractorProfile != "" && !validDigest(p.ContractorProfile) {
 		return nil, delivery.ErrDenied
 	}
-	return &Dispatcher{p, profile, gate.Identity(), source, store, delivery.Service{StateDir: state, Adapters: delivery.LocalAdapters()}}, nil
+	return &Dispatcher{p, profile, gate.Identity(), source, store, delivery.Service{StateDir: state, Adapters: delivery.ChainAdapters(profile)}}, nil
 }
+
+// RemoteChain identifies plans that need a network budget for publication.
+func (d *Dispatcher) RemoteChain() bool { return d.profile.RemoteChain() }
+
 func validDigest(s string) bool {
 	digest, err := hex.DecodeString(s)
 	return err == nil && len(digest) == sha256.Size && s == strings.ToLower(s)
@@ -324,8 +328,36 @@ func (d *Dispatcher) sync(ctx context.Context, bus Broker, id string, active boo
 		}
 	}
 	r, err := bus.Lookup(ctx, id)
-	if err != nil || r.State != "done" {
+	if err != nil {
 		return err
+	}
+	// A crash can separate a confirmed merge or push from an untouched
+	// next step. JetStream redelivery only calls Lookup. Continue the
+	// original grant here, and only when its journal proves a pending step.
+	if d.RemoteChain() && r.State == "unknown" && active && time.Now().Before(o.Deadline) {
+		if !r.Matches(o) {
+			return exchange.ErrConflict
+		}
+		record, e := d.service.Status(g.Order.ProjectID, g.Order.AcceptanceID)
+		if e != nil || record.Delivery == nil {
+			return e
+		}
+		for _, receipt := range record.Receipts {
+			if receipt.Status == "confirmed" {
+				continue
+			}
+			if receipt.Status == "pending" {
+				work, cancel := context.WithDeadline(ctx, o.Deadline)
+				defer cancel()
+				_, e = d.Run(work, o)
+				return e
+			}
+			// Unknown writes are inspected on redelivery, never repeated.
+			break
+		}
+	}
+	if r.State != "done" {
+		return nil
 	}
 	proof, err := d.Lookup(ctx, o)
 	if err != nil {

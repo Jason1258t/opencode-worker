@@ -22,13 +22,21 @@ func validOID(oid string) bool {
 }
 
 func (p Profile) validChain(allowTemplate bool) bool {
-	if p.Patch != nil || len(p.Steps) != 1 || !validOID(p.Chain.BaseCommit) {
+	if p.Patch != nil || (len(p.Steps) != 1 && len(p.Steps) != 3) || !validOID(p.Chain.BaseCommit) {
 		return false
 	}
 	s := p.Steps[0]
 	if s.Kind != "merge" || !localTarget(s.Target) || !s.validDestination(false) ||
 		s.Ref == "" || len(s.Ref) > 200 || !validAttemptRef(s.Ref) || strings.Contains(s.Ref, "@{") {
 		return false
+	}
+	if len(p.Steps) == 3 {
+		branch, pr := p.Steps[1], p.Steps[2]
+		if branch.Kind != "branch" || pr.Kind != "pull_request" || branch.Target != s.Target || pr.Target != s.Target ||
+			branch.Ref != pr.Ref || !validAttemptRef(branch.Ref) || len(branch.Ref) > 200 || !branch.validDestination(false) ||
+			!strings.HasPrefix(branch.Ref, "forge/") || strings.Contains(branch.Ref, "@{") {
+			return false
+		}
 	}
 	v := p.verified
 	if v == nil {
@@ -129,7 +137,7 @@ func (g *Gate) verifyChain(ctx context.Context, records map[string]Record, curre
 	step := p.Steps[0]
 	links := make(map[string]chainLink, len(records))
 	var pending *chainLink
-	var unknown bool
+	var mayHaveMerged, merged bool
 	for key, r := range records {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -144,15 +152,24 @@ func (g *Gate) verifyChain(ctx context.Context, records map[string]Record, curre
 			return "", err
 		}
 		link := chainLink{*r.Decision.Proof, o.SHA256}
-		if n == 0 {
+		if n > 0 && r.Receipts[0].Evidence != link.proof.evidence("refs/heads/"+step.Ref, link.sha) {
+			return "", ErrConflict
+		}
+		for i := 1; i < n; i++ {
+			if !validRemoteEvidence(p.Steps[i], link.proof.Commit, r.Receipts[i].Evidence) {
+				return "", ErrConflict
+			}
+		}
+		if n < len(p.Steps) {
 			if key != current {
 				return "", ErrUnknown
 			}
 			pending = &link
-			unknown = r.Delivery != nil && r.Receipts[0].Status == "unknown"
+			merged = n > 0
+			mayHaveMerged = merged || r.Delivery != nil && r.Receipts[0].Status == "unknown"
 			continue
 		}
-		if _, fork := links[link.proof.BaseCommit]; fork || r.Receipts[0].Evidence != link.proof.evidence("refs/heads/"+step.Ref, link.sha) {
+		if _, fork := links[link.proof.BaseCommit]; fork {
 			return "", ErrConflict
 		}
 		links[link.proof.BaseCommit] = link
@@ -173,10 +190,10 @@ func (g *Gate) verifyChain(ctx context.Context, records map[string]Record, curre
 		return "", err
 	}
 	if pending != nil {
-		if pending.proof.BaseCommit != tip {
+		if pending.proof.BaseCommit != tip || merged && head != pending.proof.Commit {
 			return "", ErrConflict
 		}
-		if unknown && head == pending.proof.Commit {
+		if mayHaveMerged && head == pending.proof.Commit {
 			ordered = append(ordered, *pending)
 			tip = head
 		}

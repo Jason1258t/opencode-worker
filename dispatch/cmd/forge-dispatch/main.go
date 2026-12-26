@@ -144,11 +144,15 @@ func session(ctx context.Context, address, token, project string, d *dispatch.Di
 	}
 	fmt.Fprintln(os.Stderr, "forge-dispatch: connected", project)
 	ctx, stop := context.WithCancel(ctx)
+	receiveBudget, pollBudget := 30*time.Second, 20*time.Second
+	if d.RemoteChain() {
+		receiveBudget, pollBudget = 90*time.Second, 90*time.Second
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil && nc.IsConnected() {
-			work, cancel := context.WithTimeout(ctx, 30*time.Second)
+			work, cancel := context.WithTimeout(ctx, receiveBudget)
 			err := bus.Take(work, "delivery", d)
 			cancel()
 			if err != nil && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -163,7 +167,7 @@ func session(ctx context.Context, address, token, project string, d *dispatch.Di
 	defer func() { stop(); <-done }()
 	delay := time.Second
 	for ctx.Err() == nil && nc.IsConnected() {
-		pass, cancel := context.WithTimeout(ctx, 20*time.Second)
+		pass, cancel := context.WithTimeout(ctx, pollBudget)
 		err := d.Poll(pass, bus)
 		cancel()
 		if err != nil && ctx.Err() == nil {
