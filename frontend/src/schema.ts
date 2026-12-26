@@ -52,6 +52,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Saved routing policies visible to the operator. No process or availability status. */
+        get: operations["listRoutes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/routes/{routeId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** @description Save a policy without launching a harness. Use If-Match "0" to create, or the quoted current revision to replace. */
+        put: operations["saveRoute"];
+        post?: never;
+        /** @description Delete the saved policy at the quoted current revision. Connections remain in the library. */
+        delete: operations["deleteRoute"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/operations": {
         parameters: {
             query?: never;
@@ -325,6 +360,29 @@ export interface components {
         };
         ConnectionPage: {
             items: components["schemas"]["Connection"][];
+        };
+        RouteFields: {
+            harness: string;
+            /** @description Connection IDs in priority order, preferred first. */
+            connections: string[];
+            /** @description Requires at least two connections of the same format when enabled. */
+            fallbackOnLimit: boolean;
+            maxCalls: number;
+            timeoutSeconds: number;
+        };
+        Route: {
+            id: string;
+            revision: number;
+            harness: string;
+            /** @description Connection IDs in priority order, preferred first. */
+            connections: string[];
+            /** @description Requires at least two connections of the same format when enabled. */
+            fallbackOnLimit: boolean;
+            maxCalls: number;
+            timeoutSeconds: number;
+        };
+        RoutePage: {
+            items: components["schemas"]["Route"][];
         };
         ProbeRequest: {
             revision: number;
@@ -703,6 +761,81 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+        };
+    };
+    listRoutes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutePage"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    saveRoute: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+                "If-Match": string;
+            };
+            path: {
+                routeId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouteFields"];
+            };
+        };
+        responses: {
+            /** @description Saved policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Route"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteRoute: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+                "If-Match": string;
+            };
+            path: {
+                routeId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: components["responses"]["Error"];
         };
     };
     operationsSummary: {

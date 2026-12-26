@@ -1,3 +1,4 @@
+import { chainError, routeFields, type Route, type RouteFields } from './routeSettings'
 import { settings, compatibility, type Settings, type Connection, type Observation } from './library'
 import { Problem, type Write } from './types'
 export function seedLibrary(): Connection[] {
@@ -127,4 +128,23 @@ export function routeLibrary(items: Connection[], id: string, action: string, wr
     return
   }
   throw new Problem('invalid_request', 'Неизвестная операция')
+}
+
+export function operatorRoutes(items: Route[], library: Connection[], id: string, write?: Write) {
+  if (!write) return { items }
+  const i = items.findIndex((x) => x.id === id)
+  const revision = items[i]?.revision ?? 0
+  if (String(revision) !== write.revision) throw new Problem('revision_conflict', 'Маршрут изменился')
+  if (write.method === 'DELETE' && revision) {
+    items.splice(i, 1)
+    return
+  }
+  if (write.method !== 'PUT') throw new Problem('invalid_request', 'Неизвестная операция')
+  const fields = routeFields(write.body as RouteFields)
+  const error = chainError(fields, library)
+  if (error) throw new Problem('invalid_request', error)
+  const next = { ...fields, id, revision: revision + 1 }
+  if (i < 0) items.unshift(next)
+  else items[i] = next
+  return next
 }

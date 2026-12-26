@@ -1,3 +1,4 @@
+import { Routes } from './Routes'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -387,7 +388,7 @@ function Tile({
   )
 }
 
-export function Connections() {
+function Library() {
   const qc = useQueryClient()
   const query = useQuery({ queryKey: ['connections'], queryFn: api.connections })
   const [editor, setEditor] = useState<Connection | 'new'>()
@@ -439,7 +440,7 @@ export function Connections() {
     }
   }
   return (
-    <main className={c.page}>
+    <>
       <div className={c.heading}>
         <div>
           <h1>Подключения</h1>
@@ -556,6 +557,25 @@ export function Connections() {
           </div>
         </Modal>
       )}
+    </>
+  )
+}
+
+export function Connections() {
+  const [routes, showRoutes] = useState(false)
+  return (
+    <main className={c.page}>
+      <div role="group" aria-label="Настройки подключений" className={c.sections}>
+        <button aria-pressed={!routes} onClick={() => showRoutes(false)}>
+          <Link2 />
+          Библиотека
+        </button>
+        <button aria-pressed={routes} onClick={() => showRoutes(true)}>
+          <Network />
+          Маршруты
+        </button>
+      </div>
+      {routes ? <Routes /> : <Library />}
     </main>
   )
 }
