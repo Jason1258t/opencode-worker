@@ -165,7 +165,13 @@ func TestOutboundRecovery(t *testing.T) {
 	web.StartTLS()
 	defer web.Close()
 	path := filepath.Join(dir, "profile.yaml")
+	t.Setenv("FS_PROJECTS_DIR", "")
 	check(t, config.Init(path))
+	yaml, e := os.ReadFile(path)
+	check(t, e)
+	check(t, os.WriteFile(filepath.Join(dir, "demo.yaml"), []byte("version: 1\ndurationMs: 1800\n"), 0600))
+	const modules = "modules: [{id: demo, enabled: true, configFile: demo.yaml}]"
+	check(t, os.WriteFile(path, []byte(strings.Replace(string(yaml), "modules: []", modules, 1)), 0600))
 	c, e := config.Load(path)
 	check(t, e)
 	c.Backend = &config.Backend{GRPC: listener.Addr().String(), Events: "wss" + strings.TrimPrefix(web.URL, "https") + "/internal/worker/v1/events", CertFile: filepath.Join(dir, "cert"), CAFile: filepath.Join(dir, "ca"), KeyRef: "env:FS_TEST_KEY"}
