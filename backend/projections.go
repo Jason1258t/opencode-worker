@@ -228,6 +228,11 @@ func (q *request) download(dst http.ResponseWriter, w worker) error {
 	var selected object
 	var access Access
 	for id, rep := range w.Resources["report"] {
+		// A superseded report can still reference the very same patch.
+		// Only the attempt's current report can authorize a download.
+		if w.Resources["attempt"][field(rep, "attemptId")]["reportId"] != id {
+			continue
+		}
 		for _, item := range rep["artifacts"].([]any) {
 			art := item.(object)
 			if art["artifactId"] != q.Artifact {
@@ -237,7 +242,7 @@ func (q *request) download(dst http.ResponseWriter, w worker) error {
 			if err != nil {
 				return err
 			}
-			if selected != nil && (a.Project != access.Project || selected["sha256"] != art["sha256"]) {
+			if selected != nil && (a != access || selected["sha256"] != art["sha256"] || selected["sizeBytes"] != art["sizeBytes"]) {
 				return ts.ErrState
 			}
 			selected = art
