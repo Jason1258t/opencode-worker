@@ -8,6 +8,11 @@ if [ "$#" != 2 ]; then
 fi
 case "$1" in linux-amd64|darwin-arm64) ;; *) echo "unsupported target" >&2; exit 2;; esac
 target=$1
+# Match the compiler and standard library used in the release checks.
+[ "$(go env GOVERSION)" = go1.27.5 ] || {
+  echo "preview requires Go 1.27.5 (set GOTOOLCHAIN=go1.27.5)" >&2
+  exit 1
+}
 parent=$(CDPATH= cd -- "$(dirname "$2")" && pwd -P)
 out=$parent/$(basename "$2")
 cd "$(dirname "$0")/.."
