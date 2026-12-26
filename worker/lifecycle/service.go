@@ -68,10 +68,11 @@ func Run(ctx context.Context, q Request) (Status, error) {
 	}
 	defer lock.Close()
 	result.WorkerID = c.Worker.ID
-	result.Paused, err = idle(ctx, c)
+	snapshot, err := idle(ctx, c)
 	if err != nil {
 		return result, err
 	}
+	result.Paused = snapshot.paused
 
 	root := filepath.Join(c.Worker.DataDir, "lifecycle")
 	var pin trust

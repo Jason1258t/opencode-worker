@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,6 +89,30 @@ func (c *childService) Stop(ctx context.Context) error {
 	return nil
 }
 
+func (c *childService) startWorker(t *testing.T, f *fixture) worker.State {
+	t.Helper()
+	ctx := t.Context()
+	must(t, c.Start(ctx))
+	t.Cleanup(func() {
+		if c.cmd != nil {
+			c.cmd.Process.Kill()
+			c.cmd.Wait()
+		}
+	})
+	m := maintenance{c: f.c}
+	var err error
+	for range 200 {
+		var start worker.State
+		start, err = m.state(ctx)
+		if err == nil {
+			return start
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal(err)
+	return worker.State{}
+}
+
 func buildWorker(t *testing.T, flags string) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), binaryName)
@@ -107,40 +132,52 @@ func TestManagedWorker(t *testing.T) {
 	if old == next {
 		t.Fatal("expected different Worker builds")
 	}
-	for _, scenario := range []string{"running", "paused", "health-failure", "recover-stop", "active"} {
+	for _, scenario := range []string{"running", "paused", "health-failure", "recover-stop", "recover-stop-paused", "operator-pause", "active"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir, err := os.MkdirTemp("/tmp", "fs-service-")
 			must(t, err)
-			defer os.RemoveAll(dir)
-			paused := scenario == "paused"
+			t.Cleanup(func() { os.RemoveAll(dir) })
+			paused := scenario == "paused" || scenario == "recover-stop-paused"
 			f := setupIn(t, paused, dir)
 			first := f.ok("init", f.bundle("1.0.0", old))
 			bundle := f.bundle("1.1.0", next)
-			child := &childService{path: f.path, exe: first.Executable, failHealth: scenario == "health-failure", loseStop: scenario == "recover-stop"}
+			child := &childService{path: f.path, exe: first.Executable, failHealth: scenario == "health-failure", loseStop: scenario == "recover-stop" || scenario == "recover-stop-paused"}
 			ctx := t.Context()
-			must(t, child.Start(ctx))
-			defer func() {
-				if child.cmd != nil {
-					child.cmd.Process.Kill()
-					child.cmd.Wait()
-				}
-			}()
+			start := child.startWorker(t, f)
 			m := maintenance{c: f.c}
-			var start worker.State
-			for range 200 {
-				start, err = m.state(ctx)
-				if err == nil {
-					break
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			must(t, err)
 			wrong := maintenance{c: f.c, manager: child, observedPID: os.Getpid()}
 			if _, err := wrong.state(ctx); err == nil {
 				t.Fatal("accepted wrong socket owner")
 			}
 			if start.Paused != paused {
 				t.Fatal(start)
+			}
+			if scenario == "running" {
+				// A resolved operator pause before maintenance must not prevent resume.
+				m.j.ID = "earlier"
+				must(t, m.command(ctx, "pause", start.Epoch))
+				must(t, m.command(ctx, "resume", start.Epoch))
+			}
+			if scenario == "operator-pause" {
+				m.root = f.root
+				m.j = Journal{
+					ID: "updater", Profile: f.path, WorkerID: start.WorkerID, Manager: child.ID(),
+					OldEpoch: start.Epoch, Before: f.current(), Original: first.Current,
+				}
+				must(t, m.save("pausing"))
+				must(t, m.command(ctx, "pause", start.Epoch))
+				var r worker.Result
+				must(t, m.control(ctx, "pause", "new-operator-pause", nil, &r))
+				got, err := Manage(ctx, f.path, child, "recover", "")
+				if err == nil || got != m.j {
+					t.Errorf("accepted superseded pause: %+v %v", got, err)
+				}
+				end, err := m.state(ctx)
+				must(t, err)
+				if !end.Paused || end.Epoch != start.Epoch || child.stops != 0 || f.current() != m.j.Before {
+					t.Fatal("operator pause lost", end)
+				}
+				return
 			}
 			if scenario == "active" {
 				run := func(args ...string) map[string]any {
@@ -180,12 +217,18 @@ func TestManagedWorker(t *testing.T) {
 				if err == nil || j.Phase != "rolled-back" || child.starts != 3 || child.stops != 2 || f.current() != j.Before {
 					t.Fatal(err, j)
 				}
-			case "recover-stop":
+			case "recover-stop", "recover-stop-paused":
 				if err == nil || j.Phase != "stopping" {
 					t.Fatal(err, j)
 				}
 				child.unavailable = false
 				f.reject("apply", bundle, "unfinished")
+				f.endedAttempt("finishing", "unknown")
+				blocked, err := Manage(ctx, f.path, child, "recover", "")
+				if !errors.Is(err, ErrActive) || blocked != j || f.current() != j.Before || child.starts != 1 || child.stops != 1 {
+					t.Fatal("restarted before reconciliation", blocked, err)
+				}
+				f.endedAttempt("closed", "completed")
 				j, err = Manage(ctx, f.path, child, "recover", "")
 				must(t, err)
 				if j.Phase != "rolled-back" || child.starts != 2 || child.stops != 1 || f.current() != j.Before {
@@ -214,6 +257,96 @@ func TestManagedWorker(t *testing.T) {
 			must(t, err)
 			if again != j {
 				t.Fatal(again, j)
+			}
+		})
+	}
+}
+
+func TestPendingDelivery(t *testing.T) {
+	bin := buildWorker(t, "-s -w")
+	for _, paused := range []bool{false, true} {
+		for _, tc := range []struct{ stage, status string }{
+			{"finishing", "delivering"}, {"finishing", "unknown"}, {"awaiting-receipt", "unknown"},
+		} {
+			t.Run(fmt.Sprintf("%s/%s/paused=%v", tc.stage, tc.status, paused), func(t *testing.T) {
+				dir, err := os.MkdirTemp("/tmp", "fs-pending-")
+				must(t, err)
+				t.Cleanup(func() { os.RemoveAll(dir) })
+				f := setupIn(t, paused, dir)
+				first := f.ok("init", f.bundle("1.0.0", bin))
+				before := f.current()
+				bundle := f.bundle("1.1.0", bin)
+				f.endedAttempt(tc.stage, tc.status)
+				if _, err = f.run("apply", bundle); !errors.Is(err, ErrActive) || f.current() != before {
+					t.Fatal("offline update", err)
+				}
+
+				ctx := t.Context()
+				child := &childService{path: f.path, exe: first.Executable}
+				start := child.startWorker(t, f)
+				m := maintenance{c: f.c, root: f.root}
+				if start.Paused != paused || start.Active != 0 || start.Reserved != 1 {
+					t.Fatal(start)
+				}
+				j, err := Manage(ctx, f.path, child, "update", bundle)
+				if !errors.Is(err, ErrActive) || j.Phase != "" || child.stops != 0 || f.current() != before {
+					t.Fatal("live update", j, err)
+				}
+
+				// Recover an interrupted pause with the original service still live.
+				m.j = Journal{
+					ID: "lost-reply", Profile: f.path, WorkerID: start.WorkerID, Manager: child.ID(),
+					OldEpoch: start.Epoch, Paused: paused, Before: before, Original: first.Current,
+				}
+				must(t, m.save("pausing"))
+				if !paused {
+					must(t, m.command(ctx, "pause", start.Epoch))
+				}
+				for range 2 {
+					got, err := Manage(ctx, f.path, child, "recover", "")
+					if !errors.Is(err, ErrActive) || got != m.j {
+						t.Errorf("recovery bypassed reservation: %+v %v", got, err)
+					}
+					end, err := m.state(ctx)
+					must(t, err)
+					if !end.Paused || end.Epoch != start.Epoch || end.Reserved != 1 || child.stops != 0 || f.current() != before {
+						t.Fatal("changed paused service", end)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A crash can also leave the candidate selected before start was recorded.
+// Recovery must not even roll back the selector with unresolved work.
+func TestPendingDeliveryBlocksRevert(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%v", paused), func(t *testing.T) {
+			f := setup(t, paused)
+			first := f.ok("init", f.bundle("1.0.0", healthy))
+			before := f.current()
+			next := f.ok("apply", f.bundle("1.1.0", healthy+"# candidate"))
+			child := &childService{path: f.path, exe: first.Executable}
+			j := Journal{
+				ID: "lost-switch", Profile: f.path, WorkerID: first.WorkerID, Manager: child.ID(), Phase: "stopping",
+				Before: before, After: f.current(), Original: first.Current, Candidate: next.Current, Paused: paused,
+			}
+			w, err := worker.Open(t.Context(), f.c, worker.Ports{})
+			must(t, err)
+			_, j.OldEpoch, _ = w.Identity()
+			if !paused {
+				_, err = w.Apply(worker.Command{ID: j.ID + "-pause", Actor: "local", Action: "pause"}, true, nil)
+			}
+			w.Close()
+			must(t, err)
+			must(t, writeJSON(filepath.Join(f.root, "service.json"), j))
+			f.endedAttempt("finishing", "unknown")
+			for range 2 {
+				got, err := Manage(t.Context(), f.path, child, "recover", "")
+				if !errors.Is(err, ErrActive) || got.ID != j.ID || got.done() || f.current() != j.After || child.starts != 0 {
+					t.Fatal("rolled back before reconciliation", got, err)
+				}
 			}
 		})
 	}
