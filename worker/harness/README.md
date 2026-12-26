@@ -92,3 +92,9 @@ exec /opt/homebrew/bin/node "$(dirname "$0")/node_modules/@deepseek-ai/dsh/lib/b
 export FORGE_TEST_DSH="$HOME/.local/share/forge-spirits/harnesses/dsh-0.3.0-rc.4/dsh"
 FORGE_TEST_HARNESSES=1 FORGE_TEST_ISOLATE=1 go test -count=1 -v -run='TestLocalCLI|TestIsolation|TestNode|TestCancellation' ./harness
 ```
+
+### Отказ аналитики
+
+`forge-harness -analytics` передаёт метаданные в отдельную очередь на 64 наблюдения в памяти процесса. При недоступной базе или переполнении возможны пропуски. При завершении CLI ждёт запись и экспорт сводки не более двух секунд. Предупреждение выводится в stderr без ответа провайдера и пути к базе. В режиме Contractor этот поток отбрасывается. Источником ограничений вызовов остаётся шлюз. Сбой аналитики не даёт дополнительного запроса и не меняет исход задачи.
+
+Из каталога worker выполните `go test -race -count=1 ./cmd/forge-harness`. Тесты используют локальный SSE, проверяют отказ открытия БД, зависший потребитель, экспорт и сохранение бюджета при 429.

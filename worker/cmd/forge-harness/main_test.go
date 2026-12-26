@@ -118,8 +118,18 @@ test "$(call)" = 429
 	if e = invoke(append(args, "-timeout", "30ms"), false); !errors.Is(e, context.DeadlineExceeded) || calls.Load() != 0 {
 		t.Fatal(e, calls.Load())
 	}
-	if e = invoke(args, true); e != nil || calls.Load() != 2 {
+	// Even an unreadable analytics database must not disable the route,
+	// erase its quota observation, or give the relay another call.
+	broken := filepath.Join(root, "unavailable.db")
+	if err := os.Mkdir(broken, 0700); err != nil {
+		t.Fatal(err)
+	}
+	summary := filepath.Join(root, "panel.json")
+	if e = invoke(append(args, "-analytics", broken, "-summary", summary), true); e != nil || calls.Load() != 2 {
 		t.Fatal(e, calls.Load())
+	}
+	if _, err := os.Stat(summary); !os.IsNotExist(err) {
+		t.Fatal("published summary from unavailable analytics")
 	}
 	// A new process opens the same DB without analytics. The emitted CLI
 	// model must now be second, including when fallback is disabled.

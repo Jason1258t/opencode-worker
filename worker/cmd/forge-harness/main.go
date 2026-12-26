@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"forge.local/analytics"
 	"forge.local/gateway"
 	"forge.local/worker/harness"
 	"io"
@@ -121,16 +120,8 @@ func run() error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var stats *analytics.Store
-	if *analyticsPath != "" {
-		if *analyticsPath == *summary || *path == *summary || *analyticsPath == *path {
-			return errors.New("separate library, analytics and summary paths required")
-		}
-		stats, err = analytics.Open(*analyticsPath)
-		if err != nil {
-			return err
-		}
-		defer stats.Close()
+	if *analyticsPath != "" && (*analyticsPath == *summary || *path == *summary || *analyticsPath == *path) {
+		return errors.New("separate library, analytics and summary paths required")
 	}
 	read := func(r io.Reader) (string, error) {
 		type result struct {
@@ -171,6 +162,8 @@ func run() error {
 		}
 		prompt = instructions + "\n\n--- TASK ---\n" + prompt
 	}
+	stats := startAnalytics(*analyticsPath, *summary, *origin, *id, c.Model)
+	defer stats.finish()
 	observe := func(o gateway.Observation) {
 		// The relay permanently blocks this session after an uncertain
 		// response. Don't let a retrying CLI hold the slot or report success.
@@ -186,23 +179,7 @@ func run() error {
 			fmt.Fprintln(os.Stderr, "gateway observation not saved")
 		}
 		cancelSave()
-		if stats == nil {
-			return
-		}
-		recordCtx, finish := context.WithTimeout(context.Background(), 2*time.Second)
-		defer finish()
-		event := analytics.Event{ID: "req-" + o.RequestID, Origin: *origin, Model: c.Model, Harness: *id, Kind: "request", RequestID: o.RequestID}
-		request := event
-		event.Model = o.Model
-		event.ID = "call-" + o.CallID
-		event.Kind = "call"
-		event.CallID = o.CallID
-		event.Outcome = o.Outcome
-		event.TTFTMs = o.TTFTMs
-		event.OutputTokens = o.OutputTokens
-		if e := stats.RecordBatch(recordCtx, request, event); e != nil {
-			fmt.Fprintln(os.Stderr, "analytics call not saved")
-		}
+		stats.enqueue(o)
 	}
 	relay, err := gateway.StartRoutes(ctx, plan, *budget, observe)
 	if err != nil {
@@ -213,11 +190,6 @@ func run() error {
 	relay.Close()
 	if err == nil {
 		err = ctx.Err()
-	}
-	if stats != nil && *summary != "" {
-		if e := stats.Export(context.Background(), *summary); e != nil {
-			fmt.Fprintln(os.Stderr, "analytics export failed")
-		}
 	}
 	return err
 }
