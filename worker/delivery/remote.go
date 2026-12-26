@@ -30,6 +30,8 @@ type remoteGit struct {
 	run func(context.Context, string, string, string, string, string, string, bool) (string, error)
 }
 
+var errPRRejected = errors.New("GitHub rejected pull request creation (HTTP 422)")
+
 var githubPR = regexp.MustCompile(`^https://github\.com/[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*$`)
 
 func validRemoteEvidence(s Step, commit, evidence string) bool {
@@ -47,6 +49,9 @@ func (a remoteGit) call(ctx context.Context, r Request, apply bool) (string, err
 		return "", ErrDenied
 	}
 	evidence, err := a.run(ctx, r.Kind, r.ProjectID, r.Target, r.Ref, r.Proof.BaseCommit, r.Proof.Commit, apply)
+	if apply && r.Kind == "pull_request" && errors.Is(err, gitremote.ErrPRRejected) {
+		return "", errPRRejected
+	}
 	if errors.Is(err, gitremote.ErrConflict) {
 		return "", ErrConflict
 	}

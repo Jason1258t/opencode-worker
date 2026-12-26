@@ -189,3 +189,61 @@ func TestRemoteChainRejectsInvalidDestinations(t *testing.T) {
 		want(t, err, ErrConflict)
 	}
 }
+
+func TestRejectedPRReadback(t *testing.T) {
+	for _, mode := range []string{"absent", "observed", "unavailable", "lost"} {
+		t.Run(mode, func(t *testing.T) {
+			f, _ := remoteFixture(t)
+			run := chainCandidate(t, f, f.profile.Chain.BaseCommit, "run1")
+			run.accept(t)
+			writes := 0
+			adapter := remoteGit{func(_ context.Context, action, project, repo, head, parent, commit string, apply bool) (string, error) {
+				if action == "branch" {
+					return "refs/heads/" + head + " " + commit, nil
+				}
+				if apply {
+					writes++
+					if mode == "lost" {
+						return "", context.DeadlineExceeded
+					}
+					return "", gitremote.ErrPRRejected
+				}
+				if writes == 1 {
+					switch mode {
+					case "observed":
+						return "https://github.com/test/project/pull/42 " + commit, nil
+					case "unavailable":
+						return "", context.DeadlineExceeded
+					}
+				}
+				return "", nil
+			}}
+			run.Adapters["branch"], run.Adapters["pull_request"] = adapter, adapter
+			r, err := run.deliver()
+			switch mode {
+			case "absent":
+				want(t, err, ErrConflict)
+				if r.Receipts[2].Status != "failed" || !strings.Contains(r.Receipts[2].Evidence, "422") {
+					t.Fatal(r)
+				}
+			case "observed":
+				must(t, err)
+				if r.Receipts[2].Status != "confirmed" {
+					t.Fatal(r)
+				}
+			default:
+				want(t, err, ErrUnknown)
+				if r.Receipts[2].Status != "unknown" {
+					t.Fatal(r)
+				}
+			}
+			if r.Receipts[1].Status != "confirmed" {
+				t.Fatal("lost branch proof")
+			}
+			_, _ = run.deliver()
+			if writes != 1 {
+				t.Fatal("replayed create")
+			}
+		})
+	}
+}

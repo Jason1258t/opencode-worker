@@ -25,12 +25,13 @@ import (
 )
 
 var (
-	ErrConflict = errors.New("github: conflicting destination")
-	unavailable = errors.New("github: unavailable or unauthorized")
-	ownerRepo   = regexp.MustCompile(`^https://github\.com/([a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99})\.git$`)
-	name        = regexp.MustCompile("^[a-z][a-z0-9_-]{0,40}$")
-	ref         = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$`)
-	sha         = regexp.MustCompile("^[0-9a-f]{40}$")
+	ErrPRRejected = errors.New("github: pull request validation rejected (HTTP 422)")
+	ErrConflict   = errors.New("github: conflicting destination")
+	unavailable   = errors.New("github: unavailable or unauthorized")
+	ownerRepo     = regexp.MustCompile(`^https://github\.com/([a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99})\.git$`)
+	name          = regexp.MustCompile("^[a-z][a-z0-9_-]{0,40}$")
+	ref           = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,199}$`)
+	sha           = regexp.MustCompile("^[0-9a-f]{40}$")
 )
 
 type Alias struct {
@@ -357,6 +358,9 @@ func (a Access) api(ctx context.Context, c *http.Client, query string, body []by
 		return unavailable
 	}
 	defer res.Body.Close()
+	if method == "POST" && res.StatusCode == http.StatusUnprocessableEntity {
+		return ErrPRRejected
+	}
 	if method == "POST" && res.StatusCode != 201 || method == "GET" && res.StatusCode != 200 {
 		return unavailable
 	}

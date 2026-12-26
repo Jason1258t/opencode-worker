@@ -405,9 +405,15 @@ func advance(ctx context.Context, a Adapter, req Request, receipt *st.Receipt, d
 			return ErrDenied
 		}
 		writeCtx, cancel := context.WithDeadline(ctx, expires)
-		_ = a.Apply(writeCtx, req, slices.Clone(data))
+		writeErr := a.Apply(writeCtx, req, slices.Clone(data))
 		cancel()
 		evidence, err = a.Inspect(ctx, req)
+		// A 422 can also mean the PR already exists. Only record a
+		// rejection after a successful, empty readback on the pinned refs.
+		if errors.Is(writeErr, errPRRejected) && err == nil && evidence == "" {
+			receipt.Evidence = errPRRejected.Error()
+			err = ErrConflict
+		}
 	}
 	switch {
 	case errors.Is(err, ErrConflict):

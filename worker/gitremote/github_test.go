@@ -236,3 +236,18 @@ func TestPushRequiresPinnedBase(t *testing.T) {
 		})
 	}
 }
+
+func TestCreatePullRequestValidationFailure(t *testing.T) {
+	a := Access{Alias: Alias{"example", "https://github.com/team/demo.git", true}, APISocket: "/unused"}
+	for _, code := range []int{422, 403, 502} {
+		c := &http.Client{Transport: appTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("private server message"))}, nil
+		})}
+		for _, body := range [][]byte{nil, []byte("{}")} {
+			err := a.api(t.Context(), c, "", body, &pull{})
+			if err == nil || strings.Contains(err.Error(), "private") || errors.Is(err, ErrPRRejected) != (code == 422 && body != nil) {
+				t.Fatalf("status %d: %v", code, err)
+			}
+		}
+	}
+}
