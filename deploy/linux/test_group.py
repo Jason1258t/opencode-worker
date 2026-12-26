@@ -1,5 +1,9 @@
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
+import io
+import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import runpy
 import sqlite3
 import tempfile
@@ -228,3 +232,162 @@ class GroupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "private"):
             self.group.retire()
         self.assertEqual(self.group.j["phase"], "ready")
+
+    @contextmanager
+    def mounted_policy(self, path, *, readonly=True, uid=0):
+        # No privileged operations. Model only Linux mount metadata. Real
+        # fixture bytes are read through a descriptor with O_NOFOLLOW.
+        lstat, fstat = Path.lstat, os.fstat
+        identity = path.lstat()
+
+        def info(st):
+            if (st.st_dev, st.st_ino) != (identity.st_dev, identity.st_ino):
+                return st
+            return SimpleNamespace(**{key: uid if key == "st_uid" else getattr(st, key)
+                                      for key in dir(st) if key.startswith("st_")})
+        with patch.object(Path, "lstat", lambda p: info(lstat(p))), \
+             patch.object(os, "fstat", lambda fd: info(fstat(fd))), \
+             patch.object(os, "fstatvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY if readonly else 0)):
+            yield
+
+    def test_external_policy_is_measured_but_not_copied(self):
+        if not os.geteuid():
+            self.skipTest("non-root operator required")
+        self.installed()
+        cfg = self.root / "config"
+        policy = cfg / "github.json"
+        policy.write_text("external-test-only-value")
+        policy.chmod(0o640)
+        self.group.save("stopping", id="a"*24)
+        with self.mounted_policy(policy), patch.object(self.group, "cold"):
+            with self.assertRaisesRegex(RuntimeError, "foreign"):
+                g["inventory"](cfg)
+            info = g["config_inventory"](cfg)["externalGithub"]
+            self.group.save("stopping", externalGithub=info)
+            self.group.snapshot()
+            evidence = g["read"](self.group.point / "proof.json")
+            self.assertNotIn("external-test-only-value", str(evidence))
+            self.assertNotIn("github.json", evidence["config"]["files"])
+            self.assertEqual(evidence["config"]["externalGithub"]["sha256"], g["digest"](policy))
+            self.assertFalse(any(self.group.point.rglob("github.json")))
+            self.group.check_point()
+            policy.write_text("revoked")
+            with self.assertRaisesRegex(RuntimeError, "reconciliation"):
+                self.group.check_point()
+
+    def test_external_policy_does_not_exempt_other_files_or_writable_mounts(self):
+        if not os.geteuid():
+            self.skipTest("non-root operator required")
+        cfg = self.root / "config"
+        policy = cfg / "github.json"
+        policy.write_text("{}")
+        for mode, uid, readonly in ((0o640, 0, False), (0o644, 0, True), (0o640, 42, True)):
+            policy.chmod(mode)
+            with self.mounted_policy(policy, uid=uid, readonly=readonly), self.assertRaises(RuntimeError):
+                g["config_inventory"](cfg)
+        other = cfg / "worker.yaml"
+        with self.mounted_policy(other), self.assertRaisesRegex(RuntimeError, "foreign"):
+            g["config_inventory"](cfg)
+        os.link(policy, self.root / "second")
+        with self.mounted_policy(policy), self.assertRaises(RuntimeError):
+            g["config_inventory"](cfg)
+
+    def test_lost_issuance_mount_blocks_restart_before_services(self):
+        self.installed()
+        write(self.root / "config/github.json", {})
+        folder = self.root / "github-issuance"
+        with patch.object(g["Runtime"], "start"), patch.object(g["Runtime"], "expose"):
+            self.group.recover()
+            folder.rename(self.root / "persistent")
+            folder.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "issuance directory changed"):
+                Group(self.root, 10, self.verify).recover()
+
+    def test_two_project_update_keeps_limits_and_one_issuer(self):
+        if not os.geteuid():
+            self.skipTest("non-root operator required")
+        self.installed()
+        policy = self.root / "config/github.json"
+        write(policy, {"accesses": []})
+        policy.chmod(0o640)
+        limits = dict(cpuPercent=50, memoryMiB=512, tasks=64, fileMiB=16, workspaceMiB=256)
+        self.config["worker"]["attemptLimits"] = limits
+        write(self.root / "config/worker.yaml", self.config)
+        projects = ["alpha", "beta"]
+        for name in projects:
+            folder = self.root / "state/projects" / name
+            folder.mkdir()
+            for item in ("repo", "work.git", "office"):
+                (folder / item).mkdir()
+            (folder / "READY").write_text("fixture")
+            db = sqlite3.connect(folder / "office/office.db")
+            db.execute("CREATE TABLE fixture(id INTEGER)")
+            db.close()
+        self.group.save("ready", knownProjects=projects)
+        issuance = self.root / "github-issuance"
+        marker = issuance / "issuance-1-2.pending.revoked-1"
+        marker.write_text("test-only")
+        starts = []
+
+        def start(runtime, maintenance=False):
+            self.assertEqual(g["read"](runtime.profile)["worker"]["attemptLimits"], limits)
+            if runtime.root == runtime.work:
+                self.assertEqual(runtime.access, dict(FS_GITHUB_POLICY=str(policy), FS_GITHUB_STATE=str(issuance)))
+                self.assertEqual(sorted(p.name for p in (runtime.state / "projects").iterdir()), projects)
+                starts.append("active")
+            else:
+                self.assertTrue(maintenance)
+                self.assertEqual(runtime.access, {})
+                self.assertFalse(list((runtime.state / "projects").iterdir()))
+                self.assertFalse((runtime.work / "github-issuance").exists())
+                starts.append("trial")
+            return status()
+
+        def status():
+            return dict(epoch=str(len(starts)), paused=True, reserved=0, active=0, queued=0)
+
+        def inspect(argv, env):
+            self.assertEqual(env["FS_PROJECTS_DIR"], str(self.root / "state/projects"))
+            return dict(stopped="--observe" not in argv, paused=True, pauses=1, workerId="local")
+
+        runtime = g["Runtime"]
+        with self.mounted_policy(policy), patch.dict(Group.inspect.__globals__, command=inspect), \
+             patch.object(runtime, "start", start), patch.object(runtime, "status", side_effect=status), \
+             patch.object(runtime, "stop"), patch.object(runtime, "expose"), patch.object(runtime, "cli"), \
+             patch.object(g["sp"], "run", return_value=SimpleNamespace(returncode=0, stdout=b'{"pending":[]}')) as office:
+            self.group.recover()
+            op = {"from": self.before["source"], "after": self.after, "id": "b" * 24}
+            self.group.update(op)
+            self.assertEqual(office.call_count, 4)
+            self.assertEqual(self.group.j["phase"], "updated")
+            self.assertEqual(self.group.j["finalEpoch"], "3")
+            self.assertTrue(self.group.j["paused"])
+            self.assertEqual(self.group.j["current"], self.after)
+            self.assertEqual(marker.read_text(), "test-only")
+            self.assertFalse(any(self.group.point.rglob(marker.name)))
+            Group(self.root, 10, self.verify).recover()
+            self.assertEqual(starts, ["active", "trial", "active", "active"])
+
+    def test_submit_has_only_one_json_receipt(self):
+        out, err = io.StringIO(), io.StringIO()
+        with g["lock"](self.root / "group.lock"), redirect_stdout(out), redirect_stderr(err), \
+             patch.dict(g["submit"].__globals__, verify_linux=lambda *a: print("checked package")):
+            g["submit"](self.root, self.after, self.before["source"])
+        self.assertEqual(json.loads(out.getvalue()), g["read"](self.group.request))
+        self.assertIn("checked package", err.getvalue())
+
+    def test_writable_external_policy_is_rejected_before_pause(self):
+        if not os.geteuid():
+            self.skipTest("non-root operator required")
+        self.installed()
+        policy = self.root / "config/github.json"
+        write(policy, {"accesses": []})
+        policy.chmod(0o640)
+        op = {"from": self.before["source"], "after": self.after, "id": "c" * 24}
+        with self.mounted_policy(policy, readonly=False):
+            with self.assertRaisesRegex(RuntimeError, "read-only mount"):
+                self.group.update(op)
+            with self.assertRaisesRegex(RuntimeError, "read-only mount"):
+                self.group.recover()
+        self.assertEqual(g["read"](self.group.journal)["phase"], "ready")
+        self.assertIsNone(self.group.runtime)

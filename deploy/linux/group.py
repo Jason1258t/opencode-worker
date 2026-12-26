@@ -116,12 +116,49 @@ def schema(path):
 
 def inventory(root, flush=False):
     """Cold bytes only. No walk through links, special files, mounts or SQLite sidecars."""
+    return _inventory(root, flush, config=False)
+
+
+def config_inventory(root):
+    # Only the policy at this exact location may come from an external
+    # read-only bind. No other cold tree gets this exception.
+    return _inventory(root, False, config=True)
+
+
+def external_policy(path, original):
+    def identity(st):
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
+                and stat.S_IMODE(st.st_mode) in (0o600, 0o640) and st.st_size > 0,
+                "expected private root-owned GitHub policy")
+        return dict(device=st.st_dev, inode=st.st_ino, uid=st.st_uid, gid=st.st_gid,
+                    mode=stat.S_IMODE(st.st_mode), size=st.st_size, modified=st.st_mtime_ns)
+
+    expected = identity(original)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        require(identity(os.fstat(fd)) == expected and os.fstatvfs(fd).f_flag & os.ST_RDONLY,
+                "external GitHub policy requires a read-only mount")
+        h = hashlib.sha256()
+        for block in iter(lambda: os.read(fd, 65536), b""):
+            h.update(block)
+        require(identity(os.fstat(fd)) == expected == identity(path.lstat())
+                and os.fstatvfs(fd).f_flag & os.ST_RDONLY, "GitHub policy changed during inspection")
+        return dict(expected, sha256=h.hexdigest())
+    finally:
+        os.close(fd)
+
+
+def _inventory(root, flush, *, config):
     files, schemas = {}, {}
+    evidence = {"files": files, "schemas": schemas}
     dev = root.lstat().st_dev
 
     def visit(path):
         st = path.lstat()
         name = path.relative_to(root).as_posix()
+        if config and name == "github.json" and st.st_uid != os.geteuid():
+            evidence["externalGithub"] = external_policy(path, st)
+            return
         require(st.st_dev == dev and st.st_uid == os.geteuid(), "foreign data owner or filesystem")
         if stat.S_ISDIR(st.st_mode):
             files[name] = [stat.S_IMODE(st.st_mode), "dir"]
@@ -140,7 +177,7 @@ def inventory(root, flush=False):
             with path.open("rb") as f:
                 os.fsync(f.fileno())
     visit(root)
-    return {"files": files, "schemas": schemas}
+    return evidence
 
 
 def verify_linux(root, receipt):
@@ -215,9 +252,28 @@ class Group:
         self.verify(path, pin)
         return path
 
+    def issuance_directory(self, *, attach=False):
+        folder = self.root / "github-issuance"
+        private(folder)
+        info = folder.lstat()
+        identity = dict(device=info.st_dev, inode=info.st_ino)
+        if "issuanceDirectory" in self.j:
+            require(self.j["issuanceDirectory"] == identity,
+                    "GitHub issuance directory changed, restore the original mount")
+        elif attach and os.path.lexists(self.root / "config/github.json"):
+            # Pin before the first consumer starts. A missing bind must never
+            # silently switch subsequent starts to the empty mount point.
+            self.save(self.j["phase"], issuanceDirectory=identity)
+
     def run(self, pin, maintenance):
         slot = self.checked(pin)
         require(selected(self.root) == slot, "unexpected selected package")
+        policy = self.root / "config/github.json"
+        if os.path.lexists(policy):
+            info = policy.lstat()
+            if info.st_uid != os.geteuid():
+                external_policy(policy, info)
+        self.issuance_directory(attach=True)
         self.runtime = Runtime(self.root, slot, self.nats, self.fd)
         return self.runtime.start(maintenance)
 
@@ -239,7 +295,7 @@ class Group:
                 self.save(self.j["phase"], knownProjects=projects)
 
     def inspect(self, live=False):
-        private(self.root / "github-issuance")
+        self.issuance_directory()
         for path in (self.root / "github-issuance").iterdir():
             st = path.lstat()
             require(re.fullmatch(r"issuance-[1-9][0-9]*-[1-9][0-9]*\.pending\.revoked-[1-9][0-9]*", path.name)
@@ -290,6 +346,9 @@ class Group:
     def snapshot(self):
         self.cold()
         source = self.root / "state"
+        config = config_inventory(self.root / "config")
+        require(config.get("externalGithub") == self.j.get("externalGithub"),
+                "external GitHub policy changed after preflight")
         proof = inventory(source)
         self.offices(live=False)
         require({"data/state.db", "data/history.db", "data/tasks.db", "data/backend.db", "profiles.db"}
@@ -299,8 +358,7 @@ class Group:
         backup = self.point / "cold"
         shutil.copytree(source, backup, symlinks=True)
         require(inventory(backup, flush=True) == proof, "cold copy changed")
-        write(self.point / "proof.json", dict(id=self.j["id"], data=proof,
-                                              config=inventory(self.root / "config")))
+        write(self.point / "proof.json", dict(id=self.j["id"], data=proof, config=config))
         self.save("testing", proof=digest(self.point / "proof.json"))
 
     def check_point(self):
@@ -308,7 +366,7 @@ class Group:
         path = self.point / "proof.json"
         require(digest(path) == self.j["proof"], "changed snapshot evidence")
         proof = read(path)
-        require(proof["id"] == self.j["id"] and proof["config"] == inventory(self.root / "config")
+        require(proof["id"] == self.j["id"] and proof["config"] == config_inventory(self.root / "config")
                 and proof["data"] == inventory(self.point / "cold") == inventory(self.root / "state"),
                 "offline reconciliation required")
         return proof["data"]["schemas"]
@@ -354,6 +412,7 @@ class Group:
         self.checked(before)
         self.checked(after)
         require(selected(self.root) == release(self.root, before), "stale selector")
+        config = config_inventory(self.root / "config")
         r = self.runtime
         state = r.status()
         observed = self.inspect(live=True)
@@ -362,7 +421,8 @@ class Group:
                 "Worker is busy")
         paused = state["paused"]
         self.save("pausing", id=op["id"], before=before, after=after, paused=paused,
-                  epoch=state["epoch"], pauses=observed["pauses"] + int(not paused))
+                  externalGithub=config.get("externalGithub"), epoch=state["epoch"],
+                  pauses=observed["pauses"] + int(not paused))
         if not paused:
             r.change("pause", self.j["id"] + "-pause", state["epoch"])
         now = r.status()
@@ -443,7 +503,7 @@ class Group:
         require(self.j.get("initialized") is True and read(self.root / "config/group.json")["projects"],
                 "expected initialized registry")
         require(not os.path.lexists(self.request), "pending group update")
-        require(not os.path.lexists(self.root / "config/github.json")
+        require("issuanceDirectory" not in self.j and not os.path.lexists(self.root / "config/github.json")
                 and not any((self.root / "github-issuance").iterdir()),
                 "disconnect GitHub App first and preserve its original issuance journal")
         self.installed_data()
@@ -560,7 +620,8 @@ def submit(root, pin, source):
             pass
         require(not os.path.lexists(root / "request.json") and journal["phase"] in TERMINAL
                 and journal["current"]["source"] == source and pin["source"] != source, "busy or stale selector")
-        verify_linux(release(root, pin), pin)
+        with redirect_stdout(sys.stderr):
+            verify_linux(release(root, pin), pin)
         op = {"id": secrets.token_hex(12), "after": pin, "from": source}
         write(root / "request.json", op)
         print(json.dumps(op))
