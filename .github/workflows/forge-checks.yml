@@ -1,0 +1,75 @@
+name: Forge Spirits checks
+on:
+  push:
+    branches: [release-1.0.0]
+  pull_request:
+    branches: [release-1.0.0]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forge-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      GOWORK: 'off'
+      GOMAXPROCS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.1'
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - if: runner.os == 'Linux'
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: false
+      - name: Contracts and disposable services
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y bubblewrap protobuf-compiler postgresql
+          uv run contracts/check.py
+          echo "$(pg_config --bindir)" >> "$GITHUB_PATH"
+          test -x "$(pg_config --bindir)/initdb"
+          go install github.com/nats-io/nats-server/v2@v2.15.4
+          test -x "$(go env GOPATH)/bin/nats-server"
+          echo "FS_TEST_NATS_SERVER=$(go env GOPATH)/bin/nats-server" >> "$GITHUB_ENV"
+          echo "FS_TEST_INITDB=1" >> "$GITHUB_ENV"
+      - name: Check panel schema, tests and API build
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund --ignore-scripts
+          npm run generate
+          git diff --exit-code -- src/schema.ts
+          npm test
+          npm run build
+      - name: Check all Go modules and deployment templates
+        run: |
+          python3 -B -m unittest discover -s deploy/linux
+          for mod in */go.mod; do
+            (cd "$(dirname "$mod")" && go mod verify && go vet ./... && go test -race -p 2 -count=1 -v ./...)
+          done
+          git diff --exit-code
+      - name: Exercise browser and Go API
+        if: runner.os == 'Linux'
+        working-directory: frontend
+        run: |
+          npx --no-install playwright install --with-deps chromium
+          npm run e2e -- --workers=2
+          npm run e2e -- --config=playwright.backend.config.ts --workers=1
