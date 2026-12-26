@@ -179,6 +179,13 @@ func (w *Worker) tick(ctx context.Context) error {
 			continue
 		} // reconcile by Lookup before any launch
 		p.queued--
+		// Earlier admissions share this tick's deadline. Leave a successful
+		// claim at its durable pre-allocation boundary when there is too little
+		// time for NextBase. The next tick goes through Lookup, never Acquire.
+		if deadline, ok := ctx.Deadline(); ok && a.Git != nil && a.Git.Chain &&
+			time.Until(deadline) < 3*time.Second {
+			return nil
+		}
 		if e = w.supervisor.advance(ctx, w, a); e != nil {
 			return e
 		}
