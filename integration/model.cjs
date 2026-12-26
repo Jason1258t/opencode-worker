@@ -73,7 +73,12 @@ module.exports = async function model() {
         ],
       })
     send({}, edit ? 'tool_calls' : 'stop')
-    res.end('data: [DONE]\n\n')
+    res.write('data: [DONE]\n\n')
+    // Some CLI clients close their HTTP stream on the terminal SSE event.
+    // Keep the upstream open to exercise the gap before transport EOF.
+    if (process.env.FS_TEST_DELAY_EOF === '1')
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+    res.end()
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   return {
