@@ -70,16 +70,12 @@ func (c Config) DemoEnabled() bool {
 	if os.Getenv("FS_PROJECTS_DIR") != "" {
 		return false
 	}
-	defaultDemo := c.Tasks.Driver != "postgres"
 	for _, m := range c.Modules {
-		if m.ID == "contractor" {
-			defaultDemo = false
-		}
 		if m.ID == "demo" {
 			return m.Enabled
 		}
 	}
-	return defaultDemo
+	return false
 }
 func (c Config) Registry() []Module {
 	modules := []Module{
@@ -511,10 +507,10 @@ func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
 			problems = append(problems, e)
 		}
 	}
-	if profile.Contractor != nil {
+	if profile.Contractor != nil || profile.ProjectsDir != "" {
 		for _, m := range c.Modules {
 			if m.ID == "demo" && m.Enabled {
-				problems = append(problems, errors.New("enable either contractor or demo"))
+				problems = append(problems, errors.New("demo cannot be combined with contractor or FS_PROJECTS_DIR"))
 			}
 		}
 	}

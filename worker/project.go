@@ -19,7 +19,7 @@ func (w *Worker) project(ctx context.Context, id string) (projectBinding, bool) 
 	b := projectBinding{s.contractor, w.ports.Delivery}
 	if b.contractor == nil || b.contractor.ProjectID != id {
 		if s.projectsDir == "" {
-			return projectBinding{}, b.contractor == nil && s.enabled // legacy demo
+			return projectBinding{}, s.demo != nil
 		}
 		profile, err := w.cfg.Project(s.projectsDir, id)
 		if err != nil {

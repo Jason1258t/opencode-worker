@@ -28,6 +28,7 @@ func TestCLI(t *testing.T) {
 	defer cancel()
 	path := filepath.Join(dir, "worker.yaml")
 	t.Setenv("FS_CONFIG", path)
+	t.Setenv("FS_PROJECTS_DIR", "")
 	cmd := func(args ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, bin, append([]string{"--json"}, args...)...)
 	}
@@ -58,6 +59,17 @@ func TestCLI(t *testing.T) {
 	run(0, "init")
 	if after, _ := os.Stat(path); stat.Mode().Perm() != 0600 || !after.ModTime().Equal(stat.ModTime()) {
 		t.Fatal("init is not private or idempotent")
+	}
+	defaults, e := os.ReadFile(path)
+	if e != nil || !bytes.Contains(defaults, []byte("modules: []")) {
+		t.Fatal("expected a profile without executors", e)
+	}
+	enabled := bytes.Replace(defaults, []byte("modules: []"), []byte("modules: [{id: demo, enabled: true, configFile: demo.yaml}]"), 1)
+	if e = os.WriteFile(filepath.Join(dir, "demo.yaml"), []byte("version: 1\ndurationMs: 1800\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(path, enabled, 0600); e != nil {
+		t.Fatal(e)
 	}
 	run(0, "config", "validate")
 	run(0, "config", "doctor")

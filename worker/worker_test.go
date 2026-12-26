@@ -35,9 +35,9 @@ func must(t *testing.T, e error) {
 		t.Fatal(e)
 	}
 }
-func TestRecoveryAfterCommit(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
+func demoFixture(t *testing.T, dir string) config.Config {
+	t.Helper()
+	t.Setenv("FS_PROJECTS_DIR", "")
 	path := filepath.Join(dir, "worker.yaml")
 	must(t, config.Init(path))
 	data, e := os.ReadFile(path)
@@ -46,6 +46,13 @@ func TestRecoveryAfterCommit(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(dir, "demo.yaml"), []byte("version: 1\ndurationMs: 200\nunknownDelivery: true\n"), 0600))
 	c, e := config.Load(path)
 	must(t, e)
+	return c
+}
+
+func TestRecoveryAfterCommit(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	c := demoFixture(t, dir)
 	db, e := tasksqlite.Open(filepath.Join(dir, "shared.db"))
 	must(t, e)
 	defer db.Close()
@@ -135,10 +142,7 @@ func (s *lostSession) Register(ctx context.Context, session st.Session) error {
 func TestRegistrationReplyLost(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	path := filepath.Join(dir, "worker.yaml")
-	must(t, config.Init(path))
-	c, e := config.Load(path)
-	must(t, e)
+	c := demoFixture(t, dir)
 	db, e := tasksqlite.Open(filepath.Join(dir, "tasks"))
 	must(t, e)
 	defer db.Close()
@@ -168,5 +172,65 @@ func TestRegistrationReplyLost(t *testing.T) {
 	must(t, w.tick(ctx))
 	if sessions.calls != 1 || a.Stage != "running" || a.Workspace != before.Workspace || a.Due != before.Due || a.SessionID != before.sessionID() {
 		t.Fatal("registration replayed", a)
+	}
+}
+
+func TestLostProjectsDirectoryNeverAdmitsDemo(t *testing.T) {
+	newProjectDir(t)
+	f, _ := queuedDelivery(t)
+	f.cfg.Modules = nil
+	for _, dir := range []string{os.Getenv("FS_PROJECTS_DIR"), ""} {
+		t.Setenv("FS_PROJECTS_DIR", dir)
+		w, err := Open(t.Context(), f.cfg, Ports{Tasks: f.remote})
+		must(t, err)
+		state := w.Status()
+		w.Close()
+		f.statuses(t, "queued", "blocked")
+		if state.Reserved != 0 || state.Queued != 1 || dir == "" && state.Reason != "contractor disabled" {
+			t.Fatalf("unexpected state after restart: %+v", state)
+		}
+	}
+}
+
+func TestDemoRevokedAtRestart(t *testing.T) {
+	for _, scenario := range []string{"disabled", "contractor", "before_finish", "lost_finish"} {
+		t.Run(scenario, func(t *testing.T) {
+			f, _ := queuedDelivery(t)
+			real := f.cfg
+			f.cfg.Modules = demoFixture(t, t.TempDir()).Modules
+			a := f.open(t, nil)
+			_, err := f.w.Apply(Command{ID: "pause", Actor: "local", Action: "pause"}, true, nil)
+			must(t, err)
+			a.Due = time.Now().UTC().Add(-time.Second)
+			must(t, f.w.save())
+			if scenario == "lost_finish" {
+				must(t, f.w.tick(t.Context()))
+				if a.Stage != "finishing" || f.remote.calls != 1 {
+					t.Fatal("expected a lost Finish response")
+				}
+				a.NextCheck = time.Time{}
+				must(t, f.w.save())
+			} else if scenario == "before_finish" {
+				a.Stage = "finishing"
+				a.Outcome = ts.Outcome{Status: "done", ReportID: "r" + a.Claim.AttemptID}
+				must(t, f.w.save())
+			}
+			f.cfg = real
+			if scenario == "disabled" {
+				f.cfg.Modules = nil
+			}
+			a = f.open(t, nil)
+			if scenario == "lost_finish" {
+				if f.remote.calls != 1 || a.Stage != "closed" {
+					t.Fatal("failed to reconcile already committed Finish")
+				}
+				f.statuses(t, "done", "queued")
+				return
+			}
+			if a.Status != "unknown" || f.remote.calls != 0 || f.w.Status().Reserved != 1 {
+				t.Fatalf("revoked demo advanced: %s, finish calls %d", a.Status, f.remote.calls)
+			}
+			f.statuses(t, "running", "blocked")
+		})
 	}
 }
