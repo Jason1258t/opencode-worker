@@ -17,9 +17,13 @@ type Supervisor struct {
 	jobs        map[string]*process
 	deliveries  map[string]*deliveryWait
 	limit       int
-	demo        config.Demo
-	enabled     bool
+	demo        *config.Demo
 }
+
+func (s *Supervisor) enabled() bool {
+	return s.contractor != nil || s.projectsDir != "" || s.demo != nil
+}
+
 type attempt struct {
 	Git                                            *gitJob
 	Claim                                          t.Claim
@@ -75,6 +79,9 @@ func (s *Supervisor) reserve(w *Worker, v t.Task, binding projectBinding) *attem
 		}
 		a.BudgetMS = p.TimeoutMS
 	} else {
+		if s.demo == nil {
+			return nil
+		}
 		a.BudgetMS, a.Fail, a.UnknownDelivery = s.demo.DurationMS, s.demo.Fail, s.demo.UnknownDelivery
 	}
 	return a
@@ -95,7 +102,10 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	if a.Stage == "delivering" && s.deliveries[a.Claim.AttemptID] != nil {
 		return s.pollDelivery(ctx, w, a)
 	}
-	if a.Git == nil && s.projectsDir != "" && a.Stage != "finishing" {
+	// A missing demo grant forbids any new synthetic result. Reconcile
+	// uncertain Acquire and Finish replies before holding the reservation.
+	revokedDemo := a.Git == nil && s.demo == nil
+	if revokedDemo && a.Stage != "finishing" && a.Stage != "claim" {
 		return a.interrupt(w)
 	}
 	var binding projectBinding
@@ -137,6 +147,9 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	if a.Stage == "finishing" && r.Status == "finished" && r.Outcome != nil && *r.Outcome == a.Outcome {
 		return a.close(w)
 	}
+	if revokedDemo {
+		return a.interrupt(w)
+	}
 	if r.Status != "active" || r.Grant == nil || r.Grant.Claim != c || !r.Grant.ValidUntil.After(time.Now()) {
 		return a.hold(w)
 	}
@@ -163,7 +176,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		}
 	}
 	if a.Stage == "claim" {
-		if w.durable.Paused || !s.enabled {
+		if w.durable.Paused || !s.enabled() {
 			return nil
 		}
 		a.Started = time.Now().UTC()
@@ -250,7 +263,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	return a.finish(ctx, w, *r.Grant)
 }
 func (a *attempt) finish(ctx context.Context, w *Worker, g t.Grant) error {
-	if a.Git == nil && w.supervisor.projectsDir != "" {
+	if a.Git == nil && w.supervisor.demo == nil {
 		return a.interrupt(w)
 	}
 	if a.Git != nil {

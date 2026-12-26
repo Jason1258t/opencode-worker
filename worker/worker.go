@@ -217,10 +217,12 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 		}
 	}
 	w.supervisor = Supervisor{
-		limit: c.Worker.MaxContractors, demo: profile.Demo, contractor: profile.Contractor,
+		limit: c.Worker.MaxContractors, contractor: profile.Contractor,
 		jobs: make(map[string]*process), deliveries: make(map[string]*deliveryWait),
 		projectsDir: profile.ProjectsDir,
-		enabled:     profile.ProjectsDir != "" || profile.Contractor != nil || c.DemoEnabled(),
+	}
+	if c.DemoEnabled() {
+		w.supervisor.demo = &profile.Demo
 	}
 	if profile.Contractor != nil && chainEnabled(ports.Delivery) {
 		if _, ok := ports.Delivery.(chainSource); !ok {
@@ -344,7 +346,7 @@ func (w *Worker) stateView() State {
 		s.Reason = "task service unavailable"
 	case s.Paused:
 		s.Reason = "paused"
-	case !w.supervisor.enabled:
+	case !w.supervisor.enabled():
 		s.Reason = "contractor disabled"
 	case w.provisioner.excluded > 0:
 		s.Reason = "queued project outside contractor profile"

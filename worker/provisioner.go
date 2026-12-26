@@ -111,7 +111,7 @@ func (w *Worker) tick(ctx context.Context) error {
 	p.queued = len(queue)
 	p.blocked = blocked
 	p.offline = false
-	if w.durable.Paused || !w.supervisor.enabled {
+	if w.durable.Paused || !w.supervisor.enabled() {
 		return nil
 	}
 	p.excluded = 0

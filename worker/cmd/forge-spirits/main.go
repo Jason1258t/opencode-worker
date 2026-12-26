@@ -149,7 +149,7 @@ func download(q fs.Request, r reply, path string) reply {
 	return response(q, fs.Object{"output": path, "sha256": f.Meta.SHA256, "sizeBytes": len(f.Data)}, e)
 }
 func (o *options) root() *cobra.Command {
-	root := &cobra.Command{Use: "forge-spirits", Short: "Autonomous Worker · synthetic demo", SilenceErrors: true, SilenceUsage: true}
+	root := &cobra.Command{Use: "forge-spirits", Short: "Autonomous Worker", SilenceErrors: true, SilenceUsage: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.PersistentFlags().StringVar(&o.file, "config", "", "YAML profile (overrides FS_CONFIG)")
 	root.PersistentFlags().BoolVar(&o.machine, "json", false, "JSON output, NDJSON for --follow")
