@@ -44,7 +44,26 @@ func TestLibraryAPI(t *testing.T) {
 	must(t, os.WriteFile(cfg.Modules.AnalyticsFile, []byte(`{"items":[],"secret":"no"}`), 0600))
 	p.do("GET", "/analytics", "", "", nil, 503, "")
 	must(t, os.WriteFile(cfg.Modules.AnalyticsFile, []byte(`{"items":[]}`), 0600))
-	p.get("/analytics", "AnalyticsSummary")
+	if _, ok := p.get("/analytics", "AnalyticsSummary")["incomplete"]; ok {
+		t.Fatal("unexpected warning for a legacy file")
+	}
+	// The API flag is owned by the adapter. The file format stays strict.
+	must(t, os.WriteFile(cfg.Modules.AnalyticsFile, []byte(`{"items":[],"incomplete":true}`), 0600))
+	p.do("GET", "/analytics", "", "", nil, 503, "")
+	must(t, os.WriteFile(cfg.Modules.AnalyticsFile, []byte(`{"items":[]}`), 0600))
+	must(t, os.WriteFile(cfg.Modules.AnalyticsFile+".incomplete", []byte("private"), 0600))
+	if code, _, _ := p.call("observer", origin, "GET", "/analytics", "", "", nil); code != 403 {
+		t.Fatal(code)
+	}
+	if out := p.get("/analytics", "AnalyticsSummary"); out["incomplete"] != true || len(out) != 2 || len(out["items"].([]any)) != 0 {
+		t.Fatal("lost gap or exposed marker content", out)
+	}
+	must(t, os.Remove(cfg.Modules.AnalyticsFile))
+	if out := p.get("/analytics", "AnalyticsSummary"); out["incomplete"] != true || len(out["items"].([]any)) != 0 {
+		t.Fatal("no snapshot after a failed first export", out)
+	}
+	must(t, os.WriteFile(cfg.Modules.AnalyticsFile, []byte(`{"items":[],"secret":"no"}`), 0600))
+	p.do("GET", "/analytics", "", "", nil, 503, "")
 }
 
 func TestOperationsBoundary(t *testing.T) {

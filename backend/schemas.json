@@ -932,6 +932,11 @@
             "items": {
               "$ref": "#/components/schemas/AnalyticsItem"
             }
+          },
+          "incomplete": {
+            "type": "boolean",
+            "const": true,
+            "description": "A local producer reported possible gaps in this snapshot. Absence does not guarantee complete coverage."
           }
         }
       },

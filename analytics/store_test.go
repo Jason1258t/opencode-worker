@@ -212,3 +212,26 @@ func TestCapacityAndGaps(t *testing.T) {
 		t.Fatal(sum)
 	}
 }
+
+func TestExportAfterRejectedBatch(t *testing.T) {
+	s := tempStore(t)
+	ctx := t.Context()
+	must(t, s.SetMaxPending(ctx, 1))
+	if err := s.RecordBatch(ctx, fixtures(t)[:2]...); !errors.Is(err, ErrFull) {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "summary.json")
+	must(t, s.Export(ctx, p))
+	if _, err := os.Stat(p + ".incomplete"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(p)
+	must(t, err)
+	if string(data) != "{\"items\":[]}\n" {
+		t.Fatalf("changed on-disk summary: %s", data)
+	}
+	// A successful export from a second producer cannot erase this warning.
+	must(t, tempStore(t).Export(ctx, p))
+	_, err = os.Stat(p + ".incomplete")
+	must(t, err)
+}
