@@ -54,4 +54,5 @@ class UnitsTest(unittest.TestCase):
         self.assertEqual({f.parent.name for f in files},
                          {"forge-spirits-office.service.d", "forge-spirits-panel.service.d"})
         for f in files:
-            self.assertEqual(f.read_text(), "[Service]\nEnvironment=FS_GITHUB_POLICY=/etc/forge-spirits/github.json\n")
+            self.assertEqual(f.read_text(), "[Service]\nEnvironment=FS_GITHUB_POLICY=/etc/forge-spirits/github.json\n"
+                             "Environment=FS_GITHUB_STATE=/var/lib/forge-spirits/github-issuance\n")

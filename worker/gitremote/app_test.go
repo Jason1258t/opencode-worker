@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -119,7 +120,18 @@ func appJSON(t *testing.T, x any) []byte {
 	return data
 }
 
+func appState(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FS_GITHUB_STATE", dir)
+	return dir
+}
+
 func TestAppIssue(t *testing.T) {
+	appState(t)
 	a, key := testApp(t, false)
 	for action, scope := range map[string][2]string{"read": {"contents", "read"}, "push": {"contents", "write"}, "pr-read": {"pull_requests", "read"}, "pr-write": {"pull_requests", "write"}} {
 		t.Run(action, func(t *testing.T) {
@@ -198,6 +210,7 @@ func TestAppRejectScopeDrift(t *testing.T) {
 func TestAppNoReplay(t *testing.T) {
 	a, _ := testApp(t, true)
 	for _, code := range []int{0, 201, 307, 403, 502} {
+		appState(t)
 		calls := 0
 		token, err := a.issue(t.Context(), "team/demo", "pr-write", appTransport(func(r *http.Request) (*http.Response, error) {
 			calls++
@@ -226,5 +239,62 @@ func TestAppNoReplay(t *testing.T) {
 	cancel()
 	if _, err := a.Token(ctx, "team/demo", "read"); err == nil {
 		t.Fatal("cancelled context")
+	}
+}
+
+func TestAppDurableIssuance(t *testing.T) {
+	a, _ := testApp(t, true)
+	dir := appState(t)
+	calls := 0
+	lost := appTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		r.Body.Close()
+		return nil, errors.New("response lost")
+	})
+	for _, action := range []string{"read", "push", "pr-read", "pr-write"} {
+		// A new instance has no in-memory state left by the previous call.
+		reopened := App{a.ClientID, a.InstallationID, a.RepositoryID, a.PrivateKey}
+		token, err := reopened.issue(t.Context(), "team/demo", action, lost)
+		if !errors.Is(err, ErrAppTokenUnknown) || token != "" || calls != 1 {
+			t.Fatalf("replayed after lost response: %s %d %v", action, calls, err)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatal("missing durable marker")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	if err != nil || strings.Contains(string(raw), "Bearer") || strings.Contains(string(raw), a.PrivateKey) || strings.Contains(string(raw), "ghs_") {
+		t.Fatal("invalid marker")
+	}
+}
+
+func TestAppIssuanceCrash(t *testing.T) {
+	a := App{InstallationID: 17, RepositoryID: 23}
+	if os.Getenv("FORGE_TEST_ISSUANCE_CHILD") == "yes" {
+		_, _ = a.withIssuance("push", func() (string, error) { os.Exit(17); return "", nil })
+		t.Fatal("missing intent before request")
+	}
+	appState(t)
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAppIssuanceCrash$")
+	child.Env = append(os.Environ(), "FORGE_TEST_ISSUANCE_CHILD=yes")
+	var exit *exec.ExitError
+	if !errors.As(child.Run(), &exit) || exit.ExitCode() != 17 {
+		t.Fatal("did not reach issuance")
+	}
+	refuse := func() (string, error) { t.Fatal("second request after crash"); return "", nil }
+	if _, err := a.withIssuance("read", refuse); !errors.Is(err, ErrAppTokenUnknown) {
+		t.Fatal(err)
+	}
+	a.RepositoryID++
+	if _, err := a.withIssuance("read", func() (string, error) { return "", errAppDenied }); !errors.Is(err, errAppDenied) {
+		t.Fatal(err)
+	}
+	if _, err := a.withIssuance("read", func() (string, error) { return "ok", nil }); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FS_GITHUB_STATE", "")
+	if _, err := a.withIssuance("read", refuse); !errors.Is(err, errApp) {
+		t.Fatal(err)
 	}
 }

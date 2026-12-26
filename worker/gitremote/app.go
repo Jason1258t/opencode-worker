@@ -162,6 +162,12 @@ func (a App) issue(ctx context.Context, slug, action string, transport http.Roun
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
 	req.Header.Set("Authorization", "Bearer "+jwt)
+	return a.withIssuance(action, func() (string, error) {
+		return a.exchangeToken(req, transport, slug, resource, level)
+	})
+}
+
+func (a App) exchangeToken(req *http.Request, transport http.RoundTripper, slug, resource, level string) (string, error) {
 	// A single RoundTrip cannot follow a redirect with the bearer header.
 	res, err := transport.RoundTrip(req)
 	if err != nil {

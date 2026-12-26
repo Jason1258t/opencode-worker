@@ -99,6 +99,7 @@ if [[ ${FS_ENABLE_GITHUB:-0} == 1 ]]; then
     cat >"forge-spirits-$component.service.d/30-github.conf" <<EOF
 [Service]
 Environment=FS_GITHUB_POLICY=$c/github.json
+Environment=FS_GITHUB_STATE=$h/github-issuance
 EOF
   done
 fi
