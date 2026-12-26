@@ -35,6 +35,8 @@ func TestSavedRouteRelay(t *testing.T) {
 			}
 			w.Header().Set("Retry-After", "90")
 			w.WriteHeader(429)
+		case 5:
+			w.WriteHeader(http.StatusPartialContent)
 		case 2, 3, 4:
 			if !strings.Contains(string(body), "second") {
 				t.Error("wrong second model")
@@ -155,5 +157,16 @@ test "$(call)" = 429
 	calls.Store(0)
 	if e = invoke(adhoc, true); e != nil || calls.Load() != 2 {
 		t.Fatal(e, calls.Load())
+	}
+	// A client that retries indefinitely after an incomplete response must
+	// finish promptly, without another upstream request.
+	calls.Store(4)
+	retrying := strings.Split(script, "test \"$(call)")[0] + "call || true\nexec /bin/sleep 15\n"
+	if err := os.WriteFile(bin, []byte(retrying), 0700); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if e = invoke(args, true); e == nil || calls.Load() != 5 || time.Since(started) > 8*time.Second {
+		t.Fatal(e, calls.Load(), time.Since(started))
 	}
 }

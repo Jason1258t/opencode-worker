@@ -172,6 +172,11 @@ func run() error {
 		prompt = instructions + "\n\n--- TASK ---\n" + prompt
 	}
 	observe := func(o gateway.Observation) {
+		// The relay permanently blocks this session after an uncertain
+		// response. Don't let a retrying CLI hold the slot or report success.
+		if o.Outcome == "unknown" {
+			defer cancel()
+		}
 		if o.Outcome != "success" {
 			fmt.Fprintf(os.Stderr, "gateway call %s outcome=%s http=%d\n", o.CallID, o.Outcome, o.HTTPStatus)
 		}
@@ -206,6 +211,9 @@ func run() error {
 	cfg := harness.Config{Isolate: *isolate, ID: *id, Binary: *binary, Dir: *dir, Model: c.Model, Format: c.Format, BaseURL: relay.BaseURL, APIKey: relay.Token}
 	err = harness.Run(ctx, cfg, prompt, os.Stdout, os.Stderr)
 	relay.Close()
+	if err == nil {
+		err = ctx.Err()
+	}
 	if stats != nil && *summary != "" {
 		if e := stats.Export(context.Background(), *summary); e != nil {
 			fmt.Fprintln(os.Stderr, "analytics export failed")

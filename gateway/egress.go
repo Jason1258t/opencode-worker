@@ -125,6 +125,10 @@ func (p *Egress) destination(base string) (upstream, proxy *url.URL) {
 // Client selects the full base URL, including its path, before any network
 // operation. Callers must bound the request context and close idle connections.
 func (p *Egress) Client(base string) (*http.Client, error) {
+	return p.client(base, false)
+}
+
+func (p *Egress) client(base string, inference bool) (*http.Client, error) {
 	u, proxy := p.destination(base)
 	if u == nil {
 		return nil, ErrEgress
@@ -133,6 +137,11 @@ func (p *Egress) Client(base string) (*http.Client, error) {
 	tr := &http.Transport{
 		DialContext: dial, TLSHandshakeTimeout: 6 * time.Second,
 		ResponseHeaderTimeout: 90 * time.Second, IdleConnTimeout: 15 * time.Second, MaxConnsPerHost: 4,
+	}
+	if proxy != nil && inference {
+		// Queued cloud requests may take longer than 90 s before the first
+		// token. Keep the existing per-request and session contexts.
+		tr.ResponseHeaderTimeout = 3 * time.Minute
 	}
 	if proxy == nil && net.ParseIP(u.Hostname()).IsLoopback() {
 		// Cold local models can take over 90 s to load before streaming.

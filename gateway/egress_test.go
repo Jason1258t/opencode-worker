@@ -253,6 +253,9 @@ func TestEgressCatalogAndInference(t *testing.T) {
 	}
 	defer r.Close()
 	for _, cl := range r.clients {
+		if got := cl.Transport.(*boundTransport).ResponseHeaderTimeout; got != 3*time.Minute {
+			t.Fatalf("proxied inference header timeout = %v", got)
+		}
 		cl.Transport.(*boundTransport).TLSClientConfig = &tls.Config{RootCAs: roots}
 	}
 	setRoutes(t, map[string]string{}) // running relay keeps its original snapshot

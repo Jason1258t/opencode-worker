@@ -174,7 +174,7 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		if e != nil {
 			return nil, e
 		}
-		clients[i], e = policy.Client(route.BaseURL)
+		clients[i], e = policy.client(route.BaseURL, true)
 		if e != nil {
 			return nil, e
 		}
