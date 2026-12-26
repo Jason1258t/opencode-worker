@@ -168,6 +168,11 @@ func (s *Server) accept(f *feed, msg object) (object, error) {
 		return object{"type": "resync", "reason": reason}, err
 	}
 	if f.staging == nil {
+		// The sender may already have written the rest of the rejected batch.
+		// Request one replacement snapshot and drain the old tail without ack.
+		if f.resync && typ != "snapshot.begin" {
+			return nil, nil
+		}
 		if !f.resync && seq != f.through+1 {
 			return gap("gap")
 		}
@@ -176,7 +181,7 @@ func (s *Server) accept(f *feed, msg object) (object, error) {
 			f.last = seq
 			return nil, nil
 		}
-		if f.resync || f.through == 0 || typ == "snapshot.end" {
+		if f.through == 0 || typ == "snapshot.end" {
 			return gap("missing_snapshot")
 		}
 	} else {

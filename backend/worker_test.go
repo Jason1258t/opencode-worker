@@ -133,7 +133,7 @@ func (r *rig) dial(tlsCfg *tls.Config, id, epoch, authority string) (peerStream,
 	r.t.Cleanup(func() { cancel(); conn.Close() })
 	c, err := pb.NewWorkerControlClient(conn).Connect(ctx)
 	must(r.t, err)
-	must(r.t, c.Send(&pb.WorkerFrame{Body: &pb.WorkerFrame_Hello{Hello: &pb.Hello{WorkerId: id, Epoch: epoch, Version: "test", TaskAuthorityId: authority, Initial: state(1, false), Capabilities: []string{"pause", "resume", "cancelAttempt", "sessions", "unexpected"}}}}))
+	must(r.t, c.Send(&pb.WorkerFrame{Body: &pb.WorkerFrame_Hello{Hello: &pb.Hello{WorkerId: id, Epoch: epoch, Version: "test", TaskAuthorityId: authority, Initial: state(1, false), Capabilities: []string{"pause", "resume", "cancelAttempt", "unexpected"}}}}))
 	return c, cancel
 }
 func recv(t *testing.T, c peerStream) *pb.BackendFrame {
@@ -145,7 +145,7 @@ func recv(t *testing.T, c peerStream) *pb.BackendFrame {
 func (r *rig) connect(epoch, authority string) (peerStream, string) {
 	c, _ := r.dial(r.pki.client, "w1", epoch, authority)
 	h := recv(r.t, c).GetWelcome()
-	if h == nil || h.ConnectionId == "" || slices.Contains(h.EnabledCapabilities, "unexpected") {
+	if h == nil || h.ConnectionId == "" || !slices.Equal(h.EnabledCapabilities, []string{"pause", "resume", "cancelAttempt"}) {
 		r.t.Fatal(h)
 	}
 	return c, h.ConnectionId
@@ -343,13 +343,21 @@ func TestEventsAndBlobs(t *testing.T) {
 		t.Fatal("attempt notification")
 	}
 	report := panel["Report"].(object)
-	report["artifacts"] = []any{object{"name": "proof", "sizeBytes": 5, "artifactId": "file", "sha256": r.cfg.Blobs.(blobs).obj.SHA256, "available": true}}
+	// Worker.Snapshot calls report(..., false): availability is local to each reader.
+	report["artifacts"] = []any{
+		object{"name": "proof", "sizeBytes": 5, "artifactId": "file", "sha256": r.cfg.Blobs.(blobs).obj.SHA256, "available": false},
+		object{"name": "absent", "sizeBytes": 5, "artifactId": "missing", "sha256": r.cfg.Blobs.(blobs).obj.SHA256, "available": true},
+	}
 	sendWorker(t, ws, object{"type": "report.upsert", "seq": "10", "value": report})
 	ack(t, ws, "10")
 	rep := r.get(workerURL+"/reports/r1", "Report")
 	if rep["receipts"].([]any)[0].(object)["status"] != "unknown" || !rep["artifacts"].([]any)[0].(object)["available"].(bool) {
 		t.Fatal(rep)
 	}
+	if rep["artifacts"].([]any)[1].(object)["available"] != false {
+		t.Fatal("unverified artifact advertised")
+	}
+	r.do("GET", workerURL+"/artifacts/missing/content", "", "", nil, 403, "")
 	for actor, want := range map[string]int{"owner": 200, "observer": 403} {
 		code, data, err := r.call(actor, origin, "GET", workerURL+"/artifacts/file/content", "", "", nil)
 		must(t, err)
@@ -357,13 +365,23 @@ func TestEventsAndBlobs(t *testing.T) {
 			t.Fatal(code, string(data))
 		}
 	}
-	sendWorker(t, ws, object{"type": "remove", "resource": "session", "id": "s1", "seq": "12"})
+	// Even a positive hint cannot override an incorrect digest for an existing ID.
+	art := report["artifacts"].([]any)[0].(object)
+	art["available"] = true
+	art["sha256"] = strings.Repeat("0", 64)
+	sendWorker(t, ws, object{"type": "report.upsert", "seq": "11", "value": report})
+	ack(t, ws, "11")
+	if r.get(workerURL+"/reports/r1", "Report")["artifacts"].([]any)[0].(object)["available"] != false {
+		t.Fatal("mismatched hash advertised")
+	}
+	r.do("GET", workerURL+"/artifacts/file/content", "", "", nil, 403, "")
+	sendWorker(t, ws, object{"type": "remove", "resource": "session", "id": "s1", "seq": "13"})
 	if readFrame(t, ws, "backend", "resync")["reason"] != "gap" {
 		t.Fatal("gap not detected")
 	}
 	sendWorker(t, ws, object{"type": "snapshot.begin", "seq": "20"})
 	ws.CloseNow()
-	ws = r.events("boot", id, "10")
+	ws = r.events("boot", id, "11")
 	r.get(path, "Session")
 	sendWorker(t, ws, object{"type": "snapshot.begin", "seq": "25"})
 	readFrame(t, ws, "backend", "resync")
@@ -559,4 +577,57 @@ func TestTailBoundAndRedaction(t *testing.T) {
 	if len(lines) != 100 || session["truncated"] != true || lines[0].(object)["eventId"] != "11" || lines[99].(object)["eventId"] != "110" {
 		t.Fatal("tail not bounded and ordered")
 	}
+}
+
+func TestLookupMissingAfterWorkerRestart(t *testing.T) {
+	r := setup(t)
+	c, _ := r.connect("old", r.authority)
+	path := workerURL + "/commands"
+	body := object{"action": "pause", "expectedEpoch": "old"}
+	pending := r.post(path, "unseen", body, 202, "Command")
+	id := field(pending, "commandId")
+	if recv(t, c).GetCommand().GetCommandId() != id {
+		t.Fatal("missing initial command")
+	}
+	c, _ = r.connect("new", r.authority)
+	if recv(t, c).GetLookup().GetCommandId() != id {
+		t.Fatal("missing lookup")
+	}
+	// Worker.Lookup has no original epoch if it never durably received this command.
+	missing := statusFrame(id, "new", pb.Phase_PHASE_UNKNOWN, nil)
+	missing.GetStatus().ReasonCode = "not_found"
+	must(t, c.Send(missing))
+	must(t, c.Send(&pb.WorkerFrame{Body: &pb.WorkerFrame_Heartbeat{Heartbeat: &pb.Heartbeat{Revision: 2}}}))
+	if recv(t, c).GetRequestState() == nil {
+		t.Fatal("command replayed or control stream lost")
+	}
+	replay := r.post(path, "unseen", body, 202, "Command")
+	if replay["status"] != "unknown" || replay["commandId"] != id || replay["request"].(object)["expectedEpoch"] != "old" {
+		t.Fatal(replay)
+	}
+	// A positive receipt must still prove the original command epoch.
+	must(t, c.Send(statusFrame(id, "new", pb.Phase_PHASE_APPLIED, state(9, true))))
+	if _, err := c.Recv(); err == nil {
+		t.Fatal("wrong-epoch effect accepted")
+	}
+	if r.get(path+"/"+id, "Command")["status"] != "unknown" {
+		t.Fatal("changed original outcome")
+	}
+}
+
+func TestOneResyncPerInterruptedSnapshot(t *testing.T) {
+	r := setup(t)
+	_, id := r.connect("boot", r.authority)
+	c := r.events("boot", id, "0")
+	sendWorker(t, c, object{"type": "snapshot.begin", "seq": "1"})
+	c.CloseNow()
+	c = r.events("boot", id, "0")
+	// The Worker journal keeps its seq and emits a full batch on resume(0).
+	// Frames already in flight must not trigger one more full batch each.
+	for _, n := range []string{"5", "7"} {
+		sendWorker(t, c, object{"type": "snapshot.begin", "seq": n})
+		sendWorker(t, c, object{"type": "snapshot.end", "seq": decimal(number(n) + 1)})
+	}
+	readFrame(t, c, "backend", "resync")
+	ack(t, c, "8")
 }
