@@ -79,6 +79,7 @@ func TestPostgresOffice(t *testing.T) {
 	t.Run("memory", p.memory)
 	t.Run("dispatch_reconciliation", p.reconcile)
 	t.Run("skip_locked", p.skipLocked)
+	t.Run("periodic", func(t *testing.T) { checkPeriodicConcurrent(t, p.open(t), p.open(t)) })
 	t.Run("reader", p.reader)
 	t.Run("outage", p.outage)
 	t.Run("authority", p.authority)

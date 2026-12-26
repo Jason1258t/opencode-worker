@@ -11,10 +11,11 @@ import (
 
 // Plan is an operator-controlled allowlist. It must not be built from orders.
 type Plan struct {
-	Project    string    `json:"project"`
-	Supervisor string    `json:"supervisor"`
-	Bindings   []Binding `json:"bindings"`
-	Audits     []Audit   `json:"audits"`
+	Project    string     `json:"project"`
+	Supervisor string     `json:"supervisor"`
+	Bindings   []Binding  `json:"bindings"`
+	Audits     []Audit    `json:"audits"`
+	Periodic   []Periodic `json:"periodic,omitempty"`
 }
 
 type Binding struct {
@@ -39,11 +40,14 @@ type Finding struct{ Text, Evidence string }
 type Adapter func(context.Context, Job) (Finding, error)
 type DispatchResult struct {
 	Audits    []string `json:"audits,omitempty"`
+	Periodic  []string `json:"periodic,omitempty"`
 	Submitted []string `json:"submitted,omitempty"`
 	Recovered []string `json:"recovered,omitempty"`
 	Unknown   []string `json:"unknown,omitempty"`
 }
 type bindingKey struct{ actor, kind, subject string }
+
+const dispatchLimit = 32
 
 func (s *Store) validatePlan(principal string, p Plan, adapters map[string]Adapter) (map[bindingKey]Adapter, error) {
 	members := s.cfg.Projects[p.Project]
@@ -84,6 +88,9 @@ func (s *Store) validatePlan(principal string, p Plan, adapters map[string]Adapt
 		}
 		seen[a.ID] = true
 	}
+	if err := p.validatePeriodic(seen); err != nil {
+		return nil, err
+	}
 	return bindings, nil
 }
 
@@ -120,10 +127,27 @@ func (s *Store) Dispatch(ctx context.Context, principal string, p Plan, adapters
 	}
 	// Persist an unknown receipt before invoking the adapter. If interrupted
 	// at any point, a later pass will not call it again.
-	for range 32 {
-		job, adapter, e := s.reserve(ctx, p, bindings)
-		if e != nil {
-			return result, e
+	pending := p.Periodic
+	for range dispatchLimit {
+		var job Job
+		var adapter Adapter
+		var e error
+		for len(pending) > 0 && adapter == nil {
+			task := pending[0]
+			pending = pending[1:]
+			job, adapter, e = s.reservePeriodic(ctx, p, task, bindings)
+			if e != nil {
+				return result, e
+			}
+			if adapter != nil {
+				result.Periodic = append(result.Periodic, job.ID)
+			}
+		}
+		if adapter == nil {
+			job, adapter, e = s.reserve(ctx, p, bindings)
+			if e != nil {
+				return result, e
+			}
 		}
 		if adapter == nil {
 			break
@@ -233,19 +257,23 @@ func (s *Store) reserve(ctx context.Context, p Plan, bindings map[bindingKey]Ada
 		return Job{}, nil, e
 	}
 	x := &session{s, tx, o.Target, o.TargetRole, p.Project, s.now()}
-	op := fmt.Sprintf("%x", sha256.Sum256([]byte(p.Project+"/"+o.ID)))
+	return x.reserveJob(&o, fn)
+}
+
+func (x *session) reserveJob(o *Order, fn Adapter) (Job, Adapter, error) {
+	op := fmt.Sprintf("%x", sha256.Sum256([]byte(x.project+"/"+o.ID)))
 	for _, action := range []string{"start", "unknown"} {
-		if _, e = x.step(Request{ID: o.ID, Action: action, Evidence: op}); e != nil {
-			if s.pg && action == "start" && errors.Is(e, ErrConflict) {
+		if _, e := x.step(Request{ID: o.ID, Action: action, Evidence: op}); e != nil {
+			if action == "start" && errors.Is(e, ErrConflict) {
 				return Job{}, nil, nil
 			}
 			return Job{}, nil, e
 		}
 	}
-	if e = tx.Commit(); e != nil {
+	if e := x.Commit(); e != nil {
 		return Job{}, nil, e
 	}
-	return Job{p.Project, o.Target, o.ID, o.Kind, o.Subject, o.Attempt, op, o.Deadline}, fn, nil
+	return Job{x.project, o.Target, o.ID, o.Kind, o.Subject, o.Attempt, op, o.Deadline}, fn, nil
 }
 
 func (s *Store) audit(ctx context.Context, j Job) (Finding, error) {
