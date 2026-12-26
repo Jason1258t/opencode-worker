@@ -77,7 +77,7 @@ forge-connections -db "$db" -id contractor -revision 1 -connections writer,backu
 
 ## Выполнить задачу
 
-Следующая команда может привести к расходам на стороне провайдера. Укажите отдельную рабочую копию, разрешённую для передачи данных этой модели. На macOS для проверенных сборок OpenCode и Claude Code доступен режим -isolate. [Совместимость и ограничения остальных CLI](../worker/harness/README.md).
+Следующая команда может привести к расходам на стороне провайдера. Укажите отдельную рабочую копию, разрешённую для передачи данных этой модели. Для проверенных сборок OpenCode, DeepSeek Harness, Claude Code и Codex есть режим -isolate на Linux и macOS. [Совместимость и ограничения CLI](../worker/harness/README.md).
 
 ```sh
 forge-harness -db "$db" -connection writer -harness opencode -isolate \

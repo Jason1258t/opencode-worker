@@ -4,7 +4,7 @@
 
 ## Собрать и запустить
 
-Нужны Unix и Go 1.26. Для панели также нужны Node.js и npm. Из корня репозитория в Bash или Zsh выполните
+Нужны Linux или macOS и Go 1.26.1 либо новее. Для панели также нужны Node.js и npm. Из корня репозитория в Bash или Zsh выполните
 
 ```sh
 root=$PWD
@@ -47,8 +47,9 @@ FORGE_PROXY=http://127.0.0.1:8080 npm run dev:api -- --port 5187 --strictPort
 | Выбор и запуск модели | [Подключения и резервирование](gateway/README.md), [четыре CLI](worker/harness/README.md), [инструкция исполнителя](worker/skills/contractor/SKILL.md) |
 | Рабочая копия и проверка | [Разрешённые пути и проверка патча](worker/contractor.md), [подготовка Chromium](worker/browser/README.md) |
 | Приёмка, память и обслуживание | [Офис и Obsidian](worker/office/README.md), [доставка](worker/delivery/README.md), [обновление и учёт модулей](worker/lifecycle/README.md) |
+| Обмен между службами | [JetStream](exchange/README.md), [архив ордеров](exchange/cmd/forge-order-archive/README.md) |
 | Наблюдения и хранение | [События, бенчмарки и аналитика](analytics/README.md), [Supabase Storage](blobhttp/README.md) |
-| Проверка системы | [Сценарии](integration/README.md), [покрытие и оставшиеся работы](docs/iteration-2.md) |
+| Проверка системы | [Сценарии](integration/README.md), [покрытие и оставшиеся работы](docs/iteration-3.md) |
 
 ## Контрольная сборка
 
@@ -56,7 +57,7 @@ FORGE_PROXY=http://127.0.0.1:8080 npm run dev:api -- --port 5187 --strictPort
 
 ```sh
 uv run --offline contracts/check.py
-for module in contracts taskpg gateway analytics blobhttp worker backend integration
+for module in contracts taskpg gateway analytics blobhttp worker backend exchange integration
 do
   (cd "$module" && go mod verify && go vet ./... && FS_TEST_INITDB=1 go test -race -count=1 ./...) || exit 1
 done
@@ -66,4 +67,4 @@ integration/office-delivery.sh
 integration/project.sh
 ```
 
-Для первого наполнения кеша uv опустите --offline. Последний сценарий рассчитан на macOS с установленным OpenCode 2.1.4. Сценарии, собирающие одну панель Vite, запускайте последовательно. Они создают локальные стенды и не используют платные вызовы.
+Для первого наполнения кеша uv опустите --offline. Для последнего сценария нужен OpenCode 2.1.4 и [системная изоляция](worker/harness/README.md). Для тестов брокера установите FS_TEST_NATS_SERVER по [инструкции](exchange/README.md). Сценарии, собирающие одну панель Vite, запускайте последовательно. Они создают локальные стенды и не используют платные вызовы.
