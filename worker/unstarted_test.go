@@ -14,6 +14,10 @@ import (
 )
 
 func TestRecoverUnstartedSQLiteAfterRestart(t *testing.T) {
+	t.Run("chain", func(t *testing.T) { checkUnstarted(t, true) })
+	t.Run("fixed", func(t *testing.T) { checkUnstarted(t, false) })
+}
+func checkUnstarted(t *testing.T, chain bool) {
 	ctx, dir := t.Context(), t.TempDir()
 	file := filepath.Join(dir, "worker.yaml")
 	must(t, config.Init(file))
@@ -39,7 +43,10 @@ func TestRecoverUnstartedSQLiteAfterRestart(t *testing.T) {
 	}
 	open := func() *Worker { w, e := Open(ctx, cfg, Ports{Tasks: db}); must(t, e); return w }
 	w := open()
-	a := &attempt{Claim: claim, Git: &gitJob{Chain: true}, Stage: "interrupted", Status: "unknown"}
+	a := &attempt{Claim: claim, Git: &gitJob{Chain: chain}, Stage: "interrupted", Status: "unknown"}
+	if !chain {
+		a.Git.Commit = "1234567890123456789012345678901234567890"
+	}
 	w.durable.Attempts = []*attempt{a}
 	w.durable.Paused = true
 	must(t, w.save())
@@ -87,6 +94,8 @@ func TestRecoverUnstartedSQLiteAfterRestart(t *testing.T) {
 }
 func TestUnstartedRejectsPossibleEffects(t *testing.T) {
 	for _, change := range []func(*attempt){
+		func(a *attempt) { a.Git.Chain = false },
+		func(a *attempt) { a.Git.Commit = "1234567890123456789012345678901234567890" },
 		func(a *attempt) { a.Started = time.Now() }, func(a *attempt) { a.Workspace = "/work" },
 		func(a *attempt) { a.SessionID = "session" }, func(a *attempt) { a.Git.Fence = "f" },
 		func(a *attempt) { a.Git.Result.Reason = "lease_lost" }, func(a *attempt) { a.Stage = "running" },

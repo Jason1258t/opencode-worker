@@ -116,7 +116,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 			if ctx.Err() != nil && a.unstarted() {
 				return a.hold(w)
 			}
-			if a.Git.DeliveryID != "" || s.projectsDir != "" {
+			if a.Git.DeliveryID != "" || s.projectsDir != "" || a.unstarted() {
 				return a.interrupt(w)
 			}
 			if a.Status != "unknown" {

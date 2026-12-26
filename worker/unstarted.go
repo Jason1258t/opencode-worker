@@ -19,10 +19,15 @@ type unstartedRecovery interface {
 // The durable pre-allocation checkpoint must still be intact.
 func (a *attempt) unstarted() bool {
 	g := a.Git
-	return (a.Stage == "claim" || a.Stage == "interrupted") && g != nil && g.Chain &&
+	// A fixed profile already has a commit at reservation. A chain pins its
+	// base only after allocating the workspace. Reject any other shape.
+	if g == nil || !((g.Chain && g.Commit == "") || (!g.Chain && gitOID.MatchString(g.Commit))) {
+		return false
+	}
+	return (a.Stage == "claim" || a.Stage == "interrupted") &&
 		a.Started.IsZero() && a.Due.IsZero() && a.Ended.IsZero() && a.Workspace == "" &&
 		a.ReportID == "" && a.SessionID == "" && a.Outcome == (t.Outcome{}) &&
-		g.BaseID == "" && g.Commit == "" && g.Fence == "" && g.PreliminaryID == "" && len(g.Receipts) == 0 &&
+		g.BaseID == "" && g.Fence == "" && g.PreliminaryID == "" && len(g.Receipts) == 0 &&
 		g.Result == (runner.Result{})
 }
 
