@@ -39,6 +39,9 @@ func (a Access) installation(ctx context.Context, client *http.Client) error {
 	req.Header.Set("Authorization", "Bearer "+jwt)
 	res, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %w", unavailable, context.DeadlineExceeded)
+		}
 		return unavailable
 	}
 	defer res.Body.Close()
@@ -62,17 +65,17 @@ func CheckApp(ctx context.Context, id, repository, base, expected string) (AppCh
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	if err = a.installation(ctx, a.client()); err != nil {
-		return zero, err
+		return zero, fmt.Errorf("installation lookup: %w", err)
 	}
 	dir, err := os.MkdirTemp("", "forge-github-check-")
 	if err != nil {
-		return zero, unavailable
+		return zero, fmt.Errorf("temporary Git directory: %w", unavailable)
 	}
 	defer os.Remove(dir)
 	target := "refs/heads/" + base
 	out, err := a.git(ctx, dir, "ls-remote", "--heads", "@remote", target)
 	if err != nil {
-		return zero, err
+		return zero, refReadError(ctx, err)
 	}
 	commit, err := checkedRef(out, target, expected)
 	if err != nil {
@@ -107,4 +110,16 @@ func (a Access) verifyInstallation(body io.Reader) error {
 		return errInstallation
 	}
 	return nil
+}
+
+func refReadError(ctx context.Context, err error) error {
+	// The issuance barrier takes precedence over a parent timeout.
+	// Git only returns unavailable after receiving a validated token.
+	if errors.Is(err, unavailable) {
+		if ctx.Err() != nil {
+			return fmt.Errorf("git ls-remote: %w", ctx.Err())
+		}
+		return fmt.Errorf("git ls-remote: %w", err)
+	}
+	return fmt.Errorf("read token: %w", err)
 }

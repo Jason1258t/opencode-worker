@@ -1,7 +1,9 @@
 package gitremote
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -64,5 +66,26 @@ func TestAppPreflightPinnedRef(t *testing.T) {
 		if got, err := checkedRef(line, target, expected); err != nil || got != oid {
 			t.Fatal("missing commit")
 		}
+	}
+}
+
+func TestPreflightTimeoutAndUnknownIssuance(t *testing.T) {
+	app, _ := testApp(t, false)
+	a := Access{Alias: Alias{"example", "https://github.com/team/demo.git", true}, App: &app}
+	client := a.client()
+	client.Transport = appTransport(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("private response: %w", context.DeadlineExceeded)
+	})
+	err := a.installation(t.Context(), client)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, unavailable) || strings.Contains(err.Error(), "private") {
+		t.Fatalf("unsafe or imprecise deadline: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := refReadError(ctx, ErrAppTokenUnknown); !errors.Is(err, ErrAppTokenUnknown) || !strings.HasPrefix(err.Error(), "read token:") {
+		t.Fatal("lost unknown issuance", err)
+	}
+	if err := refReadError(ctx, unavailable); !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "git ls-remote:") {
+		t.Fatal("lost git cancellation", err)
 	}
 }
