@@ -21,7 +21,7 @@ import (
 const timeout = 5 * time.Second
 
 var identifier = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-var capabilities = []string{"pause", "resume", "cancelAttempt"}
+var capabilities = []string{"pause", "resume", "cancelAttempt", "sessions"}
 
 type bridge struct {
 	w            *fs.Worker
@@ -97,6 +97,7 @@ func (b *bridge) connect(parent context.Context) {
 	changes := time.NewTicker(150 * time.Millisecond)
 	defer changes.Stop()
 	incoming := make(chan *pb.BackendFrame)
+	b.journal.configure(slices.Contains(welcome.EnabledCapabilities, "sessions"))
 	b.w.Online(true, false)
 	var wg sync.WaitGroup
 	wg.Go(func() {

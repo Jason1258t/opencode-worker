@@ -57,7 +57,7 @@ func (w *Worker) session(ctx context.Context, a *attempt) (Object, error) {
 	}
 	return Object{"sessionId": s.SessionID, "attemptId": s.AttemptID, "resumable": s.Resumable, "lines": lines, "truncated": len(tail) > 1000}, nil
 }
-func (w *Worker) report(ctx context.Context, a *attempt, local bool) (Object, error) {
+func (w *Worker) report(ctx context.Context, a *attempt) (Object, error) {
 	r, e := w.ports.Reports.Get(ctx, a.Claim.ProjectID, a.ReportID)
 	if e != nil {
 		return nil, e
@@ -75,11 +75,10 @@ func (w *Worker) report(ctx context.Context, a *attempt, local bool) (Object, er
 		receipts = append(receipts, item)
 	}
 	for _, v := range r.Artifacts {
-		available := false
-		if local {
-			obj, e := w.ports.Blobs.Stat(ctx, r.ProjectID, v.ArtifactID)
-			available = e == nil && obj == v
-		}
+		// This flag is a necessary condition, not authorization. Backend
+		// independently checks permissions and Stat on its own store.
+		obj, err := w.ports.Blobs.Stat(ctx, a.Claim.ProjectID, v.ArtifactID)
+		available := err == nil && obj == v && v.ProjectID == a.Claim.ProjectID
 		artifacts = append(artifacts, Object{"artifactId": v.ArtifactID, "name": "fixture.json", "sha256": v.SHA256, "sizeBytes": v.SizeBytes, "available": available})
 	}
 	return Object{"reportId": r.ReportID, "attemptId": r.AttemptID, "packageId": r.PackageID, "verification": r.Verification, "summary": r.Summary, "receipts": receipts, "artifacts": artifacts}, nil
@@ -107,7 +106,7 @@ func (w *Worker) Snapshot(ctx context.Context) ([]Frame, error) {
 			frames = append(frames, Frame{"session.upsert", s})
 		}
 		if a.ReportID != "" {
-			r, e := w.report(ctx, a, false)
+			r, e := w.report(ctx, a)
 			if e != nil {
 				return nil, e
 			}
@@ -247,7 +246,7 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 				return w.session(ctx, a)
 			}
 			if q.Op == "report show" && first == a.ReportID {
-				return w.report(ctx, a, true)
+				return w.report(ctx, a)
 			}
 			if q.Op == "logs" && first == a.Claim.AttemptID {
 				events, _, e := w.ports.Logs.Read(ctx, a.Claim.ProjectID, first, "", 1000)
