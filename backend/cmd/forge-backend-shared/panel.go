@@ -18,14 +18,50 @@ func (o settings) localPeer(r *http.Request) bool {
 	return ok && addr != nil && addr.Net == "unix" && filepath.IsAbs(addr.Name)
 }
 
-func (o settings) listenPanel() (net.Listener, error) {
+func (o settings) listeners() (net.Listener, net.Listener, error) {
+	dual := o.accessHost != "" || o.accessNode != ""
+	n := 1
+	if dual {
+		if !o.activated || !tailHost.MatchString(o.accessHost) || !nodeID.MatchString(o.accessNode) {
+			return nil, nil, errors.New("invalid private panel settings")
+		}
+		n = 2
+	}
 	if !o.activated {
-		return net.Listen("tcp", o.addr)
+		ln, err := net.Listen("tcp", o.addr)
+		return ln, nil, err
 	}
-	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) || os.Getenv("LISTEN_FDS") != "1" {
-		return nil, errors.New("expected exactly one systemd panel socket")
+	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) || os.Getenv("LISTEN_FDS") != strconv.Itoa(n) {
+		return nil, nil, errors.New("unexpected systemd socket count")
 	}
-	f := os.NewFile(3, "systemd")
+	a, e := activatedSocket(3)
+	if e != nil {
+		return nil, nil, e
+	}
+	if !dual {
+		if a.Addr().String() == accessPath {
+			a.Close()
+			return nil, nil, errors.New("access socket requires device authentication")
+		}
+		return a, nil, nil
+	}
+	b, e := activatedSocket(4)
+	if e != nil {
+		a.Close()
+		return nil, nil, e
+	}
+	if a.Addr().String() == accessPath {
+		a, b = b, a
+	}
+	if a.Addr().String() != "/run/forge-spirits-panel.sock" || b.Addr().String() != accessPath || !rootSocket(accessPath) {
+		a.Close()
+		b.Close()
+		return nil, nil, errors.New("unexpected systemd socket identity")
+	}
+	return a, b, nil
+}
+func activatedSocket(fd uintptr) (net.Listener, error) {
+	f := os.NewFile(fd, "systemd")
 	if f == nil {
 		return nil, errors.New("missing socket")
 	}

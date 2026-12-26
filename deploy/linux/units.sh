@@ -48,3 +48,33 @@ unit office "Wants=forge-spirits-broker.service
 After=forge-spirits-broker.service" "EnvironmentFile=$c/broker.env" "forge-dispatch -worker $c/worker.yaml -policy $c/dispatch.json -roster $c/roster.json -dir $h/office"
 unit worker "After=forge-spirits-panel.service forge-spirits-office.service" "EnvironmentFile=$c/providers.env
 Environment=FS_CONFIG=$c/worker.yaml" "forge-spirits serve"
+
+# Additional units must be explicitly installed and enabled by the operator.
+unit research "Wants=forge-spirits-broker.service
+After=forge-spirits-broker.service" "EnvironmentFile=$c/broker.env" "forge-researchd -dir $h/office -roster $c/research-roster.json -plan $c/plan.json -project site"
+
+if [[ -n ${FS_ACCESS_HOST:-} || -n ${FS_ACCESS_NODE:-} ]]; then
+  [[ ${FS_ACCESS_HOST:-} =~ ^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net:[1-9][0-9]{0,4}$ && ${FS_ACCESS_NODE:-} =~ ^n[a-zA-Z0-9]{5,64}$ ]] || { echo "invalid access configuration" >&2; exit 2; }
+  cat >forge-spirits-access.socket <<'SOCKET'
+[Socket]
+ListenStream=/run/forge-spirits-access.sock
+SocketMode=0600
+SocketUser=root
+Service=forge-spirits-panel.service
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+SOCKET
+  mkdir forge-spirits-panel.service.d
+  start=$(grep '^ExecStart=' forge-spirits-panel.service)
+  cat >forge-spirits-panel.service.d/10-access.conf <<EOF
+[Unit]
+Requires=forge-spirits-access.socket
+After=forge-spirits-access.socket
+[Service]
+Sockets=forge-spirits-panel.socket forge-spirits-access.socket
+ExecStart=
+$start -access-host $FS_ACCESS_HOST -access-node $FS_ACCESS_NODE
+EOF
+fi

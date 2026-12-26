@@ -40,7 +40,7 @@ func run() error {
 	timeout := flag.Duration("timeout", 10*time.Minute, "session deadline (whole seconds)")
 	flag.Parse()
 	if flag.NArg() != 1 || *path == "" {
-		return errors.New("usage: forge-connections -db PATH [options] list|save|test|enable|disable|delete|routes|route-save|route-delete")
+		return errors.New("usage: forge-connections -db PATH [options] list|save|test|enable|disable|delete|routes|route-preview|route-save|route-delete")
 	}
 	l, e := gateway.Open(*path)
 	if e != nil {
@@ -52,6 +52,22 @@ func run() error {
 	var out any
 	action := flag.Arg(0)
 	switch action {
+	case "route-preview":
+		r, plan, err := l.ResolveRoute(ctx, *id)
+		if err != nil {
+			return err
+		}
+		ids := make([]string, 0, len(plan))
+		for _, c := range plan {
+			ids = append(ids, c.ID)
+		}
+		out = struct {
+			ID            string   `json:"id"`
+			Revision      int64    `json:"revision"`
+			Harness       string   `json:"harness"`
+			Selected      string   `json:"selected"`
+			FallbackOn429 []string `json:"fallbackOn429"`
+		}{r.ID, r.Revision, r.Harness, ids[0], ids[1:]}
 	case "routes":
 		out, e = l.Routes(ctx)
 	case "route-save", "route-delete":

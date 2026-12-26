@@ -26,7 +26,7 @@ func TestPrivateSocket(t *testing.T) {
 	}
 	o := settings{activated: true, local: true, addr: "127.0.0.1:19090", data: dir, grpc: "127.0.0.1:1", events: "127.0.0.1:2"}
 	t.Setenv("LISTEN_FDS", "0")
-	if l, err := o.listenPanel(); err == nil {
+	if l, _, err := o.listeners(); err == nil {
 		l.Close()
 		t.Fatal("fell back to TCP")
 	}

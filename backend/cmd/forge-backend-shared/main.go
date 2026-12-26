@@ -33,6 +33,7 @@ import (
 )
 
 type settings struct {
+	accessHost, accessNode                                                                     string
 	activated                                                                                  bool
 	staticDir                                                                                  string
 	officePG                                                                                   bool
@@ -45,6 +46,8 @@ type settings struct {
 
 func main() {
 	var o settings
+	flag.StringVar(&o.accessHost, "access-host", "", "private Tailscale Serve HTTPS host:port")
+	flag.StringVar(&o.accessNode, "access-node", "", "authorized stable Tailscale device ID (requires second systemd socket)")
 	flag.BoolVar(&o.activated, "panel-systemd", false, "require one private systemd Unix socket for HTTP")
 	flag.StringVar(&o.staticDir, "static-dir", "", "optional trusted frontend dist directory")
 	flag.BoolVar(&o.local, "local-user", false, "enable single-user authentication on loopback only")
@@ -246,11 +249,14 @@ func (o settings) run(ctx context.Context) error {
 		return err
 	}
 	defer app.Close()
-	httpLn, err := o.listenPanel()
+	httpLn, accessLn, err := o.listeners()
 	if err != nil {
 		return err
 	}
 	defer httpLn.Close()
+	if accessLn != nil {
+		defer accessLn.Close()
+	}
 	var controlLn, eventLn net.Listener
 	if transport != nil {
 		controlLn, err = net.Listen("tcp", o.grpc)
@@ -270,7 +276,7 @@ func (o settings) run(ctx context.Context) error {
 			return err
 		}
 	}
-	errs := make(chan error, 3)
+	errs := make(chan error, 4)
 	if transport != nil {
 		g := app.ControlServer(transport)
 		defer g.Stop()
@@ -288,7 +294,17 @@ func (o settings) run(ctx context.Context) error {
 		defer root.Close()
 		handler = panelFiles(handler, root, cfg.Authenticate)
 	}
-	panel := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second}
+	newPanel := func(h http.Handler) *http.Server {
+		return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second}
+	}
+	if accessLn != nil {
+		ids := localWhois()
+		defer ids.CloseIdleConnections()
+		private := newPanel(o.privatePanel(handler, ids, cfg.Origin))
+		defer private.Close()
+		go func() { errs <- private.Serve(accessLn) }()
+	}
+	panel := newPanel(handler)
 	defer panel.Close()
 	fmt.Printf("Local panel http://%s/api/v1/projects (%s)\n", httpLn.Addr(), o.driver)
 	go func() { errs <- panel.Serve(httpLn) }()
