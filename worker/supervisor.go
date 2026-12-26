@@ -25,6 +25,7 @@ func (s *Supervisor) enabled() bool {
 }
 
 type attempt struct {
+	Recovery                                       *interruptionReview
 	Git                                            *gitJob
 	Claim                                          t.Claim
 	Stage, Status, SessionID, ReportID, PreviousID string

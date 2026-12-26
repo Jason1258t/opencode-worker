@@ -283,6 +283,22 @@ func (s *Store) FailUnstarted(ctx context.Context, w t.Write, c t.Claim) (t.Task
 	return call[t.Task](ctx, s, "fail-unstarted", &w, args{"project": c.ProjectID, "task": c.TaskID, "claim": c})
 }
 
+// InterruptedOutcome checks the original acquisition and expired fence.
+// nil, nil means that admission is expired with no outcome yet.
+func (s *Store) InterruptedOutcome(ctx context.Context, c t.Claim, fence string) (*t.Outcome, error) {
+	if s.owner == "" || s.owner != c.WorkerID || fence == "" {
+		return nil, t.ErrState
+	}
+	return call[*t.Outcome](ctx, s, "interrupted-outcome", nil, args{"project": c.ProjectID, "task": c.TaskID, "claim": c, "fence": fence})
+}
+
+func (s *Store) FailInterrupted(ctx context.Context, w t.Write, c t.Claim, fence string) (t.Task, error) {
+	if s.owner == "" || s.owner != c.WorkerID || w.ActorID != c.WorkerID || fence == "" {
+		return t.Task{}, t.ErrState
+	}
+	return call[t.Task](ctx, s, "fail-interrupted", &w, args{"project": c.ProjectID, "task": c.TaskID, "claim": c, "fence": fence})
+}
+
 func (s *Store) Lookup(ctx context.Context, k t.Key, generation uint64, attempt string) (t.Resolution, error) {
 	v, err := call[t.Resolution](ctx, s, "lookup", nil, args{"project": k.ProjectID, "task": k.TaskID, "generation": generation, "attempt": attempt, "owner": s.owner})
 	if err != nil {

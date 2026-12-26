@@ -178,6 +178,12 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 		return nil, e
 	}
 	w.closeFns = append(w.closeFns, w.state.Close)
+	// The runner records process groups independently of the supervisor
+	// mutex. Serialize SQLite writes with checkpoint updates.
+	w.state.SetMaxOpenConns(1)
+	if _, e = w.state.Exec("CREATE TABLE IF NOT EXISTS process_group(attempt TEXT PRIMARY KEY, pgid INTEGER NOT NULL)"); e != nil {
+		return nil, e
+	}
 	if _, e = w.state.Exec("CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY,data BLOB)"); e != nil {
 		return nil, e
 	}

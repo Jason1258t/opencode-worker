@@ -17,6 +17,7 @@ type Request struct {
 	Version                 int
 	WorkerID, Op, Key, Root string
 	Args                    []string
+	Stopped, EffectsChecked bool
 	Revision                uint64
 	Fields                  t.Fields
 }
@@ -248,6 +249,16 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 		return Object{"deleted": second}, e
 	case "task queue":
 		v, e = svc.Enqueue(ctx, intent, k, q.Revision)
+	case "attempt inspect", "attempt resolve":
+		if len(q.Args) != 1 || first == "" {
+			return nil, ErrInvalid
+		}
+		for _, a := range w.durable.Attempts {
+			if first == a.Claim.AttemptID {
+				return a.reconcileInterrupted(ctx, w, q)
+			}
+		}
+		return nil, t.ErrNotFound
 	case "attempt list":
 		out := []Object{}
 		for _, a := range w.durable.Attempts {

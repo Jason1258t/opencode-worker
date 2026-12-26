@@ -73,6 +73,7 @@ wait "$pid"
 | `task create P --title T`, `task edit P ID --revision N --title T` | Полная замена полей при правке, включая `--description`, повторяемые `--criterion` и `--depends-on` |
 | `task list P`, `task show P ID`, `task queue P ID --revision N`, `task delete P ID --revision N` | Карточки принадлежат TaskService. Для повтора неудавшейся задачи требуется явная постановка с текущей ревизией |
 | `attempt list P ID`, `attempt cancel ATTEMPT` | Сведения о попытках и подтверждение запроса отмены конкретного запуска. Итог смотрите в списке |
+| `attempt inspect ATTEMPT`, `attempt resolve ATTEMPT PROOF --confirm-stopped --confirm-effects` | [Локальный разбор потери процесса](contractor.md#разбор-потери-процесса). Ключ операции задаёт выданный при осмотре PROOF |
 | `session tail SESSION --follow`, `logs --attempt ATTEMPT --follow` | Просмотр снимков каждые 150 мс, до 1000 строк демо. Ctrl+C отключает только просмотр |
 | `report show REPORT`, `artifact get ARTIFACT --output PATH` | Локальная квитанция, проверенный файл до 8 МиБ в новый путь. Существующий файл не заменяется |
 

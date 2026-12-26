@@ -52,6 +52,9 @@ func (o *options) run(cmd *cobra.Command, args []string) {
 	q.Op = strings.TrimPrefix(cmd.CommandPath(), "forge-spirits ")
 	q.Version = 1
 	q.Args = args
+	if q.Op == "attempt resolve" {
+		q.Args, q.Key = args[:1], args[1]
+	}
 	if q.Op == "logs" {
 		q.Args = []string{o.attempt}
 	}
@@ -164,6 +167,8 @@ func (o *options) root() *cobra.Command {
 		{"project init ID", "Register an existing directory", true}, {"project list", "List projects", false},
 		{"task create PROJECT", "Create a pending task", true}, {"task edit PROJECT TASK", "Replace all task fields", true}, {"task list PROJECT", "List cards", false}, {"task show PROJECT TASK", "Show one card", false}, {"task delete PROJECT TASK", "Delete an unreferenced task", true}, {"task queue PROJECT TASK", "Enqueue a revision", true},
 		{"attempt list PROJECT TASK", "Show recorded attempts", false}, {"attempt cancel ID", "Request cancellation of this attempt", true},
+		{"attempt inspect ID", "Inspect a stopped Git attempt on a paused worker after lease expiry", false},
+		{"attempt resolve ID PROOF", "Fail an inspected attempt and retain its workspace", false},
 		{"delivery pending PROJECT", "List verified patches still waiting for delivery (read-only snapshot)", false},
 		{"session tail ID", "Read current session tail", false}, {"logs", "Read attempt log", false}, {"report show ID", "Show verification and receipts", false}, {"artifact get ID", "Download without overwriting", true}, {"stop", "Stop this daemon", true},
 	} {
@@ -199,6 +204,11 @@ func (o *options) root() *cobra.Command {
 			}
 		}
 		switch spec.use {
+		case "attempt resolve ID PROOF":
+			f.BoolVar(&o.request.Stopped, "confirm-stopped", false, "I checked that the tool and all its descendants have stopped")
+			f.BoolVar(&o.request.EffectsChecked, "confirm-effects", false, "I reconciled external effects and no delivery or other action is uncertain")
+			cmd.MarkFlagRequired("confirm-stopped")
+			cmd.MarkFlagRequired("confirm-effects")
 		case "delivery pending PROJECT":
 			cmd.Example = "  forge-spirits --json delivery pending site"
 			cmd.Long = "Read verified Git patches awaiting delivery for the configured project. " +

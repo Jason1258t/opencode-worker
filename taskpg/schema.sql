@@ -71,6 +71,19 @@ BEGIN
  WHEN 'watch' THEN
    IF (arg->>'after')::bigint NOT BETWEEN 0 AND proj.seq THEN RAISE SQLSTATE 'P1002'; END IF;
    RETURN (SELECT event FROM changes WHERE project=p AND seq=(arg->>'after')::bigint+1);
+ WHEN 'interrupted-outcome' THEN
+   SELECT * INTO a FROM attempts WHERE id=arg->'claim'->>'AttemptID' AND project=p AND task=k;
+   IF NOT FOUND OR (session_user<>current_user AND machine IS DISTINCT FROM a.admission->>'WorkerID') OR
+      a.admission-'ValidUntil'-'Fence' IS DISTINCT FROM arg->'claim' OR
+      coalesce(a.admission->>'Fence','')='' OR a.admission->>'Fence' IS DISTINCT FROM arg->>'fence' OR
+      (a.admission->>'ValidUntil')::timestamptz IS NULL OR
+      NOT isfinite((a.admission->>'ValidUntil')::timestamptz) OR
+      (a.admission->>'ValidUntil')::timestamptz='0001-01-01 00:00:00+00' OR
+      (a.admission->>'ValidUntil')::timestamptz>clock_timestamp() OR
+      NOT EXISTS (SELECT FROM intents i WHERE i.login=session_user AND i.actor=a.admission->>'WorkerID'
+                  AND i.request->>0='acquire' AND i.result-'ValidUntil'=a.admission-'ValidUntil')
+   THEN RAISE SQLSTATE 'P1004'; END IF;
+   RETURN coalesce(a.outcome,'null'::jsonb);
  WHEN 'lookup' THEN
    SELECT * INTO a FROM attempts WHERE id=arg->>'attempt' AND project=p
     AND task=k AND generation=(arg->>'generation')::bigint;
@@ -115,7 +128,7 @@ DECLARE
  request_body jsonb := jsonb_build_array(op,arg);
  machine text; proj projects; card jsonb; child jsonb; result jsonb;
  rev bigint; gen bigint; phase text; a attempts; admission jsonb; expiry timestamptz;
- execution boolean := op IN ('acquire','renew','finish','fail-unstarted');
+ execution boolean := op IN ('acquire','renew','finish','fail-unstarted','fail-interrupted');
  pattern constant text := '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$';
 BEGIN
  IF arg ? 'authority' AND arg->>'authority' IS DISTINCT FROM (SELECT authority::text FROM dataset)
@@ -198,7 +211,7 @@ BEGIN
      INSERT INTO attempts VALUES(claim->>'AttemptID',p,k,gen,admission,NULL) ON CONFLICT DO NOTHING;
      IF NOT FOUND THEN RAISE SQLSTATE 'P1004'; END IF;
      result := admission; phase := 'running';
-   WHEN op IN ('renew','finish','fail-unstarted') THEN
+   WHEN op IN ('renew','finish','fail-unstarted','fail-interrupted') THEN
      SELECT * INTO a FROM attempts WHERE id=claim->>'AttemptID' AND project=p AND task=k FOR UPDATE;
      IF NOT FOUND OR a.outcome IS NOT NULL OR phase<>'running' OR gen<>a.generation OR
         rev IS DISTINCT FROM (claim->>'ExpectedRevision')::bigint+1
@@ -206,15 +219,17 @@ BEGIN
      expiry := (a.admission->>'ValidUntil')::timestamptz;
      IF expiry IS NULL OR NOT isfinite(expiry) OR expiry='0001-01-01 00:00:00+00' OR coalesce(a.admission->>'Fence','')=''
      THEN RAISE SQLSTATE 'P1004'; END IF;
-     IF op='fail-unstarted' THEN
+     IF op IN ('fail-unstarted','fail-interrupted') THEN
        -- This recovery path has no live grant. Require the exact claim and
        -- the acquiring login's receipt, even after a Worker ID is reassigned.
-       IF expiry>clock_timestamp() OR a.admission-'ValidUntil'-'Fence' IS DISTINCT FROM claim OR
+       IF (op='fail-interrupted' AND (a.admission->>'Fence' IS DISTINCT FROM arg->>'fence' OR intent_key !~ pattern)) OR
+          expiry>clock_timestamp() OR a.admission-'ValidUntil'-'Fence' IS DISTINCT FROM claim OR
           NOT EXISTS (SELECT FROM intents AS i WHERE i.login=session_user AND i.actor=actor_id AND
                       i.request->>0='acquire' AND i.result-'ValidUntil'=a.admission-'ValidUntil')
        THEN RAISE SQLSTATE 'P1004'; END IF;
        phase := 'failed';
-       UPDATE attempts SET outcome=jsonb_build_object('Status',phase,'ReportID','r'||a.id) WHERE id=a.id;
+       UPDATE attempts SET outcome=jsonb_build_object('Status',phase,'ReportID',
+           CASE WHEN op='fail-interrupted' THEN intent_key ELSE 'r'||a.id END) WHERE id=a.id;
      ELSIF a.admission-'ValidUntil' IS DISTINCT FROM claim-'ValidUntil' OR
            (claim->>'ValidUntil')::timestamptz IS DISTINCT FROM expiry OR expiry<=clock_timestamp()
      THEN RAISE SQLSTATE 'P1004';
