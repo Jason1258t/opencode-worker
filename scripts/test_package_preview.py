@@ -18,7 +18,7 @@ class PackagingTests(unittest.TestCase):
         self.root.mkdir()
 
     def test_only_content_names_and_executability_survive(self):
-        names = ["bin/tool", "note", "nested/" + "текст" * 30]
+        names = ["bin/tool", "note", "nested/" + "текст" * 20]
         for i, order in enumerate((names, list(reversed(names)))):
             for name in order:
                 path = self.root / name
