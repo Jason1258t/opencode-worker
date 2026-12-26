@@ -22,7 +22,10 @@ import (
 func TestCLIWithSearXNG(t *testing.T) {
 	root := t.TempDir()
 	dir, plan, roster := filepath.Join(root, "state"), filepath.Join(root, "plan.json"), filepath.Join(root, "roster.json")
-	var cfg config
+	var cfg struct {
+		UID *int `json:"uid"`
+		research.Plan
+	}
 	var members office.Config
 	if err := strictjson.Read("../../plan.example.json", &cfg); err != nil {
 		t.Fatal(err)

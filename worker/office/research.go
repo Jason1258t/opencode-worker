@@ -18,45 +18,81 @@ type ResearchGrant struct {
 // text to the provider. A committed reservation without a receipt needs
 // reconciliation, even when the previous process died before the call.
 func (s *Store) RunResearch(ctx context.Context, grant ResearchGrant, id string, lookup Adapter) (Finding, error) {
+	if lookup == nil {
+		return Finding{}, ErrDenied
+	}
+	job, f, err := s.collectResearch(ctx, grant, id, lookup)
+	if err != nil {
+		return Finding{}, err
+	}
+	if err = s.submitResearch(ctx, job, f); err != nil {
+		return Finding{}, err
+	}
+	return f, nil
+}
+
+// CollectResearch seals a result locally before the broker can attest it.
+// A nil adapter permits receipt lookup only, including after the deadline.
+func (s *Store) CollectResearch(ctx context.Context, grant ResearchGrant, id string, lookup Adapter) (Finding, error) {
+	_, f, err := s.collectResearch(ctx, grant, id, lookup)
+	return f, err
+}
+
+// ConfirmResearch joins the broker's proof to the original sealed finding.
+// It can neither reserve an order nor submit data supplied by the broker.
+func (s *Store) ConfirmResearch(ctx context.Context, grant ResearchGrant, id, proof string) error {
+	job, f, err := s.collectResearch(ctx, grant, id, nil)
+	if err != nil {
+		return err
+	}
+	if f.Evidence != proof {
+		return ErrConflict
+	}
+	return s.submitResearch(ctx, job, f)
+}
+
+func (s *Store) collectResearch(ctx context.Context, grant ResearchGrant, id string, lookup Adapter) (Job, Finding, error) {
 	m := s.cfg.Projects[grant.Project]
 	if s.reader || m[grant.Supervisor].Role != "supervisor" || m[grant.Actor].Role != "researcher" ||
 		m[grant.Sender].Role != "staff" || !idPattern.MatchString(id) || !refPattern.MatchString(grant.Subject) ||
-		!refPattern.MatchString(grant.Adapter) || lookup == nil {
-		return Finding{}, ErrDenied
+		!refPattern.MatchString(grant.Adapter) {
+		return Job{}, Finding{}, ErrDenied
 	}
 	p := Plan{Project: grant.Project, Supervisor: grant.Supervisor, Bindings: []Binding{
 		{Actor: grant.Actor, Kind: "research", Subject: grant.Subject, Adapter: grant.Adapter},
 	}}
 	job, cached, err := s.researchJob(ctx, p, grant, id, lookup)
 	if err != nil {
-		return Finding{}, err
+		return Job{}, Finding{}, err
 	}
-	var f Finding
 	if cached != nil {
-		f = *cached
-	} else {
-		limited, cancel := context.WithDeadline(ctx, job.Deadline)
-		defer cancel()
-		if err = limited.Err(); err != nil {
-			return Finding{}, err
-		}
-		f, err = lookup(limited, job)
-		if err != nil || limited.Err() != nil {
-			return Finding{}, errors.Join(err, limited.Err())
-		}
-		if err = s.recordReceipt(ctx, p, job, f); err != nil {
-			return Finding{}, err
-		}
+		return job, *cached, nil
 	}
+	limited, cancel := context.WithDeadline(ctx, job.Deadline)
+	defer cancel()
+	if err = limited.Err(); err != nil {
+		return Job{}, Finding{}, err
+	}
+	f, err := lookup(limited, job)
+	if err != nil || limited.Err() != nil {
+		return Job{}, Finding{}, errors.Join(err, limited.Err())
+	}
+	if err = s.recordReceipt(ctx, p, job, f); err != nil {
+		return Job{}, Finding{}, err
+	}
+	return job, f, nil
+}
+
+func (s *Store) submitResearch(ctx context.Context, job Job, f Finding) error {
 	// The same operation key also covers a lost reply after submission.
 	res, err := s.submitFinding(ctx, job, f)
 	if err != nil {
-		return Finding{}, err
+		return err
 	}
 	if res.Order.State != "submitted" && res.Order.State != "approved" {
-		return Finding{}, ErrConflict
+		return ErrConflict
 	}
-	return f, nil
+	return nil
 }
 
 func (s *Store) researchJob(ctx context.Context, p Plan, g ResearchGrant, id string, lookup Adapter) (Job, *Finding, error) {
@@ -83,7 +119,7 @@ func (s *Store) researchJob(ctx context.Context, p Plan, g ResearchGrant, id str
 		o.Sender != g.Sender || o.SenderRole != m[g.Sender] || o.Target != g.Actor || o.TargetRole != m[g.Actor] {
 		return Job{}, nil, ErrDenied
 	}
-	if o.State == "issued" {
+	if o.State == "issued" && lookup != nil {
 		job, fn, err := x.reserveJob(o, lookup)
 		if err == nil && fn == nil {
 			err = ErrConflict

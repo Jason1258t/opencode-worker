@@ -97,6 +97,13 @@ func encode(o Order) ([]byte, string) {
 	return body, fmt.Sprintf("%x", sha256.Sum256(body))
 }
 
+// Matches checks the entire original envelope, including its route, input and
+// deadline. A shared project marker is keyed by ID alone.
+func (r Receipt) Matches(o Order) bool {
+	_, digest := encode(o)
+	return r.Digest == digest
+}
+
 // Send succeeds only after a broker acknowledgement. A failed send is safe
 // to retry with the exact original order. Never generate a new ID on timeout.
 func (b *Bus) Send(ctx context.Context, o Order) error {
