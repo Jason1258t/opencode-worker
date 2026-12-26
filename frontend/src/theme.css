@@ -1,0 +1,14 @@
+:root {
+ --fs-night:#0b0d1b;
+ --fs-surface:#14172b;
+ --fs-edge:#30344e;
+ --fs-ink:#f7f5ff;
+ --fs-muted:#b2b7d0;
+ --fs-ember:#ff8735;
+ --fs-glow:#ffedab;
+ --fs-iris:#ac9aff;
+ --fs-mint:#74dfc1;
+ --fs-danger:#ff777b;
+ --fs-sans:"Manrope",system-ui,sans-serif;
+ --fs-mono:"IBM Plex Mono",ui-monospace,monospace;
+}
