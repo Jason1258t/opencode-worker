@@ -191,9 +191,9 @@ async function listRepositoryProfiles() {
   return repositoryPage(await read<RepositoryPage>(repositories))
 }
 
-// Resolve a lost POST from the immutable profile. Only send() owns the original
+// Resolve a lost POST from the saved profile and its new revision. Only send() owns the original
 // key and clears it after a matching readback. Never replay a POST in the background.
-function connectRepository(body: RepositoryInput) {
+function connectRepository(body: RepositoryInput, pinnedCommit?: string) {
   return send<RepositoryProfile>(
     repositories,
     { method: 'POST', body },
@@ -208,7 +208,11 @@ function connectRepository(body: RepositoryInput) {
         }
         const page = await listRepositoryProfiles().catch(() => undefined)
         const saved = page?.items.find((p) => p.projectId === body.projectId)
-        if (!saved || (receipt && profile(receipt, body).commit !== saved.commit))
+        if (
+          !saved ||
+          (pinnedCommit && saved.commit !== pinnedCommit) ||
+          (receipt && profile(receipt, body).commit !== saved.commit)
+        )
           throw new Error('Не удалось сверить привязку')
         return profile(saved, body)
       },

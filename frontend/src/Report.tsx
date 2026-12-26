@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Download } from 'lucide-react'
 import { api } from './api'
+import { pullRequestUrl } from './repository'
 import type { Attempt, S, Task } from './types'
 import { Badge, ErrorBox, Loading, phases } from './ui'
 import s from './style.module.css'
@@ -46,6 +47,7 @@ const actions = {
 
 function Receipt({ item }: { item: S['Receipt'] }) {
   const { operationId, kind, status, evidence } = item
+  const pr = pullRequestUrl(item)
   return (
     <div>
       <div className={s.between}>
@@ -63,6 +65,11 @@ function Receipt({ item }: { item: S['Receipt'] }) {
       </div>
       <code>{operationId}</code>
       {evidence && <small>{evidence}</small>}
+      {pr && (
+        <a href={pr} data-color="iris" target="_blank" rel="noopener noreferrer">
+          Открыть PR на GitHub
+        </a>
+      )}
     </div>
   )
 }
