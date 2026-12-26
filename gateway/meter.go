@@ -4,43 +4,78 @@ import (
 	"bytes"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 )
 
-// Parse a bounded line at a time without retaining a transcript. Missing
+const maxEventBytes = 1 << 20
+
+// Parse a bounded event at a time without retaining a transcript. Missing
 // protocol completion is unknown even on a clean TCP EOF.
 type meter struct {
-	start                         time.Time
-	obs                           *Observation
-	pending, event                []byte
-	tokens                        *int64
-	format                        string
-	skip, done, failed, malformed bool
-	eventFailed                   bool
+	start                   time.Time
+	obs                     *Observation
+	pending, event          []byte
+	tokens                  *int64
+	format                  string
+	done, failed, malformed bool
+	lineStart               int
+	dispatch                func([]byte) bool
+	eventFailed             bool
 }
 
-func (m *meter) feed(b []byte, stream bool) {
-	for len(b) > 0 {
-		part, rest, cut := b, []byte(nil), false
-		if stream {
-			part, rest, cut = bytes.Cut(b, []byte("\n"))
+// Hold the raw event until its blank line identifies it. A CLI may close
+// the request as soon as it sees the terminal event, so that one is only
+// dispatched by finish after a clean upstream EOF.
+func (m *meter) feed(b []byte, stream bool) bool {
+	if !stream {
+		if len(m.pending)+len(b) > maxEventBytes {
+			m.malformed = true
+		} else if !m.malformed {
+			m.pending = append(m.pending, b...)
 		}
-		if len(m.pending)+len(part) > 1<<20 {
-			m.skip, m.malformed = true, true
-			m.pending = nil
-		}
-		if !m.skip {
-			m.pending = append(m.pending, part...)
-		}
-		if !cut {
-			return
-		}
-		if !m.skip {
-			m.line(bytes.TrimSuffix(m.pending, []byte("\r")))
-		}
-		m.pending = m.pending[:0]
-		m.skip = false
-		b = rest
+		return true
 	}
+	for len(b) > 0 {
+		n := bytes.IndexByte(b, '\n') + 1
+		if n == 0 {
+			n = len(b)
+		}
+		if len(m.pending)+n > maxEventBytes {
+			m.malformed = true
+			return false
+		}
+		m.pending = append(m.pending, b[:n]...)
+		b = b[n:]
+		if m.pending[len(m.pending)-1] != '\n' {
+			break
+		}
+		line := bytes.TrimSuffix(m.pending[m.lineStart:len(m.pending)-1], []byte("\r"))
+		m.lineStart = len(m.pending)
+		if !utf8.Valid(line) || bytes.IndexByte(line, '\r') >= 0 {
+			m.malformed = true
+			return false
+		}
+		if m.done {
+			// Preserve only complete comments and blank lines after completion.
+			if len(line) > 0 && line[0] != ':' {
+				m.malformed = true
+				return false
+			}
+			continue
+		}
+		m.line(line)
+		if m.malformed {
+			return false
+		}
+		if len(line) == 0 && !m.done {
+			if m.dispatch != nil && !m.dispatch(m.pending) {
+				return false
+			}
+			m.pending = m.pending[:0]
+			m.lineStart = 0
+		}
+	}
+	return true
 }
 
 // A newline finishes a field, not the event. In particular, EOF immediately
@@ -65,10 +100,6 @@ func (m *meter) line(b []byte) {
 	default:
 		return
 	}
-	if len(m.event)+len(value) > 1<<20 {
-		m.malformed = true
-		return
-	}
 	m.event = append(m.event, value...)
 	m.event = append(m.event, '\n')
 }
@@ -82,11 +113,9 @@ func (m *meter) consume(b []byte, stream bool) {
 	if stream && bytes.Equal(b, []byte("[DONE]")) {
 		if m.format == Chat {
 			m.done = true
+		} else {
+			m.malformed = true
 		}
-		return
-	}
-	if stream && m.done {
-		m.malformed = true
 		return
 	}
 	var x map[string]any
@@ -144,12 +173,15 @@ func (m *meter) consume(b []byte, stream bool) {
 	}
 }
 func (m *meter) finish(stream bool) {
-	if !stream && !m.skip {
+	if !stream && !m.malformed {
 		m.consume(m.pending, false)
 	}
 	if m.failed {
 		m.obs.Outcome = "error"
-	} else if m.done && !m.malformed && (!stream || len(m.event) == 0 && len(m.pending) == 0) {
+	} else if m.done && !m.malformed && (!stream || m.lineStart == len(m.pending)) {
+		if stream && m.dispatch != nil && !m.dispatch(m.pending) {
+			return
+		}
 		m.obs.Outcome = "success"
 		// Earlier chunks may only describe provisional usage.
 		m.obs.OutputTokens = m.tokens

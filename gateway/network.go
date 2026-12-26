@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -336,20 +335,29 @@ func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe 
 		w.Header().Set("Content-Type", ct)
 		w.WriteHeader(res.StatusCode)
 		meter := meter{start: started, obs: &obs, format: c.Format}
+		controller := http.NewResponseController(w)
+		meter.dispatch = func(event []byte) bool {
+			if callCtx.Err() != nil {
+				return false
+			}
+			n, err := w.Write(event)
+			return err == nil && n == len(event) && controller.Flush() == nil && callCtx.Err() == nil
+		}
 		buf := make([]byte, 32<<10)
 		for {
 			n, err := res.Body.Read(buf)
 			if n > 0 {
-				if _, e = w.Write(buf[:n]); e != nil {
+				if !stream {
+					if written, e := w.Write(buf[:n]); e != nil || written != n {
+						return
+					}
+				}
+				if !meter.feed(buf[:n], stream) {
 					return
 				}
-				if stream && http.NewResponseController(w).Flush() != nil {
-					return
-				}
-				meter.feed(buf[:n], stream)
 			}
 			if err != nil {
-				if errors.Is(err, io.EOF) && callCtx.Err() == nil && http.NewResponseController(w).Flush() == nil {
+				if err == io.EOF && callCtx.Err() == nil && (stream || controller.Flush() == nil) {
 					meter.finish(stream)
 				}
 				return
