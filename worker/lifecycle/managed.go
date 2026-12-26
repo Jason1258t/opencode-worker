@@ -26,6 +26,10 @@ type Journal struct {
 
 func (j Journal) done() bool { return j.Phase == "updated" || j.Phase == "rolled-back" }
 
+func (j Journal) beforeSwitch() bool {
+	return j.Phase == "pausing" || j.Phase == "stopping" || j.Phase == "restarting-original"
+}
+
 type maintenance struct {
 	c           config.Config
 	root, exe   string
@@ -180,6 +184,9 @@ func (m *maintenance) update(ctx context.Context, bundle string) error {
 	if bundle == "" {
 		return errors.New("missing bundle")
 	}
+	if err := m.localProfile(); err != nil {
+		return err
+	}
 	j := &m.j
 	var err error
 	j.Before, err = os.Readlink(filepath.Join(m.root, "current"))
@@ -270,6 +277,9 @@ func (m *maintenance) update(ctx context.Context, bundle string) error {
 	if err = m.checkIdle(ctx, m.observedPID, now.Epoch, true); err != nil {
 		return err
 	}
+	if err = m.checkPoint(ctx); err != nil {
+		return err
+	}
 	if err = m.save("committing"); err != nil {
 		return err
 	}
@@ -320,6 +330,21 @@ func (m *maintenance) selectStopped(ctx context.Context, from, to string, expect
 	}
 	if _, err = m.verify(to, expected); err != nil {
 		return err
+	}
+	if to == m.j.After {
+		if err = m.snapshot(ctx); err != nil {
+			return err
+		}
+	} else if from == m.j.After || !m.j.beforeSwitch() {
+		if err = m.checkPoint(ctx); err != nil {
+			return err
+		}
+	} else {
+		// A lost stop reply may precede the snapshot. Do not restart the
+		// old slot over a broken store or an unresolved publication.
+		if err = m.checkOriginal(ctx, snapshot); err != nil {
+			return err
+		}
 	}
 	if from == to {
 		return nil
@@ -424,8 +449,13 @@ func (m *maintenance) recover(ctx context.Context) error {
 		if s.Epoch != j.NewEpoch {
 			return errors.New("committed generation changed")
 		}
+		if s.Paused {
+			if err = m.checkPoint(ctx); err != nil {
+				return err
+			}
+		}
 		return m.finish(ctx, s, "updated")
-	case "pausing", "stopping", "starting", "reverting", "restoring":
+	case "pausing", "stopping", "starting", "reverting", "restoring", "restarting-original":
 	default:
 		return errors.New("unknown journal phase")
 	}
@@ -462,7 +492,12 @@ func (m *maintenance) recover(ctx context.Context) error {
 		if err = m.selectStopped(ctx, j.Before, j.Before, j.Original); err != nil {
 			return err
 		}
-		if err = m.save("restoring"); err != nil {
+		phase := "restoring"
+		if j.beforeSwitch() {
+			// No candidate was selected. A lost stop reply can precede the snapshot.
+			phase = "restarting-original"
+		}
+		if err = m.save(phase); err != nil {
 			return err
 		}
 		if err = m.manager.Start(ctx); err != nil {
@@ -478,7 +513,7 @@ func (m *maintenance) recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if j.Phase != "restoring" && s.Epoch != j.OldEpoch {
+	if j.Phase != "restoring" && j.Phase != "restarting-original" && s.Epoch != j.OldEpoch {
 		return errors.New("original generation changed")
 	}
 	return m.finish(ctx, s, "rolled-back")

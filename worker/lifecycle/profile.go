@@ -8,8 +8,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 
+	st "forge.local/contracts/storage/v1"
+	ts "forge.local/contracts/taskservice/v1"
 	worker "forge.local/worker"
 	"forge.local/worker/config"
 	_ "modernc.org/sqlite"
@@ -35,9 +38,21 @@ func lockProfile(c config.Config) (*os.File, error) {
 	return lock, nil
 }
 
+type idleAttempt struct {
+	Stage, Status   string
+	UnknownDelivery bool
+	Claim           ts.Claim
+	Git             *struct {
+		DeliveryID string
+		Result     struct{ SHA256 string }
+		Receipts   []st.Receipt
+	}
+}
+
 type idleState struct {
-	paused bool
-	pauses int
+	attempts []idleAttempt
+	paused   bool
+	pauses   int
 }
 
 func idle(ctx context.Context, c config.Config) (idleState, error) {
@@ -67,20 +82,48 @@ func idle(ctx context.Context, c config.Config) (idleState, error) {
 	if err = json.Unmarshal(raw, &cp); err != nil || cp.WorkerID != c.Worker.ID || cp.Authority == "" || cp.Paused == nil || cp.Attempts == nil {
 		return idleState{}, errors.New("missing or incompatible worker checkpoint")
 	}
-	var attempts []struct{ Stage string }
+	var attempts []idleAttempt
 	if err = json.Unmarshal(cp.Attempts, &attempts); err != nil {
 		return idleState{}, err
 	}
 	for _, a := range attempts {
-		if a.Stage != "closed" && a.Stage != "absent" {
+		if (a.Stage != "closed" && a.Stage != "absent") || a.UnknownDelivery || a.Status == "unknown" || a.Status == "delivering" {
 			return idleState{}, ErrActive
 		}
 	}
-	state := idleState{paused: *cp.Paused}
+	state := idleState{paused: *cp.Paused, attempts: attempts}
 	for _, r := range cp.Commands {
 		if r.Phase == "applied" && r.Intent.Action == "pause" {
 			state.pauses++
 		}
 	}
 	return state, nil
+}
+
+// Check published results through the read-only delivery contract. An old
+// report alone does not establish that the current destination agrees.
+func (s idleState) deliveries(ctx context.Context, c config.Config) error {
+	var gate worker.DeliveryGate
+	for _, a := range s.attempts {
+		g := a.Git
+		if g == nil || g.DeliveryID == "" || a.Status != "completed" && len(g.Receipts) == 0 {
+			continue
+		}
+		if gate == nil {
+			profile, _, err := c.Doctor(false)
+			if err != nil || profile.Delivery == nil {
+				return ErrActive
+			}
+			gate = profile.Delivery
+		}
+		if gate.Identity() != g.DeliveryID {
+			return ErrActive
+		}
+		claim := a.Claim
+		receipts, err := gate.Check(ctx, claim.ProjectID, claim.TaskID, claim.AttemptID, g.Result.SHA256)
+		if err != nil || len(receipts) == 0 || !slices.Equal(receipts, g.Receipts) {
+			return ErrActive
+		}
+	}
+	return nil
 }
