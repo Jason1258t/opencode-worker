@@ -24,10 +24,13 @@ worker:
   maxContractors: 2
   admission:
     minFreeMiB: 4096
+    maxStateMiB: 128
+    maxHistoryMiB: 2048
     psi: {cpu: 80, memory: 10, io: 30}
 ```
 
-- `minFreeMiB` задаёт минимум доступного Worker места на томе с `dataDir`, где создаются рабочие копии. В примере для начала попытки требуется не менее 4 ГиБ. На macOS и Linux без PSI оставьте только `minFreeMiB` в блоке `admission`.
+- `minFreeMiB` задаёт минимум доступного места на каждом томе локальных хранилищ Worker. В примере для начала попытки на каждом требуется не менее 4 ГиБ. На macOS и Linux без PSI опустите блок `psi`.
+- Необязательные `maxStateMiB` и `maxHistoryMiB` задают [бюджет хранения](storage.md) для состояния и истории. При достижении порога новые задачи ждут в очереди. Удаления данных нет.
 - Блок `psi` задаёт три целых порога от 1 до 100. Worker читает `some avg10` из `/proc/pressure/{cpu,memory,io}`. Это усреднённая за 10 секунд доля времени в процентах, когда хотя бы одна задача ждала ресурс. При достижении любого порога новые попытки ждут. В примере достаточно 10% для памяти. При недоступном или повреждённом показателе выдача также приостанавливается.
 - Проверьте конфигурацию через `forge-spirits config validate`. После запуска Worker посмотрите поле `data.reason` в `forge-spirits --json status`. В нём видны причины ожидания, например `memory pressure too high`, `cpu pressure unavailable` или `workspace disk space below minimum`.
 

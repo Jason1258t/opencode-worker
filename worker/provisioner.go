@@ -155,6 +155,9 @@ func (w *Worker) tick(ctx context.Context) error {
 			if p.resourceReason = admissionReason(*policy, w.cfg.Worker.DataDir, p.pressure); p.resourceReason != "" {
 				break
 			}
+			if p.resourceReason = w.local.reason(*policy, w.cfg.Worker.DataDir); p.resourceReason != "" {
+				break
+			}
 		}
 		a := w.supervisor.reserve(w, current, binding)
 		if a == nil {

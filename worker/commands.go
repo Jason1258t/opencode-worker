@@ -1,7 +1,7 @@
 package worker
 
 import (
-	"errors"
+	"context"
 	"time"
 
 	t "forge.local/contracts/taskservice/v1"
@@ -23,8 +23,36 @@ type Result struct {
 	Recorded time.Time `json:"recordedAt"`
 }
 
+// Disk I/O in a supervisor tick must not consume the whole CLI deadline.
+// Never queue a delayed command after its caller has already been answered.
+func (w *Worker) lockControl(ctx context.Context) bool {
+	if ctx.Err() == nil && w.mu.TryLock() {
+		return true
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+			if ctx.Err() == nil && w.mu.TryLock() {
+				return true
+			}
+		}
+	}
+}
+
+func unknownCommand(c Command) Result {
+	return Result{Intent: c, Phase: "unknown", Reason: "reconcile", Recorded: time.Now().UTC()}
+}
+
 func (w *Worker) Lookup(id string) Result {
-	w.mu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if !w.lockControl(ctx) {
+		return unknownCommand(Command{ID: id, Epoch: w.epoch})
+	}
 	defer w.mu.Unlock()
 	if v, ok := w.durable.Commands[id]; ok {
 		return v
@@ -35,10 +63,14 @@ func (w *Worker) Lookup(id string) Result {
 // Apply checkpoints acceptance before effects. accepted on disk after a crash
 // means that no local effect committed. Lookup never advances the command.
 func (w *Worker) Apply(c Command, allowed bool, accepted func(Result)) (Result, error) {
-	w.mu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if !w.lockControl(ctx) {
+		return unknownCommand(c), t.ErrUnknown
+	}
 	defer w.mu.Unlock()
 	if w.fault != nil {
-		return Result{}, t.ErrUnknown
+		return unknownCommand(c), t.ErrUnknown
 	}
 	if c.ID == "" || c.Actor == "" {
 		return Result{}, ErrInvalid
@@ -55,6 +87,20 @@ func (w *Worker) Apply(c Command, allowed bool, accepted func(Result)) (Result, 
 	if c.Epoch == "" {
 		c.Epoch = w.epoch
 	}
+	// Only expose command effects after the final checkpoint. On a
+	// storage error we keep previous receipts and the pre-command view.
+	paused, stopping, next := w.durable.Paused, w.stopping, w.provisioner.next
+	var target *attempt
+	var cancelled bool
+	unknown := func() (Result, error) {
+		w.durable.Paused, w.stopping, w.provisioner.next = paused, stopping, next
+		if target != nil {
+			target.Cancel = cancelled
+		}
+		result := unknownCommand(c)
+		w.durable.Commands[c.ID] = result
+		return result, t.ErrUnknown
+	}
 	r := Result{Intent: c, Recorded: time.Now().UTC(), Phase: "rejected"}
 	switch {
 	case !allowed:
@@ -67,11 +113,10 @@ func (w *Worker) Apply(c Command, allowed bool, accepted func(Result)) (Result, 
 	case c.Action != "pause" && c.Action != "resume" && c.Action != "cancelAttempt" && !(c.Action == "stop" && c.Actor == "local"):
 		r.Reason = "invalid_request"
 	default:
-		var target *attempt
 		if c.Action == "cancelAttempt" {
 			for _, a := range w.durable.Attempts {
 				if a.Claim.AttemptID == c.AttemptID && a.Stage == "running" {
-					target = a
+					target, cancelled = a, a.Cancel
 					break
 				}
 			}
@@ -82,8 +127,8 @@ func (w *Worker) Apply(c Command, allowed bool, accepted func(Result)) (Result, 
 		}
 		r.Phase = "accepted"
 		w.durable.Commands[c.ID] = r
-		if e := w.save(); e != nil {
-			return Result{}, t.ErrUnknown
+		if e := w.saveCheckpoint(ctx); e != nil {
+			return unknown()
 		}
 		if accepted != nil {
 			accepted(r)
@@ -108,8 +153,8 @@ func (w *Worker) Apply(c Command, allowed bool, accepted func(Result)) (Result, 
 	}
 	r.Recorded = time.Now().UTC()
 	w.durable.Commands[c.ID] = r
-	if e := w.save(); e != nil {
-		return Result{}, errors.Join(t.ErrUnknown, e)
+	if e := w.saveCheckpoint(ctx); e != nil {
+		return unknown()
 	}
 	return r, nil
 }

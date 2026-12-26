@@ -38,8 +38,10 @@ type Worker struct {
 	cfg             config.Config
 	tls             *tls.Config
 	ports           Ports
+	local           storageFiles
 	lock            *os.File
 	state           *sql.DB
+	writes          sync.WaitGroup
 	closeFns        []func() error
 	epoch           string
 	revision        uint64
@@ -103,6 +105,9 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 		return nil, ErrBusy
 	}
 	w := &Worker{cfg: c, lock: lock, epoch: rand.Text(), revision: 1, tls: tc}
+	if profile.Delivery != nil || profile.ProjectsDir != "" {
+		w.local.delivery = filepath.Join(dir, "delivery")
+	}
 	ok := false
 	defer func() {
 		if !ok {
@@ -130,6 +135,7 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 			return nil, e
 		}
 		ports.Tasks = db
+		w.local.tasks = c.Tasks.Path
 		w.closeFns = append(w.closeFns, db.Close)
 	}
 	// Bind a shared SQLite instance without taking ownership of it.
@@ -148,6 +154,7 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 		if e != nil {
 			return nil, e
 		}
+		w.local.history = c.History.Path
 		w.closeFns = append(w.closeFns, h.Close)
 		if ports.Logs == nil {
 			ports.Logs = h
@@ -158,6 +165,8 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 		if ports.Reports == nil {
 			ports.Reports = h
 		}
+	} else if policy := c.Worker.Admission; policy != nil && policy.MaxHistoryMiB > 0 {
+		return nil, fmt.Errorf("%w: maxHistoryMiB requires local history", ErrConfig)
 	}
 	if ports.Blobs == nil && c.Artifacts.Driver == "supabase-storage" {
 		key, err := c.DataSecret("supabase-storage")
@@ -170,6 +179,7 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 		}
 	}
 	if ports.Blobs == nil {
+		w.local.artifacts = c.Artifacts.Directory
 		ports.Blobs = localstore.Blobs{Directory: c.Artifacts.Directory}
 	}
 	w.ports = ports
@@ -275,19 +285,44 @@ func (w *Worker) Close() {
 	for _, wait := range w.supervisor.deliveries {
 		<-wait.done
 	}
+	// A timed-out driver may still be in fsync. Keep exclusive ownership
+	// until the writer has returned, including after an unknown result.
+	w.writes.Wait()
 	for i := len(w.closeFns) - 1; i >= 0; i-- {
 		w.closeFns[i]()
 	}
 	w.lock.Close()
 }
 func (w *Worker) save() error {
-	b, e := json.Marshal(w.durable)
-	if e == nil {
-		_, e = w.state.Exec("INSERT OR REPLACE INTO checkpoint VALUES(1,?)", b)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	return w.saveCheckpoint(ctx)
+}
+
+// Only the serialized bytes go to the background writer. Cancellation cannot
+// prove absence of a commit. Quarantine this Worker on *any* failure and let
+// the next exclusive owner inspect SQLite after the writer is gone.
+func (w *Worker) saveCheckpoint(ctx context.Context) error {
+	if w.fault != nil {
+		return w.fault
 	}
-	if e != nil {
-		w.fault = e
-		return e
+	b, err := json.Marshal(w.durable)
+	if err == nil {
+		done := make(chan error, 1)
+		w.writes.Go(func() {
+			_, writeErr := w.state.ExecContext(ctx, "INSERT OR REPLACE INTO checkpoint VALUES(1,?)", b)
+			done <- writeErr
+		})
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
+		w.fault = err
+		w.revision++
+		return err
 	}
 	w.revision++
 	return nil
@@ -364,6 +399,8 @@ func (w *Worker) stateView() State {
 		}
 	}
 	switch {
+	case w.fault != nil:
+		s.Reason = "checkpoint unconfirmed"
 	case w.provisioner.offline:
 		s.Reason = "task service unavailable"
 	case s.Paused:

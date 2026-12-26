@@ -54,8 +54,9 @@ type AttemptLimits = runner.Limits
 
 // Admission applies to new Git Contractor claims on this machine.
 type Admission struct {
-	MinFreeMiB int
-	PSI        *Pressure
+	MinFreeMiB                 int
+	MaxStateMiB, MaxHistoryMiB int
+	PSI                        *Pressure
 }
 
 // Pressure holds exclusive upper bounds for Linux PSI some avg10 (percent).
