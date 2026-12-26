@@ -1,3 +1,4 @@
+import type { Settings } from './library'
 import type { components } from './schema'
 export type S = components['schemas']
 export type Task = S['Task']
@@ -25,7 +26,7 @@ export type Frame = { scope: Scope } & (
 )
 export type Write = {
   method: 'POST' | 'PUT' | 'DELETE'
-  body?: S['TaskFields'] | S['QueueRequest'] | S['CommandRequest']
+  body?: S['TaskFields'] | S['QueueRequest'] | S['CommandRequest'] | Settings | { revision: number }
   revision?: string
 }
 export interface Transport {
@@ -43,6 +44,7 @@ export class Problem extends Error {
     message: string,
     public retry = false,
     public delay = 0,
+    public status?: number,
   ) {
     super(message)
   }

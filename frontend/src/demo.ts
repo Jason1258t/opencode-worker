@@ -1,3 +1,4 @@
+import { seedLibrary, routeLibrary, observations } from './demoLibrary'
 import fixture from '../../contracts/fixtures/panel.json'
 import live from '../../contracts/fixtures/live-stream.json'
 import {
@@ -127,6 +128,7 @@ function seed(empty: boolean) {
     tasks,
     workers,
     attempts,
+    connections: seedLibrary(),
     seq: 10,
     changes: [] as {
       seq: number
@@ -285,6 +287,9 @@ export function createDemo(
   }
   function route(path: string, write?: Parameters<Transport['request']>[1]) {
     const [, kind, p, resource, t, action] = path.split('/')
+    if (kind === 'connections')
+      return routeLibrary((db.connections ??= seedLibrary()), p, resource, write)
+    if (kind === 'analytics') return { items: observations }
     if (kind === 'projects') {
       if (!p) return page(projects)
       if (!projects.some((x) => x.projectId === p)) return missing()
@@ -460,7 +465,7 @@ export function createDemo(
       if (key && db.results[key]) {
         const prev = db.results[key]
         if (prev.signature !== signature) fail('idempotency_conflict', 'Ключ уже использован')
-        if (path.endsWith('/commands'))
+        if (path.startsWith('/workers/') && path.endsWith('/commands'))
           return db.commands.find((c) => c.commandId === (prev.result as S['Command']).commandId)
         return prev.result
       }

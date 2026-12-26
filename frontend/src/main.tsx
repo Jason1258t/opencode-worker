@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client'
 import { useEffect, useState } from 'react'
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
-import { FlaskConical, Layers3, ListTodo, Plus, Users } from 'lucide-react'
+import { FlaskConical, Layers3, ListTodo, Plus, Users, Network, ChartNoAxesColumn } from 'lucide-react'
 import '@fontsource-variable/manrope'
 import '@fontsource/ibm-plex-mono/latin-400.css'
 import '@fontsource/ibm-plex-mono/cyrillic-400.css'
@@ -11,6 +11,8 @@ import { api, intentPrefix, policy } from './api'
 import { demo, mode, Problem, type S } from './types'
 import { ErrorBox, Loading, Modal, Select } from './ui'
 import { useStream } from './stream'
+import { Connections } from './Connections'
+import { Analytics } from './Analytics'
 import { Detail, Editor, TaskList } from './Tasks'
 import { NoWorkers, Roster, WorkerCard, WorkerList } from './Workers'
 const qc = new QueryClient({
@@ -82,23 +84,32 @@ function App() {
   if (!projects.data) return <Loading />
   const all = projects.data.items
   const project = all.find((p) => p.projectId === id) ?? all[0]
-  if (!project) return <p className={s.empty}>Нет доступных проектов</p>
-  return <Workspace key={project.projectId} project={project} all={all} select={select} />
+
+  return (
+    <Workspace key={project?.projectId ?? 'no-project'} project={project} all={all} select={select} />
+  )
 }
 function Workspace({
   project,
   all,
   select,
 }: {
-  project: S['Project']
+  project?: S['Project']
   all: S['Project'][]
   select: (id: string) => void
 }) {
-  const p = project.projectId
+  const p = project?.projectId ?? ''
+  const [section, view] = useState<'tasks' | 'workers' | 'connections' | 'analytics'>('tasks')
+  const workspace = section === 'tasks' || section === 'workers'
   const client = useQueryClient()
-  const tasks = useQuery({ queryKey: ['tasks', p], queryFn: () => api.tasks(p) })
+  const tasks = useQuery({
+    queryKey: ['tasks', p],
+    enabled: !!p && workspace,
+    queryFn: () => api.tasks(p),
+  })
   const workers = useQuery({
     queryKey: ['workers'],
+    enabled: workspace,
     queryFn: api.workers,
     refetchInterval: (q) => (q.state.data?.items.length === 0 && !q.state.error ? 3000 : 30000),
   })
@@ -111,7 +122,7 @@ function Workspace({
     return () => mq.removeEventListener('change', change)
   }, [])
   const [mobile, show] = useState(false)
-  const [fleet, view] = useState(false)
+
   const [create, form] = useState(false)
   const [worker, pick] = useState('')
   const items = tasks.data?.items ?? []
@@ -122,7 +133,7 @@ function Workspace({
   function open(t: string) {
     set(t)
     show(true)
-    view(false)
+    view('tasks')
   }
   function refresh(taskId?: string) {
     for (const k of ['task', 'attempts'])
@@ -130,7 +141,7 @@ function Workspace({
   }
   const link = useStream(
     { projectId: p },
-    tasks.data?.cursor,
+    workspace ? tasks.data?.cursor : undefined,
     (f) => {
       if (f.type === 'task.changed') {
         if (!workers.data?.items.length) void workers.refetch()
@@ -152,7 +163,11 @@ function Workspace({
         !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
       ) {
         e.preventDefault()
-        view(false)
+        if (!workspace) {
+          document.querySelector<HTMLInputElement>('input[type=search]')?.focus()
+          return
+        }
+        view('tasks')
         show(false)
         requestAnimationFrame(() =>
           document.querySelector<HTMLInputElement>('input[type=search]')?.focus(),
@@ -161,7 +176,7 @@ function Workspace({
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
-  }, [])
+  }, [workspace])
   const scenario = new URLSearchParams(location.search).get('case') ?? 'live'
   function switchCase(value: string) {
     if (value !== 'reset') {
@@ -187,37 +202,47 @@ function Workspace({
           <img src="/spirit.svg" alt="" width="34" height="34" />
           <span>Forge Spirits</span>
         </div>
-        <Select
-          label="Проект"
-          value={p}
-          onChange={select}
-          content={
-            <>
-              <Layers3 data-color="iris" />
-              <span>{project.name}</span>
-            </>
-          }
-        >
-          {all.map((x) => (
-            <option key={x.projectId} value={x.projectId}>
-              {x.name}
-            </option>
-          ))}
-        </Select>
+        {project && workspace && (
+          <Select
+            label="Проект"
+            value={p}
+            onChange={select}
+            content={
+              <>
+                <Layers3 data-color="iris" />
+                <span>{project.name}</span>
+              </>
+            }
+          >
+            {all.map((x) => (
+              <option key={x.projectId} value={x.projectId}>
+                {x.name}
+              </option>
+            ))}
+          </Select>
+        )}
         <nav>
           <button
-            aria-pressed={!fleet}
+            aria-pressed={section === 'tasks'}
             onClick={() => {
-              view(false)
+              view('tasks')
               show(false)
             }}
           >
             <ListTodo />
             Задачи
           </button>
-          <button aria-pressed={fleet} onClick={() => view(true)}>
+          <button aria-pressed={section === 'workers'} onClick={() => view('workers')}>
             <Users />
             Исполнители
+          </button>
+          <button aria-pressed={section === 'connections'} onClick={() => view('connections')}>
+            <Network />
+            Подключения
+          </button>
+          <button aria-pressed={section === 'analytics'} onClick={() => view('analytics')}>
+            <ChartNoAxesColumn />
+            Аналитика
           </button>
         </nav>
         <span className={s.spacer} />
@@ -241,14 +266,22 @@ function Workspace({
             <option value="reset">Сбросить демо</option>
           </Select>
         )}
-        <button aria-label="Новая задача" className={s.primary} onClick={() => form(true)}>
-          <Plus />
-          <span>Новая задача</span>
-        </button>
+        {workspace && project && (
+          <button aria-label="Новая задача" className={s.primary} onClick={() => form(true)}>
+            <Plus />
+            <span>Новая задача</span>
+          </button>
+        )}
       </header>
       <Pending />
-      {fleet ? (
+      {section === 'connections' ? (
+        <Connections />
+      ) : section === 'analytics' ? (
+        <Analytics />
+      ) : section === 'workers' ? (
         (workerError ?? <WorkerList workers={workers.data!.items} tasks={items} open={open} />)
+      ) : !project ? (
+        <p className={s.empty}>Нет доступных проектов</p>
       ) : tasks.error ? (
         <ErrorBox error={tasks.error} retry={tasks.refetch} />
       ) : tasks.isPending ? (

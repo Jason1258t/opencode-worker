@@ -1,3 +1,12 @@
+import {
+  connection,
+  observation,
+  settings,
+  type Connection,
+  type Settings,
+  type Probe,
+  type Observation,
+} from './library'
 import { Problem, mode, type Transport, type S, type Write, type Task } from './types'
 export const policy = { timeout: 12000, retries: 3, backoff: (n: number) => 500 * 2 ** n }
 function retryAfter(value: string | null) {
@@ -38,10 +47,11 @@ export const http: Transport = {
         error?.message || 'Ошибка HTTP ' + status,
         error?.retryable ?? [429, 503].includes(status),
         retryAfter(response.headers.get('Retry-After')),
+        status,
       )
     }
     if (response.status === 204) return
-    return path.endsWith('/content') ? response.blob() : response.json()
+    return /^\/workers\/[^/]+\/artifacts\/[^/]+\/content$/.test(path) ? response.blob() : response.json()
   },
   listen(scope, after, emit, close) {
     const url = new URL('/api/v1/events', location.href)
@@ -110,19 +120,24 @@ export async function send<T>(path: string, write: Write, adapter?: Transport): 
   const { key, at } = saved ? JSON.parse(saved) : { key: crypto.randomUUID(), at: Date.now() }
   if (Date.now() - at >= 86400000)
     throw new Error('Ключ старше суток. Сверьте результат с администратором перед новой записью.')
-  const kind = path.endsWith('/commands')
-    ? 'Команда'
-    : path.endsWith('/queue')
-      ? 'Очередь'
-      : write.method === 'POST'
-        ? 'Создание'
-        : write.method === 'DELETE'
-          ? 'Удаление'
-          : 'Изменение'
+  const kind =
+    write.method === 'POST' && path.endsWith('/test')
+      ? 'Тест подключения'
+      : path.startsWith('/connections/')
+        ? 'Подключение'
+        : path.startsWith('/workers/') && path.endsWith('/commands')
+          ? 'Команда'
+          : path.endsWith('/queue')
+            ? 'Очередь'
+            : write.method === 'POST'
+              ? 'Создание'
+              : write.method === 'DELETE'
+                ? 'Удаление'
+                : 'Изменение'
   localStorage.setItem(slot, JSON.stringify({ key, at, kind }))
   try {
     const result = (await (adapter ?? (await transport)).request(path, write, key)) as T
-    if (path.endsWith('/commands'))
+    if (path.startsWith('/workers/') && path.endsWith('/commands'))
       localStorage.setItem('forge:' + mode + path, (result as S['Command']).commandId)
     localStorage.removeItem(slot)
     return result
@@ -144,6 +159,24 @@ const task = (p: string, t: string) => tasks(p) + '/' + id(t)
 const worker = (w: string) => '/workers/' + id(w)
 export const commandSlot = (w: string) => 'forge:' + mode + worker(w) + '/commands'
 export const api = {
+  connections: async () => (await read<{ items: Connection[] }>('/connections')).items.map(connection),
+  analytics: async () => (await read<{ items: Observation[] }>('/analytics')).items.map(observation),
+  saveConnection: async (name: string, config: Settings) =>
+    connection(
+      await send<Connection>('/connections/' + id(name), {
+        method: 'PUT',
+        body: settings(config),
+        revision: String(config.revision),
+      }),
+    ),
+  deleteConnection: (c: Connection) =>
+    send<void>('/connections/' + id(c.id), { method: 'DELETE', revision: String(c.revision) }),
+  probe: (c: Connection) =>
+    send<Probe>('/connections/' + id(c.id) + '/test', {
+      method: 'POST',
+      body: { revision: c.revision },
+    }),
+
   projects: () => pages<S['ProjectPage']>('/projects'),
   workers: () => pages<S['WorkerPage']>('/workers'),
   tasks: (p: string) => pages<S['TaskPage']>(tasks(p)),
