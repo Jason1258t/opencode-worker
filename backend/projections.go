@@ -215,7 +215,9 @@ func (q *request) projection(dst http.ResponseWriter) (any, error) {
 func (q *request) blob(a Access, art object) (storage.Object, bool) {
 	a.Operation = "downloadArtifact"
 	a.Artifact = field(art, "artifactId")
-	if q.cfg.Blobs == nil || art["available"] != true || !q.allowed(a) {
+	// Worker.Snapshot cannot attest to availability in the Backend's store.
+	// Only the authorized reader and an exact Stat match can establish it.
+	if q.cfg.Blobs == nil || !q.allowed(a) {
 		return storage.Object{}, false
 	}
 	want := storage.Object{ProjectID: a.Project, ArtifactID: a.Artifact, SizeBytes: int64(art["sizeBytes"].(float64)), SHA256: field(art, "sha256")}

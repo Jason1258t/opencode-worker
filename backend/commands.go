@@ -162,6 +162,12 @@ func recordStatus(tx *sql.Tx, w *worker, r *pb.CommandStatus) error {
 		return err
 	}
 	if c.Request["expectedEpoch"] != r.CommandEpoch {
+		// Lookup carries only the ID. A restarted Worker with no local record
+		// can report only its current epoch. This is not evidence of an effect
+		// or its absence. Keep the original intent unresolved and connected.
+		if c.Status == "unknown" && r.CommandEpoch == w.Epoch && r.Phase == pb.Phase_PHASE_UNKNOWN && r.ReasonCode == "not_found" && r.ResultingState == nil {
+			return nil
+		}
 		return badFrame
 	}
 	if !c.unresolved() {
