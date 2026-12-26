@@ -48,7 +48,7 @@ func TestScopeAndRef(t *testing.T) {
 }
 
 func TestReadAfterLostPR(t *testing.T) {
-	a := Access{Alias: Alias{"selected", "https://github.com/demo/fixture.git", true}, APISocket: "/unused"}
+	a := socketAccess(t, Alias{"selected", "https://github.com/demo/fixture.git", true})
 	b := Binding{Project: "demo", Head: "forge/test", Base: "main", Initial: strings.Repeat("c", 40)}
 	commit := strings.Repeat("a", 40)
 	var remote []pull
@@ -161,7 +161,7 @@ func TestDeliveryPinnedToOriginalRegistration(t *testing.T) {
 func TestPushRequiresPinnedBase(t *testing.T) {
 	initial, first, next, other := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
 	b := Binding{Project: "demo", Head: "forge/test", Base: "main", Initial: initial}
-	a := Access{Alias: Alias{"selected", "https://github.com/demo/fixture.git", true}, APISocket: "/unused"}
+	a := socketAccess(t, Alias{"selected", "https://github.com/demo/fixture.git", true})
 	for _, tc := range []struct {
 		name, parent, commit, source, afterRead string
 		wantPush                                bool
@@ -238,7 +238,7 @@ func TestPushRequiresPinnedBase(t *testing.T) {
 }
 
 func TestCreatePullRequestValidationFailure(t *testing.T) {
-	a := Access{Alias: Alias{"example", "https://github.com/team/demo.git", true}, APISocket: "/unused"}
+	a := socketAccess(t, Alias{"example", "https://github.com/team/demo.git", true})
 	for _, code := range []int{422, 403, 502} {
 		c := &http.Client{Transport: appTransport(func(r *http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("private server message"))}, nil

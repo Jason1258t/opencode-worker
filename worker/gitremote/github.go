@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -118,6 +119,17 @@ func Lookup(id, repository string) (Access, error) {
 	}
 	return Access{}, unavailable
 }
+
+// A policy read only authorizes the operation at that instant. Never
+// silently adopt a replacement credential or installation halfway through.
+func (a Access) authorized(write bool) bool {
+	if write && !a.CanPublish {
+		return false
+	}
+	current, err := Lookup(a.ID, a.Repository)
+	return err == nil && reflect.DeepEqual(a, current)
+}
+
 func validRef(v string) bool {
 	if !ref.MatchString(v) || v == "HEAD" || strings.HasPrefix(v, "refs/") || strings.Contains(v, "..") || strings.HasSuffix(v, ".") {
 		return false
@@ -140,6 +152,26 @@ func (a Access) slug() string {
 // Only the trusted Git process receives credentials. Disable storage,
 // inherited helpers, SSH agent forwarding, redirects and ambient Git settings.
 func (a Access) git(ctx context.Context, dir string, params ...string) (string, error) {
+	args := params
+	for len(args) >= 2 && args[0] == "-c" {
+		args = args[2:]
+	}
+	if len(args) == 0 {
+		return "", ErrConflict
+	}
+	var scope string
+	switch args[0] {
+	case "ls-remote", "fetch":
+		scope = "read"
+	case "push":
+		scope = "push"
+	case "rev-parse": // Local ancestry check only.
+	default:
+		return "", ErrConflict
+	}
+	if scope != "" && !a.authorized(scope == "push") {
+		return "", unavailable
+	}
 	remote := a.Repository
 	env := []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "LANG=C"}
 	argv := []string{"-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "credential.helper=", "-c", "core.fsmonitor=false", "-c", "transfer.fsckObjects=true", "-c", "push.followTags=false"}
@@ -148,19 +180,7 @@ func (a Access) git(ctx context.Context, dir string, params ...string) (string, 
 		env = append(env, "GIT_ALLOW_PROTOCOL=ssh", "FS_GIT_IDENTITY="+a.SSHKey, "FS_GIT_HOSTS="+a.KnownHosts, "GIT_SSH_VARIANT=ssh", `GIT_SSH_COMMAND=/usr/bin/ssh -F /dev/null -i "$FS_GIT_IDENTITY" -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile="$FS_GIT_HOSTS" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o ConnectTimeout=6`)
 	} else if a.App != nil {
 		env = append(env, "GIT_ALLOW_PROTOCOL=https")
-		scope := ""
-		for _, arg := range params {
-			switch arg {
-			case "ls-remote", "fetch":
-				scope = "read"
-			case "push":
-				scope = "push"
-			}
-		}
 		if scope != "" {
-			if scope == "push" && !a.CanPublish {
-				return "", ErrConflict
-			}
 			token, err := a.App.Token(ctx, a.slug(), scope)
 			if err != nil {
 				return "", err
@@ -178,6 +198,9 @@ func (a Access) git(ctx context.Context, dir string, params ...string) (string, 
 		if arg == "@remote" {
 			params[i] = remote
 		}
+	}
+	if scope != "" && !a.authorized(scope == "push") {
+		return "", unavailable
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/git", append(argv, params...)...)
 	cmd.Env = env
@@ -319,6 +342,9 @@ func (a Access) client() *http.Client {
 	return &http.Client{Transport: t, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 func (a Access) api(ctx context.Context, c *http.Client, query string, body []byte, result any) error {
+	if !a.authorized(body != nil) {
+		return unavailable
+	}
 	origin := "https://api.github.com"
 	if a.APISocket != "" {
 		origin = "http://localhost"
@@ -334,9 +360,6 @@ func (a Access) api(ctx context.Context, c *http.Client, query string, body []by
 	if a.App != nil {
 		scope := "pr-read"
 		if method == "POST" {
-			if !a.CanPublish {
-				return ErrConflict
-			}
 			scope = "pr-write"
 		}
 		token, err := a.App.Token(ctx, a.slug(), scope)
@@ -353,6 +376,9 @@ func (a Access) api(ctx context.Context, c *http.Client, query string, body []by
 	}
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Accept", "application/vnd.github+json")
+	if !a.authorized(body != nil) {
+		return unavailable
+	}
 	res, e := c.Do(r)
 	if e != nil {
 		return unavailable
