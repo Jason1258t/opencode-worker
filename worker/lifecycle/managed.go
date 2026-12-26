@@ -20,6 +20,7 @@ type Journal struct {
 	Before, After                         string
 	Original, Candidate                   Manifest
 	Paused                                bool
+	PriorPauses                           int `json:",omitempty"` // Keep pre-counter journals canonical.
 	OldEpoch, NewEpoch, FinalEpoch        string
 }
 
@@ -217,7 +218,14 @@ func (m *maintenance) update(ctx context.Context, bundle string) error {
 	if s.Active != 0 || s.Reserved != 0 {
 		return ErrActive
 	}
-	j.OldEpoch, j.Paused = s.Epoch, s.Paused
+	snapshot, err := idle(ctx, m.c)
+	if err != nil {
+		return err
+	}
+	if snapshot.paused != s.Paused {
+		return errors.New("service pause changed")
+	}
+	j.OldEpoch, j.Paused, j.PriorPauses = s.Epoch, s.Paused, snapshot.pauses
 	j.After, err = prepare(ctx, j.Profile, m.root, bundle, next, pin)
 	if err != nil {
 		return err
@@ -299,11 +307,11 @@ func (m *maintenance) selectStopped(ctx context.Context, from, to string, expect
 		return err
 	}
 	defer lock.Close()
-	paused, err := idle(ctx, m.c)
+	snapshot, err := idle(ctx, m.c)
 	if err != nil {
 		return err
 	}
-	if !paused {
+	if !snapshot.paused {
 		return errors.New("maintenance pause lost")
 	}
 	current, err := os.Readlink(filepath.Join(m.root, "current"))
@@ -350,6 +358,11 @@ func (m *maintenance) healthy(ctx context.Context, oldEpoch string) (worker.Stat
 // A durable commit decision precedes resume. Once work can be admitted
 // again, recovery must never stop that generation to undo the upgrade.
 func (m *maintenance) finish(ctx context.Context, s worker.State, outcome string) error {
+	// Recovery can reach finish without checkIdle. Once already resumed,
+	// new work is legitimate and we only observe the final state.
+	if s.Paused && (s.Active != 0 || s.Reserved != 0) {
+		return ErrActive
+	}
 	if !m.j.Paused && s.Paused {
 		var receipt worker.Result
 		key := m.j.ID + "-pause"
@@ -358,6 +371,15 @@ func (m *maintenance) finish(ctx context.Context, s worker.State, outcome string
 		}
 		if receipt.Phase != "applied" || receipt.Intent.ID != key || receipt.Intent.Action != "pause" || receipt.Intent.Epoch != m.j.OldEpoch {
 			return errors.New("unverified pause owner")
+		}
+		// Worker retains applied command receipts across generations. Our
+		// receipt proves we paused once, but another pause can supersede it.
+		snapshot, err := idle(ctx, m.c)
+		if err != nil {
+			return err
+		}
+		if !snapshot.paused || snapshot.pauses != m.j.PriorPauses+1 {
+			return errors.New("maintenance pause superseded")
 		}
 		if err := m.command(ctx, "resume", s.Epoch); err != nil {
 			return err
@@ -417,11 +439,11 @@ func (m *maintenance) recover(ctx context.Context) error {
 		if pid != 0 {
 			// A failed candidate may never have opened its socket. Require the
 			// durable pause and zero reservations even on that recovery path.
-			paused, err := idle(ctx, m.c)
+			snapshot, err := idle(ctx, m.c)
 			if err != nil {
 				return err
 			}
-			if !paused {
+			if !snapshot.paused {
 				return errors.New("candidate is no longer paused")
 			}
 			if actual, err := m.pid(ctx); err != nil || actual != pid {

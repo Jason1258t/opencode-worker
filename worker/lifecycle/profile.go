@@ -35,37 +35,52 @@ func lockProfile(c config.Config) (*os.File, error) {
 	return lock, nil
 }
 
-func idle(ctx context.Context, c config.Config) (bool, error) {
+type idleState struct {
+	paused bool
+	pauses int
+}
+
+func idle(ctx context.Context, c config.Config) (idleState, error) {
 	path := filepath.Join(c.Worker.DataDir, "state.db")
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return false, errors.New("expected initialized state.db")
+		return idleState{}, errors.New("expected initialized state.db")
 	}
 	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}).String())
 	if err != nil {
-		return false, err
+		return idleState{}, err
 	}
 	defer db.Close()
 	var raw []byte
 	if err = db.QueryRowContext(ctx, "SELECT data FROM checkpoint WHERE id=1").Scan(&raw); err != nil {
-		return false, err
+		return idleState{}, err
 	}
 	var cp struct {
 		WorkerID, Authority string
 		Paused              *bool
 		Attempts            json.RawMessage
+		Commands            map[string]struct {
+			Intent struct{ Action string }
+			Phase  string
+		}
 	}
 	if err = json.Unmarshal(raw, &cp); err != nil || cp.WorkerID != c.Worker.ID || cp.Authority == "" || cp.Paused == nil || cp.Attempts == nil {
-		return false, errors.New("missing or incompatible worker checkpoint")
+		return idleState{}, errors.New("missing or incompatible worker checkpoint")
 	}
 	var attempts []struct{ Stage string }
 	if err = json.Unmarshal(cp.Attempts, &attempts); err != nil {
-		return false, err
+		return idleState{}, err
 	}
 	for _, a := range attempts {
 		if a.Stage != "closed" && a.Stage != "absent" {
-			return false, ErrActive
+			return idleState{}, ErrActive
 		}
 	}
-	return *cp.Paused, nil
+	state := idleState{paused: *cp.Paused}
+	for _, r := range cp.Commands {
+		if r.Phase == "applied" && r.Intent.Action == "pause" {
+			state.pauses++
+		}
+	}
+	return state, nil
 }

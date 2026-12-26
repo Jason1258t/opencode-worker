@@ -332,3 +332,17 @@ func TestChangedCandidateCannotCommit(t *testing.T) {
 	must(t, os.WriteFile(path, []byte(duplicate), 0600))
 	f.reject("check", candidate, "canonical")
 }
+
+// Simulate an exited Contractor on a stopped, temporary profile. Hold the
+// attempt for reconciliation so starting the Worker cannot advance it.
+func (f *fixture) endedAttempt(stage, status string) {
+	f.t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(f.c.Worker.DataDir, "state.db"))
+	must(f.t, err)
+	defer db.Close()
+	_, err = db.Exec(`UPDATE checkpoint SET data=json_set(data,'$.Attempts',json_array(
+		json_object('Stage','absent'),
+		json_object('Stage',?, 'Status',?, 'Ended',?, 'Rechecks',8))) WHERE id=1`,
+		stage, status, time.Now().UTC().Format(time.RFC3339Nano))
+	must(f.t, err)
+}
