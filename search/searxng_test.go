@@ -166,3 +166,15 @@ func TestDeadlineDuringRead(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestThrottledEnginesAreNotEmptyResearch(t *testing.T) {
+	if _, err := decode([]byte(`{"results":[],"unresponsive_engines":[["a","CAPTCHA"],["b","too many requests"]]}`), 1); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+	if rows, err := decode([]byte(`{"results":[{"title":"Public","url":"https://example.org/ref","content":"Excerpt"}],"unresponsive_engines":[["b","too many requests"]]}`), 1); err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	if rows, err := decode([]byte(`{"results":[],"unresponsive_engines":[]}`), 1); err != nil || len(rows) != 0 {
+		t.Fatal(rows, err)
+	}
+}

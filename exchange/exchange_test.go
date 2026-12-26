@@ -201,3 +201,13 @@ func TestArchiveOfflineAndReplay(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestIdlePullDoesNotRequireReconciliation(t *testing.T) {
+	nc, _ := brokertest.Start(t)
+	bus := connect(t, nc, "delivery")
+	ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+	defer cancel()
+	if err := bus.Take(ctx, "delivery", new(destination)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+}

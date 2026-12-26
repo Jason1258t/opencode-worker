@@ -254,9 +254,17 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
       const nextPath = tasks + '/' + next.taskId
       await expect.poll(async () => (await get(nextPath)).status,
         { timeout: long ? 110000 : 45000 }).toBe('done')
-      const { items: attempts } = await get(nextPath + '/attempts')
-      assert.equal(attempts.length, 1)
-      const second = await get('/workers/home/reports/' + attempts[0].reportId)
+      // A TaskService commit can precede the final Worker snapshot. A
+      // preliminary verification report has no publication receipts yet.
+      let second
+      await expect.poll(async () => {
+        const { items: attempts } = await get(nextPath + '/attempts')
+        assert.equal(attempts.length, 1)
+        if (attempts[0].status !== 'completed') return false
+        second = await get('/workers/home/reports/' + attempts[0].reportId)
+        return second.receipts.some(r => r.kind === 'merge')
+      }, { timeout: 20000 }).toBe(true)
+      assert.equal(second.verification, 'passed')
       const head = 'refs/heads/integration'
       const oid = (ref) => execFileSync('git', ['-C', dir + '/bare.git', 'rev-parse', ref], { encoding: 'utf8' }).trim()
       assert.equal(oid(head + '^^'), git('rev-parse', 'HEAD'))

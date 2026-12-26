@@ -125,7 +125,8 @@ func (s *searxng) Search(ctx context.Context, query string, limit int) ([]Result
 
 func decode(body []byte, limit int) ([]Result, error) {
 	var envelope struct {
-		Results json.RawMessage `json:"results"`
+		Results     json.RawMessage   `json:"results"`
+		Unavailable []json.RawMessage `json:"unresponsive_engines"`
 	}
 	if !utf8.Valid(body) || json.Unmarshal(body, &envelope) != nil {
 		return nil, ErrResponse
@@ -147,6 +148,10 @@ func decode(body []byte, limit int) ([]Result, error) {
 			continue
 		}
 		items = append(items, Result{Title: row.Title, URL: row.URL, Snippet: row.Content, Engine: row.Engine})
+	}
+	// SearXNG also returns HTTP 200 when every engine was throttled.
+	if len(items) == 0 && len(envelope.Unavailable) > 0 {
+		return nil, ErrUnavailable
 	}
 	return Normalize(items, limit, 0)
 }

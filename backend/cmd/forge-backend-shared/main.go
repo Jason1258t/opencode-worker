@@ -33,6 +33,8 @@ import (
 )
 
 type settings struct {
+	activated                                                                                  bool
+	staticDir                                                                                  string
 	officePG                                                                                   bool
 	officeDSNEnv                                                                               string
 	officeDir, roster, officeProject, workerProfile                                            string
@@ -43,6 +45,8 @@ type settings struct {
 
 func main() {
 	var o settings
+	flag.BoolVar(&o.activated, "panel-systemd", false, "require one private systemd Unix socket for HTTP")
+	flag.StringVar(&o.staticDir, "static-dir", "", "optional trusted frontend dist directory")
 	flag.BoolVar(&o.local, "local-user", false, "enable single-user authentication on loopback only")
 	flag.StringVar(&o.data, "data-dir", "", "private shared directory (worker dataDir)")
 	flag.StringVar(&o.driver, "tasks", "sqlite", "sqlite or postgres (FS_PANEL_DB)")
@@ -95,7 +99,7 @@ func (o settings) config() (backend.Config, *tls.Config, error) {
 	cfg := backend.Config{Database: filepath.Join(o.data, "backend.db"), Origin: o.origin,
 		Blobs: localstore.Blobs{Directory: filepath.Join(o.data, "artifacts")},
 		Authenticate: func(r *http.Request) string {
-			if loopback(r.RemoteAddr) && (r.Host == o.addr || r.Host == u.Host) {
+			if o.localPeer(r) && (r.Host == o.addr || r.Host == u.Host) {
 				return "local-panel"
 			}
 			return ""
@@ -242,7 +246,7 @@ func (o settings) run(ctx context.Context) error {
 		return err
 	}
 	defer app.Close()
-	httpLn, err := net.Listen("tcp", o.addr)
+	httpLn, err := o.listenPanel()
 	if err != nil {
 		return err
 	}
@@ -275,7 +279,16 @@ func (o settings) run(ctx context.Context) error {
 		go func() { errs <- g.Serve(controlLn) }()
 		go func() { errs <- ws.ServeTLS(eventLn, "", "") }()
 	}
-	panel := &http.Server{Handler: app.Panel(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second}
+	handler := app.Panel()
+	if o.staticDir != "" {
+		root, err := os.OpenRoot(o.staticDir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		handler = panelFiles(handler, root, cfg.Authenticate)
+	}
+	panel := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second}
 	defer panel.Close()
 	fmt.Printf("Local panel http://%s/api/v1/projects (%s)\n", httpLn.Addr(), o.driver)
 	go func() { errs <- panel.Serve(httpLn) }()

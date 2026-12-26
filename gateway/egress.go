@@ -125,6 +125,11 @@ func (p *Egress) Client(base string) (*http.Client, error) {
 		DialContext: dial, TLSHandshakeTimeout: 6 * time.Second,
 		ResponseHeaderTimeout: 90 * time.Second, IdleConnTimeout: 15 * time.Second, MaxConnsPerHost: 4,
 	}
+	if proxy == nil && net.ParseIP(u.Hostname()).IsLoopback() {
+		// Cold local models can take over 90 s to load before streaming.
+		// Tighter request, catalog and session deadlines still take precedence.
+		tr.ResponseHeaderTimeout = 4 * time.Minute
+	}
 	if proxy != nil {
 		// net/http uses CONNECT for HTTPS and passes the target name to SOCKS5.
 		// Nothing from the model request is added to the tunnel handshake.

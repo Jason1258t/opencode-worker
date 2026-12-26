@@ -176,6 +176,11 @@ func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
 		return ErrInvalid
 	}
 	msg, err := c.Next(js.FetchContext(ctx))
+	// JetStream may expire an idle pull just before the local deadline.
+	// Only normalize the initial read, never a timeout after receipt.
+	if errors.Is(err, nats.ErrTimeout) {
+		return context.DeadlineExceeded
+	}
 	if err != nil {
 		return err
 	}

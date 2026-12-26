@@ -1,0 +1,85 @@
+"""Read-only acceptance of two successive deliveries via a private panel socket."""
+import argparse
+import hashlib
+import http.client
+import json
+import re
+import socket
+import subprocess
+
+
+class Panel(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(10)
+        self.sock.connect(args.socket)
+
+
+def read(path, binary=False):
+    client = Panel("127.0.0.1", 19090)
+    try:
+        client.request("GET", "/api/v1/" + path)
+        response = client.getresponse()
+        if response.status != 200:
+            raise SystemExit(f"panel HTTP {response.status}")
+        content = response.read(16777217)
+        if len(content) > 16777216:
+            raise SystemExit("response too large")
+        return content if binary else json.loads(content)
+    finally:
+        client.close()
+
+
+def git(*argv):
+    return subprocess.check_output(["git", "-C", args.repository, *argv]).decode().strip()
+
+
+def require(value, message):
+    if not value:
+        raise SystemExit(message)
+
+
+def identifier(value):
+    require(re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", value) and value not in (".", ".."), "invalid id")
+    return value
+
+
+def check(task, commit, parent):
+    path = f"projects/site/tasks/{identifier(task)}"
+    card = read(path)
+    require(card["status"] == "done", f"{task} is {card['status']}")
+    attempts = read(path + "/attempts")
+    require(not attempts.get("nextCursor"), "more attempts than one page")
+    done = [a for a in attempts["items"] if a["status"] == "completed"]
+    require(len(done) == 1, "expected one completed attempt")
+    report = read("workers/home/reports/" + identifier(done[0]["reportId"]))
+    require(report["verification"] == "passed" and parent in report["summary"], "wrong base or verification")
+    merges = [r for r in report["receipts"] if r["kind"] == "merge"]
+    require(len(merges) == 1 and merges[0]["status"] == "confirmed" and
+            commit in merges[0]["evidence"], "wrong merge receipt")
+    files = [f for f in report["artifacts"] if f["sha256"] == report["packageId"]]
+    require(len(files) == 1, "expected one matching package")
+    patch = read("workers/home/artifacts/" + identifier(files[0]["artifactId"]) + "/content", True)
+    require(hashlib.sha256(patch).hexdigest() == report["packageId"], "wrong download digest")
+    print(task, done[0]["attemptId"], commit, report["packageId"])
+    return card["fields"]["dependsOn"]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("repository")
+    parser.add_argument("base")
+    parser.add_argument("first")
+    parser.add_argument("second")
+    parser.add_argument("--socket", default="/run/forge-spirits-panel.sock")
+    args = parser.parse_args()
+    head = git("rev-parse", "refs/heads/work")
+    first = git("rev-parse", head + "^")
+    require(git("rev-parse", first + "^") == args.base, "unexpected chain")
+    check(args.first, first, args.base)
+    require(check(args.second, head, first) == [args.first], "missing dependency")
+    for rev, name, seconds in [(first, "hourly", 3600), (head, "hourly", 3600), (head, "daily", 86400)]:
+        data = json.loads(git("show", rev + ":" + name + ".json"), object_pairs_hook=list)
+        require(data == [("everySeconds", seconds)], "unexpected schedule")
+    require(git("rev-parse", "refs/heads/work") == head, "head changed during verification")
+    print("PASS independent Git, dependency, reports, receipts and downloads")

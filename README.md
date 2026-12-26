@@ -19,6 +19,8 @@ forge-spirits config doctor
 
 Команда `forge-spirits serve` запускает локальный демон. Для повторного запуска сохраните путь к профилю. Подробный [пример с CLI](worker/README.md) включает создание задачи, скачивание пакета и остановку. По умолчанию действует синтетический исполнитель. Для работы с кодом подключите [Git Contractor](worker/contractor.md) и [свою модель](gateway/README.md). Если зависимые задачи должны ждать публикации, включите [обязательную доставку](worker/contractor.md#завершение-после-доставки).
 
+Для домашнего Linux-сервера есть [профиль systemd и Xray](deploy/linux/README.md). [Шлюз](gateway/EGRESS.md) выбирает выход по адресу конкретного подключения. В разделе «Подключения» матрица показывает совместимость и последнюю проверку каталога. [Отдел исследований](research/README.md) подбирает источники через [общий модуль поиска](search/README.md).
+
 ### Проверить библиотеку в браузере
 
 В той же оболочке запустите Backend. Это режим доверенной однопользовательской машины. Порт остаётся на loopback. Укажите секреты провайдеров в окружении службы по [инструкции](gateway/README.md), если собираетесь проверять каталог.
@@ -63,7 +65,7 @@ FORGE_PROXY=http://127.0.0.1:8080 npm run dev:api -- --port 5187 --strictPort
 
 ```sh
 uv run --offline contracts/check.py
-for module in contracts taskpg gateway analytics blobhttp worker backend exchange dispatch integration
+for module in contracts taskpg gateway analytics blobhttp worker backend exchange dispatch search research integration
 do
   (cd "$module" && go mod verify && go vet ./... && FS_TEST_INITDB=1 go test -race -count=1 ./...) || exit 1
 done

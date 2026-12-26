@@ -340,3 +340,19 @@ func TestEgressRefusesRedirects(t *testing.T) {
 		t.Fatal("redirect followed or replayed")
 	}
 }
+
+func TestColdLocalModelBudget(t *testing.T) {
+	p := &Egress{unrestricted: true}
+	for base, want := range map[string]time.Duration{
+		"http://127.0.0.1:11434/v1":     4 * time.Minute,
+		"https://models.example.org/v1": 90 * time.Second,
+	} {
+		cl, err := p.Client(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cl.Transport.(*boundTransport).ResponseHeaderTimeout; got != want {
+			t.Fatalf("%s timeout %s", base, got)
+		}
+	}
+}
