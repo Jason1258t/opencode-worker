@@ -239,7 +239,7 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 			w.supervisor.limit = 1
 		}
 	}
-	w.provisioner = Provisioner{catalog: ports.Tasks, execution: ports.Tasks}
+	w.provisioner = Provisioner{catalog: ports.Tasks, execution: ports.Tasks, pressure: os.DirFS("/proc/pressure")}
 	if e = w.tick(ctx); e != nil {
 		return nil, e
 	}
@@ -370,6 +370,8 @@ func (w *Worker) stateView() State {
 		s.Reason = "paused"
 	case !w.supervisor.enabled():
 		s.Reason = "contractor disabled"
+	case w.provisioner.resourceReason != "":
+		s.Reason = w.provisioner.resourceReason
 	case w.provisioner.excluded > 0:
 		s.Reason = "queued project outside contractor profile"
 	case s.Reserved >= w.supervisor.limit:

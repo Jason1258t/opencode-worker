@@ -36,6 +36,7 @@ type Config struct {
 		ID, DataDir     string
 		MaxContractors  int
 		InitiallyPaused bool
+		Admission       *Admission
 	}
 	Tasks     struct{ Driver, Path, DSNRef string }
 	History   struct{ Driver, Path string }
@@ -46,6 +47,16 @@ type Config struct {
 		Enabled        bool
 	}
 }
+
+// Admission applies to new Git Contractor claims on this machine.
+type Admission struct {
+	MinFreeMiB int
+	PSI        *Pressure
+}
+
+// Pressure holds exclusive upper bounds for Linux PSI some avg10 (percent).
+type Pressure struct{ CPU, Memory, IO int }
+
 type Backend struct{ GRPC, Events, CAFile, CertFile, KeyRef string }
 type Demo struct {
 	Version               int
