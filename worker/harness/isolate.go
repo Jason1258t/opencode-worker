@@ -89,7 +89,14 @@ func isolate(cmd *exec.Cmd, base, home, inbound, id string) error {
 	if inbound != "" {
 		policy += `(allow network-bind network-inbound (local tcp "localhost:` + inbound + `"))`
 	}
-	args := []string{sandbox, "-D", "WORK=" + work, "-D", "HOME=" + profile, "-D", "EXEC=" + exe, "-p", policy, exe}
+	args := []string{sandbox, "-D", "WORK=" + work, "-D", "HOME=" + profile}
+	if id == "deepseek" {
+		exe, err = nodeProfile(cmd, exe, work, &policy, &args)
+		if err != nil {
+			return err
+		}
+	}
+	args = append(args, "-D", "EXEC="+exe, "-p", policy, exe)
 	cmd.Args = append(args, cmd.Args[1:]...)
 	cmd.Path = sandbox
 	cmd.Dir = work
