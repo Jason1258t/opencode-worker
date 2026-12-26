@@ -284,7 +284,7 @@ func TestAppDurableIssuance(t *testing.T) {
 func TestAppIssuanceCrash(t *testing.T) {
 	a := App{InstallationID: 17, RepositoryID: 23}
 	if os.Getenv("FORGE_TEST_ISSUANCE_CHILD") == "yes" {
-		_, _ = a.withIssuance("push", func() (string, error) { os.Exit(17); return "", nil })
+		_, _ = a.withIssuance(t.Context(), "push", func(context.Context) (string, error) { os.Exit(17); return "", nil })
 		t.Fatal("missing intent before request")
 	}
 	appState(t)
@@ -294,19 +294,19 @@ func TestAppIssuanceCrash(t *testing.T) {
 	if !errors.As(child.Run(), &exit) || exit.ExitCode() != 17 {
 		t.Fatal("did not reach issuance")
 	}
-	refuse := func() (string, error) { t.Fatal("second request after crash"); return "", nil }
-	if _, err := a.withIssuance("read", refuse); !errors.Is(err, ErrAppTokenUnknown) {
+	refuse := func(context.Context) (string, error) { t.Fatal("second request after crash"); return "", nil }
+	if _, err := a.withIssuance(t.Context(), "read", refuse); !errors.Is(err, ErrAppTokenUnknown) {
 		t.Fatal(err)
 	}
 	a.RepositoryID++
-	if _, err := a.withIssuance("read", func() (string, error) { return "", errAppDenied }); !errors.Is(err, errAppDenied) {
+	if _, err := a.withIssuance(t.Context(), "read", func(context.Context) (string, error) { return "", errAppDenied }); !errors.Is(err, errAppDenied) {
 		t.Fatal(err)
 	}
-	if _, err := a.withIssuance("read", func() (string, error) { return "ok", nil }); err != nil {
+	if _, err := a.withIssuance(t.Context(), "read", func(context.Context) (string, error) { return "ok", nil }); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("FS_GITHUB_STATE", "")
-	if _, err := a.withIssuance("read", refuse); !errors.Is(err, errApp) {
+	if _, err := a.withIssuance(t.Context(), "read", refuse); !errors.Is(err, errApp) {
 		t.Fatal(err)
 	}
 }
