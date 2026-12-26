@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"forge.local/analytics"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"forge.local/analytics"
 )
 
 func TestCLI(t *testing.T) {

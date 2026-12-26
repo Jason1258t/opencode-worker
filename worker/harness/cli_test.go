@@ -88,7 +88,7 @@ func TestLocalCLI(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				cfg := Config{ID: id, Format: format, BaseURL: relay.BaseURL, APIKey: relay.Token, Model: "fixture", Dir: t.TempDir()}
+				cfg := Config{ID: id, Format: format, BaseURL: relay.BaseURL, APIKey: relay.Token, Model: "fixture", Dir: t.TempDir(), Isolate: os.Getenv("FORGE_TEST_ISOLATE") == "1"}
 				if id == "deepseek" {
 					cfg.Binary = os.Getenv("FORGE_TEST_DSH")
 				}

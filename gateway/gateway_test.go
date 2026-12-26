@@ -139,3 +139,68 @@ func TestEventFragments(t *testing.T) {
 		t.Fatal(o)
 	}
 }
+
+func TestOnlyFirstExplicitRejectionCanFailOver(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		status, limit, want, calls int
+		continued                  bool
+	}{
+		{"first", 429, 2, 200, 2, false}, {"unknown", 502, 2, 502, 1, false}, {"limit", 429, 1, 429, 1, false}, {"continuation", 429, 2, 429, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				b, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(b), `"model":"primary"`) {
+					w.WriteHeader(tc.status)
+					return
+				}
+				if !strings.Contains(string(b), `"model":"backup"`) {
+					t.Error("wrong backup")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"choices":[]}`)
+			}))
+			defer mock.Close()
+			list := []Connection{}
+			for _, id := range []string{"primary", "backup"} {
+				list = append(list, Connection{ID: id, Fields: Fields{Name: id, Format: Chat, KeyRef: "env:FS_TEST", Model: id, BaseURL: mock.URL + "/v1", Enabled: true}})
+			}
+			t.Setenv("FS_TEST", "fixture")
+			t.Setenv("FS_TEST_BASE_URL", mock.URL+"/v1")
+			obs := make(chan Observation, 2)
+			srv, e := StartRoutes(t.Context(), list, int64(tc.limit), func(o Observation) { obs <- o })
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer srv.Close()
+			body := `{"model":"primary"}`
+			if tc.continued {
+				body = `{"model":"primary","previous_response_id":"prev"}`
+			}
+			req, _ := http.NewRequest("POST", srv.BaseURL+"/chat/completions", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+srv.Token)
+			res, e := http.DefaultClient.Do(req)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer res.Body.Close()
+			io.Copy(io.Discard, res.Body)
+			if res.StatusCode != tc.want || int(posts.Load()) != tc.calls {
+				t.Fatal(res.StatusCode, posts.Load())
+			}
+			one := <-obs
+			if one.Model != "primary" || one.Outcome != "error" {
+				t.Fatal(one)
+			}
+			if tc.calls == 2 {
+				two := <-obs
+				if two.Model != "backup" || two.Outcome != "success" || one.RequestID != two.RequestID || one.CallID == two.CallID {
+					t.Fatal(two)
+				}
+			}
+		})
+	}
+}

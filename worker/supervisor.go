@@ -101,6 +101,9 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	if r.Status != "active" || r.Grant == nil || r.Grant.Claim != c || !r.Grant.ValidUntil.After(time.Now()) {
 		return a.hold(w)
 	}
+	if a.Git != nil && a.Git.Fence != "" && a.Git.Fence != r.Grant.Fence {
+		return a.hold(w)
+	}
 	if a.Stage == "finishing" {
 		// Finish is idempotent and Lookup has proved the same grant is still active.
 		return a.finish(ctx, w, *r.Grant)
@@ -111,7 +114,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		}
 		a.Started = time.Now().UTC()
 		a.Due = a.Started.Add(time.Duration(a.BudgetMS) * time.Millisecond)
-		if !r.Grant.ValidUntil.After(a.Due) {
+		if a.Git == nil && !r.Grant.ValidUntil.After(a.Due) {
 			return a.hold(w)
 		}
 		if e = a.allocate(w); e != nil {
@@ -132,7 +135,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		}
 		a.SessionID = a.sessionID()
 		if a.Git != nil {
-			return s.launch(ctx, w, a)
+			return s.launch(ctx, w, a, *r.Grant)
 		}
 		a.Stage = "running"
 		a.Status = "running"

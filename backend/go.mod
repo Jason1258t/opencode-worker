@@ -5,6 +5,7 @@ go 1.26
 replace forge.local/contracts => ../contracts
 
 require (
+	forge.local/blobhttp v0.0.0-00010101000000-000000000000
 	forge.local/contracts v0.0.0
 	github.com/coder/websocket v1.8.17
 	github.com/go-chi/chi/v5 v5.5.0
@@ -47,3 +48,7 @@ replace forge.local/gateway => ../gateway
 replace forge.local/taskpg => ../taskpg
 
 replace forge.local/worker => ../worker
+
+replace forge.local/blobhttp => ../blobhttp
+
+replace forge.local/analytics => ../analytics

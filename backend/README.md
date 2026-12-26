@@ -1,6 +1,8 @@
 # Forge Spirits Backend
 
-Модуль `forge.local/backend` реализует 16 операций [OpenAPI v1](../contracts/panel/v1/openapi.yaml), публичный [поток панели](../contracts/panel/v1/stream.schema.json), двусторонний [WorkerControl.Connect](../contracts/worker/v1/control.proto) и [приём событий Worker](../contracts/worker/v1/events.schema.json). Для полной сборки нужны Go 1.26 и соседние каталоги `contracts/`, `taskpg/` и `worker/`. Библиотека Backend использует порты контрактов. Отдельная команда общей установки подключает tasksqlite и localstore без транспорта Worker.
+В общем профиле можно подключить [библиотеку моделей и сводку](../gateway/README.md) флагами -connections и -analytics. Для [Supabase Storage](../blobhttp/README.md) задайте -artifacts supabase-storage и FS_STORAGE_ENDPOINT, FS_STORAGE_BUCKET, FS_STORAGE_KEY в окружении службы. Проверьте соответствие проекту Worker до старта. Ключи и DSN не передаются в панель.
+
+Модуль `forge.local/backend` реализует операции [OpenAPI v1](../contracts/panel/v1/openapi.yaml), публичный [поток панели](../contracts/panel/v1/stream.schema.json), двусторонний [WorkerControl.Connect](../contracts/worker/v1/control.proto) и [приём событий Worker](../contracts/worker/v1/events.schema.json). Для полной сборки нужны Go 1.26 и соседние каталоги `contracts/`, `taskpg/` и `worker/`. Библиотека Backend использует порты контрактов. Отдельная команда общей установки подключает tasksqlite и localstore без транспорта Worker.
 
 ## Общий профиль с постоянным хранилищем
 

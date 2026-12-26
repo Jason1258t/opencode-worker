@@ -18,8 +18,8 @@ import (
 // Only the immutable profile identity is checkpointed. Credentials, task
 // contents and command arguments are never copied into the execution log.
 type gitJob struct {
-	ProfileID, Commit, Isolation string
-	Result                       runner.Result
+	ProfileID, Commit, Isolation, Fence string
+	Result                              runner.Result
 }
 
 func (s *Supervisor) allows(ctx context.Context, c t.Catalog, project string) bool {
@@ -49,7 +49,7 @@ type process struct {
 	done   chan runner.Result
 }
 
-func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt) error {
+func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.Grant) error {
 	p := s.contractor
 	if p == nil || a.Git.ProfileID != p.Digest() || !s.allows(ctx, w.ports.Tasks, a.Claim.ProjectID) {
 		return a.hold(w)
@@ -64,6 +64,10 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt) error {
 	}
 	// Persist the launch boundary first. Losing the process handle after this
 	// point is never permission to start the same harness a second time.
+	if grant.Fence == "" || time.Until(grant.ValidUntil) <= 5*time.Second || !time.Now().Before(a.Due) {
+		return a.hold(w)
+	}
+	a.Git.Fence = grant.Fence
 	a.Stage = "running"
 	a.Status = "running"
 	if e = w.save(); e != nil {
@@ -73,9 +77,22 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt) error {
 	job := &process{cancel: cancel, done: make(chan runner.Result, 1)}
 	s.jobs[a.Claim.AttemptID] = job
 	root := a.Workspace
+	kept := make(chan bool, 1)
+	exec := w.provisioner.execution
 	go func() {
-		defer cancel()
-		job.done <- p.Execute(op, root, []byte(prompt))
+		ok := keepGrant(op, exec, grant)
+		if !ok {
+			cancel()
+		}
+		kept <- ok
+	}()
+	go func() {
+		result := p.Execute(op, root, []byte(prompt))
+		cancel()
+		if !<-kept {
+			result.Reason = "lease_lost"
+		}
+		job.done <- result
 	}()
 	return nil
 }
@@ -95,6 +112,11 @@ func (s *Supervisor) poll(w *Worker, a *attempt) error {
 		delete(s.jobs, a.Claim.AttemptID)
 		a.Git.Result = result
 		a.Ended = time.Now().UTC()
+		if result.Reason == "lease_lost" {
+			a.Stage = "interrupted"
+			a.Status = "unknown"
+			return w.save()
+		}
 		a.Outcome = t.Outcome{Status: "failed", ReportID: "r" + a.Claim.AttemptID}
 		if result.Reason == "passed" {
 			a.Outcome.Status = "done"

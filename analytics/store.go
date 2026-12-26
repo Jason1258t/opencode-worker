@@ -119,6 +119,10 @@ func Open(path string) (*Store, error) {
 func (s *Store) Close() error                              { return s.db.Close() }
 func (s *Store) Record(ctx context.Context, e Event) error { return s.record(ctx, []Event{e}) }
 
+// RecordBatch admits related measurements atomically, including a request
+// and its first observed call. Replayed request IDs retain their original time.
+func (s *Store) RecordBatch(ctx context.Context, events ...Event) error { return s.record(ctx, events) }
+
 func (s *Store) record(ctx context.Context, events []Event) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

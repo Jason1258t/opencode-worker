@@ -1,0 +1,69 @@
+# Forge Spirits
+
+Локальная среда разработки с очередью задач, изолированными исполнителями и отдельной приёмкой результатов. Worker можно запускать без сайта. Панель получает карточки через TaskService, управление через Backend и сводные данные подключённых модулей.
+
+## Собрать и запустить
+
+Нужны Unix и Go 1.26. Для панели также нужны Node.js и npm. Из корня репозитория в Bash или Zsh выполните
+
+```sh
+root=$PWD
+profile=$(mktemp -d)
+scripts/build.sh "$profile/bin"
+export PATH="$profile/bin:$PATH"
+export FS_CONFIG="$profile/worker.yaml"
+forge-spirits init
+forge-spirits config validate
+forge-spirits config doctor
+```
+
+Команда `forge-spirits serve` запускает локальный демон. Для повторного запуска сохраните путь к профилю. Подробный [пример с CLI](worker/README.md) включает создание задачи, скачивание пакета и остановку. По умолчанию действует синтетический исполнитель. Для работы с кодом подключите [Git Contractor](worker/contractor.md) и [свою модель](gateway/README.md).
+
+### Проверить библиотеку в браузере
+
+В той же оболочке запустите Backend. Это режим доверенной однопользовательской машины. Порт остаётся на loopback. Укажите секреты провайдеров в окружении службы по [инструкции](gateway/README.md), если собираетесь проверять каталог.
+
+```sh
+forge-backend-shared -local-user -data-dir "$profile/data" -tasks sqlite \
+  -init-project site -origin http://127.0.0.1:5187 \
+  -connections "$profile/connections.db" -analytics "$profile/panel.json"
+```
+
+В другом терминале из корня выполните
+
+```sh
+cd frontend
+npm ci
+FORGE_PROXY=http://127.0.0.1:8080 npm run dev:api -- --port 5187 --strictPort
+```
+
+Откройте [подключения в панели](http://127.0.0.1:5187/) и выберите «Подключения». Сводка появится после первого экспорта аналитики. Для управления Worker, просмотра сессий и получения отчётов дополнительно настройте [сертификаты и профиль связи](backend/README.md). Одно подключение к базе не включает удалённое управление.
+
+## Карта проекта
+
+| Задача | Реализация |
+| --- | --- |
+| Задачи и управление | [Контракты](contracts/README.md), [Backend](backend/README.md), [панель](frontend/README.md), [PostgreSQL](taskpg/README.md) |
+| Выбор и запуск модели | [Подключения и резервирование](gateway/README.md), [четыре CLI](worker/harness/README.md), [инструкция исполнителя](worker/skills/contractor/SKILL.md) |
+| Рабочая копия и проверка | [Разрешённые пути и проверка патча](worker/contractor.md), [подготовка Chromium](worker/browser/README.md) |
+| Приёмка, память и обслуживание | [Офис и Obsidian](worker/office/README.md), [доставка](worker/delivery/README.md), [обновление и учёт модулей](worker/lifecycle/README.md) |
+| Наблюдения и хранение | [События, бенчмарки и аналитика](analytics/README.md), [Supabase Storage](blobhttp/README.md) |
+| Проверка системы | [Сценарии](integration/README.md), [покрытие и оставшиеся работы](docs/iteration-2.md) |
+
+## Контрольная сборка
+
+Выполняйте команды из корня. Для тестов PostgreSQL нужны initdb, pg_ctl и psql в PATH. Запускайте от непривилегированного пользователя.
+
+```sh
+uv run --offline contracts/check.py
+for module in contracts taskpg gateway analytics blobhttp worker backend integration
+do
+  (cd "$module" && go mod verify && go vet ./... && FS_TEST_INITDB=1 go test -race -count=1 ./...) || exit 1
+done
+(cd frontend && npm ci && npx playwright install chromium && npm test && npm run build && npm run e2e)
+integration/run.sh
+integration/office-delivery.sh
+integration/project.sh
+```
+
+Для первого наполнения кеша uv опустите --offline. Последний сценарий рассчитан на macOS с установленным OpenCode 2.1.4. Сценарии, собирающие одну панель Vite, запускайте последовательно. Они создают локальные стенды и не используют платные вызовы.

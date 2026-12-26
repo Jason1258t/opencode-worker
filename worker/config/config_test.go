@@ -52,7 +52,7 @@ func TestProfiles(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if _, _, e = c.Doctor(false); e == nil || !strings.Contains(e.Error(), "postgres") || strings.Contains(e.Error(), "PRIVATE-VALUE") {
+		if _, _, e = c.Doctor(false); e == nil || !strings.Contains(e.Error(), "s3") || strings.Contains(e.Error(), "PRIVATE-VALUE") {
 			t.Fatal(e)
 		}
 		if _, e = os.Stat(c.Worker.DataDir); !os.IsNotExist(e) {

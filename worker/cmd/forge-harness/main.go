@@ -27,6 +27,8 @@ func run() error {
 	path := flag.String("db", "", "connection library path")
 	routes := flag.String("connection", "", "ordered comma-separated connection IDs")
 	id := flag.String("harness", "", "opencode | deepseek | claude-code | codex")
+	fallback := flag.Bool("fallback-on-limit", false, "allow the first request to move to a compatible route after HTTP 429")
+	isolate := flag.Bool("isolate", false, "require OS isolation for the CLI (macOS, supported executables only)")
 	binary := flag.String("binary", "", "absolute CLI path override")
 	dir := flag.String("dir", ".", "trusted workspace")
 	analyticsPath := flag.String("analytics", "", "optional local analytics database")
@@ -51,6 +53,29 @@ func run() error {
 	c, err := lib.Select(ctx, *id, strings.Split(*routes, ","))
 	if err != nil {
 		return err
+	}
+	plan := []gateway.Connection{c}
+	if *fallback {
+		found := false
+		for _, candidate := range strings.Split(*routes, ",") {
+			if candidate == c.ID {
+				found = true
+				continue
+			}
+			if !found {
+				continue
+			}
+			next, e := lib.Get(ctx, candidate)
+			if e != nil {
+				return e
+			}
+			if !next.Enabled || next.Format != c.Format {
+				continue
+			}
+			if next, e = lib.Select(ctx, *id, []string{candidate}); e == nil {
+				plan = append(plan, next)
+			}
+		}
 	}
 	var stats *analytics.Store
 	if *analyticsPath != "" {
@@ -93,25 +118,23 @@ func run() error {
 		recordCtx, finish := context.WithTimeout(context.Background(), 2*time.Second)
 		defer finish()
 		event := analytics.Event{ID: "req-" + o.RequestID, Origin: *origin, Model: c.Model, Harness: *id, Kind: "request", RequestID: o.RequestID}
-		if e := stats.Record(recordCtx, event); e != nil {
-			fmt.Fprintln(os.Stderr, "analytics request not saved")
-			return
-		}
+		request := event
+		event.Model = o.Model
 		event.ID = "call-" + o.CallID
 		event.Kind = "call"
 		event.CallID = o.CallID
 		event.Outcome = o.Outcome
 		event.TTFTMs = o.TTFTMs
 		event.OutputTokens = o.OutputTokens
-		if e := stats.Record(recordCtx, event); e != nil {
+		if e := stats.RecordBatch(recordCtx, request, event); e != nil {
 			fmt.Fprintln(os.Stderr, "analytics call not saved")
 		}
 	}
-	relay, err := gateway.Start(ctx, c, *budget, observe)
+	relay, err := gateway.StartRoutes(ctx, plan, *budget, observe)
 	if err != nil {
 		return err
 	}
-	cfg := harness.Config{ID: *id, Binary: *binary, Dir: *dir, Model: c.Model, Format: c.Format, BaseURL: relay.BaseURL, APIKey: relay.Token}
+	cfg := harness.Config{Isolate: *isolate, ID: *id, Binary: *binary, Dir: *dir, Model: c.Model, Format: c.Format, BaseURL: relay.BaseURL, APIKey: relay.Token}
 	err = harness.Run(ctx, cfg, prompt, os.Stdout, os.Stderr)
 	relay.Close()
 	if stats != nil && *summary != "" {

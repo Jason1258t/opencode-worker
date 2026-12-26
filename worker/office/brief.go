@@ -3,6 +3,8 @@ package office
 import (
 	"embed"
 	"encoding/json"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -64,3 +66,38 @@ func (x *session) brief() (*Brief, error) {
 	}
 	return b, rows.Err()
 }
+
+// assignment rechecks the exact order rather than selecting from a possibly
+// stale, paginated brief. No sender, evidence, log, private note or key is sent.
+func (x *session) assignment(id string) (*Brief, error) {
+	if !idPattern.MatchString(id) {
+		return nil, ErrInvalid
+	}
+	o, err := x.get(id)
+	if err != nil {
+		return nil, err
+	}
+	if o.Target != x.actor || o.State != "running" || x.cfg.Projects[x.project][o.Sender] != o.SenderRole ||
+		!x.cfg.Policies[x.project].permits(o.Kind, o.Subject, o.Destination) ||
+		o.Kind == "review" && !x.cfg.Memory {
+		return nil, ErrDenied
+	}
+	if !x.at.Before(o.Deadline) {
+		return nil, ErrExpired
+	}
+	if sensitive.MatchString(o.ID + "\n" + o.Subject + "\n" + o.Expected) {
+		return nil, ErrDenied
+	}
+	raw, err := skills.ReadFile("skills/" + x.member.Role + "/SKILL.md")
+	if err != nil {
+		return nil, ErrDenied
+	}
+	// Omit illustrative CLI requests and their unrelated fixture identifiers.
+	procedure, _, _ := strings.Cut(string(raw), "\nПример")
+	return &Brief{Member: x.member, Skill: procedure, Work: []Assignment{{
+		ID: o.ID, Kind: o.Kind, State: o.State, Subject: o.Subject, Expected: o.Expected, Deadline: o.Deadline,
+	}}}, nil
+}
+
+// Defense in depth for free text. Operators must still avoid submitting secrets.
+var sensitive = regexp.MustCompile(`(?i)(-----BEGIN [^-]*PRIVATE KEY|\b(authorization|api[_-]?key|password|access[_-]?token|secret)\s*[:=]|bearer\s+|\b(sk-|ghp_|github_pat_)[a-z0-9_-]{10,}|env:[a-z_])`)

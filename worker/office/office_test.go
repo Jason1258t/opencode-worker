@@ -307,10 +307,6 @@ func TestRoleContext(t *testing.T) {
 	s := fixture(t, filepath.Join(t.TempDir(), "office"), cfg)
 	for actor, m := range cfg.Projects["site"] {
 		r := Request{Action: "context"}
-		if m.Role == "contractor" {
-			fails(t, s, actor, r, ErrDenied)
-			continue
-		}
 		brief := ok(t, s, actor, r).Context
 		if brief.Member != m || !strings.Contains(brief.Skill, "name: office-"+m.Role+"\n") {
 			t.Fatal(actor, brief)
@@ -380,4 +376,55 @@ func TestRuleLineage(t *testing.T) {
 	if notes := ok(t, s, "coder", Request{Action: "search"}).Notes; len(notes) != 1 || notes[0].Text != "v1" {
 		t.Fatal(notes)
 	}
+}
+
+func TestOneAssignmentWithCurrentPolicy(t *testing.T) {
+	cfg := roster(t)
+	dir := filepath.Join(t.TempDir(), "office")
+	s := fixture(t, dir, cfg)
+	read := Request{Action: "assignment", ID: "one"}
+	r := issue("one", "capability", "browser", "browser")
+	r.Attempt = "attempt-3"
+	ok(t, s, "coder", r)
+	fails(t, s, "browser", read, ErrDenied)
+	ok(t, s, "browser", edit(r.ID, "start"))
+	for _, actor := range []string{"coder", "bob", "qa"} {
+		fails(t, s, actor, read, ErrDenied)
+	}
+	fails(t, s, "browser", Request{Action: "assignment", Project: "other", ID: "one"}, ErrDenied)
+	if one := ok(t, s, "browser", read).Context; len(one.Work) != 1 || one.Work[0].ID != "one" || one.Work[0].State != "running" {
+		t.Fatal(one)
+	}
+	s.now = func() time.Time { return r.Deadline }
+	fails(t, s, "browser", read, ErrExpired)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	delete(cfg.Policies, "site")
+	s = fixture(t, dir, cfg)
+	fails(t, s, "browser", read, ErrDenied)
+}
+
+func TestAssignmentOmitsUnrelatedData(t *testing.T) {
+	s := fixture(t, filepath.Join(t.TempDir(), "office"), roster(t))
+	remember(t, s, "alice", "private", "personal", "private-source-content", false)
+	remember(t, s, "bob", "private2", "personal", "not-public", false)
+	r := issue("check", "review", "librarian", "browser")
+	r.Sources = []string{"private", "private2"}
+	ok(t, s, "editor", r)
+	ok(t, s, "librarian", edit(r.ID, "start"))
+	selection := Request{Action: "assignment", ID: r.ID}
+	data, err := json.Marshal(ok(t, s, "librarian", selection).Context)
+	if err != nil || strings.Contains(string(data), "private") || strings.Contains(string(data), "check-start") {
+		t.Fatal(err, string(data))
+	}
+	cancel := edit(r.ID, "cancel")
+	cancel.Text = "withdraw"
+	ok(t, s, "editor", cancel)
+	fails(t, s, "librarian", selection, ErrDenied)
+	unsafe := issue("bad", "research", "alice", "topic")
+	unsafe.Expected = "Authorization: Bearer abc1234567890"
+	ok(t, s, "bob", unsafe)
+	ok(t, s, "alice", edit(unsafe.ID, "start"))
+	fails(t, s, "alice", Request{Action: "assignment", ID: "bad"}, ErrDenied)
 }

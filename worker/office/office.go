@@ -248,6 +248,8 @@ func (s *Store) Do(ctx context.Context, actor string, r Request) (Result, error)
 		if err == nil && r.Action == "export" {
 			return s.workspace(r.Project, actor, member, true, result.Notes)
 		}
+	case "assignment":
+		result.Context, err = x.assignment(r.ID)
 	case "context":
 		result.Context, err = x.brief()
 	case "inbox":

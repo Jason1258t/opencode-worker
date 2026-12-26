@@ -1,0 +1,214 @@
+const {
+  chromium,
+  expect,
+} = require('../frontend/node_modules/@playwright/test')
+const { spawn, execFileSync } = require('node:child_process')
+const fs = require('node:fs')
+const assert = require('node:assert/strict')
+const { once } = require('node:events')
+const { createHash } = require('node:crypto')
+const [dir, origin, grpc, events] = process.argv.slice(2)
+const db = dir + '/stats.db'
+const long = process.env.FS_TEST_LONG === '1'
+async function outer() {
+  const model = await require('./model.cjs')()
+  try {
+    const child = spawn(dir + '/stand', [dir, 'project'], {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        FS_FIX: 'fixture-private-key',
+        FS_FIX_BASE_URL: model.url,
+      },
+    })
+    const [code] = await once(child, 'exit')
+    assert.equal(code, 0)
+    assert.equal(model.calls(), 3)
+  } finally {
+    model.close()
+  }
+}
+async function browserRun(page) {
+  const btn = (name) => page.getByRole('button', { name, exact: true })
+  page.setDefaultTimeout(12000)
+  await page.goto(origin)
+  await btn('Подключения').click()
+  await btn('Добавить подключение').click()
+  for (const [name, value] of [
+    ['Название', 'Local test'],
+    ['Идентификатор', 'local'],
+    ['Модель', 'fixture'],
+    ['Адрес API', process.env.FS_FIX_BASE_URL],
+    ['Ссылка на ключ', 'env:FS_FIX'],
+  ]) {
+    await page.getByLabel(name, { exact: true }).fill(value)
+  }
+  await btn('Сохранить').click()
+  const card = page.getByRole('article', { name: 'Local test' })
+  await card.getByText('Проверить каталог').click()
+  await expect(card).toContainText('Проверка пройдена')
+  await card.getByRole('switch').click()
+  await expect(card.getByRole('switch')).toHaveAttribute('aria-checked', 'true')
+  console.log('PASS library create, authenticated GET catalog, enable')
+  execFileSync(dir + '/library', [
+    '-db', dir + '/profiles.db', '-id', 'limited', '-key', 'add-primary',
+    '-name', 'Limited', '-format', 'openai-chat', '-model', 'limited',
+    '-url', process.env.FS_FIX_BASE_URL, '-key-ref', 'env:FS_FIX', '-enabled', 'save',
+  ])
+  await btn('Задачи').click()
+  await btn('Новая задача').click()
+  await page.getByLabel('Название').fill('Create answer.txt containing ACCEPT')
+  await page
+    .getByLabel('Критерии приёмки')
+    .fill('Use write in the scratch workspace')
+  await btn('Создать задачу').click()
+  await btn('В очередь').click()
+  await expect(page.getByRole('article')).toContainText('В очереди')
+  const git = (...args) =>
+    execFileSync('git', ['-C', dir + '/project', ...args], {
+      encoding: 'utf8',
+    }).trim()
+  const cfg = dir + '/worker.yaml'
+  fs.writeFileSync(
+    cfg,
+    `apiVersion: forge.spirits/v1
+worker: {id: home, dataDir: ./data, maxContractors: 1}
+tasks: {driver: postgres, dsnRef: env:FS_WORKER_DB}
+history: {driver: sqlite, path: history.db}
+artifacts: {driver: local, directory: artifacts}
+backend:
+  grpc: ${grpc}
+  events: wss://${events}/internal/worker/v1/events
+  caFile: ./ca.pem
+  certFile: ./worker.pem
+  keyRef: file:${dir}/worker.key
+modules:
+  - {id: contractor, enabled: true, configFile: contractor.yaml}
+`,
+  )
+  const argv = [
+    dir + '/harness',
+    '-isolate',
+    '-instructions',
+    require('node:path').resolve(__dirname, '../worker/skills/contractor/SKILL.md'),
+    '-binary',
+    process.env.FS_OPENCODE,
+    '-db',
+    dir + '/profiles.db',
+    '-connection',
+    'limited,local',
+    '-fallback-on-limit',
+    '-harness',
+    'opencode',
+    '-origin',
+    'demo',
+    '-analytics',
+    db,
+    '-max-calls',
+    '3',
+    '-timeout',
+    long ? '100s' : '25s',
+  ]
+  fs.writeFileSync(
+    dir + '/contractor.yaml',
+    `version: 1
+projectId: site
+repository: ./project
+commit: "${git('rev-parse', 'HEAD')}"
+isolation: trusted
+timeoutMs: ${long ? 110000 : 35000}
+paths: [answer.txt]
+argv: ${JSON.stringify(argv)}
+verifyArgv: ["/usr/bin/grep", "-qx", "ACCEPT", "answer.txt"]
+envAllow: [FS_FIX, FS_FIX_BASE_URL]
+`,
+  )
+  const env = { ...process.env, FS_CONFIG: cfg }
+  const worker = spawn(dir + '/forge', ['serve'], { env, stdio: 'inherit' })
+  const stopped = once(worker, 'exit')
+  try {
+    const get = async (path) => {
+      const r = await fetch(origin + '/api/v1' + path, {
+        signal: AbortSignal.timeout(3000),
+      })
+      assert.equal(r.status, 200, path)
+      return r.json()
+    }
+    const tasks = '/projects/site/tasks'
+    const {
+      items: [task],
+    } = await get(tasks)
+    let attempt
+    for (let i = 0; i < (long ? 600 : 200); i++) {
+      if (worker.exitCode != null) throw Error('worker exited')
+      const list = await get(tasks + '/' + task.taskId + '/attempts')
+      attempt = list.items[0]
+      if (attempt?.reportId) break
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+    assert.ok(attempt?.reportId, JSON.stringify(attempt))
+    const report = await get('/workers/home/reports/' + attempt.reportId)
+    assert.equal(report.verification, 'passed', report.summary)
+    const file = report.artifacts[0]
+    assert.equal(file.sha256, report.packageId)
+    const result = await fetch(
+      origin + '/api/v1/workers/home/artifacts/' + file.artifactId + '/content',
+    )
+    const patch = Buffer.from(await result.arrayBuffer())
+    assert.equal(createHash('sha256').update(patch).digest('hex'), file.sha256)
+    assert.ok(patch.toString().includes('+ACCEPT'))
+    assert.equal(git('status', '--porcelain'), '')
+    console.log(
+      'PASS PostgreSQL TaskService, Worker, OpenCode tool call, independent Git verification, patch SHA-256',
+    )
+    assert.ok(task.taskId && attempt.attemptId)
+    fs.writeFileSync(dir + '/worker.patch', patch)
+    execFileSync('./office-delivery.sh', [
+      dir + '/worker.patch', task.taskId, attempt.attemptId, file.sha256,
+    ], { cwd: __dirname, stdio: 'inherit' })
+    const analytics = (...args) =>
+      execFileSync(dir + '/stats', args, { encoding: 'utf8' })
+    // The local reviewer confirmed this exact package. No score from model output.
+    const verdict = {
+      id: 'qa-' + file.sha256, model: 'fixture', harness: 'opencode',
+      kind: 'quality', outcome: 'passed', origin: 'demo',
+    }
+    execFileSync(dir + '/stats', ['-db', db, 'record'], {
+      input: JSON.stringify(verdict) + '\n',
+    })
+    analytics('-db', db, 'flush')
+    analytics('-output', dir + '/panel.json', 'postgres-export')
+    const { items } = await get('/analytics')
+    assert.equal(items.length, 2)
+    assert.ok(items.every((x) => x.origin === 'demo'))
+    const primary = items.find((x) => x.model === 'limited')
+    const backup = items.find((x) => x.model === 'fixture')
+    assert.deepEqual([primary.requests, primary.calls, primary.errors], [2, 1, 1])
+    assert.deepEqual([backup.requests, backup.calls, backup.errors, backup.passed], [0, 2, 0, 1])
+    console.log('PASS first 429 → pinned backup, 2 logical requests, 3 calls, 1 independent verdict')
+    await btn('Аналитика').click()
+    await expect(page.getByRole('table')).toContainText('fixture')
+    console.log(
+      'PASS gateway → outbox → separate PostgreSQL database → Backend → Chromium',
+    )
+  } finally {
+    if (worker.exitCode === null) worker.kill('SIGTERM')
+    await stopped
+  }
+}
+async function inner() {
+  const browser = await chromium.launch()
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  try {
+    await browserRun(page)
+  } catch (e) {
+    console.error((await page.locator('body').innerText()).slice(0, 800))
+    throw e
+  } finally {
+    await browser.close()
+  }
+}
+;(origin ? inner() : outer()).catch((e) => {
+  console.error(e)
+  process.exitCode = 1
+})

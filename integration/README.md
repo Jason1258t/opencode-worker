@@ -24,3 +24,9 @@
 - [analytics.sql](supabase/analytics.sql) только для OpenCode Worker Analytics с analytics.an_raw_events.
 
 Это независимые проверки с правами подключения MCP. Локальный прогон не вызывает Supabase. [Итоги и план](../docs/integration-audit.md).
+
+## Сценарий с проектом и модельным шлюзом
+
+Из корня запустите `integration/project.sh` после установки зависимостей панели и Playwright. Дополнительно требуются Python 3, PostgreSQL с initdb, pg_ctl, psql, Git, установленный OpenCode 2.1.4 и sandbox-exec на macOS. Запускать от обычного пользователя. Скрипт создаёт временные сертификаты, локальный профиль и кластер без TCP. Он проверяет [полный маршрут пакета](../docs/iteration-2.md) с локальным имитатором SSE. Вариант `FS_TEST_LONG=1 integration/project.sh` задерживает второй ответ после вызова инструмента на 63 секунды и проверяет завершение после исходной минутной аренды.
+
+Отдельно `integration/office-delivery.sh` проверяет приёмку и сверку потерянного ответа на небольшом локальном патче. Скрипту не нужны Chrome, PostgreSQL или настройки провайдера.

@@ -1,4 +1,5 @@
-// Temporary v1 extension. Keep separate from generated TaskService schemas.
+import type { components } from './schema'
+type Schemas = components['schemas']
 export const formats = {
   'openai-chat': 'OpenAI Chat',
   'openai-responses': 'OpenAI Responses',
@@ -17,29 +18,10 @@ export const compatibility: Record<Format, string[]> = {
   'openai-responses': ['opencode', 'deepseek', 'codex'],
   'anthropic-messages': ['opencode', 'deepseek', 'claude-code'],
 }
-export type Settings = {
-  name: string
-  format: Format
-  baseUrl: string
-  model: string
-  keyRef: string
-  enabled: boolean
-  revision: number
-}
-export type Connection = Settings & { id: string; harnesses: string[] }
-export type Probe = { ok: boolean; detail: string; latencyMs: number }
-export type Observation = {
-  model: string
-  harness: string
-  origin: string
-  requests: number
-  calls: number
-  errors: number
-  ttftP95Ms: number | null
-  outputTokens: number | null
-  passed: number
-  failed: number
-}
+export type Settings = Schemas['ConnectionFields']
+export type Connection = Schemas['Connection']
+export type Probe = Schemas['ProbeResult']
+export type Observation = Schemas['AnalyticsItem']
 export const reference = /^env:[A-Za-z_][A-Za-z0-9_]*$/
 export function validAddress(value: string, format: Format) {
   try {

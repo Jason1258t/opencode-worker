@@ -1,5 +1,5 @@
 // Package harness runs a single coding-agent turn against a Worker-owned
-// loopback relay. Project isolation and durable state belong to the caller.
+// loopback relay. The caller owns workspace provisioning and durable state.
 package harness
 
 import (
@@ -26,6 +26,7 @@ import (
 // Binary is an optional absolute path to a trusted CLI.
 type Config struct {
 	ID, BaseURL, Model, Format, APIKey, Dir, Binary string
+	Isolate                                         bool // require the system sandbox; fail closed if unavailable
 }
 
 const (
@@ -192,9 +193,37 @@ func Run(ctx context.Context, c Config, prompt string, stdout, stderr io.Writer)
 		return err
 	}
 	defer os.RemoveAll(home)
+	if c.Isolate {
+		home, err = filepath.EvalSymlinks(home)
+		if err != nil {
+			return err
+		}
+	}
 	cmd, err := c.prepare(home)
 	if err != nil {
 		return err
+	}
+	if c.Isolate {
+		base := c.BaseURL
+		if c.ID == "opencode" {
+			server, stop, err := openCodeServer(ctx, cmd, c.BaseURL, home)
+			if err != nil {
+				return err
+			}
+			defer stop()
+			base = server
+			cmd.Args = append([]string{cmd.Args[0], "run", "--server", server}, cmd.Args[3:]...)
+			clientEnv := []string{}
+			for _, e := range cmd.Env {
+				if !strings.HasPrefix(e, "FS_HARNESS_KEY=") {
+					clientEnv = append(clientEnv, e)
+				}
+			}
+			cmd.Env = clientEnv
+		}
+		if err := isolate(cmd, base, home, ""); err != nil {
+			return err
+		}
 	}
 	cmd.Stdin = strings.NewReader(prompt)
 	if stdout == nil {

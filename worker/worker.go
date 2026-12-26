@@ -16,8 +16,10 @@ import (
 	"syscall"
 	"time"
 
+	"forge.local/blobhttp"
 	st "forge.local/contracts/storage/v1"
 	t "forge.local/contracts/taskservice/v1"
+	"forge.local/taskpg"
 	"forge.local/worker/config"
 	"forge.local/worker/localstore"
 	"forge.local/worker/tasksqlite"
@@ -100,6 +102,18 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 			w.Close()
 		}
 	}()
+	if ports.Tasks == nil && c.Tasks.Driver == "postgres" {
+		dsn, err := c.DataSecret("postgres")
+		if err != nil {
+			return nil, err
+		}
+		db, err := taskpg.Open(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		ports.Tasks = db.ForWorker(c.Worker.ID)
+		w.closeFns = append(w.closeFns, db.Close)
+	}
 	if ports.Tasks == nil {
 		if e = os.MkdirAll(filepath.Dir(c.Tasks.Path), 0700); e != nil {
 			return nil, e
@@ -136,6 +150,16 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 		}
 		if ports.Reports == nil {
 			ports.Reports = h
+		}
+	}
+	if ports.Blobs == nil && c.Artifacts.Driver == "supabase-storage" {
+		key, err := c.DataSecret("supabase-storage")
+		if err != nil {
+			return nil, err
+		}
+		ports.Blobs, err = blobhttp.New(c.Artifacts.Endpoint, c.Artifacts.Bucket, key)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if ports.Blobs == nil {

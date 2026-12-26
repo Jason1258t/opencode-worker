@@ -19,6 +19,7 @@ import (
 
 	"forge.local/backend"
 	t "forge.local/contracts/taskservice/v1"
+	"forge.local/taskpg"
 	"forge.local/worker/localstore"
 	"forge.local/worker/tasksqlite"
 )
@@ -38,7 +39,25 @@ func run() error {
 	d := os.Args[1]
 	path := func(name string) string { return filepath.Join(d, name) }
 	read := func(name string) []byte { b, e := os.ReadFile(path(name)); check(e); return b }
-	tasks, err := tasksqlite.Open(path("data/tasks.db"))
+	scenario := "check.cjs"
+	var tasks interface {
+		t.Catalog
+		t.Editor
+		RegisterProject(context.Context, t.Write, string, string) (t.Project, error)
+		Close() error
+	}
+	var err error
+	var modules backend.Modules
+	if len(os.Args) == 3 && os.Args[2] == "project" {
+		scenario = "project.cjs"
+		lib, e := backend.OpenConnections(path("profiles.db"))
+		check(e)
+		defer lib.Close()
+		modules = backend.Modules{Library: lib, AnalyticsFile: path("panel.json")}
+		tasks, err = taskpg.Open(context.Background(), os.Getenv("FS_PANEL_DB"))
+	} else {
+		tasks, err = tasksqlite.Open(path("data/tasks.db"))
+	}
 	check(err)
 	defer tasks.Close()
 	ctx := context.Background()
@@ -57,7 +76,7 @@ func run() error {
 	}
 	transport := &tls.Config{Certificates: []tls.Certificate{cert}, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
 	app, err := backend.New(backend.Config{
-		Database: path("backend.db"), Origin: origin,
+		Modules: modules, Database: path("backend.db"), Origin: origin,
 		Authenticate: func(r *http.Request) string {
 			if r.Host == panel.Addr().String() {
 				return "local-demo"
@@ -120,7 +139,7 @@ func run() error {
 	ui := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	defer ui.Close()
 	go ui.Serve(panel)
-	test := exec.Command("node", "check.cjs", d, origin, control.Addr().String(), events.Addr().String())
+	test := exec.Command("node", scenario, d, origin, control.Addr().String(), events.Addr().String())
 	test.Stdout = os.Stdout
 	test.Stderr = os.Stderr
 	fmt.Println("local integration", origin)

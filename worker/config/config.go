@@ -63,7 +63,7 @@ type Module struct {
 }
 
 func (c Config) DemoEnabled() bool {
-	defaultDemo := true
+	defaultDemo := c.Tasks.Driver != "postgres"
 	for _, m := range c.Modules {
 		if m.ID == "contractor" {
 			defaultDemo = false
@@ -298,6 +298,28 @@ func (c *Config) resolve(base string) error {
 	}
 	return nil
 }
+
+// DataSecret is restricted to the two driver references on the trusted profile.
+func (c Config) DataSecret(driver string) (string, error) {
+	var ref string
+	switch driver {
+	case "postgres":
+		ref = c.Tasks.DSNRef
+	case "supabase-storage":
+		if os.Getenv("FS_STORAGE_ENDPOINT") != c.Artifacts.Endpoint || os.Getenv("FS_STORAGE_BUCKET") != c.Artifacts.Bucket {
+			return "", errors.New("storage endpoint or bucket is not bound")
+		}
+		ref = c.Artifacts.AccessRef
+	default:
+		return "", errors.New("unsupported data driver")
+	}
+	if ref == "" {
+		return "", errors.New("missing driver credential")
+	}
+	b, e := secret(ref)
+	return strings.TrimSpace(string(b)), e
+}
+
 func secret(ref string) ([]byte, error) {
 	var b []byte
 	var e error
@@ -341,7 +363,7 @@ func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
 	demo := &profile.Demo
 	var problems []error
 	for role, driver := range map[string]string{"tasks": c.Tasks.Driver, "history": c.History.Driver, "artifacts": c.Artifacts.Driver} {
-		if role == "tasks" && injected {
+		if (role == "tasks" && (injected || driver == "postgres")) || (role == "artifacts" && driver == "supabase-storage") {
 			continue
 		}
 		if (role == "artifacts" && driver != "local") || (role != "artifacts" && driver != "sqlite") {
@@ -362,6 +384,11 @@ func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
 		}
 		if e != nil || dir && !info.IsDir() || !dir && !info.Mode().IsRegular() {
 			problems = append(problems, fmt.Errorf("unexpected file type or inaccessible path %s", name))
+		}
+	}
+	if c.Artifacts.Driver == "supabase-storage" {
+		if _, e := c.DataSecret("supabase-storage"); e != nil {
+			problems = append(problems, e)
 		}
 	}
 	refs := []string{c.Artifacts.AccessRef}

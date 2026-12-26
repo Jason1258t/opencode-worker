@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"forge.local/backend"
+	"forge.local/blobhttp"
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/taskpg"
 	"forge.local/worker/localstore"
@@ -30,6 +31,7 @@ import (
 )
 
 type settings struct {
+	connections, analytics, storage                                                            string
 	data, driver, project, root, worker, addr, origin, grpc, events, ca, cert, key, clientCert string
 	local                                                                                      bool
 }
@@ -50,6 +52,9 @@ func main() {
 	flag.StringVar(&o.cert, "cert", "", "server certificate PEM")
 	flag.StringVar(&o.key, "key", "", "server private key PEM")
 	flag.StringVar(&o.clientCert, "client-cert", "", "pinned worker certificate PEM")
+	flag.StringVar(&o.connections, "connections", "", "private model connection library path")
+	flag.StringVar(&o.analytics, "analytics", "", "JSON summary exported by forge-analytics")
+	flag.StringVar(&o.storage, "artifacts", "local", "local or supabase-storage")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -161,6 +166,25 @@ func (o settings) run(ctx context.Context) error {
 		if err != nil || info.Mode()&os.ModeSymlink != 0 {
 			return errors.New("invalid shared profile entry")
 		}
+	}
+	cfg.Modules.AnalyticsFile = o.analytics
+	if o.connections != "" {
+		lib, e := backend.OpenConnections(o.connections)
+		if e != nil {
+			return e
+		}
+		defer lib.Close()
+		cfg.Modules.Library = lib
+	}
+	switch o.storage {
+	case "", "local":
+	case "supabase-storage":
+		cfg.Blobs, err = blobhttp.New(os.Getenv("FS_STORAGE_ENDPOINT"), os.Getenv("FS_STORAGE_BUCKET"), os.Getenv("FS_STORAGE_KEY"))
+		if err != nil {
+			return err
+		}
+	default:
+		return errors.New("unknown artifact driver")
 	}
 	svc, err := o.open(ctx)
 	if err != nil {

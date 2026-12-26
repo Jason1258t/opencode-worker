@@ -38,8 +38,8 @@ func (p *Profile) Validate(base string) error {
 	if _, e := exec.LookPath("/usr/bin/git"); e != nil {
 		return errors.New("contractor requires /usr/bin/git")
 	}
-	if p.TimeoutMS < 100 || p.TimeoutMS > 45000 {
-		return errors.New("contractor timeoutMs must be 100..45000")
+	if p.TimeoutMS < 100 || p.TimeoutMS > 3600000 {
+		return errors.New("contractor timeoutMs must be 100..3600000")
 	}
 	if p.Isolation != "trusted" && p.Isolation != "system" {
 		return errors.New("contractor isolation must be trusted or system")
@@ -137,7 +137,8 @@ func run(ctx context.Context, dir, home string, argv []string, input []byte, git
 	cmd.Env = append(cmd.Env, extra...)
 	cmd.Stdin = bytes.NewReader(input)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	// Give the relay a chance to stop its separately supervised CLI group.
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = time.Second
 	var out limited
 	if git {

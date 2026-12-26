@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -113,8 +114,8 @@ func (c Connection) probe(ctx context.Context, key string) string {
 
 // Observation intentionally contains no prompts, output, headers or URLs.
 type Observation struct {
-	RequestID, CallID, Outcome string
-	TTFTMs, OutputTokens       *int64
+	RequestID, CallID, Outcome, Model, ConnectionID string
+	TTFTMs, OutputTokens                            *int64
 }
 type Relay struct {
 	BaseURL, Token string
@@ -134,13 +135,35 @@ func (r *Relay) Close() {
 // Start opens one short-lived loopback endpoint for a single model. The real
 // credential never enters the executable's argv, config, or child environment.
 func Start(ctx context.Context, c Connection, limit int64, observe func(Observation)) (*Relay, error) {
-	if !c.Enabled || limit < 1 {
+	return StartRoutes(ctx, []Connection{c}, limit, observe)
+}
+
+// StartRoutes pins the first successful route for the lifetime of the CLI.
+// Only an explicit rejection (HTTP 429) of its first stateless request can move
+// to the next operator-approved route. Never retry transport failures, tool
+// continuations, partial streams or a request that may have taken effect.
+func StartRoutes(ctx context.Context, routes []Connection, limit int64, observe func(Observation)) (*Relay, error) {
+	if len(routes) == 0 || limit < 1 {
 		return nil, ErrInvalid
 	}
-	k, e := c.key()
-	if e != nil {
-		return nil, e
+	routes = append([]Connection(nil), routes...)
+	c := routes[0]
+	keys := make([]string, len(routes))
+	seen := map[string]bool{}
+	for i, route := range routes {
+		if !route.Enabled || route.Format != c.Format || seen[route.ID] {
+			return nil, ErrInvalid
+		}
+		seen[route.ID] = true
+		k, e := route.key()
+		if e != nil {
+			return nil, e
+		}
+		keys[i] = k
 	}
+	var serial sync.Mutex
+	current := 0
+	first := true
 	ln, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
 		return nil, e
@@ -186,53 +209,82 @@ func Start(ctx context.Context, c Connection, limit int64, observe func(Observat
 			deny(400)
 			return
 		}
-		// Normalize duplicate JSON keys before routing to the pinned model.
-		b, e = json.Marshal(payload)
-		if e != nil {
-			deny(400)
+		// A second request is never allowed to race the initial route choice.
+		serial.Lock()
+		defer serial.Unlock()
+		if r.Context().Err() != nil {
 			return
 		}
-		if budget.Add(-1) < 0 {
-			deny(429)
-			return
-		}
-		upstream := c.BaseURL + route
-		if r.URL.RawQuery != "" {
-			upstream += "?beta=true"
-		}
+		portable := first && payload["previous_response_id"] == nil && payload["conversation"] == nil &&
+			!bytes.Contains(b, []byte(`"tool_result"`)) && !bytes.Contains(b, []byte(`"function_call_output"`)) &&
+			!bytes.Contains(b, []byte(`"tool_call_id"`))
+		first = false
+		logical := rand.Text()
 		callCtx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 		defer cancel()
-		req, e := http.NewRequestWithContext(callCtx, "POST", upstream, bytes.NewReader(b))
-		if e != nil {
-			deny(400)
-			return
-		}
-		auth(req, c, k)
-		req.Header.Set("Content-Type", "application/json")
-		for _, h := range []string{"Accept", "Anthropic-Beta", "Anthropic-Version"} {
-			if v := r.Header.Get(h); v != "" {
-				req.Header.Set(h, v)
+		var res *http.Response
+		var obs Observation
+		var started time.Time
+		for {
+			if budget.Add(-1) < 0 {
+				deny(429)
+				return
 			}
-		}
-		obs := Observation{RequestID: rand.Text(), CallID: rand.Text(), Outcome: "unknown"}
-		if observe != nil {
-			defer func() { observe(obs) }()
-		}
-		started := time.Now()
-		res, e := cl.Do(req)
-		if e != nil {
-			deny(502)
-			return
-		}
-		defer res.Body.Close()
-		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			target := routes[current]
+			payload["model"], _ = json.Marshal(target.Model)
+			b, e = json.Marshal(payload)
+			if e != nil {
+				deny(400)
+				return
+			}
+			upstream := target.BaseURL + route
+			if r.URL.RawQuery != "" {
+				upstream += "?beta=true"
+			}
+			req, e := http.NewRequestWithContext(callCtx, "POST", upstream, bytes.NewReader(b))
+			if e != nil {
+				deny(400)
+				return
+			}
+			auth(req, target, keys[current])
+			req.Header.Set("Content-Type", "application/json")
+			for _, h := range []string{"Accept", "Anthropic-Beta", "Anthropic-Version"} {
+				if v := r.Header.Get(h); v != "" {
+					req.Header.Set(h, v)
+				}
+			}
+			obs = Observation{RequestID: logical, CallID: rand.Text(), Outcome: "unknown", Model: target.Model, ConnectionID: target.ID}
+			started = time.Now()
+			res, e = cl.Do(req)
+			if e != nil {
+				if observe != nil {
+					observe(obs)
+				}
+				deny(502)
+				return
+			}
+			if res.StatusCode >= 200 && res.StatusCode < 300 {
+				break
+			}
+			res.Body.Close()
 			obs.Outcome = "error"
+			if observe != nil {
+				observe(obs)
+			}
+			if res.StatusCode == 429 && portable && current+1 < len(routes) && budget.Load() > 0 {
+				current++
+				continue
+			}
 			code := res.StatusCode
 			if code < 400 {
 				code = 502
 			}
 			deny(code)
 			return
+		}
+		defer res.Body.Close()
+		if observe != nil {
+			defer func() { observe(obs) }()
 		}
 		ct := res.Header.Get("Content-Type")
 		stream := strings.HasPrefix(ct, "text/event-stream")
