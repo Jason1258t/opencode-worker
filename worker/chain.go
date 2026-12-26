@@ -25,15 +25,22 @@ func chainEnabled(gate DeliveryGate) bool {
 	return ok && mode.ChainEnabled()
 }
 
+const chainReadBudget = 3 * time.Second
+
 var gitOID = regexp.MustCompile("^[0-9a-f]{40}$")
 
 // Resolve a private copy without changing the configured profile or its ID.
 func chainProfile(ctx context.Context, gate DeliveryGate, original runner.Profile, pendingAttempt string) (runner.Profile, bool) {
+	p, err := readChainProfile(ctx, gate, original, pendingAttempt)
+	return p, err == nil
+}
+
+func readChainProfile(ctx context.Context, gate DeliveryGate, original runner.Profile, pendingAttempt string) (runner.Profile, error) {
 	source, ok := gate.(chainSource)
 	if !ok || !chainEnabled(gate) {
-		return runner.Profile{}, false
+		return runner.Profile{}, ErrForbidden
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, chainReadBudget)
 	defer cancel()
 	// A pending read may encounter this very attempt's open review. A new
 	// launch must always reject outstanding reviews, including its own.
@@ -44,33 +51,46 @@ func chainProfile(ctx context.Context, gate DeliveryGate, original runner.Profil
 	} else {
 		repo, commit, err = source.NextBase(ctx, original.ProjectID, original.Commit)
 	}
-	if err != nil || ctx.Err() != nil || !filepath.IsAbs(repo) || !gitOID.MatchString(commit) {
-		return runner.Profile{}, false
+	if err != nil {
+		return runner.Profile{}, err
+	}
+	if err = ctx.Err(); err != nil {
+		return runner.Profile{}, err
+	}
+	if !filepath.IsAbs(repo) || !gitOID.MatchString(commit) {
+		return runner.Profile{}, ErrForbidden
 	}
 	repo, err = filepath.EvalSymlinks(repo)
 	if err != nil {
-		return runner.Profile{}, false
+		return runner.Profile{}, ErrForbidden
 	}
 	original.Repository, original.Commit = repo, commit
-	return original, true
+	return original, nil
 }
 
 // A lost session reply must not silently rebase an already registered
 // attempt on a different tip.
-func (a *attempt) executionProfile(ctx context.Context, binding projectBinding) (runner.Profile, bool) {
+func (a *attempt) executionProfile(ctx context.Context, binding projectBinding) (runner.Profile, error) {
 	p := *binding.contractor
 	g := a.Git
 	if !g.Chain {
-		return p, !chainEnabled(binding.gate) && g.matchesBase(p.Commit)
+		if chainEnabled(binding.gate) || !g.matchesBase(p.Commit) {
+			return runner.Profile{}, ErrForbidden
+		}
+		return p, nil
 	}
-	next, ok := chainProfile(ctx, binding.gate, p, "")
-	if !ok {
-		return runner.Profile{}, false
+	next, err := readChainProfile(ctx, binding.gate, p, "")
+	if err != nil {
+		return runner.Profile{}, err
 	}
 	if g.BaseID == "" {
-		return next, g.Commit == "" && g.Fence == ""
+		if g.Commit != "" || g.Fence != "" {
+			return runner.Profile{}, ErrForbidden
+		}
+	} else if g.Fence == "" || g.Commit != next.Commit || g.BaseID != next.Digest() {
+		return runner.Profile{}, ErrForbidden
 	}
-	return next, g.Commit == next.Commit && g.BaseID == next.Digest()
+	return next, nil
 }
 
 func (g *gitJob) matchesBase(initial string) bool {

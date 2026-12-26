@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"time"
 
 	t "forge.local/contracts/taskservice/v1"
@@ -141,7 +142,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	if e != nil {
 		return a.hold(w)
 	}
-	if r.Status == "unknown" && a.unstarted() {
+	if r.Status == "unknown" && (a.unstarted() || a.beforeChainBase()) {
 		return a.interrupt(w)
 	}
 	if r.Status == "absent" && a.Stage == "claim" {
@@ -179,6 +180,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 			return nil
 		}
 	}
+	resuming := a.Stage == "registering"
 	if a.Stage == "claim" {
 		if w.durable.Paused || !s.enabled() {
 			return nil
@@ -203,9 +205,25 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		}
 		var profile runner.Profile
 		if a.Git != nil {
-			var ok bool
-			profile, ok = a.executionProfile(ctx, binding)
-			if !ok {
+			// A persisted retry may only resume a read. Never cross a
+			// conflicting launch boundary even if the grant is still valid.
+			if resuming && !a.noProcess(ctx, w) {
+				return a.interrupt(w)
+			}
+			if a.Git.Chain && a.Git.BaseID == "" {
+				if !a.beforeChainBase() || r.Grant.Fence == "" || time.Until(r.Grant.ValidUntil) <= 5*time.Second ||
+					!time.Now().Before(a.Due) || resuming && !a.proveBeforeBase(ctx, w, nil) {
+					return a.interrupt(w)
+				}
+			}
+			profile, e = a.executionProfile(ctx, binding)
+			if e != nil {
+				// Only NextBase timed out, before any session or base was
+				// recorded. Persist the backoff and recheck the grant on
+				// the next tick. Never retry a rejected or changed base.
+				if errors.Is(e, context.DeadlineExceeded) && a.beforeChainBase() && a.Rechecks < 2 {
+					return a.hold(w)
+				}
 				return a.interrupt(w)
 			}
 			if a.Git.Chain && a.Git.BaseID == "" {
