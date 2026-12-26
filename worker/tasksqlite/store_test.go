@@ -183,3 +183,37 @@ func TestDependenciesAndSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueRevocationKeepsPriorReceipt(t *testing.T) {
+	ctx := t.Context()
+	s, e := tasksqlite.Open(filepath.Join(t.TempDir(), "t.db"))
+	must(t, e)
+	defer s.Close()
+	_, e = s.RegisterProject(ctx, intent("init"), "p", "")
+	must(t, e)
+	a, e := s.Create(ctx, intent("first"), "p", ts.Fields{Title: "first"})
+	must(t, e)
+	b, e := s.Create(ctx, intent("second"), "p", ts.Fields{Title: "second"})
+	must(t, e)
+	prior, e := s.Enqueue(ctx, intent("q"), a.Key, 1)
+	must(t, e)
+	editor := s.WithQueueCheck(func(project string) error {
+		if project != "p" {
+			t.Fatal(project)
+		}
+		return ts.ErrUnavailable
+	})
+	replay, e := editor.Enqueue(ctx, intent("q"), a.Key, 1)
+	must(t, e)
+	if replay.Revision != prior.Revision {
+		t.Fatal(replay)
+	}
+	if _, e = editor.Enqueue(ctx, intent("next"), b.Key, 1); !errors.Is(e, ts.ErrUnavailable) {
+		t.Fatal(e)
+	}
+	after, e := s.Get(ctx, b.Key)
+	must(t, e)
+	if after.Generation != 0 || after.Status != "pending" {
+		t.Fatal(after)
+	}
+}

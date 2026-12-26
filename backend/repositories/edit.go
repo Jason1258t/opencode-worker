@@ -95,3 +95,24 @@ func (s *Store) edit(ctx context.Context, dir string, in input, rev uint64, toke
 	}
 	return next.Profile, nil
 }
+
+// CheckQueue checks server policy before the panel queues billable work.
+// Only local files are consulted. The publisher separately verifies the
+// remote branch, PR and actual GitHub access at delivery time.
+func (s *Store) CheckQueue(project string) error {
+	if !id.MatchString(project) {
+		return nil
+	}
+	dir := filepath.Join(s.root, project)
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return nil
+	}
+	var rec registration
+	if !privateDirectory(dir) || !ready(dir) || readRegistration(dir, &rec) != nil || rec.Profile.ProjectID != project {
+		return ts.ErrUnavailable
+	}
+	if _, err := checkAccess(rec.Profile.input); err != nil {
+		return ts.ErrUnavailable
+	}
+	return nil
+}

@@ -198,3 +198,33 @@ func TestSources(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestCheckQueueAfterScopeRevoked(t *testing.T) {
+	root, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	dir := filepath.Join(root, "demo")
+	if e = os.Mkdir(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	s := Store{root: root}
+	if s.CheckQueue("unmanaged") != nil || s.CheckQueue("demo") == nil {
+		t.Fatal("registration scope")
+	}
+	u := "https://github.com/acme/demo.git"
+	r := registration{Profile: profile{input: input{ProjectID: "demo", Repository: u, AccessID: "office", RemoteBranch: "forge/topic", Branch: "main"}}}
+	if put(dir, "receipt.json", r) != nil || put(dir, "READY", []byte("v1\n")) != nil || put(root, "credential", []byte("fixture")) != nil {
+		t.Fatal("fixture")
+	}
+	t.Setenv("FS_GITHUB_POLICY", filepath.Join(root, "policy"))
+	for _, allow := range []bool{true, false} {
+		entry := map[string]any{"id": "office", "repository": u, "canPublish": allow, "tokenFile": filepath.Join(root, "credential")}
+		if put(root, "policy", map[string]any{"accesses": []any{entry}}) != nil {
+			t.Fatal("policy")
+		}
+		if (s.CheckQueue("demo") == nil) != allow {
+			t.Fatal(allow)
+		}
+	}
+}

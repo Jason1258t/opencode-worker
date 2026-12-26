@@ -318,3 +318,14 @@ test('repository · revoked route cannot silently select a new provider on edit'
   await expect(page.getByRole('alert')).toContainText('Выберите доступную среду')
   expect(state.writes).toHaveLength(0)
 })
+
+test('repository · revoked publishing scope is visible before a new task', async ({ page }) => {
+  const state = await setup(page)
+  state.items = [{ ...profile, ...remote, projectId: 'old', revision: 2 }]
+  await page.route('**/api/v1/repository-profiles', (r) =>
+    r.fulfill({ json: { environments, accesses: accesses.map((a) => ({...a, canPublish: false})), items: state.items } }),
+  )
+  await button(page, 'Репозитории проектов').click()
+  await expect(page.getByRole('alert')).toContainText('Публикация отключена')
+  await expect(button(page, 'Изменить настройки')).toBeDisabled()
+})

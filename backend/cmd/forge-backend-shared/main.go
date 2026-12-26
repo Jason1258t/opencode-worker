@@ -255,6 +255,7 @@ func (o settings) run(ctx context.Context) error {
 			return errors.New("invalid repository profile configuration")
 		}
 		cfg.Modules.RepositoryProfiles = projects
+		svc = local.WithQueueCheck(projects.CheckQueue)
 		cfg.Modules.ProjectOperations = func(ctx context.Context, id string) (any, error) {
 			if id == o.officeProject && source != nil {
 				return source.Snapshot(ctx)

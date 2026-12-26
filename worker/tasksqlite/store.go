@@ -26,6 +26,7 @@ import (
 type Store struct {
 	db               *sql.DB
 	authority, owner string
+	checkQueue       func(string) error
 }
 
 var _ t.TaskService = (*Store)(nil)
@@ -68,6 +69,16 @@ func Open(path string) (*Store, error) {
 	}
 	return s, nil
 }
+
+// WithQueueCheck restricts new enqueue intents on this local editor.
+// The callback must only inspect local policy and must not re-enter SQLite.
+// Replays read the original receipt before consulting current policy.
+func (s *Store) WithQueueCheck(check func(string) error) *Store {
+	editor := *s
+	editor.checkQueue = check
+	return &editor
+}
+
 func (s *Store) Close() error                   { return s.db.Close() }
 func (s *Store) ForWorker(worker string) *Store { copy := *s; copy.owner = worker; return &copy }
 func (s *Store) AuthorityID(ctx context.Context) (string, error) {
@@ -244,6 +255,11 @@ func (s *Store) edit(ctx context.Context, w t.Write, op string, k t.Key, rev uin
 		case "queue":
 			if v.Status != "pending" && v.Status != "failed" {
 				return t.Task{}, t.ErrState
+			}
+			if s.checkQueue != nil {
+				if err := s.checkQueue(k.ProjectID); err != nil {
+					return t.Task{}, err
+				}
 			}
 			v.Generation++
 			v.Status = "queued"

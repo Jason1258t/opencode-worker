@@ -397,6 +397,9 @@ export function Repositories({
     retry: false,
   })
   const current = catalog.data?.items.find((p) => p.projectId === projectId)
+  const cannotPublish = current?.remoteBranch && !catalog.data?.accesses?.some(
+    (a) => a.id === current.accessId && a.repository === current.repository && a.canPublish,
+  )
   const open = useMutation({
     mutationFn: async (id: string) => {
       const projects = await api.projects()
@@ -448,7 +451,12 @@ export function Repositories({
       ) : !creating && !editing && current ? (
         <div className={r.stack}>
           <Binding value={current} />
-          <button className={s.primary} onClick={() => edit(current)}>
+          {cannotPublish && (
+            <p role="alert" data-color="orange">
+              Публикация отключена. Для новых задач восстановите право записи в настройках доступа GitHub.
+            </p>
+          )}
+          <button className={s.primary} disabled={!!cannotPublish} onClick={() => edit(current)}>
             <Settings2 /> Изменить настройки
           </button>
           <button className={s.outline} onClick={() => create(true)}>
