@@ -23,7 +23,7 @@ def refused(reason):
         raise RuntimeError("expected refusal: " + reason)
 
 
-def drill(root, g, verify, setup, args, request, saved):
+def drill(root, g, verify, setup, args, request, saved, expected):
     project = root / "state/projects/example"
     mirror = root.parent / "mirror"
     note = project / "repo/local-only.txt"
@@ -70,7 +70,9 @@ def drill(root, g, verify, setup, args, request, saved):
     with owner() as group:
         group.recover()
         runtime = group.runtime
-        epoch = runtime.status()["epoch"]
+        epoch, baseline = registry["ready"](root, group, request, saved)
+        check(group.j["current"] == expected and runtime.bin.parent == g["release"](root, expected),
+              "wrong bundle before retirement")
         other = sp.run([sys.executable, "-IB", tool, root, "serve"], timeout=10, capture_output=True, env=env)
         check(other.returncode == 1 and b"BlockingIOError" in other.stderr, "second group owner")
         check(runtime.status()["epoch"] == epoch, "original owner changed")
@@ -150,7 +152,9 @@ def drill(root, g, verify, setup, args, request, saved):
         check(runtime.cli("task", "show", "example", draft["taskId"]) == draft, "draft changed")
         check(request()["items"] == [saved] and note.read_text() == "unique untracked bytes"
               and git(project / "work.git", "refs/heads/work") == saved["commit"], "registered project changed")
-        group.offices(live=True)
+        final_epoch, current = registry["ready"](root, group, request, saved)
+        check(final_epoch == now["epoch"] and current == baseline and group.j["current"] == expected
+              and runtime.bin.parent == g["release"](root, expected), "wrong restored registry or bundle")
     stopped()
     check(g["read"](archive / "group.json") == journal, "archived owner changed")
     print("PASS retired and restored one paused registry, private mTLS, original task and Git, missing project and concurrent owner refused")
