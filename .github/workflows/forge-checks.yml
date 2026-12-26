@@ -93,6 +93,7 @@ jobs:
           python3 -IB deploy/linux/verify-preview.py "$out/$name" --source "$GITHUB_SHA" --manifest-sha256 "$pin"
           grep -Fx "tree=$(git rev-parse 'HEAD^{tree}')" "$out/$name/BUILD"
           python3 -IBu "$out/$name/integration/upgrade/reinstall.py" --bundle "$out/$name" --pin "$pin" --nats "$FS_TEST_NATS_SERVER"
+          python3 -IBu "$out/$name/integration/upgrade/outage.py" --bundle "$out/$name" --pin "$pin" --nats "$FS_TEST_NATS_SERVER"
       - name: Verify the macOS preview and its internal manifest
         if: runner.os == 'macOS'
         run: |
@@ -103,6 +104,8 @@ jobs:
           (cd "$out/$name" && shasum -a 256 -c SHA256SUMS >/dev/null && bin/forge-spirits --help)
           grep -Fx "tree=$(git rev-parse 'HEAD^{tree}')" "$out/$name/BUILD"
           grep -Fx "source=$GITHUB_SHA" "$out/$name/BUILD"
+          pin=$(shasum -a 256 "$out/$name/SHA256SUMS" | cut -d' ' -f1)
+          python3 -IBu "$out/$name/integration/upgrade/outage.py" --bundle "$out/$name" --pin "$pin" --nats "$FS_TEST_NATS_SERVER"
 
   browser:
     runs-on: ubuntu-24.04
