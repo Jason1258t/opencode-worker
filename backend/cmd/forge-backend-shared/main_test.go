@@ -33,7 +33,12 @@ func TestSharedProfile(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
 			yaml := filepath.Join(dir, "worker.yaml")
+			t.Setenv("FS_PROJECTS_DIR", "")
 			check(t, config.Init(yaml))
+			raw, err := os.ReadFile(yaml)
+			check(t, err)
+			check(t, os.WriteFile(filepath.Join(dir, "fixture.yaml"), []byte("version: 1\ndurationMs: 200\n"), 0600))
+			profile := strings.Replace(string(raw), "modules: []", "modules: [{id: demo, enabled: true, configFile: fixture.yaml}]", 1)
 			var ports worker.Ports
 			if driver == "postgres" {
 				dsn := pgtest.Cluster(t)
@@ -51,13 +56,9 @@ func TestSharedProfile(t *testing.T) {
 				admin.Close(ctx)
 				t.Setenv("FS_PANEL_DB", dsn+" user=editor")
 				t.Setenv("FS_WORKER_DB", dsn+" user=runner")
-				raw, err := os.ReadFile(yaml)
-				check(t, err)
-				profile := strings.Replace(string(raw), "driver: sqlite\n  path: tasks.db", "driver: postgres\n  dsnRef: env:FS_WORKER_DB", 1)
-				check(t, os.WriteFile(filepath.Join(dir, "fixture.yaml"), []byte("version: 1\ndurationMs: 200\n"), 0600))
-				profile = strings.Replace(profile, "modules: []", "modules: [{id: demo, enabled: true, configFile: fixture.yaml}]", 1)
-				check(t, os.WriteFile(yaml, []byte(profile), 0600))
+				profile = strings.Replace(profile, "driver: sqlite\n  path: tasks.db", "driver: postgres\n  dsnRef: env:FS_WORKER_DB", 1)
 			}
+			check(t, os.WriteFile(yaml, []byte(profile), 0600))
 			cfg, err := config.Load(yaml)
 			check(t, err)
 			if cfg.Tasks.Driver != driver {
