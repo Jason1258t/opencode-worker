@@ -75,6 +75,7 @@ class Runtime:
             policy = self.config / "github.json"
             if policy.exists() and not trial:
                 self.access = dict(FS_GITHUB_POLICY=str(policy), FS_GITHUB_STATE=str(root / "github-issuance"))
+        self.panel_providers = self.providers
         if trial:
             # The candidate cannot see old broker traffic or any actual project
             # through its watcher. Never reissue a token to test an upgrade.
@@ -89,11 +90,19 @@ class Runtime:
             self.office_profile.write_text(json.dumps(self.worker))
             self.worker["modules"] = []
             self.profile.write_text(json.dumps(self.worker))
+            # The panel checks the presence of every environment name in
+            # the registry policy. Give it no usable URL, key or egress file.
+            self.panel_providers = {k: "disabled" for k in self.providers}
             self.providers = {}
+
+    def worker_env(self):
+        # The stopped inspector validates the same project profiles as the
+        # Worker CLI. Never inherit the operator's environment or App access.
+        return {**self.base, **self.providers}
 
     def cli(self, *args):
         return command([self.bin / "forge-spirits", "--config", self.profile, "--json", *args],
-                       {**self.base, **self.providers})
+                       self.worker_env())
 
     def status(self):
         state = self.cli("status")
@@ -154,7 +163,7 @@ class Runtime:
             args += ["-office-dir", self.state / "office", "-office-project",
                      read(self.config / "dispatch.json")["project"], "-office-roster",
                      self.config / "roster.json", "-worker-profile", self.profile]
-        env = {**self.providers, **self.access}
+        env = {**self.panel_providers, **self.access}
         if self.registry:
             env["FS_REPOSITORY_POLICY"] = str(self.config / "repositories.json")
         if "backend" in self.worker:

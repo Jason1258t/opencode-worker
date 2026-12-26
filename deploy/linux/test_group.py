@@ -311,6 +311,9 @@ class GroupTests(unittest.TestCase):
         policy = self.root / "config/github.json"
         write(policy, {"accesses": []})
         policy.chmod(0o640)
+        bindings = {"FS_EXAMPLE_FILE": "/private/model", "FS_EXAMPLE_BASE_URL": "https://example.invalid",
+                    "FS_EGRESS_FILE": "/private/network"}
+        write(self.root / "config/providers.json", bindings)
         limits = dict(cpuPercent=50, memoryMiB=512, tasks=64, fileMiB=16, workspaceMiB=256)
         self.config["worker"]["attemptLimits"] = limits
         write(self.root / "config/worker.yaml", self.config)
@@ -339,6 +342,9 @@ class GroupTests(unittest.TestCase):
             else:
                 self.assertTrue(maintenance)
                 self.assertEqual(runtime.access, {})
+                self.assertEqual(runtime.providers, {})
+                self.assertEqual(runtime.panel_providers, dict.fromkeys(bindings, "disabled"))
+                self.assertTrue(set(bindings).isdisjoint(runtime.worker_env()))
                 self.assertFalse(list((runtime.state / "projects").iterdir()))
                 self.assertFalse((runtime.work / "github-issuance").exists())
                 db = sqlite3.connect(runtime.state / "profiles.db")
@@ -352,6 +358,10 @@ class GroupTests(unittest.TestCase):
 
         def inspect(argv, env):
             self.assertEqual(env["FS_PROJECTS_DIR"], str(self.root / "state/projects"))
+            self.assertNotIn("FS_GITHUB_POLICY", env)
+            self.assertNotIn("FS_GITHUB_STATE", env)
+            if "--observe" not in argv:
+                self.assertEqual({k: env.get(k) for k in bindings}, bindings)
             return dict(stopped="--observe" not in argv, paused=True, pauses=1, workerId="local")
 
         runtime = g["Runtime"]

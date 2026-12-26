@@ -38,9 +38,15 @@ def exercise(root, setup, nats, slot, pin, verify=g["verify_linux"], mirror=None
     git("add", "a.json")
     git("-c", "user.name=operator", "-c", "user.email=local@invalid", "commit", "-m", "fixture")
     head = git("rev-parse", "HEAD")
+    # Exercise allowlisted provider references in the stopped inspector.
+    # No provider is contacted while this registry is paused.
+    stub = root.parent / "offline-provider"
+    stub.write_text("offline")
+    stub.chmod(0o600)
     panel, grpc, events = free_ports()
     args = setup["parser"]().parse_args([str(root), "--source", pin["source"], "--manifest-sha256",
             pin["manifest"], "--worker", "build", "--opencode", "/usr/bin/true", "--nats", str(nats),
+            "--provider", "FS_DUMMY", "https://example.invalid/v1", str(stub),
             "--route", "coding", "--mirror", "fixture", str(mirror), "--paused", "--panel", panel,
             "--grpc", grpc, "--events", events])
     if verify is g["verify_linux"]:

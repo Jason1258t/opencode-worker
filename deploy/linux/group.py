@@ -337,7 +337,7 @@ class Group:
                     and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1, "reconcile GitHub issuance first")
         r = Runtime(self.root, selected(self.root), self.nats, self.fd)
         argv = [self.j["inspector"]["path"], "--config", r.profile, "inspect-idle"]
-        state = command(argv + (["--observe"] if live else []), r.base)
+        state = command(argv + (["--observe"] if live else []), r.base if live else r.worker_env())
         require(state["stopped"] is (not live) and state["workerId"] == r.worker["worker"]["id"],
                 "incomplete idle inspection")
         return state
@@ -425,7 +425,7 @@ class Group:
             # consumer. A registry upgrade must also understand existing READYs.
             active = Runtime(self.root, candidate.bin.parent, self.nats, self.fd)
             state = command([candidate.bin / "forge-lifecycle", "--config", active.profile, "inspect-idle"],
-                            active.base)
+                            active.worker_env())
             require(state["stopped"] and state["paused"] and state["pauses"] == self.j["pauses"],
                     "candidate rejected the closed registry")
         try:
