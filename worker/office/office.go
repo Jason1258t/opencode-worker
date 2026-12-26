@@ -109,6 +109,9 @@ type Store struct {
 }
 
 const schema = `
+create table if not exists cache_objects(
+ project text, cache text, name text, size integer not null, identity text not null,
+ primary key(project,cache,name));
 create table if not exists orders(
  project text, id text, sender text not null, recipient text not null,
  priority integer not null, body text not null, primary key(project,id));

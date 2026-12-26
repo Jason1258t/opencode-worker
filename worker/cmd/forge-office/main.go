@@ -34,11 +34,23 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	dir := flags.String("dir", "", "private office directory")
 	cfg := flags.String("config", "", "operator roster JSON")
 	prompt := flags.Bool("prompt", false, "emit just one running assignment for forge-harness stdin")
+	plan := flags.String("dispatch", "", "trusted JSON dispatcher plan")
+	interval := flags.Duration("interval", 0, "poll interval, zero for one pass")
+	cache := flags.String("cache-put", "", "store disposable stdin bytes in this named office cache")
 	actor := flags.String("actor", "", "operator-selected agent ID")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || *dir == "" || *actor == "" || *cfg == "" {
+		return office.ErrInvalid
+	}
+	if *plan != "" {
+		if *prompt || (*interval != 0 && *interval < time.Second) || (*cache != "" && *interval != 0) {
+			return office.ErrInvalid
+		}
+		return dispatchLoop(*dir, *cfg, *plan, *actor, *cache, *interval, in, out)
+	}
+	if *interval != 0 || *cache != "" {
 		return office.ErrInvalid
 	}
 	f, err := os.Open(*cfg)
