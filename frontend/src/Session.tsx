@@ -274,7 +274,21 @@ function Transcript({
           {session.truncated && 'Начало журнала усечено.'}
         </small>
       )}
-      <ol tabIndex={0} aria-label="Транскрипт" ref={list} className={s.log} onScroll={scroll}>
+      <ol
+        tabIndex={0}
+        aria-label="Транскрипт"
+        ref={list}
+        className={s.log}
+        onScroll={scroll}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+          if (e.key !== 'Home' && e.key !== 'End') return
+          // Stop following before another layout or stream update can reset the viewport.
+          e.preventDefault()
+          e.currentTarget.scrollTop = e.key === 'Home' ? 0 : e.currentTarget.scrollHeight
+          scroll()
+        }}
+      >
         {lines.map((l) => (
           <Row key={l.eventId} line={l} w={a.workerId} name={name} />
         ))}

@@ -73,10 +73,34 @@ jobs:
             (cd "$(dirname "$mod")" && go mod verify && go vet ./... && go test -race -p 2 -count=1 -v ./...)
           done
           git diff --exit-code
-      - name: Exercise browser and Go API
+      - name: Restore both local Git chains
         if: runner.os == 'Linux'
+        run: python3 -I -B -u integration/chain/run.py --restore
+
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.1'
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Run browser scenarios
         working-directory: frontend
         run: |
+          npm ci --no-audit --no-fund --ignore-scripts
           npx --no-install playwright install --with-deps chromium
           npm run e2e -- --workers=2
-          npm run e2e -- --config=playwright.backend.config.ts --workers=1
+      - name: Build Go API before the browser startup deadline
+        working-directory: backend
+        run: go build -mod=readonly -o "$RUNNER_TEMP/forge-backend" ./cmd/forge-backend
+      - name: Check real Go API from Chromium
+        working-directory: frontend
+        run: npm run e2e -- --config=playwright.backend.config.ts --workers=1
