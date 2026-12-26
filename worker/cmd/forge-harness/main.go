@@ -25,6 +25,7 @@ func main() {
 }
 func run() error {
 	path := flag.String("db", "", "connection library path")
+	catalog := flag.Bool("require-catalog", false, "require catalog confirmation for saved route before launch")
 	profile := flag.String("route", "", "saved operator route ID")
 	routes := flag.String("connection", "", "ordered comma-separated connection IDs")
 	id := flag.String("harness", "", "opencode | deepseek | claude-code | codex")
@@ -41,6 +42,9 @@ func run() error {
 	flag.Parse()
 	set := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if *catalog && *profile == "" {
+		return errors.New("-require-catalog requires -route")
+	}
 	if set["route"] && (*profile == "" || set["connection"] || set["harness"] || set["fallback-on-limit"]) {
 		return errors.New("-route requires a saved ID and excludes -connection, -harness and -fallback-on-limit")
 	}
@@ -73,6 +77,14 @@ func run() error {
 		}
 		*id = route.Harness
 		plan = selected
+		if *catalog {
+			probeCtx, cancel := context.WithDeadline(ctx, started.Add(*timeout))
+			plan, e = lib.ListedPlan(probeCtx, route)
+			cancel()
+			if e != nil {
+				return e
+			}
+		}
 	} else {
 		c, err := lib.Select(ctx, *id, strings.Split(*routes, ","))
 		if err != nil {

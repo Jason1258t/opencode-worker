@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -243,5 +244,104 @@ func TestInferenceScopeAndOrdering(t *testing.T) {
 		if err := l.RecordInference(ctx, "opencode", o); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestListedPlan(t *testing.T) {
+	setRoutes(t, map[string]string{})
+	ctx := t.Context()
+	var gets atomic.Int32
+	var empty atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/v1/models" {
+			t.Error("expected catalog only")
+		}
+		gets.Add(1)
+		if empty.Load() {
+			io.WriteString(w, `{"data":[]}`)
+			return
+		}
+		io.WriteString(w, `{"data":[{"id":"backup"}]}`)
+	}))
+	defer srv.Close()
+	l, e := Open(filepath.Join(t.TempDir(), "library.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.Close()
+	ids := []string{"primary", "backup", "third"}
+	for _, id := range ids {
+		c := egressConnection(t, id, srv.URL+"/v1")
+		if _, e = l.Change(ctx, "owner", id, id, c.Fields, false); e != nil {
+			t.Fatal(e)
+		}
+	}
+	r, e := l.ChangeRoute(ctx, "owner", "approve", Route{ID: "writer", Harness: "opencode", Connections: ids, MaxCalls: 1, TimeoutSeconds: 30}, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	plan, e := l.ListedPlan(ctx, r)
+	if e != nil || len(plan) != 1 || plan[0].ID != "backup" || gets.Load() != 2 {
+		t.Fatal(plan, e, gets.Load())
+	}
+	empty.Store(true)
+	if _, e = l.ListedPlan(ctx, r); e == nil {
+		t.Fatal("empty catalog accepted")
+	}
+	if gets.Load() != 4 {
+		t.Fatal("expected to skip fresh negative primary", gets.Load())
+	}
+}
+
+func TestListedPlanSlowPrimaryAndRouteEdit(t *testing.T) {
+	setRoutes(t, map[string]string{})
+	ctx := t.Context()
+	l, err := Open(filepath.Join(t.TempDir(), "library.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	ids := []string{"slow", "backup"}
+	r := Route{ID: "writer", Harness: "opencode", Connections: ids, MaxCalls: 1, TimeoutSeconds: 30}
+	var edit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") == "Bearer slow-private" {
+			select {
+			case <-req.Context().Done():
+			case <-time.After(4 * time.Second):
+				t.Error("unbounded wait")
+			}
+			return
+		}
+		if edit.Load() {
+			if _, e := l.ChangeRoute(ctx, "owner", "edit", r, false); e != nil {
+				t.Error(e)
+			}
+		}
+		io.WriteString(w, `{"data":[{"id":"backup"}]}`)
+	}))
+	defer srv.Close()
+	for _, id := range ids {
+		c := egressConnection(t, id, srv.URL+"/v1")
+		if _, err = l.Change(ctx, "owner", id, id, c.Fields, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err = l.ChangeRoute(ctx, "owner", "approve", r, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func() ([]Connection, error) {
+		limited, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer stop()
+		return l.ListedPlan(limited, r)
+	}
+	plan, err := list()
+	if err != nil || len(plan) != 1 || plan[0].ID != "backup" {
+		t.Fatal(plan, err)
+	}
+	edit.Store(true)
+	if _, err = list(); !errors.Is(err, ErrChanged) {
+		t.Fatal("route edit accepted", err)
 	}
 }

@@ -60,6 +60,7 @@ forge-connections -db "$db" -id writer test
 forge-connections -db "$db" -id contractor -connections writer \
   -harness opencode -max-calls 8 -timeout 2m -key contractor-v1 route-save
 forge-connections -db "$db" routes
+forge-connections -db "$db" -id contractor route-preview
 forge-harness -db "$db" -route contractor -dir "$checkout" -isolate < "$task_file"
 ```
 

@@ -183,6 +183,9 @@ func (f Files) process(ctx context.Context, msg exchange.Order, execute bool) (s
 	if err != nil {
 		return "", err
 	}
+	if !execute && o.State == "rejected" {
+		return "", exchange.ErrRejected
+	}
 	var adapter office.Adapter
 	if execute {
 		engine, e := search.NewSearXNG(s.plan.Endpoint)

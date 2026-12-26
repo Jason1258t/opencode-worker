@@ -201,6 +201,18 @@ func TestJetStreamLostReplyAndUnconfirmedSearch(t *testing.T) {
 				if rec.State != "unknown" || rec.Proof != "" || o.State != "unknown" || len(o.History) != 3 {
 					t.Fatal(rec, o)
 				}
+				_, err = s.Do(ctx, "scout", office.Request{Action: "reconcile", Project: "site", ID: "one", Key: "timeout", Evidence: "provider-log", Text: "No result after timeout"})
+				check(t, err)
+				_, err = s.Do(ctx, "alice", office.Request{Action: "reject", Project: "site", ID: "one", Key: "reject", Text: "No usable sources"})
+				check(t, err)
+				_, err = js.Publish(ctx, "fs.v1.site.orders.research", raw)
+				check(t, err)
+				check(t, bus.Take(ctx, Department, next))
+				rec, err = bus.Lookup(ctx, "research-one")
+				check(t, err)
+				if rec.State != "unknown" || rec.Proof != "" || show(t, s, "one").State != "rejected" || calls.Load() != 1 || next.lookups != 2 {
+					t.Fatal(rec, calls.Load(), next.lookups)
+				}
 			} else if rec.State != "done" || o.State != "submitted" || len(o.History) != 4 || rec.Proof != o.History[3].Evidence {
 				t.Fatal(rec, o)
 			}

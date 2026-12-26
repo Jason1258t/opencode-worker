@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
 
 var (
@@ -147,6 +148,70 @@ func (l *Library) ChangeRoute(ctx context.Context, actor, key string, r Route, d
 // ResolveRoute returns a consistent snapshot for one launch. Never look up
 // mutable IDs again after comparing the stored target fingerprints.
 func (l *Library) ResolveRoute(ctx context.Context, id string) (Route, []Connection, error) {
+	return l.resolveRoute(ctx, id, false)
+}
+
+// ListedPlan checks the catalog of each eligible target in operator order.
+// No SQL transaction spans a network request. Recheck pins and availability
+// before handing the harness the subset confirmed during this launch.
+func (l *Library) ListedPlan(ctx context.Context, approved Route) ([]Connection, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	r, candidates, err := l.resolveRoute(ctx, approved.ID, true)
+	if err != nil {
+		return nil, err
+	}
+	if r.Revision != approved.Revision {
+		return nil, ErrChanged
+	}
+	listed := map[string]int64{}
+	// Leave time for the remaining catalogs and the final policy check.
+	end, _ := ctx.Deadline()
+	for i, c := range candidates {
+		share := min(9*time.Second, time.Until(end)/time.Duration(len(candidates)-i+1))
+		probeCtx, stop := context.WithTimeout(ctx, share)
+		probe, err := l.Test(probeCtx, c.ID, c.Revision)
+		timedOut := probeCtx.Err() == context.DeadlineExceeded
+		stop()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if timedOut {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if probe.OK {
+			listed[c.ID] = c.Revision
+			if !r.FallbackOnLimit {
+				break
+			}
+		}
+	}
+	if len(listed) == 0 {
+		return nil, errors.New("no route model confirmed by catalog")
+	}
+	current, targets, err := l.resolveRoute(ctx, approved.ID, true)
+	if err != nil {
+		return nil, err
+	}
+	if current.Revision != r.Revision {
+		return nil, ErrChanged
+	}
+	var plan []Connection
+	for _, c := range targets {
+		if rev, ok := listed[c.ID]; ok && rev == c.Revision {
+			plan = append(plan, c)
+		}
+	}
+	if len(plan) == 0 {
+		return nil, ErrChanged
+	}
+	return plan, nil
+}
+
+func (l *Library) resolveRoute(ctx context.Context, id string, all bool) (Route, []Connection, error) {
 	tx, e := l.db.BeginTx(ctx, nil)
 	if e != nil {
 		return Route{}, nil, e
@@ -186,7 +251,7 @@ func (l *Library) ResolveRoute(ctx context.Context, id string) (Route, []Connect
 		}
 		if ok {
 			plan = append(plan, c)
-			if !r.FallbackOnLimit {
+			if !all && !r.FallbackOnLimit {
 				break
 			}
 		}

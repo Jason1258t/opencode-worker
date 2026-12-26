@@ -107,3 +107,30 @@ curl -fsS --max-time 5 http://127.0.0.1:11434/api/ps
 | Add daily.json for a 24 hour schedule | Preserve hourly.json. Create daily.json only. Use the write tool in the assigned checkout. File must contain only a JSON object with one key everySeconds and an integer value computed from the requested interval in hours. No other changes. Finish after writing. |
 
 Нажмите «В очередь» на каждой карточке. После первой подтверждённой доставки проверьте, что вторая задача стартовала без вмешательства. Для проверки используйте команду check-chain.py выше. Не повторяйте испытание на уже изменённой ветке с прежним базовым коммитом.
+
+## Частный HTTPS для одного Mac
+
+На Linux можно добавить отдельный Unix-сокет root для Tailscale Serve. Локальный сокет оператора продолжает работать по прежним правилам. Доступ даёт все права оператора панели. Разрешайте только доверенное устройство. Проверьте владельца Mac, его стабильный идентификатор узла (поле Self.ID в `tailscale status --json` на Mac), имя сервера в tailnet и свободный порт. В примере порт 9443. Узлы должны видеть друг друга, сервер должен поддерживать HTTPS в tailnet. Запишите значения в переменные текущей оболочки и сгенерируйте файлы.
+
+```sh
+FS_ACCESS_HOST="${SERVER_FQDN}:9443" FS_ACCESS_NODE="$MAC_STABLE_ID" \
+  bash deploy/linux/units.sh /tmp/forge-private "$SSH_USER"
+```
+
+Сверьте основной unit с установленным. На уже подготовленном стенде с совместимым Backend установите из нового каталога только forge-spirits-access.socket и forge-spirits-panel.service.d/10-access.conf с сохранением вложенности. Перед перезапуском проверьте отсутствие активных задач. От администратора выполните
+
+```sh
+systemctl daemon-reload
+systemctl enable --now forge-spirits-access.socket
+systemctl restart forge-spirits-panel.service
+tailscale serve --bg --yes --https=9443 unix:/run/forge-spirits-access.sock
+tailscale serve status
+```
+
+Проверьте с Mac адрес `https://<имя-сервера-в-tailnet>:9443/`, обновление событий и скачивание пакета. Для запроса с посторонним Origin ожидается 403. Backend сверяет единственный адрес отправителя через локальный whois, идентификатор устройства, логин и HTTPS-хост. Заголовки принимает только через отдельный Unix-сокет 0600 владельца root. Не открывайте TCP-порт Backend и не подключайте Funnel. При отказе whois доступ закрывается. Для отзыва через Serve используйте `tailscale serve --https=9443 off`. Для завершения уже открытых сессий удалите установленный drop-in, выполните daemon-reload, остановите дополнительный сокет и перезапустите панель с исходным unit. Не сбрасывайте другие маршруты Serve.
+
+## Исследования и повторная проверка
+
+Дополнительная служба forge-spirits-research.service использует тот же проект, офис и broker.env. Подготовьте [план и состав](../../research/README.md) в plan.json и research-roster.json с правами 0400 владельца службы в /etc/forge-spirits. Согласуйте роли с основным составом. После установки unit выполните `systemctl daemon-reload` и `systemctl enable --now forge-spirits-research.service`. Для проверки достаточно выдать один ордер по разрешённой теме и сверить историю через show. Ручной запуск обработчика при этом не нужен.
+
+При появлении третьей задачи с weekly.json передайте `--third "$THIRD_ID"` в check-chain.py. Для старого результата на продвинувшейся ветке используйте `--tip "$LAST_COMMIT"`. Проверка принимает только полный SHA с основной линии родителей ветки work. Запускайте с правами чтения Git и доступа к закрытому сокету.

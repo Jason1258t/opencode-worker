@@ -11,7 +11,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description Read saved catalog observations with listConnections permission. This makes no provider requests. */
+        /** @description Read saved catalog and inference observations with listConnections permission. This makes no provider requests. */
         get: operations["getModelMatrix"];
         put?: never;
         post?: never;
@@ -367,6 +367,20 @@ export interface components {
             detail: string;
             /** Format: date-time */
             observedAt: string | null;
+            /** @description Latest wire outcome per harness on this connection revision. No task or quality assessment. */
+            inference?: components["schemas"]["InferenceObservation"][];
+        };
+        InferenceObservation: {
+            harness: string;
+            /** @enum {string} */
+            status: "success" | "error" | "unknown";
+            /** Format: date-time */
+            observedAt: string;
+            /**
+             * Format: date-time
+             * @description End of the current selection exclusion, or null when inactive. Never authorizes replay.
+             */
+            retryAfter: string | null;
         };
         ConnectionFields: {
             name: string;

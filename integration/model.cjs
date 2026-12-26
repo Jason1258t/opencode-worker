@@ -15,12 +15,13 @@ module.exports = async function model() {
     let raw = ''
     for await (const buf of req) raw += buf
     const input = JSON.parse(raw)
-    assert.ok(++calls <= (process.env.FS_TEST_CHAIN === '1' ? 6 : 3))
-    const part = (calls - 1) % 3 + 1
+    assert.ok(++calls <= (process.env.FS_TEST_CHAIN === '1' ? 5 : 3))
+    // The second task must bypass the first route during its 429 cooldown.
+    const part = calls <= 3 ? calls : calls - 2
     if (calls === 4) assert.ok(raw.includes('Extend the approved answer'))
     if (part === 1) {
       assert.equal(input.model, 'limited')
-      res.writeHead(429)
+      res.writeHead(429, { 'Retry-After': '300' })
       res.end()
       return
     }

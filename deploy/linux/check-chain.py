@@ -1,4 +1,4 @@
-"""Read-only acceptance of two successive deliveries via a private panel socket."""
+"""Read-only acceptance of two or three successive deliveries via a private panel socket."""
 import argparse
 import hashlib
 import http.client
@@ -72,14 +72,25 @@ if __name__ == "__main__":
     parser.add_argument("first")
     parser.add_argument("second")
     parser.add_argument("--socket", default="/run/forge-spirits-panel.sock")
+    parser.add_argument("--third", help="dependent weekly task ID")
+    parser.add_argument("--tip", help="last delivery on the current first-parent chain")
     args = parser.parse_args()
-    head = git("rev-parse", "refs/heads/work")
-    first = git("rev-parse", head + "^")
+    live = git("rev-parse", "refs/heads/work")
+    head = args.tip or live
+    require(re.fullmatch(r"[a-f0-9]{40}", head) and head in git("rev-list", "--first-parent", live).splitlines(),
+            "tip outside current chain")
+    second = git("rev-parse", head + "^") if args.third else head
+    first = git("rev-parse", second + "^")
     require(git("rev-parse", first + "^") == args.base, "unexpected chain")
     check(args.first, first, args.base)
-    require(check(args.second, head, first) == [args.first], "missing dependency")
-    for rev, name, seconds in [(first, "hourly", 3600), (head, "hourly", 3600), (head, "daily", 86400)]:
+    require(check(args.second, second, first) == [args.first], "missing dependency")
+    schedules = [(first, "hourly", 3600), (second, "hourly", 3600), (second, "daily", 86400)]
+    if args.third:
+        require(check(args.third, head, second) == [args.second], "missing weekly dependency")
+        require(git("diff", "--name-only", second, head) == "weekly.json", "unexpected weekly changes")
+        schedules.extend([(head, "hourly", 3600), (head, "daily", 86400), (head, "weekly", 604800)])
+    for rev, name, seconds in schedules:
         data = json.loads(git("show", rev + ":" + name + ".json"), object_pairs_hook=list)
-        require(data == [("everySeconds", seconds)], "unexpected schedule")
-    require(git("rev-parse", "refs/heads/work") == head, "head changed during verification")
+        require(data == [("everySeconds", seconds)] and type(data[0][1]) is int, "unexpected schedule")
+    require(git("rev-parse", "refs/heads/work") == live, "head changed during verification")
     print("PASS independent Git, dependency, reports, receipts and downloads")

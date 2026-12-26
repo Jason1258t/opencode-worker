@@ -16,8 +16,11 @@ import (
 )
 
 var (
-	ErrInvalid   = errors.New("exchange: invalid order or route")
-	ErrConflict  = errors.New("exchange: operation ID reused")
+	ErrInvalid  = errors.New("exchange: invalid order or route")
+	ErrConflict = errors.New("exchange: operation ID reused")
+	// ErrRejected is returned only by Lookup after a verified rejection of
+	// the original operation. Retire this delivery without attesting success.
+	ErrRejected  = errors.New("exchange: destination rejected the operation")
 	ErrUncertain = errors.New("exchange: destination receipt required")
 	token        = regexp.MustCompile("^[a-z][a-z0-9_-]{0,62}$")
 	ref          = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")
@@ -241,6 +244,10 @@ func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
 		proof, err = d.Run(work, o)
 	} else {
 		proof, err = d.Lookup(ctx, o)
+		if err == ErrRejected && proof == "" {
+			// Preserve the unknown marker so duplicates cannot rerun the effect.
+			return msg.DoubleAck(ctx)
+		}
 	}
 	if err != nil || !ref.MatchString(proof) {
 		return errors.Join(ErrUncertain, err, msg.NakWithDelay(b.retry))

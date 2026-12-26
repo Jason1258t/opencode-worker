@@ -24,7 +24,7 @@ async function outer() {
     })
     const [code] = await once(child, 'exit')
     assert.equal(code, 0)
-    assert.equal(model.calls(), chain ? 6 : 3)
+    assert.equal(model.calls(), chain ? 5 : 3)
   } finally {
     model.close()
   }
@@ -184,8 +184,8 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
   try {
     const get = async (path) => {
       const r = await fetch(origin + '/api/v1' + path, {
-        signal: AbortSignal.timeout(3000),
-      })
+        signal: AbortSignal.timeout(10000),
+      }).catch(e => { throw new Error(`GET ${path} failed`, { cause: e }) })
       assert.equal(r.status, 200, path)
       return r.json()
     }
@@ -279,6 +279,12 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
       assert.equal(bare(head + ':followup.txt').toString(), 'SECOND\n')
       await expect.poll(async () => (await get('/operations')).orders.map(o => o.state),
         { timeout: 15000 }).toEqual(Array(4).fill('approved'))
+      const matrix = (await get('/model-matrix')).items
+      const result = id => matrix.find(r => r.connectionId === id).inference.find(i => i.harness === 'opencode')
+      assert.equal(result('limited').status, 'error')
+      assert.ok(Date.parse(result('limited').retryAfter) > Date.now())
+      assert.equal(result('local').status, 'success')
+      console.log('PASS second launch skipped limited during 429 cooldown')
       console.log('PASS Chromium chain, two tasks and two successive commits, both confirmed automatically')
       return
     }
