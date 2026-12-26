@@ -121,7 +121,7 @@ func openCodeServer(ctx context.Context, client *exec.Cmd, base, home string) (s
 		ready <- r.URL
 		io.Copy(io.Discard, stdout)
 	}()
-	stop := func() { stdin.Close(); _ = syscall.Kill(-server.Process.Pid, syscall.SIGKILL); _ = server.Wait() }
+	stop := func() { stdin.Close(); killProcessGroup(server.Process.Pid); _ = server.Wait() }
 	select {
 	case endpoint := <-ready:
 		if endpoint == "http://"+addr {

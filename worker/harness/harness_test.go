@@ -90,7 +90,12 @@ func TestRejectInvalidInputs(t *testing.T) {
 }
 
 func TestCancellation(t *testing.T) {
-	c := fixture(t, "echo \"$HOME\" >started\nsleep 30 &\nwait")
+	checkCancellation(t, "sleep 30 &\nwait")
+}
+
+func checkCancellation(t *testing.T, body string) string {
+	t.Helper()
+	c := fixture(t, "echo $$ >leader\necho \"$HOME\" >started\n"+body)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -119,6 +124,11 @@ func TestCancellation(t *testing.T) {
 	if _, err := os.Stat(strings.TrimSpace(string(home))); !os.IsNotExist(err) {
 		t.Fatal("profile retained")
 	}
+	leader, err := os.ReadFile(filepath.Join(c.Dir, "leader"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(leader))
 }
 
 func TestSplitSecrets(t *testing.T) {
