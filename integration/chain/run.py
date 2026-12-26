@@ -258,9 +258,62 @@ verifyArgv: {json.dumps(fixture + ["verify", first.decode(), second.decode()])}
             parent = commit
         check(self.head() == parent and not self.cli("delivery", "pending", "site"), "outstanding delivery")
 
+    def restore(self, server, pause):
+        # Never use this as a live backup command. This fixture owns the whole
+        # directory, its local destination, all processes and its private broker.
+        if pause:
+            self.cli("pause")
+        state = self.cli("status")
+        check(state["paused"] is pause and state["reserved"] == 0, "busy before backup")
+
+        def snapshot():
+            rows = []
+            for task in self.tasks:
+                card = self.cli("task", "show", "site", task)
+                attempts = self.attempts(task)
+                reports = [self.cli("report", "show", a["reportId"]) for a in attempts]
+                rows.append((card, attempts, reports))
+            return rows, sorted(self.orders(), key=lambda o: o["id"]), self.head()
+
+        before = snapshot()
+        self.cli("stop")
+        check(self.services[0][1].wait(timeout=12) == 0, "worker shutdown failed")
+        for _, proc in reversed(self.services):
+            stop(proc)
+            check(proc.returncode == 0, "unclean service stop")
+        self.services.clear()
+        source = self.path
+        backup = source.with_name(source.name + "-backup")
+        # No credentials or runtime endpoints in the offline copy. Dispatch
+        # creates a fresh loopback token and port, reusing the JetStream data.
+        def omit(directory, names):
+            if Path(directory) != source:
+                return []
+            return [n for n in names if n == "nats.conf" or n.endswith((".ports", ".log"))]
+
+        shutil.copytree(source, backup, symlinks=True, ignore=omit)
+        source.rename(source.with_name(source.name + "-offline"))
+        shutil.copytree(backup, source, symlinks=True)
+        self.start("worker", [*self.worker, "serve"])
+        self.wait("restored Worker", (source / "data/control.sock").is_socket, 15)
+        self.dispatch(server)
+        restored = self.cli("status")
+        check(restored["epoch"] != state["epoch"] and restored["paused"] is pause and
+              restored["reserved"] == 0, "bad restored Worker state")
+        check(snapshot() == before and not self.cli("delivery", "pending", "site"),
+              "restored attempts, orders, reports or branch changed")
+        for _, _, reports in before[0]:
+            for report in reports:
+                for artifact in report["artifacts"]:
+                    out = source / ("readback-" + secrets.token_hex(8))
+                    self.cli("artifact", "get", artifact["artifactId"], "--output", str(out))
+                    check(digest(out.read_bytes()) == artifact["sha256"], "restored patch mismatch")
+        print(f"PASS cold restore paused={pause}, attempts, reports, patches, orders and Git")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--restore", action="store_true", help="restore stopped local services after each case")
     parser.add_argument("--smoke", action="store_true", help="test infrastructure with one pinned patch only")
     parser.add_argument("--bin-dir", type=Path, help="directory with trusted, prebuilt forge-spirits and forge-dispatch")
     args = parser.parse_args()
@@ -289,6 +342,8 @@ def main():
                         stand.positive(server, args.smoke)
                     else:
                         stand.negative(server)
+                    if args.restore:
+                        stand.restore(server, pause=case == "positive")
                 except Exception:
                     for task in stand.tasks:
                         try:

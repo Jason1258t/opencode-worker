@@ -70,7 +70,8 @@ digest() {
   digest -c SHA256SUMS >/dev/null
 )
 cd "$tmp/package"
-COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" -C "$tmp" "$name"
+# Do not export macOS provenance attributes to a Linux tar reader.
+COPYFILE_DISABLE=1 tar --no-xattrs -czf "$name.tar.gz" -C "$tmp" "$name"
 digest "$name.tar.gz" >SHA256SUMS
 digest -c SHA256SUMS
 mkdir "$out"
