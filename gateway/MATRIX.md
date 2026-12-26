@@ -4,6 +4,8 @@
 
 Обновить наблюдение каталога можно [явной проверкой подключения](README.md) через `Library.Test`. Она читает каталог моделей командой GET. Результат относится к одной паре ID и revision. При смене ревизии новая строка начинается без наблюдения. Время проверки хранится с точностью до секунды. В панели оно передаётся как observedAt в UTC или null, если достоверной отметки нет.
 
+В кабинете проверку выполняет `Library.TestOnce`. Она резервирует ключ операции в существующей таблице fs_changes до первого GET. Ключ общий с правками подключений и маршрутов для того же субъекта. Сетевой запрос не удерживает транзакцию. Библиотека сохраняет итог и наблюдение одной транзакцией. Если профиль за это время изменился или удалён, остаётся только квитанция прежней ревизии. Повтор возвращает её без обновления срока свежести. Обычная проверка перед запуском через `Library.Test` остаётся независимой от ключей кабинета.
+
 | Статус | Причина | Влияние на выбор |
 | --- | --- | --- |
 | listed | Каталог вернул точный ID модели | Можно рассматривать по обычным правилам. Генерация, вызовы инструментов и квота не проверены |
@@ -39,14 +41,14 @@
 Из каталога gateway выполните
 
 ```sh
-GOMAXPROCS=2 go test -p 1 -race -count=1 -run 'TestInference|TestEgress|TestNoReplay|TestModelMatrix|TestLibrary$|TestOperatorRoute|TestOnlyFirstExplicitRejectionCanFailOver' .
+GOMAXPROCS=2 go test -p 1 -race -count=1 -run 'TestProbeReservation|TestInference|TestEgress|TestNoReplay|TestModelMatrix|TestLibrary$|TestOperatorRoute|TestOnlyFirstExplicitRejectionCanFailOver' .
 ```
 
 Из корня проекта дополнительно проверьте реальный запуск тестового CLI и HTTP-ответ Backend.
 
 ```sh
 (cd worker && GOMAXPROCS=2 go test -p 1 -race -count=1 ./cmd/forge-harness)
-(cd backend && GOMAXPROCS=2 go test -p 1 -race -count=1 -run TestModelMatrixAPI .)
+(cd backend && GOMAXPROCS=2 go test -p 1 -race -count=1 -run 'TestModelMatrixAPI|TestProbeLostResponse' .)
 ```
 
 Тесты используют временную SQLite, локальные HTTP-ответы и фиктивные данные доступа. Проверяются частичный каталог, выбор второй модели, восстановление приоритета после минуты, отсутствие каталога, смена ревизии, перезапуск, неподтверждённая замена цели и поведение локального реле после 429.
