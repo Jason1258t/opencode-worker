@@ -164,15 +164,42 @@ func (s *Store) Lookup(ctx context.Context, k t.Key, generation uint64, attempt 
 // The caller proves no launch from its checkpoint. The store can only
 // fail this exact expired claim. It cannot grant work or unblock dependants.
 func (s *Store) FailUnstarted(ctx context.Context, w t.Write, c t.Claim) (t.Task, error) {
+	return s.failExpired(ctx, w, c, "", "r"+c.AttemptID, []any{"fail-unstarted", c})
+}
+
+// InterruptedOutcome authenticates an expired admission without reviving it.
+// Only a matching worker may distinguish expiry from an unknown lookup.
+func (s *Store) InterruptedOutcome(ctx context.Context, c t.Claim, fence string) (*t.Outcome, error) {
+	if s.owner == "" || s.owner != c.WorkerID || fence == "" {
+		return nil, t.ErrState
+	}
+	g, o, err := readGrant(ctx, s.db, c.AttemptID)
+	if err != nil {
+		return nil, err
+	}
+	if g.Claim != c || g.Fence != fence || g.ValidUntil.IsZero() || time.Now().Before(g.ValidUntil) {
+		return nil, t.ErrState
+	}
+	return o, nil
+}
+
+func (s *Store) FailInterrupted(ctx context.Context, w t.Write, c t.Claim, fence string) (t.Task, error) {
+	if fence == "" || !id.MatchString(w.IdempotencyKey) {
+		return t.Task{}, t.ErrState
+	}
+	return s.failExpired(ctx, w, c, fence, w.IdempotencyKey, []any{"fail-interrupted", c, fence})
+}
+
+func (s *Store) failExpired(ctx context.Context, w t.Write, c t.Claim, fence, report string, request []any) (t.Task, error) {
 	if s.owner == "" || !s.authorized(w, c) {
 		return t.Task{}, t.ErrState
 	}
-	return write(ctx, s, w, []any{"fail-unstarted", c}, func(tx *sql.Tx) (t.Task, error) {
+	return write(ctx, s, w, request, func(tx *sql.Tx) (t.Task, error) {
 		g, o, err := readGrant(ctx, tx, c.AttemptID)
 		if err != nil {
 			return t.Task{}, err
 		}
-		if g.Claim != c || o != nil || g.Fence == "" || g.ValidUntil.IsZero() || time.Now().Before(g.ValidUntil) {
+		if g.Claim != c || o != nil || g.Fence == "" || fence != "" && g.Fence != fence || g.ValidUntil.IsZero() || time.Now().Before(g.ValidUntil) {
 			return t.Task{}, t.ErrState
 		}
 		cards, err := load(tx, c.ProjectID)
@@ -183,7 +210,7 @@ func (s *Store) FailUnstarted(ctx context.Context, w t.Write, c t.Claim) (t.Task
 		if v.Status != "running" || v.Revision != c.ExpectedRevision+1 || v.Generation != c.Generation {
 			return t.Task{}, t.ErrState
 		}
-		raw, _ := json.Marshal(t.Outcome{Status: "failed", ReportID: "r" + c.AttemptID})
+		raw, _ := json.Marshal(t.Outcome{Status: "failed", ReportID: report})
 		if _, err = tx.Exec("UPDATE grants SET outcome=? WHERE attempt=?", raw, c.AttemptID); err != nil {
 			return t.Task{}, err
 		}

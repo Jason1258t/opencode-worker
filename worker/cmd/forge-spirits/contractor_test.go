@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	fs "forge.local/worker"
+	"forge.local/worker/config"
 )
 
 // This test binary is also the explicitly trusted harness fixture. The second
@@ -28,6 +30,21 @@ func TestHelperHarness(t *testing.T) {
 	if e != nil || !strings.Contains(string(data), "test requirement") {
 		os.Exit(13)
 	}
+	if strings.Contains(string(data), "crash fixture") {
+		if os.WriteFile("answer.txt", []byte("started once"), 0600) != nil {
+			os.Exit(14)
+		}
+		for range 600 {
+			if _, err := os.Stat("release"); err == nil {
+				if os.WriteFile("answer.txt", []byte("finished once"), 0600) != nil {
+					os.Exit(14)
+				}
+				os.Exit(0)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		os.Exit(15)
+	}
 	if strings.Contains(string(data), "hold fixture") {
 		if e = os.WriteFile("answer.txt", []byte("started once"), 0600); e != nil {
 			os.Exit(15)
@@ -41,10 +58,12 @@ func TestHelperHarness(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestGitContractorCLI(t *testing.T)   { testGitContractorCLI(t, false) }
-func TestDeliveryPendingCLI(t *testing.T) { testGitContractorCLI(t, true) }
+func TestGitContractorCLI(t *testing.T)   { testGitContractorCLI(t, false, false) }
+func TestDeliveryPendingCLI(t *testing.T) { testGitContractorCLI(t, true, false) }
 
-func testGitContractorCLI(t *testing.T, delivery bool) {
+func TestCrashContractorCLI(t *testing.T) { testGitContractorCLI(t, false, true) }
+
+func testGitContractorCLI(t *testing.T, delivery, crash bool) {
 	dir, e := os.MkdirTemp("/tmp", "forge-real-")
 	if e != nil {
 		t.Fatal(e)
@@ -83,7 +102,7 @@ func testGitContractorCLI(t *testing.T, delivery bool) {
 	git("-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "commit", "-m", "fixture")
 	sha := git("rev-parse", "HEAD")
 	write(file, "uncommitted")
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	t.Setenv("FS_CONFIG", filepath.Join(dir, "worker.yaml"))
 	t.Setenv("FORGE_FIXTURE_TOKEN", "private-key-value")
@@ -156,6 +175,146 @@ envAllow: [FORGE_FIXTURE_TOKEN]
 		if string(cli("delivery", "pending", "site")) != "[]" {
 			t.Fatal("unexpected pending deliveries")
 		}
+	}
+	if crash {
+		var parent, child struct{ TaskID string }
+		read := func(out any, args ...string) {
+			t.Helper()
+			if err := json.Unmarshal(cli(args...), out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		read(&parent, "task", "create", "site", "--title", "crash fixture", "--criterion", "test requirement")
+		read(&child, "task", "create", "site", "--title", "child", "--depends-on", parent.TaskID)
+		for _, id := range []string{child.TaskID, parent.TaskID} {
+			cli("task", "queue", "site", id, "--revision", "1")
+		}
+		waitFor := func(check func() bool) {
+			t.Helper()
+			for range 250 {
+				if check() {
+					return
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
+			t.Fatal("condition timed out")
+		}
+		var work string
+		waitFor(func() bool {
+			files, _ := filepath.Glob(filepath.Join(dir, "data", "work-*", "work", "answer.txt"))
+			if len(files) != 1 {
+				return false
+			}
+			work = filepath.Dir(files[0])
+			data, _ := os.ReadFile(files[0])
+			return string(data) == "started once"
+		})
+		var attempts []struct{ AttemptID, Status, PendingStage string }
+		read(&attempts, "attempt", "list", "site", parent.TaskID)
+		if len(attempts) != 1 || attempts[0].Status != "running" {
+			t.Fatal(attempts)
+		}
+		id := attempts[0].AttemptID
+		if err := server.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		if server.Wait() == nil {
+			t.Fatal("expected SIGKILL")
+		}
+		cfg, err := config.Load(os.Getenv("FS_CONFIG"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Expire this isolated fixture's grant with the actual orphan still running.
+		db, err := sql.Open("sqlite", cfg.Tasks.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec("UPDATE grants SET data=json_set(data,'$.ValidUntil','2001-01-01T00:00:00Z') WHERE attempt=?", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		start := func() {
+			server = call("serve")
+			if err := server.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(func() bool { return call("status").Run() == nil })
+		}
+		start()
+		cli("pause")
+		refuse := func(args ...string) {
+			t.Helper()
+			if call(args...).Run() == nil {
+				t.Fatal("unsafe operation", args)
+			}
+		}
+		refuse("attempt", "inspect", id)
+		write(filepath.Join(work, "release"), "ok")
+		waitFor(func() bool { return call("attempt", "inspect", id).Run() == nil })
+		var snapshot struct{ Proof, Workspace string }
+		read(&snapshot, "attempt", "inspect", id)
+		if snapshot.Proof == "" || snapshot.Workspace == "" {
+			t.Fatal(snapshot)
+		}
+		refuse("attempt", "resolve", id, snapshot.Proof, "--confirm-stopped")
+		flags := []string{"attempt", "resolve", id, snapshot.Proof, "--confirm-stopped", "--confirm-effects"}
+		write(filepath.Join(work, "answer.txt"), "changed")
+		refuse(flags...)
+		write(filepath.Join(work, "answer.txt"), "finished once")
+		cli("stop")
+		if e = server.Wait(); e != nil {
+			t.Fatal(e)
+		}
+		start()
+		refuse(flags...)
+		read(&snapshot, "attempt", "inspect", id)
+		flags[3] = snapshot.Proof
+		var state fs.State
+		read(&state, "status")
+		if !state.Paused || state.Reserved != 1 {
+			t.Fatal(state)
+		}
+		cli(flags...)
+		cli("stop")
+		if e = server.Wait(); e != nil {
+			t.Fatal(e)
+		}
+		start()
+		cli(flags...)
+		read(&state, "status")
+		if !state.Paused || state.Reserved != 0 {
+			t.Fatal(state)
+		}
+		read(&attempts, "attempt", "list", "site", parent.TaskID)
+		if len(attempts) != 1 || attempts[0].AttemptID != id || attempts[0].Status != "failed" {
+			t.Fatal(attempts)
+		}
+		var report struct{ Verification, PackageID string }
+		read(&report, "report", "show", snapshot.Proof)
+		if report.Verification != "blocked" || report.PackageID != "" {
+			t.Fatal(report)
+		}
+		for key, status := range map[string]string{child.TaskID: "blocked", parent.TaskID: "failed"} {
+			var card struct{ Status string }
+			read(&card, "task", "show", "site", key)
+			if card.Status != status {
+				t.Fatal(card)
+			}
+		}
+		body, _ := os.ReadFile(filepath.Join(work, "answer.txt"))
+		source, _ := os.ReadFile(file)
+		if string(body) != "finished once" || string(source) != "uncommitted" || git("rev-parse", "HEAD") != sha || string(cli("attempt", "list", "site", child.TaskID)) != "[]" {
+			t.Fatal("lost workspace, modified checkout or started child")
+		}
+		cli("stop")
+		if e = server.Wait(); e != nil {
+			t.Fatal(e)
+		}
+		return
 	}
 	var card struct{ TaskID string }
 	if e = json.Unmarshal(cli("task", "create", "site", "--title", "test issue", "--criterion", "test requirement"), &card); e != nil {

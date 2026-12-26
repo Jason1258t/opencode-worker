@@ -56,6 +56,10 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.
 		return e
 	}
 	op, cancel := context.WithDeadline(context.Background(), a.Due)
+	op = runner.WithProcessJournal(op, func(pgid int) error {
+		_, err := w.state.Exec("INSERT OR REPLACE INTO process_group VALUES(?, ?)", grant.AttemptID, pgid)
+		return err
+	})
 	job := &process{cancel: cancel, done: make(chan runner.Result, 1)}
 	s.jobs[a.Claim.AttemptID] = job
 	root := a.Workspace

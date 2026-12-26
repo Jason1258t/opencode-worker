@@ -187,14 +187,14 @@ func (p Profile) execute(ctx context.Context, root string, task []byte, confirm 
 		return
 	}
 	if final, e := work.tree(ctx); e == nil && final == tree {
-		r.Seal, _ = fingerprint(root)
+		r.Seal, _ = Fingerprint(root)
 	}
 	return
 }
 
 // Refuse recursive cleanup if any file changed, a link appeared, ownership
 // differs, or the successful package has not been independently confirmed.
-func fingerprint(root string) (string, error) {
+func Fingerprint(root string) (string, error) {
 	h := sha256.New()
 	// Large repositories stay on disk instead of monopolizing the daemon
 	// during the final, synchronous ownership check.
@@ -239,7 +239,7 @@ func Cleanup(root, owner, seal string) bool {
 	if e != nil {
 		return false
 	}
-	found, e := fingerprint(canonical)
+	found, e := Fingerprint(canonical)
 	if e != nil || found != seal {
 		return false
 	}
