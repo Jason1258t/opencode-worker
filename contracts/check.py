@@ -55,6 +55,48 @@ for field in ("workerId", "adapter", "connectionString"):
 check(model("TaskFields"), {**example["TaskFields"], "status": "done"}, False)
 check(model("CommandRequest"), {"action": "cancelAttempt", "expectedEpoch": "boot7"}, False)
 check(model("CommandRequest"), {"action": "resume"}, False)
+profiles = api["paths"]["/repository-profiles"]
+assert set(profiles) == {"get", "post"}
+for verb, op, response in (("get", "listRepositoryProfiles", "RepositoryProfilePage"),
+                           ("post", "connectRepository", "RepositoryProfile")):
+    operation = profiles[verb]
+    assert operation["operationId"] == op
+    assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/" + response}
+body = profiles["post"]["requestBody"]
+assert body["required"] and body["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/RepositoryInput"}
+repo = example["RepositoryInput"]
+profile = example["RepositoryProfile"]
+page = example["RepositoryProfilePage"]
+assert page["items"] == [profile] and all(profile[k] == v for k, v in repo.items())
+check(model("RepositoryInput"), {**repo, "repository": "https://git.example.org/team/sub-group/project.git", "branch": "work"})
+check(model("RepositoryInput"), {**repo, "repository": "local:demo", "branch": "feature/one", "timeoutSeconds": 30})
+check(model("RepositoryInput"), {**repo, "paths": [f"file{i}" for i in range(64)], "timeoutSeconds": 900})
+for name, record in (("RepositoryInput", repo), ("RepositoryProfile", profile),
+                     ("RepositoryProfilePage", page), ("RepositoryEnvironment", page["environments"][0])):
+    for field in record:
+        check(model(name), {k: v for k, v in record.items() if k != field}, False)
+    check(model(name), {**record, "argv": ["sh"]}, False)
+for name, record in (("RepositoryInput", repo), ("RepositoryProfile", profile)):
+    for field, values in {
+        "projectId": ["Upper", "a" * 42, "a.b"], "route": ["../x"], "environment": [" "], "check": ["go test"],
+        "branch": ["HEAD", "refs/heads/main", "../bad", "--upload-pack", "bad.lock", "x//y"],
+        "repository": ["local:../demo", "https://github.com/o/..", "http://github.com/o/r",
+                       "https://user@github.com/o/r", "https://github.com/o/r?token=test",
+                       "https://github.com/o/r#ref", "https://git.example.org:443/o/r", "file:///tmp/repo",
+                       "https://git.invalid/o/r%2Fx", "https://git.invalid/o/a..b", "https://127.0.0.1/o/r",
+                       "https://git.invalid/no-group", "https://git.invalid/o/" + "a" * 512],
+        "paths": [[], ["a"] * 2, [f"file{i}" for i in range(65)], ["../x"], ["/x"], ["a/./b"], ["a//b"],
+                  ["a/"], ["*.go"], [".Git/config"], ["a\\b"], ["a:b"], ["x\n"]],
+        "timeoutSeconds": [29, 901, 31.5, "30"],
+    }.items():
+        for value in values:
+            check(model(name), {**record, field: value}, False)
+check(model("RepositoryInput"), profile, False)
+for extra in ({"state": "starting"}, {"deliveryBranch": "main"}, {"commit": "f" * 39}, {"commit": "x" * 40}):
+    check(model("RepositoryProfile"), {**profile, **extra}, False)
+for extra in ({"routes": ["writer", "writer"]}, {"checks": ["run me"]}, {"name": ""}):
+    check(model("RepositoryProfilePage"), {**page, "environments": [{**page["environments"][0], **extra}]}, False)
+
 matrix = api["paths"]["/model-matrix"]
 assert set(matrix) == {"get"} and matrix["get"]["operationId"] == "getModelMatrix"
 item = example["ModelMatrix"]["items"][0].copy()

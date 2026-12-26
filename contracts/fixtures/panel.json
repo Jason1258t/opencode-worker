@@ -1,4 +1,65 @@
 {
+  "RepositoryInput": {
+    "projectId": "site",
+    "repository": "https://github.com/example/site.git",
+    "branch": "release-1.0.0",
+    "environment": "linux",
+    "check": "unit",
+    "route": "writer",
+    "paths": [
+      "src/index.ts",
+      "README.md"
+    ],
+    "timeoutSeconds": 120
+  },
+  "RepositoryProfile": {
+    "projectId": "site",
+    "repository": "https://github.com/example/site.git",
+    "branch": "release-1.0.0",
+    "environment": "linux",
+    "check": "unit",
+    "route": "writer",
+    "paths": [
+      "src/index.ts",
+      "README.md"
+    ],
+    "timeoutSeconds": 120,
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "deliveryBranch": "work",
+    "state": "ready"
+  },
+  "RepositoryProfilePage": {
+    "environments": [
+      {
+        "id": "linux",
+        "name": "Linux",
+        "checks": [
+          "unit"
+        ],
+        "routes": [
+          "writer"
+        ]
+      }
+    ],
+    "items": [
+      {
+        "projectId": "site",
+        "repository": "https://github.com/example/site.git",
+        "branch": "release-1.0.0",
+        "environment": "linux",
+        "check": "unit",
+        "route": "writer",
+        "paths": [
+          "src/index.ts",
+          "README.md"
+        ],
+        "timeoutSeconds": 120,
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "deliveryBranch": "work",
+        "state": "ready"
+      }
+    ]
+  },
   "ProjectPage": {
     "items": [
       {
