@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"sync"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 // Provisioner scans stable catalog pages. Duplicate observations still have to
 // pass both the local intent checkpoint and the canonical Acquire transaction.
 type Provisioner struct {
+	pressure                  fs.FS
+	resourceReason            string
 	catalog                   t.Catalog
 	execution                 t.Execution
 	queued, blocked, excluded int
@@ -111,6 +114,13 @@ func (w *Worker) tick(ctx context.Context) error {
 	p.queued = len(queue)
 	p.blocked = blocked
 	p.offline = false
+	previous := p.resourceReason
+	p.resourceReason = ""
+	defer func() {
+		if previous != p.resourceReason {
+			w.revision++
+		}
+	}()
 	if w.durable.Paused || !w.supervisor.enabled() {
 		return nil
 	}
@@ -138,6 +148,13 @@ func (w *Worker) tick(ctx context.Context) error {
 		}
 		if !eligible {
 			continue
+		}
+		// This gate is host-wide. A refusal leaves the queue and all existing
+		// attempts intact, including any claim awaiting reconciliation.
+		if policy := w.cfg.Worker.Admission; binding.contractor != nil && policy != nil {
+			if p.resourceReason = admissionReason(*policy, w.cfg.Worker.DataDir, p.pressure); p.resourceReason != "" {
+				break
+			}
 		}
 		a := w.supervisor.reserve(w, current, binding)
 		if a == nil {

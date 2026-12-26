@@ -94,3 +94,27 @@ func TestDemoRequiresExplicitExclusiveProfile(t *testing.T) {
 		t.Fatal("mixed execution modes accepted", err)
 	}
 }
+
+func TestAdmissionConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "worker.yaml")
+	load := func(v string) (Config, error) {
+		data := strings.Replace(string(defaults), "  id: home", "  id: home\n  admission: "+v, 1)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	c, err := load("{minFreeMiB: 4096, psi: {cpu: 80, memory: 10, io: 30}}")
+	if err != nil || c.Worker.Admission == nil || c.Worker.Admission.MinFreeMiB != 4096 || c.Worker.Admission.PSI == nil || *c.Worker.Admission.PSI != (Pressure{CPU: 80, Memory: 10, IO: 30}) {
+		t.Fatal("pressure profile", err)
+	}
+	c, err = load("{minFreeMiB: 32}")
+	if err != nil || c.Worker.Admission == nil || c.Worker.Admission.PSI != nil {
+		t.Fatal("disk-only profile", err)
+	}
+	for _, v := range []string{"{}", "{minFreeMiB: 0}", "{minFreeMiB: 1, psi: {cpu: 80, memory: 10}}", "{minFreeMiB: 1, psi: {cpu: 101, memory: 10, io: 10}}", "{minFreeMiB: 1, psi: {cpu: 10, memory: 0, io: 10}}", "{minFreeMiB: 1, pressure: true}"} {
+		if _, err := load(v); err == nil {
+			t.Fatal("accepted", v)
+		}
+	}
+}

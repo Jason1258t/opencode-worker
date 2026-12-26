@@ -14,6 +14,24 @@
         "id": { "$ref": "#/$defs/id" },
         "dataDir": { "$ref": "#/$defs/path" },
         "maxContractors": { "type": "integer", "minimum": 1, "maximum": 1024 },
+        "admission": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["minFreeMiB"],
+          "properties": {
+            "minFreeMiB": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            "psi": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["cpu", "memory", "io"],
+              "properties": {
+                "cpu": { "$ref": "#/$defs/pressure" },
+                "memory": { "$ref": "#/$defs/pressure" },
+                "io": { "$ref": "#/$defs/pressure" }
+              }
+            }
+          }
+        },
         "initiallyPaused": { "type": "boolean", "default": false }
       }
     },
@@ -83,6 +101,7 @@
     }
   },
   "$defs": {
+    "pressure": { "type": "integer", "minimum": 1, "maximum": 100 },
     "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
     "path": { "type": "string", "minLength": 1, "pattern": "^[^\\r\\n]+$" },
     "secret": { "type": "string", "pattern": "^(env:[A-Za-z_][A-Za-z_0-9]*|file:/[^\\r\\n]+)$" },
