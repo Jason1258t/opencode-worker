@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,20 +36,8 @@ func baseConfig(t *testing.T) Config {
 		}}
 }
 func panel(t *testing.T, s *Server) panelClient {
-	var handlers sync.WaitGroup
-	h := s.Panel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handlers.Add(1)
-		defer handlers.Done()
-		h.ServeHTTP(w, r)
-	}))
-	t.Cleanup(func() {
-		// subscribe registers client cleanup last. Closing a client does not
-		// join its handler, and httptest stops tracking hijacked WebSockets.
-		// Stop new requests first, then drain any remaining cursor writes.
-		srv.Close()
-		handlers.Wait()
-	})
+	srv := httptest.NewServer(s.Panel())
+	t.Cleanup(srv.Close)
 	return panelClient{t, srv.URL + "/api/v1"}
 }
 func standalone(t *testing.T) panelClient {
