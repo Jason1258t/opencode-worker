@@ -48,6 +48,23 @@ class CheckChainTest(unittest.TestCase):
                 self.assertEqual(self.paths[-2:], [f"/api/v1/workers/{worker}/reports/report",
                                                    f"/api/v1/workers/{worker}/artifacts/patch/content"])
 
+    def test_port_matches_the_panel_origin(self):
+        for port, options in ((19090, ()), (29660, ("--panel-port", "29660"))):
+            with patch("http.client.HTTPConnection.__init__", return_value=None) as init, patch("http.client.HTTPConnection.close"):
+                with self.assertRaises(SystemExit) as result:
+                    self.check_project("home", *options)
+                self.assertEqual(result.exception.code, 0)
+                self.assertEqual(init.call_count, 5)
+                for call in init.call_args_list:
+                    self.assertEqual(call.args, ("127.0.0.1", port))
+
+    def test_invalid_port_stops_before_traffic(self):
+        for value in ("0", "65536", "127.0.0.1"):
+            with self.assertRaises(SystemExit) as result:
+                self.check_project("home", "--panel-port", value)
+            self.assertEqual(result.exception.code, 2)
+            self.assertEqual(self.paths, [])
+
     def test_wrong_worker_stops_before_report(self):
         for worker, options in (("build", ()), ("home", ("--worker", "build")), (None, ())):
             with self.subTest(worker=worker):

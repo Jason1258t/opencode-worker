@@ -16,7 +16,7 @@ class Panel(http.client.HTTPConnection):
 
 
 def read(path, binary=False):
-    client = Panel("127.0.0.1", 19090)
+    client = Panel("127.0.0.1", args.panel_port)
     try:
         client.request("GET", "/api/v1/" + path)
         response = client.getresponse()
@@ -83,10 +83,13 @@ if __name__ == "__main__":
     parser.add_argument("second", nargs="?")
     parser.add_argument("--project", help="check the first delivery of a connected project")
     parser.add_argument("--worker", type=worker_id, default="home", help="expected worker ID for every task (default: home)")
+    parser.add_argument("--panel-port", type=int, default=19090, help="port in the private HTTP Host header")
     parser.add_argument("--socket", default="/run/forge-spirits-panel.sock")
     parser.add_argument("--third", help="dependent weekly task ID")
     parser.add_argument("--tip", help="last delivery on the current first-parent chain")
     args = parser.parse_args()
+    if not 1 <= args.panel_port <= 65535:
+        parser.error("invalid panel port")
     live = git("rev-parse", "refs/heads/work")
     head = args.tip or live
     require(re.fullmatch(r"[a-f0-9]{40}", head) and head in git("rev-list", "--first-parent", live).splitlines(),
