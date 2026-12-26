@@ -68,6 +68,21 @@ repo = example["RepositoryInput"]
 profile = example["RepositoryProfile"]
 page = example["RepositoryProfilePage"]
 assert page["items"] == [profile] and all(profile[k] == v for k, v in repo.items())
+access = {"id": "my-access", "repository": repo["repository"], "canPublish": True}
+check(model("RepositoryProfilePage"), {**page, "accesses": [access]})
+for extra in ({"repository": "https://git.example.org/acme/demo.git"}, {"token": "secret"},
+              {"repository": "https://github.com/acme/demo"}, {"id": "my access"}, {"canPublish": "yes"}):
+    check(model("RepositoryProfilePage"), {**page, "accesses": [{**access, **extra}]}, False)
+for name, record in (("RepositoryInput", repo), ("RepositoryProfile", profile)):
+    private = {**record, "accessId": access["id"]}
+    check(model(name), private)
+    check(model(name), {**private, "remoteBranch": "forge/feature/one", "revision": 1})
+    check(model(name), {**record, "remoteBranch": "forge/job"}, False)
+    check(model(name), {**private, "repository": "local:alias"}, False)
+    for branch in ("main", "forge/", "forge/../invalid", "forge/a.lock", "forge/a//b", "forge/" + "a" * 195):
+        check(model(name), {**private, "remoteBranch": branch}, False)
+    for rev in (0, "1", 1.5, 9007199254740992):
+        check(model(name), {**private, "revision": rev}, False)
 check(model("RepositoryInput"), {**repo, "repository": "https://git.example.org/team/sub-group/project.git", "branch": "work"})
 check(model("RepositoryInput"), {**repo, "repository": "local:demo", "branch": "feature/one", "timeoutSeconds": 30})
 check(model("RepositoryInput"), {**repo, "paths": [f"file{i}" for i in range(64)], "timeoutSeconds": 900})

@@ -1,6 +1,31 @@
 {
   "components": {
     "schemas": {
+      "RepositoryAccess": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "repository",
+          "canPublish"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,40}$"
+          },
+          "repository": {
+            "type": "string",
+            "pattern": "^https://github\\.com/[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}\\.git$",
+            "not": {
+              "pattern": "\\.\\."
+            }
+          },
+          "canPublish": {
+            "type": "boolean"
+          }
+        }
+      },
       "RepositoryInput": {
         "type": "object",
         "additionalProperties": false,
@@ -19,6 +44,25 @@
             "type": "string",
             "pattern": "^[a-z][a-z0-9_-]{0,40}$"
           },
+          "accessId": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,40}$"
+          },
+          "remoteBranch": {
+            "type": "string",
+            "description": "Optional remote branch for a pull request. Requires a publishing access ID and must differ from the source branch.",
+            "maxLength": 200,
+            "pattern": "^forge/[A-Za-z0-9_][A-Za-z0-9_./-]*$",
+            "not": {
+              "pattern": "//|/\\.|\\.\\.|\\.lock(/|$)|[./]$"
+            }
+          },
+          "revision": {
+            "type": "integer",
+            "description": "Expected profile revision for edits. Omit when connecting a project.",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
           "repository": {
             "type": "string",
             "description": "Local alias or HTTPS Git source on an operator-approved DNS host. Nested namespaces are supported.",
@@ -30,7 +74,7 @@
           },
           "branch": {
             "type": "string",
-            "description": "Short source branch name. Delivery always targets work.",
+            "description": "Short source branch name. The local delivery branch is work.",
             "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./-]*$",
             "not": {
               "pattern": "^HEAD$|^refs/|//|/\\.|\\.\\.|\\.lock(/|$)|[./]$"
@@ -67,9 +111,45 @@
             "minimum": 30,
             "maximum": 900
           }
+        },
+        "dependentSchemas": {
+          "remoteBranch": {
+            "required": [
+              "accessId"
+            ]
+          },
+          "accessId": {
+            "properties": {
+              "repository": {
+                "type": "string",
+                "pattern": "^https://github\\.com/[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}\\.git$",
+                "not": {
+                  "pattern": "\\.\\."
+                }
+              }
+            }
+          }
         }
       },
       "RepositoryProfile": {
+        "dependentSchemas": {
+          "remoteBranch": {
+            "required": [
+              "accessId"
+            ]
+          },
+          "accessId": {
+            "properties": {
+              "repository": {
+                "type": "string",
+                "pattern": "^https://github\\.com/[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}\\.git$",
+                "not": {
+                  "pattern": "\\.\\."
+                }
+              }
+            }
+          }
+        },
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -90,6 +170,25 @@
             "type": "string",
             "pattern": "^[a-z][a-z0-9_-]{0,40}$"
           },
+          "accessId": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,40}$"
+          },
+          "remoteBranch": {
+            "type": "string",
+            "description": "Optional remote branch for a pull request. Requires a publishing access ID and must differ from the source branch.",
+            "maxLength": 200,
+            "pattern": "^forge/[A-Za-z0-9_][A-Za-z0-9_./-]*$",
+            "not": {
+              "pattern": "//|/\\.|\\.\\.|\\.lock(/|$)|[./]$"
+            }
+          },
+          "revision": {
+            "type": "integer",
+            "description": "Current revision. Legacy profiles without a revision start at 1.",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
           "repository": {
             "type": "string",
             "description": "Local alias or HTTPS Git source on an operator-approved DNS host. Nested namespaces are supported.",
@@ -101,7 +200,7 @@
           },
           "branch": {
             "type": "string",
-            "description": "Short source branch name. Delivery always targets work.",
+            "description": "Short source branch name. The local delivery branch is work.",
             "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./-]*$",
             "not": {
               "pattern": "^HEAD$|^refs/|//|/\\.|\\.\\.|\\.lock(/|$)|[./]$"
@@ -196,6 +295,12 @@
           "items"
         ],
         "properties": {
+          "accesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryAccess"
+            }
+          },
           "environments": {
             "type": "array",
             "items": {
