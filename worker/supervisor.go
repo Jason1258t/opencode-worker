@@ -94,6 +94,9 @@ func (a *attempt) hold(w *Worker) error {
 	return w.save()
 }
 func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
+	if (a.Stage == "interrupted" || a.Stage == "closing-review") && a.requiresDelivery() && a.Git.PreliminaryID != "" {
+		return a.recoverClosedReview(ctx, w)
+	}
 	if a.Stage == "interrupted" {
 		return a.recoverUnstarted(ctx, w)
 	}

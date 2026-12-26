@@ -17,6 +17,7 @@ import (
 	st "forge.local/contracts/storage/v1"
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/worker/config"
+	"forge.local/worker/delivery"
 	"forge.local/worker/tasksqlite"
 )
 
@@ -406,4 +407,106 @@ func TestStopRetainsVerifiedResultBeforePoll(t *testing.T) {
 		t.Fatal("lost verified result or replayed after stop", b.Stage)
 	}
 	f.statuses(t, "running", "blocked")
+}
+
+func TestClosedReviewFailsWithoutPublication(t *testing.T) {
+	for _, mode := range []string{"active", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+
+			ctx := t.Context()
+			f, branch := newChain(t)
+			p := delivery.Profile{Version: 1, ProjectID: "site", Reviewer: "qa", Publisher: "ops", Chain: &delivery.ChainPolicy{BaseCommit: branch.initial}, Steps: []delivery.Step{{Kind: "merge", Ref: "work", Target: branch.repo}}}
+			s := delivery.Service{StateDir: filepath.Join(t.TempDir(), "state")}
+			gate, err := delivery.NewGate(s.StateDir, p)
+			must(t, err)
+			a := f.open(t, gate)
+			f.until(t, "delivering")
+			c, g := a.Claim, a.Git
+			plan, err := p.ForVerified(c.AttemptID, g.Commit, g.Result.Tree)
+			must(t, err)
+			review := delivery.AcceptanceOrder{Order: delivery.Order{ID: c.AttemptID, ProjectID: c.ProjectID, Owner: p.Reviewer, SHA256: g.Result.SHA256, ExpiresAt: a.Due}, TaskID: c.TaskID, AttemptID: c.AttemptID}
+			_, err = s.Review(plan, review, p.Reviewer, filepath.Join(a.Workspace, "result.patch"), true, "verified")
+			must(t, err)
+			event := delivery.ReviewClosure{OrderID: delivery.OfficeReviewID(c.AttemptID), Actor: "coder", State: "rejected", At: time.Now().UTC()}
+			_, err = s.CloseReview(p, review, event)
+			must(t, err)
+			f.open(t, gate)
+			interrupted := f.until(t, "interrupted")
+			var port *expiredReviewPort
+			if mode == "expired" {
+				lookup, err := f.remote.Lookup(ctx, c.Key, c.Generation, c.AttemptID)
+				must(t, err)
+				port = &expiredReviewPort{Execution: f.remote, grant: *lookup.Grant}
+				f.w.provisioner.execution = port
+				wait := &deliveryWait{done: make(chan []st.Receipt, 1), cancel: func() {}}
+				f.w.supervisor.deliveries[c.AttemptID] = wait
+				must(t, f.w.tick(ctx))
+				if interrupted.Stage != "interrupted" {
+					t.Fatal("closed while renewal was in flight")
+				}
+				wait.done <- nil
+			}
+			savedFence := interrupted.Git.Fence
+			interrupted.Git.Fence = "foreign"
+			must(t, f.w.tick(ctx))
+			f.statuses(t, "running", "blocked")
+			if interrupted.Stage != "interrupted" || f.remote.calls != 0 {
+				t.Fatal("failed a foreign attempt")
+			}
+			interrupted.Git.Fence = savedFence
+			interrupted.NextCheck = time.Time{}
+			must(t, f.w.save())
+			if mode == "active" {
+				f.open(t, gate)
+			}
+			pending := f.until(t, "closing-review")
+			final, err := f.w.ports.Reports.Get(ctx, c.ProjectID, "final-"+c.AttemptID)
+			must(t, err)
+			if final.Verification != "blocked" || len(final.Receipts) != 3 || final.Receipts[2].OperationID != event.OrderID || final.Receipts[2].Status != "failed" {
+				t.Fatal(final)
+			}
+			must(t, f.w.tick(ctx))
+			if f.remote.calls != 1 || mode == "expired" && port.writes != 1 {
+				t.Fatal("missing Finish")
+			}
+			pending.NextCheck = time.Time{}
+			must(t, f.w.save())
+			f.open(t, gate)
+			f.until(t, "closed")
+			f.statuses(t, "failed", "blocked")
+			if f.remote.calls != 1 || f.w.Status().Reserved != 0 || chainGit(t, branch.repo, "rev-parse", "work") != branch.initial {
+				t.Fatal("replayed Finish, held slot or moved branch")
+			}
+		})
+	}
+}
+
+// An unknown result by itself cannot authorize cleanup. This port exposes
+// proof only for the expired grant, then loses the failed-only write reply.
+type expiredReviewPort struct {
+	ts.Execution
+	grant  ts.Grant
+	writes int
+}
+
+func (p *expiredReviewPort) Lookup(ctx context.Context, key ts.Key, generation uint64, attempt string) (ts.Resolution, error) {
+	r, err := p.Execution.Lookup(ctx, key, generation, attempt)
+	if err == nil && r.Status == "active" {
+		return ts.Resolution{Status: "unknown"}, nil
+	}
+	return r, err
+}
+func (p *expiredReviewPort) InterruptedOutcome(ctx context.Context, c ts.Claim, fence string) (*ts.Outcome, error) {
+	if p.grant.Claim != c || p.grant.Fence != fence {
+		return nil, ts.ErrState
+	}
+	r, err := p.Execution.Lookup(ctx, c.Key, c.Generation, c.AttemptID)
+	return r.Outcome, err
+}
+func (p *expiredReviewPort) FailInterrupted(ctx context.Context, w ts.Write, c ts.Claim, fence string) (ts.Task, error) {
+	if p.grant.Claim != c || p.grant.Fence != fence {
+		return ts.Task{}, ts.ErrState
+	}
+	p.writes++
+	return p.Execution.Finish(ctx, w, p.grant, ts.Outcome{Status: "failed", ReportID: w.IdempotencyKey})
 }

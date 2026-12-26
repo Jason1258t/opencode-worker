@@ -79,6 +79,9 @@ func (g *Gate) Check(ctx context.Context, project, task, attempt, sha string) ([
 		}
 	}
 	n, err := r.confirmations(p, task, attempt, sha)
+	if err == nil && r.Closure != nil {
+		return nil, ErrDenied
+	}
 	if err != nil || n == 0 {
 		return nil, err
 	}
@@ -126,6 +129,9 @@ func (g *Gate) Check(ctx context.Context, project, task, attempt, sha string) ([
 func (r Record) confirmations(p Profile, task, attempt, sha string) (int, error) {
 	if err := r.validateReview(p, task, attempt, sha); err != nil {
 		return 0, err
+	}
+	if r.Closure != nil && (p.Chain == nil || r.Delivery != nil || !r.Closure.valid(r.Decision)) {
+		return 0, ErrConflict
 	}
 	o := r.Delivery
 	if o == nil {
@@ -255,4 +261,21 @@ func (r Record) confirmedPrefix(p Profile) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// HasAttempt reports any review in this journal, including terminal reviews.
+// Absence alone is not proof that a process never ran or a write never began.
+func (g *Gate) HasAttempt(ctx context.Context, project, attempt string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if g == nil || g.identity == "" || g.profile.ProjectID != project || !id.MatchString(attempt) {
+		return false, ErrDenied
+	}
+	records, err := g.readJournal(ctx, attempt)
+	if err != nil {
+		return false, err
+	}
+	_, found := records[attempt]
+	return found, ctx.Err()
 }

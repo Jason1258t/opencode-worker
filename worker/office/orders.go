@@ -212,7 +212,7 @@ func (x *session) step(r Request) (*Order, error) {
 		return nil, ErrDenied
 	}
 	if !x.at.Before(o.Deadline) && r.Action != "cancel" && r.Action != "unknown" && r.Action != "reconcile" && r.Action != "rollback" &&
-		!(o.State == "submitted" && (r.Action == "approve" || r.Action == "reject") && o.Kind != "review") {
+		!(o.State == "submitted" && o.Kind != "review" && (r.Action == "reject" || r.Action == "approve" && o.Kind != "acceptance")) {
 		return nil, ErrExpired
 	}
 	if len(r.Text) > 4096 || (r.Evidence != "" && !refPattern.MatchString(r.Evidence)) {
@@ -303,7 +303,7 @@ func (x *session) step(r Request) (*Order, error) {
 		}
 		next = "rejected"
 	case "cancel":
-		if o.State != "issued" && o.State != "running" && !(o.Kind == "review" && o.State == "submitted") {
+		if o.State != "issued" && o.State != "running" && !(o.State == "submitted" && (o.Kind == "review" || o.Kind == "acceptance" && !x.at.Before(o.Deadline))) {
 			return nil, ErrConflict
 		}
 		if !validText(r.Text, 4096) {

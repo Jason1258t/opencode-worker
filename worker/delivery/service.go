@@ -78,6 +78,7 @@ type Decision struct {
 }
 
 type Record struct {
+	Closure  *ReviewClosure `json:"closure,omitempty"`
 	Steps    []Step         `json:"steps"`
 	Decision Decision       `json:"decision"`
 	Delivery *DeliveryOrder `json:"delivery,omitempty"`
@@ -200,6 +201,9 @@ func (s Service) Review(p Profile, o AcceptanceOrder, actor, path string, accept
 			d.Check = p.patchCheck()
 			d.Proof = r.Decision.Proof
 		}
+		if r.Closure != nil {
+			return ErrDenied
+		}
 		if r.Decision.Order.ID != "" {
 			d.At = r.Decision.At
 			if !equal(d, r.Decision) {
@@ -286,7 +290,7 @@ func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, pat
 	}
 	return s.withRecord(p.ProjectID, o.AcceptanceID, func(r *Record, save func() error) error {
 		d := r.Decision
-		if !d.Accepted || d.ProfileSHA256 != p.fingerprint() || !slices.Equal(r.Steps, p.Steps) || d.Order.SHA256 != o.SHA256 || d.Order.Owner != p.Reviewer {
+		if r.Closure != nil || !d.Accepted || d.ProfileSHA256 != p.fingerprint() || !slices.Equal(r.Steps, p.Steps) || d.Order.SHA256 != o.SHA256 || d.Order.Owner != p.Reviewer {
 			return ErrDenied
 		}
 		expires := o.ExpiresAt

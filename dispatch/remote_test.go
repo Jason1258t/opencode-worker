@@ -47,13 +47,9 @@ func (h *simulatedGitHub) Inspect(_ context.Context, r delivery.Request) (string
 	return "", nil
 }
 
-func TestRemoteChainDispatchRestart(t *testing.T) {
-	nc, restart := brokertest.Start(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
-	defer cancel()
-	bus, err := exchange.Open(ctx, nc, "site", "delivery")
-	check(t, err)
-	d, src, _, _ := fixture(t)
+func chainFixture(t *testing.T) (*Dispatcher, *fixtureSource, office.Config, delivery.Profile, func() *Dispatcher) {
+	t.Helper()
+	d, src, _, reopen := fixture(t)
 	work := t.TempDir()
 	run := func(args ...string) string {
 		t.Helper()
@@ -87,6 +83,17 @@ func TestRemoteChainDispatchRestart(t *testing.T) {
 		{Kind: "branch", Target: repo, Ref: "forge/test"},
 		{Kind: "pull_request", Target: repo, Ref: "forge/test"},
 	}
+	return d, src, roster, p, reopen
+}
+
+func TestRemoteChainDispatchRestart(t *testing.T) {
+	nc, restart := brokertest.Start(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+	defer cancel()
+	bus, err := exchange.Open(ctx, nc, "site", "delivery")
+	check(t, err)
+	d, src, roster, p, _ := chainFixture(t)
+	c := &src.items[0]
 	remote := &simulatedGitHub{}
 	open := func() {
 		d, err = New(d.policy, roster, p, d.service.StateDir, src, d.store)
