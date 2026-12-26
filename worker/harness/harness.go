@@ -100,7 +100,15 @@ func (c Config) prepare(home string) (*exec.Cmd, error) {
 			paths = append(paths, p)
 		}
 	}
-	env := []string{"PATH=" + strings.Join(paths, string(os.PathListSeparator)), "HOME=" + home, "TMPDIR=" + home, "TERM=dumb", "NO_COLOR=1",
+	tmp := home
+	if c.Isolate && c.ID == "codex" {
+		// Codex refuses to install its helpers when CODEX_HOME is under TMPDIR.
+		tmp = filepath.Join(home, "tmp")
+		if err := os.Mkdir(tmp, 0700); err != nil {
+			return nil, err
+		}
+	}
+	env := []string{"PATH=" + strings.Join(paths, string(os.PathListSeparator)), "HOME=" + home, "TMPDIR=" + tmp, "TERM=dumb", "NO_COLOR=1",
 		"XDG_CACHE_HOME=" + home + "/cache", "XDG_CONFIG_HOME=" + home + "/config", "XDG_DATA_HOME=" + home + "/data", "XDG_STATE_HOME=" + home + "/state"}
 	key := "FS_HARNESS_KEY=" + c.APIKey
 	var args []string
@@ -221,7 +229,7 @@ func Run(ctx context.Context, c Config, prompt string, stdout, stderr io.Writer)
 			}
 			cmd.Env = clientEnv
 		}
-		if err := isolate(cmd, base, home, ""); err != nil {
+		if err := isolate(cmd, base, home, "", c.ID); err != nil {
 			return err
 		}
 	}

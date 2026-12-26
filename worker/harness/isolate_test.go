@@ -16,6 +16,11 @@ import (
 )
 
 func TestIsolation(t *testing.T) {
+	for _, id := range []string{"claude-code", "codex", "deepseek"} {
+		t.Run(id, func(t *testing.T) { checkIsolation(t, id) })
+	}
+}
+func checkIsolation(t *testing.T, id string) {
 	var calls atomic.Int32
 	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); fmt.Fprint(w, "RELAY") }))
 	defer good.Close()
@@ -49,9 +54,13 @@ echo SAFE
 	if err := os.Symlink(filepath.Join(outside, "other"), filepath.Join(c.Dir, "link")); err != nil {
 		t.Fatal(err)
 	}
-	c.ID = "claude-code"
+	c.ID = id
 	c.Format = messages
 	c.BaseURL = good.URL
+	if id != "claude-code" {
+		c.Format = responses
+		c.BaseURL += "/v1"
+	}
 	c.Isolate = true
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

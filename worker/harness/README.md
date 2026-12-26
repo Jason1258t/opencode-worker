@@ -51,10 +51,10 @@ FORGE_TEST_HARNESSES=1 sandbox-exec -p '(version 1) (allow default) (deny networ
 
 Тест `TestIsolation` проверяет чтение и запись внутри рабочей области, отказ для соседнего проекта, конфигурации пользователя и выхода по символьной ссылке, фильтрацию переменных, доступ к выделенному порту и запрет другого порта. На других ОС тест ожидает отказ до запуска.
 
-Включённую изоляцию проверяли с OpenCode на всех трёх протоколах и Claude Code на Messages. На машине проверки npm-версия dsh требует внешние зависимости Node, а Codex при старте требует доступ к управляемым настройкам macOS. В строгом режиме эти две конфигурации пока не работают. Ослабление разрешений для обхода отказов не предусмотрено.
+Включённую изоляцию проверяли с OpenCode на всех трёх протоколах, Claude Code на Messages и Codex на Responses. Codex использует отдельный TMPDIR внутри временного CODEX_HOME. Для синхронизации управляемой политики доступны только две службы cfprefsd (agent, daemon) и чтение apple.cfprefs.<uid>v1 и apple.cfprefs.daemonv1. Доступ к файлам настроек пользователя и общее разрешение user-preference-read не выдаются. При отказе ОС синхронизировать политику запуск завершается до вызова модели.
 
 Для повторения из worker выполните команду без внешней обёртки sandbox-exec. Системные профили применяются к запущенным CLI самим адаптером.
 
 ```sh
-FORGE_TEST_HARNESSES=1 FORGE_TEST_ISOLATE=1 go test -count=1 -v -run='TestLocalCLI/(opencode|claude-code)' ./harness
+FORGE_TEST_HARNESSES=1 FORGE_TEST_ISOLATE=1 go test -count=1 -v -run='TestLocalCLI/(opencode|claude-code|codex)' ./harness
 ```
