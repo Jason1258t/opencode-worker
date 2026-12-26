@@ -18,7 +18,7 @@ test('рабочая область, смена попытки, файлы и п
   await expect(p.getByText('Поиск подключён.', { exact: false })).toHaveCount(0)
   await shot(p, 'attempt')
   await btn(p, 'Отчёт').click()
-  await expect(p.getByText('Проверка · Ошибка')).toBeVisible()
+  await expect(p.getByRole('region', { name: 'Проверка пакета' })).toContainText('Ошибка')
   await p.getByText('API каталога товаров').click()
   await btn(p, 'Отчёт').click()
   await expect(p.getByText('Не подтверждено')).toBeVisible()

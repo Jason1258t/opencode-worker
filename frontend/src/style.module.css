@@ -803,6 +803,20 @@ pre {
   overflow-wrap: anywhere;
   text-align: left;
 }
+.reportGroup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding-top: 14px;
+  border-top: 1px solid var(--edge);
+}
+.reportGroup .between {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.reportGroup button {
+  max-width: 100%;
+}
 .content ul {
   padding-left: 20px;
 }

@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   ChevronDown,
   ClipboardList,
-  Download,
   FileCheck2,
   Filter,
   History,
@@ -14,9 +13,11 @@ import {
   Search,
   Trash2,
 } from 'lucide-react'
+import { reconcileAttempt, sameAttempt } from './attempt'
 import { api } from './api'
 import { Problem, type Attempt, type S, type Task, type Worker } from './types'
 import { Badge, Connection, ErrorBox, Loading, Modal, phases, Select, states } from './ui'
+import { Report } from './Report'
 import { Session } from './Session'
 import { Roster, WorkerCard, NoWorkers } from './Workers'
 import type { Link } from './stream'
@@ -288,107 +289,6 @@ export function Editor({
     </Modal>
   )
 }
-function Artifact({ file, w }: { file: S['Artifact']; w: string }) {
-  const download = useMutation({
-    mutationFn: async () => {
-      const blob = await api.artifact(w, file.artifactId)
-      const sha = Array.from(
-        new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())),
-        (b) => b.toString(16).padStart(2, '0'),
-      ).join('')
-      if (sha !== file.sha256 || blob.size !== file.sizeBytes)
-        throw new Error('Файл не совпадает с отчётом')
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = file.name
-      a.click()
-      setTimeout(() => URL.revokeObjectURL(a.href), 10000)
-    },
-  })
-  return (
-    <div>
-      <button disabled={!file.available || download.isPending} onClick={() => download.mutate()}>
-        <Download />
-        {file.name} · {file.sizeBytes} Б {!file.available && ' · Недоступен'}
-      </button>
-      <small>SHA-256 · {file.sha256}</small>
-      {download.error && <ErrorBox error={download.error} />}
-    </div>
-  )
-}
-function Report({ a }: { a: Attempt }) {
-  const {
-    data: r,
-    error,
-    refetch,
-  } = useQuery({
-    queryKey: ['report', a.workerId, a.reportId],
-    queryFn: () => api.report(a.workerId, a.reportId!),
-    enabled: !!a.reportId,
-  })
-  if (!a.reportId) return <p className={s.empty}>Для этой попытки пока нет отчёта.</p>
-  if (error) return <ErrorBox error={error} retry={refetch} />
-  if (!r) return <Loading />
-  if (r.attemptId !== a.attemptId || r.reportId !== a.reportId)
-    return <ErrorBox error={new Error('Отчёт другой попытки')} />
-  return (
-    <div className={s.content}>
-      <h2>
-        Проверка ·{' '}
-        {
-          {
-            passed: 'Пройдена',
-            failed: 'Ошибка',
-            unknown: 'Неизвестно',
-            pending: 'Ожидание',
-            blocked: 'Заблокирована',
-          }[r.verification]
-        }
-      </h2>
-      <div>{r.summary}</div>
-      <code>Пакет · {r.packageId ?? 'не указан'}</code>
-      <h3>Доставка</h3>
-      {r.receipts.map((x) => (
-        <div key={x.operationId} className={s.between}>
-          <div>
-            {
-              {
-                branch: 'Ветка',
-                pr: 'Pull request',
-                merge: 'Слияние',
-                release: 'Релиз',
-                deploy: 'Деплой',
-                terminal: 'Закрытие задачи',
-                other: 'Другое',
-              }[x.kind]
-            }{' '}
-            <small>
-              {x.operationId} {x.evidence}
-            </small>
-          </div>
-          <span
-            data-color={x.status === 'confirmed' ? 'green' : x.status === 'failed' ? 'red' : 'orange'}
-          >
-            {
-              {
-                confirmed: 'Подтверждено',
-                failed: 'Ошибка',
-                unknown: 'Не подтверждено',
-                pending: 'Ожидание',
-              }[x.status]
-            }
-          </span>
-        </div>
-      ))}
-      {!r.receipts.length && 'Нет квитанций'}
-      <h3>Файлы</h3>
-      {r.artifacts.map((f) => (
-        <Artifact key={f.artifactId} file={f} w={a.workerId} />
-      ))}
-      {!r.artifacts.length && 'Файлов нет'}
-    </div>
-  )
-}
 function About({ t, open, a }: { t: Task; open: (id: string) => void; a?: Attempt }) {
   return (
     <div className={s.content}>
@@ -444,8 +344,30 @@ export function Detail({
   back: () => void
   workerError: ReactNode
 }) {
-  const task = useQuery({ queryKey: ['task', p, id], queryFn: () => api.task(p, id) })
-  const attempts = useQuery({ queryKey: ['attempts', p, id], queryFn: () => api.attempts(p, id) })
+  const qc = useQueryClient()
+  const task = useQuery({
+    queryKey: ['task', p, id],
+    queryFn: async ({ queryKey }) => {
+      const current = await api.task(p, id)
+      const last = qc.getQueryData<Task>(queryKey)
+      return last &&
+        last.projectId === current.projectId &&
+        last.taskId === current.taskId &&
+        BigInt(last.revision) > BigInt(current.revision)
+        ? last
+        : current
+    },
+  })
+  const key = (a: Attempt) => a.workerId + '/' + a.attemptId
+  const attempts = useQuery({
+    queryKey: ['attempts', p, id],
+    queryFn: async ({ queryKey }) => {
+      const page = await api.attempts(p, id)
+      const last = qc.getQueryData<S['AttemptPage']>(queryKey)
+      const previous = new Map(last?.items.map((a) => [key(a), a]))
+      return { ...page, items: page.items.map((a) => reconcileAttempt(previous.get(key(a)), a)) }
+    },
+  })
   const [choice, choose] = useState('')
   const [session, switchSession] = useState('')
   const [tab, go] = useState<string>()
@@ -456,22 +378,27 @@ export function Detail({
     : (attempts.data?.items ?? [])
         .filter((a) => a.projectId === p && a.taskId === id)
         .sort((a, b) => b.generation - a.generation)
-  const key = (a: Attempt) => a.workerId + '/' + a.attemptId
   const selected = list.find((a) => key(a) === choice) ?? list[0]
   const attempt = useQuery({
-    queryKey: ['attempt', selected?.workerId, selected?.attemptId],
-    queryFn: () => api.attempt(selected.workerId, selected.attemptId),
+    queryKey: [
+      'attempt',
+      selected?.workerId,
+      selected?.attemptId,
+      p,
+      id,
+      selected?.generation,
+      selected?.taskRevision,
+    ],
+    queryFn: async ({ queryKey }) => {
+      const current = await api.attempt(selected.workerId, selected.attemptId)
+      return reconcileAttempt(qc.getQueryData<Attempt>(queryKey), current)
+    },
     enabled: !!selected,
   })
   const data = attempt.data
   const a =
-    data &&
-    selected &&
-    !attempt.error &&
-    data.taskId === id &&
-    data.projectId === p &&
-    key(data) === key(selected)
-      ? data
+    data && selected && !attempt.error && sameAttempt(selected, data)
+      ? reconcileAttempt(selected, data)
       : undefined
   const sid = a?.sessionIds.find((x) => x === session) ?? a?.sessionIds.at(-1)
   const w = workers.find((x) => x.workerId === a?.workerId)
@@ -495,7 +422,6 @@ export function Detail({
   const visible = tab ?? (selected ? 'session' : 'about')
   const refresh = useRefresh(p)
   const queue = useMutation({ mutationFn: api.queue, onSuccess: (v) => refresh(v) })
-  const qc = useQueryClient()
   const del = useMutation({
     mutationFn: api.remove,
     onSuccess: () => {
@@ -585,7 +511,8 @@ export function Detail({
               >
                 {list.map((x, i) => (
                   <option key={key(x)} value={key(x)}>
-                    Попытка {list.length - i} · {phases[x.status]} · {x.attemptId}
+                    Попытка {list.length - i} · {phases[x === selected && a ? a.status : x.status]} ·{' '}
+                    {x.attemptId}
                   </option>
                 ))}
               </Select>
@@ -622,7 +549,7 @@ export function Detail({
         ) : !a ? (
           <p className={s.empty}>Данные попытки не совпадают</p>
         ) : visible === 'report' ? (
-          <Report a={a} key={key(a)} />
+          <Report a={a} task={t} key={key(a)} />
         ) : sid ? (
           <Session
             key={key(a) + '/' + sid + '/' + (w?.epoch ?? '') + '/' + a.status}

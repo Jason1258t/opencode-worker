@@ -37,11 +37,13 @@ export function useStream(
   cursor: string | undefined,
   receive: (f: Frame) => void,
   refresh: () => Promise<string | undefined>,
+  onResume?: () => void,
 ) {
   const [status, set] = useState<Link>('Подключение')
   const [retry, setRetry] = useState(0)
   const change = useEffectEvent(receive)
   const reset = useEffectEvent(refresh)
+  const resume = useEffectEvent(() => onResume?.())
   const key = JSON.stringify(scope)
   const budget = useRef({ key, failures: 0, resets: 0, denied: false, force: false })
   // Replacing a snapshot may also change the cursor. Keep one retry budget per scope.
@@ -58,6 +60,7 @@ export function useStream(
     let after = cursor,
       version = 0,
       ready = false,
+      reconnecting = false,
       needsSnapshot = state.force === true
     state.force = false
     let disconnect: (() => void) | undefined, timer: number
@@ -78,6 +81,7 @@ export function useStream(
         set('Нет связи')
         return
       }
+      reconnecting = true
       set('Переподключение')
       timer = window.setTimeout(start, policy.backoff(state.failures++))
     }
@@ -98,6 +102,7 @@ export function useStream(
           if (!snapshot) return broken()
           after = snapshot
           needsSnapshot = false
+          reconnecting = false
         }
         set('Подключение')
         const api = await connect()
@@ -123,6 +128,10 @@ export function useStream(
               clearTimeout(timer)
               ready = true
               set('На связи')
+              if (reconnecting) {
+                reconnecting = false
+                resume()
+              }
               timer = window.setTimeout(() => {
                 state.failures = 0
                 state.resets = 0

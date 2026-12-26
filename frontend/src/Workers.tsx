@@ -189,6 +189,10 @@ export function WorkerCard({
     for (const k of ['workers', 'attempts']) void qc.invalidateQueries({ queryKey: [k] })
     for (const k of ['attempt', 'report', 'command']) void qc.invalidateQueries({ queryKey: [k, id] })
   }
+  function reconcile() {
+    refresh()
+    if (a) void qc.invalidateQueries({ queryKey: ['task', a.projectId, a.taskId] })
+  }
   const link = useStream(
     { workerId: id },
     query.data?.cursor,
@@ -197,10 +201,11 @@ export function WorkerCard({
       void query.refetch()
     },
     async () => {
-      refresh()
       const r = await query.refetch()
+      if (r.isSuccess) reconcile()
       return r.isSuccess ? r.data.cursor : undefined
     },
+    reconcile,
   )
   if (query.error) return <ErrorBox error={query.error} retry={query.refetch} />
   if (!query.data) return <Loading />
