@@ -35,11 +35,11 @@ type deliveryRead struct {
 }
 
 // Called with w.mu held. Never consume a result intended for pollDelivery.
-func (w *Worker) deliveryRead(a *attempt, project string) (deliveryRead, bool) {
+func (w *Worker) deliveryRead(a *attempt, project string, binding projectBinding) (deliveryRead, bool) {
 	c, g := a.Claim, a.Git
 	if c.ProjectID != project || c.WorkerID != w.cfg.Worker.ID || a.Stage != "delivering" ||
-		a.Status != "delivering" || a.Cancel || !a.requiresDelivery() || !a.sameProfile(w) ||
-		!g.matchesBase(w.supervisor.contractor.Commit) || g.Fence == "" || g.Result.Reason != "passed" ||
+		a.Status != "delivering" || a.Cancel || !a.requiresDelivery() || !binding.matches(a) ||
+		!g.matchesBase(binding.contractor.Commit) || g.Fence == "" || g.Result.Reason != "passed" ||
 		!gitOID.MatchString(g.Result.Tree) ||
 		g.Result.SHA256 == "" || g.Result.Size <= 0 || !time.Now().Before(a.Due) ||
 		a.ReportID == "" || a.ReportID != g.PreliminaryID || a.ReportID != a.Outcome.ReportID || len(g.Receipts) != 0 {
@@ -67,14 +67,14 @@ func (w *Worker) pendingDeliveries(ctx context.Context, project string) ([]Deliv
 		w.mu.Unlock()
 		return nil, t.ErrUnavailable
 	}
-	p := w.supervisor.contractor
-	if p == nil || p.ProjectID != project || w.ports.Delivery == nil {
+	binding, ok := w.project(ctx, project)
+	if !ok || binding.gate == nil {
 		w.mu.Unlock()
 		return nil, ErrForbidden
 	}
 	reads := make(map[*attempt]deliveryRead)
 	for _, a := range w.durable.Attempts {
-		if read, ok := w.deliveryRead(a, project); ok {
+		if read, ok := w.deliveryRead(a, project, binding); ok {
 			reads[a] = read
 		}
 	}
@@ -114,12 +114,12 @@ func (w *Worker) pendingDeliveries(ctx context.Context, project string) ([]Deliv
 			continue
 		}
 		// Delivery may already be confirmed before the supervisor polls it.
-		receipts, err := w.ports.Delivery.Check(ctx, project, c.TaskID, c.AttemptID, object.SHA256)
+		receipts, err := binding.gate.Check(ctx, project, c.TaskID, c.AttemptID, object.SHA256)
 		if err != nil || receipts != nil {
 			continue
 		}
 		if read.baseID != "" {
-			base, ok := chainProfile(ctx, w.ports.Delivery, *p, c.AttemptID)
+			base, ok := chainProfile(ctx, binding.gate, *binding.contractor, c.AttemptID)
 			if !ok || base.Commit != read.candidate.BaseCommit || base.Digest() != read.baseID {
 				continue
 			}
@@ -132,12 +132,16 @@ func (w *Worker) pendingDeliveries(ctx context.Context, project string) ([]Deliv
 	if ctx.Err() != nil || w.fault != nil || w.stopping {
 		return nil, t.ErrUnavailable
 	}
+	binding, ok = w.project(ctx, project)
+	if !ok || binding.gate == nil {
+		return nil, ErrForbidden
+	}
 	out := []DeliveryCandidate{}
 	for _, a := range w.durable.Attempts {
 		if !valid[a].After(time.Now()) {
 			continue
 		}
-		if current, ok := w.deliveryRead(a, project); ok && reflect.DeepEqual(current, reads[a]) {
+		if current, ok := w.deliveryRead(a, project, binding); ok && reflect.DeepEqual(current, reads[a]) {
 			out = append(out, current.candidate)
 		}
 	}

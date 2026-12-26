@@ -65,6 +65,9 @@ func (p *Provisioner) scan(ctx context.Context) ([]t.Task, int, error) {
 			return nil, 0, e
 		}
 		for _, item := range items {
+			if item.ProjectID != project.ProjectID {
+				continue
+			}
 			switch item.Status {
 			case "queued":
 				queue = append(queue, item)
@@ -113,7 +116,8 @@ func (w *Worker) tick(ctx context.Context) error {
 	}
 	p.excluded = 0
 	for _, v := range queue {
-		if !w.supervisor.allows(ctx, p.catalog, v.ProjectID) {
+		binding, allowed := w.project(ctx, v.ProjectID)
+		if !allowed {
 			p.excluded++
 			continue
 		}
@@ -121,7 +125,7 @@ func (w *Worker) tick(ctx context.Context) error {
 			break
 		}
 		current, e := p.catalog.Get(ctx, v.Key)
-		if e != nil || current.Status != "queued" || current.Revision != v.Revision || current.Generation != v.Generation {
+		if e != nil || current.Key != v.Key || current.Status != "queued" || current.Revision != v.Revision || current.Generation != v.Generation {
 			continue
 		}
 		eligible := true
@@ -135,7 +139,7 @@ func (w *Worker) tick(ctx context.Context) error {
 		if !eligible {
 			continue
 		}
-		a := w.supervisor.reserve(w, current)
+		a := w.supervisor.reserve(w, current, binding)
 		if a == nil {
 			continue
 		}

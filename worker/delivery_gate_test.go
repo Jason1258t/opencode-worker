@@ -259,7 +259,7 @@ func TestDeliveryWaitRenewsAndStopsWithinBudget(t *testing.T) {
 		w := &Worker{ports: Ports{Delivery: gate}, provisioner: Provisioner{execution: port}}
 		s := Supervisor{deliveries: make(map[string]*deliveryWait)}
 		a := &attempt{Due: time.Now().Add(9 * time.Second), Git: &gitJob{DeliveryID: gate.id}}
-		s.startDelivery(w, a, g)
+		s.startDelivery(w, a, g, gate)
 		if got := <-s.deliveries[g.AttemptID].done; got != nil || time.Now() != a.Due || len(port.writes) != 1 || port.read != 1 {
 			t.Fatal("late success or missed renewal", got, port.writes, port.read, time.Now(), a.Due)
 		}

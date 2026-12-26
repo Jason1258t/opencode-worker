@@ -10,6 +10,7 @@ import (
 
 	st "forge.local/contracts/storage/v1"
 	t "forge.local/contracts/taskservice/v1"
+	"forge.local/worker/config"
 )
 
 type Request struct {
@@ -210,6 +211,11 @@ func (w *Worker) Local(ctx context.Context, q Request) (any, error) {
 		if profile := w.supervisor.contractor; profile != nil && profile.ProjectID == first {
 			actual, e := filepath.EvalSymlinks(q.Root)
 			if e != nil || actual != profile.Repository {
+				return nil, ErrForbidden
+			}
+		} else if dir := w.supervisor.projectsDir; dir != "" {
+			expected, err := config.ProjectRoot(dir, first)
+			if err != nil || expected != q.Root {
 				return nil, ErrForbidden
 			}
 		}

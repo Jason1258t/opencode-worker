@@ -12,12 +12,13 @@ import (
 
 // Supervisor owns slot reservations and live process handles.
 type Supervisor struct {
-	contractor *runner.Profile
-	jobs       map[string]*process
-	deliveries map[string]*deliveryWait
-	limit      int
-	demo       config.Demo
-	enabled    bool
+	projectsDir string
+	contractor  *runner.Profile
+	jobs        map[string]*process
+	deliveries  map[string]*deliveryWait
+	limit       int
+	demo        config.Demo
+	enabled     bool
 }
 type attempt struct {
 	Git                                            *gitJob
@@ -44,9 +45,14 @@ func (s *Supervisor) reserved(list []*attempt) int {
 	}
 	return count
 }
-func (s *Supervisor) reserve(w *Worker, v t.Task) *attempt {
+func (s *Supervisor) reserve(w *Worker, v t.Task, binding projectBinding) *attempt {
 	var prev string
 	for _, a := range w.durable.Attempts {
+		// One active chain per project, including recovery and uncertain Finish.
+		if a.Claim.ProjectID == v.ProjectID && a.Stage != "closed" && a.Stage != "absent" &&
+			(chainEnabled(binding.gate) || a.Git != nil && a.Git.Chain) {
+			return nil
+		}
 		if a.Claim.Key == v.Key && a.Stage != "absent" {
 			if a.Claim.Generation == v.Generation {
 				return nil
@@ -54,10 +60,10 @@ func (s *Supervisor) reserve(w *Worker, v t.Task) *attempt {
 			prev = a.Claim.AttemptID
 		}
 	}
-	a := &attempt{Claim: t.Claim{Key: v.Key, WorkerID: w.cfg.Worker.ID, Generation: v.Generation, ExpectedRevision: v.Revision, AttemptID: "a" + rand.Text()}, Stage: "claim", Status: "preparing", PreviousID: prev, BudgetMS: s.demo.DurationMS, Fail: s.demo.Fail, UnknownDelivery: s.demo.UnknownDelivery}
-	if p := s.contractor; p != nil {
+	a := &attempt{Claim: t.Claim{Key: v.Key, WorkerID: w.cfg.Worker.ID, Generation: v.Generation, ExpectedRevision: v.Revision, AttemptID: "a" + rand.Text()}, Stage: "claim", Status: "preparing", PreviousID: prev}
+	if p := binding.contractor; p != nil {
 		a.Git = &gitJob{ProfileID: p.Digest(), Commit: p.Commit, Isolation: p.Isolation}
-		if gate := w.ports.Delivery; gate != nil {
+		if gate := binding.gate; gate != nil {
 			a.Git.DeliveryID = gate.Identity()
 			a.Git.Chain = chainEnabled(gate)
 			if a.Git.Chain {
@@ -68,6 +74,8 @@ func (s *Supervisor) reserve(w *Worker, v t.Task) *attempt {
 			}
 		}
 		a.BudgetMS = p.TimeoutMS
+	} else {
+		a.BudgetMS, a.Fail, a.UnknownDelivery = s.demo.DurationMS, s.demo.Fail, s.demo.UnknownDelivery
 	}
 	return a
 }
@@ -85,17 +93,25 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		return s.poll(w, a)
 	}
 	if a.Stage == "delivering" && s.deliveries[a.Claim.AttemptID] != nil {
-		return s.pollDelivery(w, a)
+		return s.pollDelivery(ctx, w, a)
 	}
-	if a.Git != nil && a.Git.DeliveryID != "" && a.Stage != "finishing" && !a.sameProfile(w) {
+	if a.Git == nil && s.projectsDir != "" && a.Stage != "finishing" {
 		return a.interrupt(w)
 	}
-	if a.Git != nil && (a.Stage == "claim" || a.Stage == "registering") && (s.contractor == nil || s.contractor.Digest() != a.Git.ProfileID) {
-		if a.Status != "unknown" {
-			a.Status = "unknown"
-			return w.save()
+	var binding projectBinding
+	if a.Git != nil && a.Stage != "finishing" {
+		var ok bool
+		binding, ok = a.binding(ctx, w)
+		if !ok {
+			if a.Git.DeliveryID != "" || s.projectsDir != "" {
+				return a.interrupt(w)
+			}
+			if a.Status != "unknown" {
+				a.Status = "unknown"
+				return w.save()
+			}
+			return nil
 		}
-		return nil
 	}
 	if a.Stage == "running" && !a.Cancel && time.Now().Before(a.Due) {
 		return nil
@@ -121,24 +137,24 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	if a.Git != nil && a.Git.Fence != "" && a.Git.Fence != r.Grant.Fence {
 		return a.hold(w)
 	}
+	if a.Stage == "finishing" {
+		// Finish is idempotent and Lookup has proved the same grant is still active.
+		return a.finish(ctx, w, *r.Grant)
+	}
 	if a.requiresDelivery() {
-		if !a.sameProfile(w) || a.Git.Fence == "" || a.Git.Result.SHA256 == "" || !time.Now().Before(a.Due) {
+		if a.Git.Fence == "" || a.Git.Result.SHA256 == "" || !time.Now().Before(a.Due) {
 			return a.interrupt(w)
 		}
-		if !a.Git.matchesBase(s.contractor.Commit) {
+		if !a.Git.matchesBase(binding.contractor.Commit) {
 			return a.interrupt(w)
 		}
 		if a.Git.Chain && a.Stage != "verifying" && !a.matchesPreliminary(ctx, w) {
 			return a.hold(w)
 		}
 		if a.Stage == "delivering" {
-			s.startDelivery(w, a, *r.Grant)
+			s.startDelivery(w, a, *r.Grant, binding.gate)
 			return nil
 		}
-	}
-	if a.Stage == "finishing" {
-		// Finish is idempotent and Lookup has proved the same grant is still active.
-		return a.finish(ctx, w, *r.Grant)
 	}
 	if a.Stage == "claim" {
 		if w.durable.Paused || !s.enabled {
@@ -165,7 +181,7 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 		var profile runner.Profile
 		if a.Git != nil {
 			var ok bool
-			profile, ok = a.executionProfile(ctx, w)
+			profile, ok = a.executionProfile(ctx, binding)
 			if !ok {
 				return a.interrupt(w)
 			}
@@ -228,8 +244,20 @@ func (s *Supervisor) advance(ctx context.Context, w *Worker, a *attempt) error {
 	return a.finish(ctx, w, *r.Grant)
 }
 func (a *attempt) finish(ctx context.Context, w *Worker, g t.Grant) error {
+	if a.Git == nil && w.supervisor.projectsDir != "" {
+		return a.interrupt(w)
+	}
+	if a.Git != nil {
+		binding, ok := a.binding(ctx, w)
+		if !ok || !a.Git.matchesBase(binding.contractor.Commit) {
+			return a.interrupt(w)
+		}
+	}
 	if a.requiresDelivery() {
-		if !a.sameProfile(w) || !time.Now().Before(a.Due) || !g.ValidUntil.After(time.Now()) ||
+		if a.Git.Fence == "" || a.Git.Result.SHA256 == "" || a.Git.Chain && !a.matchesPreliminary(ctx, w) {
+			return a.hold(w)
+		}
+		if !time.Now().Before(a.Due) || !g.ValidUntil.After(time.Now()) ||
 			!confirmed(a.Claim.AttemptID, a.Git.Receipts) || a.ReportID == a.Git.PreliminaryID {
 			return a.interrupt(w)
 		}
