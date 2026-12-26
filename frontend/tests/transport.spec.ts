@@ -418,3 +418,86 @@ test('report · reconnect replaces a preliminary report on a narrow screen, late
     expect(await element.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2)
   }
 })
+
+test('unresolved command survives restart without blocking a different cancellation', async ({
+  page: p,
+}) => {
+  await mock(p)
+  await p.routeWebSocket('**/api/v1/events', (ws) =>
+    ws.onMessage((m) => ws.send(JSON.stringify({ ...JSON.parse(String(m)), type: 'ready' }))),
+  )
+  const saved = new Map<string, object>()
+  const writes: unknown[] = []
+  const reads: string[] = []
+  let worker = fixture.Snapshot.worker
+  await p.route('**/api/v1/workers/w1/snapshot', (r) =>
+    r.fulfill({ json: { ...fixture.Snapshot, worker } }),
+  )
+  await p.route('**/api/v1/workers/w1/commands**', (r) => {
+    const req = r.request()
+    if (req.method() === 'POST') {
+      const request = req.postDataJSON()
+      writes.push(request)
+      const commandId = 'c' + writes.length
+      const cmd = { ...fixture.Command, request, commandId, status: 'unknown' }
+      saved.set(commandId, cmd)
+      return r.fulfill({ status: 202, json: cmd })
+    }
+    const id = req.url().split('/').pop()!
+    reads.push(id)
+    return r.fulfill({ json: saved.get(id) })
+  })
+  await p.goto(host)
+  const pause = p.getByRole('button', { name: 'Приостановить выдачу' })
+  const cancel = p.getByRole('button', { name: 'Отменить попытку' })
+  await pause.click()
+  await expect(p.getByText(/Исход неизвестен.*c1/)).toBeVisible()
+  await expect(pause).toBeDisabled()
+  worker = { ...worker, epoch: 'boot8' }
+  await p.reload()
+  await expect(p.getByText(/c1.*Прежнее поколение/)).toBeVisible()
+  await expect(cancel).toBeEnabled()
+  await cancel.click()
+  await p.getByRole('button', { name: 'Остановить', exact: true }).click()
+  await expect(p.getByText(/Исход неизвестен.*c2/)).toBeVisible()
+  reads.length = 0
+  await p.reload()
+  await expect(p.getByText(/c1.*Прежнее поколение/)).toBeVisible()
+  await expect(p.getByText(/Исход неизвестен.*c2/)).toBeVisible()
+  await expect(cancel).toBeDisabled()
+  expect(new Set(reads)).toEqual(new Set(['c1', 'c2']))
+  expect(writes).toEqual([
+    { action: 'pause', expectedEpoch: 'boot7' },
+    { action: 'cancelAttempt', expectedEpoch: 'boot8', attemptId: 'a1' },
+  ])
+})
+
+test('legacy cancellation is scoped to its attempt and rejects a different epoch on readback', async ({
+  page: p,
+}) => {
+  await mock(p)
+  await p.routeWebSocket('**/api/v1/events', (ws) =>
+    ws.onMessage((m) => ws.send(JSON.stringify({ ...JSON.parse(String(m)), type: 'ready' }))),
+  )
+  let epoch = 'boot6'
+  const methods: string[] = []
+  await p.route('**/api/v1/workers/w1/commands**', (r) => {
+    methods.push(r.request().method())
+    const request = { action: 'cancelAttempt', expectedEpoch: epoch, attemptId: 'earlier' }
+    return r.fulfill({
+      json: { ...fixture.Command, request, status: epoch === 'boot6' ? 'unknown' : 'applied' },
+    })
+  })
+  await p.goto(host)
+  await p.evaluate(() => localStorage.setItem('forge:api/workers/w1/commands', 'c42'))
+  await p.reload()
+  const cancel = p.getByRole('button', { name: 'Отменить попытку' })
+  await expect(p.getByText(/c42.*earlier.*Прежнее поколение/)).toBeVisible()
+  await expect(cancel).toBeEnabled()
+  epoch = 'boot7'
+  await p.reload()
+  await expect(p.getByRole('alert')).toContainText('Изменилась цель команды')
+  await expect(p.getByText('Применение подтверждено')).toHaveCount(0)
+  await expect(cancel).toBeEnabled()
+  expect(methods.every((method) => method === 'GET')).toBe(true)
+})

@@ -1,3 +1,4 @@
+import { rememberCommand } from './commands'
 import {
   profile,
   repositoryPage,
@@ -165,8 +166,6 @@ export async function send<T>(
   try {
     const result = (await (adapter ?? (await transport)).request(path, write, key)) as T
     verify?.(result)
-    if (path.startsWith('/workers/') && path.endsWith('/commands'))
-      localStorage.setItem('forge:' + mode + path, (result as S['Command']).commandId)
     localStorage.removeItem(slot)
     return result
   } catch (e) {
@@ -185,7 +184,6 @@ export async function send<T>(
 const tasks = (p: string) => '/projects/' + id(p) + '/tasks'
 const task = (p: string, t: string) => tasks(p) + '/' + id(t)
 const worker = (w: string) => '/workers/' + id(w)
-export const commandSlot = (w: string) => 'forge:' + mode + worker(w) + '/commands'
 const repositories = '/repository-profiles'
 async function listRepositoryProfiles() {
   return repositoryPage(await read<RepositoryPage>(repositories))
@@ -298,6 +296,12 @@ export const api = {
   report: (w: string, r: string) => read<S['Report']>(worker(w) + '/reports/' + id(r)),
   artifact: (w: string, a: string) => read<Blob>(worker(w) + '/artifacts/' + id(a) + '/content'),
   submit: (w: string, body: S['CommandRequest']) =>
-    send<S['Command']>(worker(w) + '/commands', { method: 'POST', body }),
-  command: (w: string, c: string) => read<S['Command']>(worker(w) + '/commands/' + id(c)),
+    send<S['Command']>(worker(w) + '/commands', { method: 'POST', body }, undefined, (receipt) =>
+      rememberCommand(w, receipt, body),
+    ),
+  command: async (w: string, c: string) => {
+    const receipt = await read<S['Command']>(worker(w) + '/commands/' + id(c))
+    rememberCommand(w, receipt, c)
+    return receipt
+  },
 }
