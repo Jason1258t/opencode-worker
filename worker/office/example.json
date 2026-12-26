@@ -18,6 +18,7 @@
       "janitor": {"department": "operations", "role": "maintenance"},
       "alice": {"department": "docs", "role": "staff"},
       "bob": {"department": "docs", "role": "staff"},
+      "scout": {"department": "research", "role": "researcher"},
       "librarian": {"department": "knowledge", "role": "curator"},
       "editor": {"department": "knowledge", "role": "publisher"}
     }

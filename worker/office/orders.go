@@ -105,7 +105,10 @@ func (x *session) issue(r Request) (*Order, error) {
 	var sender, receiver string
 	switch r.Kind {
 	case "research":
-		sender, receiver = "staff", "staff"
+		sender, receiver = "staff", "staff" // Preserve peer-to-peer requests.
+		if target.Role == "researcher" {
+			receiver = "researcher"
+		}
 	case "documentation":
 		sender, receiver = "supervisor", "staff"
 	case "capability":
