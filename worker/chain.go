@@ -57,14 +57,14 @@ func chainProfile(ctx context.Context, gate DeliveryGate, original runner.Profil
 
 // A lost session reply must not silently rebase an already registered
 // attempt on a different tip.
-func (a *attempt) executionProfile(ctx context.Context, w *Worker) (runner.Profile, bool) {
-	p := *w.supervisor.contractor
+func (a *attempt) executionProfile(ctx context.Context, binding projectBinding) (runner.Profile, bool) {
+	p := *binding.contractor
 	g := a.Git
 	if !g.Chain {
-		return p, !chainEnabled(w.ports.Delivery) && g.matchesBase(p.Commit)
+		return p, !chainEnabled(binding.gate) && g.matchesBase(p.Commit)
 	}
-	next, ok := chainProfile(ctx, w.ports.Delivery, p, "")
-	if !ok || !a.sameProfile(w) {
+	next, ok := chainProfile(ctx, binding.gate, p, "")
+	if !ok {
 		return runner.Profile{}, false
 	}
 	if g.BaseID == "" {

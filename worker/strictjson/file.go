@@ -11,18 +11,24 @@ import (
 	"unicode/utf8"
 )
 
+const MaxBytes = 64 << 10
+
 func Read(path string, dst any) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	const max = 64 << 10
-	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	data, err := io.ReadAll(io.LimitReader(f, MaxBytes+1))
 	if err != nil {
 		return err
 	}
-	if len(data) > max {
+	return Decode(data, dst)
+}
+
+// Decode applies the same size, encoding and key checks to an already opened input.
+func Decode(data []byte, dst any) error {
+	if len(data) > MaxBytes {
 		return errors.New("JSON input exceeds 64 KiB")
 	}
 	if !utf8.Valid(data) {
@@ -30,7 +36,7 @@ func Read(path string, dst any) error {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err = decoder.Decode(dst); err != nil {
+	if err := decoder.Decode(dst); err != nil {
 		return err
 	}
 	if decoder.Decode(new(any)) != io.EOF {

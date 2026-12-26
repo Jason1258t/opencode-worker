@@ -219,14 +219,17 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 	w.supervisor = Supervisor{
 		limit: c.Worker.MaxContractors, demo: profile.Demo, contractor: profile.Contractor,
 		jobs: make(map[string]*process), deliveries: make(map[string]*deliveryWait),
-		enabled: profile.Contractor != nil || c.DemoEnabled(),
+		projectsDir: profile.ProjectsDir,
+		enabled:     profile.ProjectsDir != "" || profile.Contractor != nil || c.DemoEnabled(),
 	}
 	if profile.Contractor != nil && chainEnabled(ports.Delivery) {
 		if _, ok := ports.Delivery.(chainSource); !ok {
 			return nil, fmt.Errorf("%w: missing chain base provider", ErrConfig)
 		}
 		// Hold the one branch slot through delivery and Finish reconciliation.
-		w.supervisor.limit = 1
+		if profile.ProjectsDir == "" {
+			w.supervisor.limit = 1
+		}
 	}
 	w.provisioner = Provisioner{catalog: ports.Tasks, execution: ports.Tasks}
 	if e = w.tick(ctx); e != nil {
@@ -343,7 +346,7 @@ func (w *Worker) stateView() State {
 		s.Reason = "paused"
 	case !w.supervisor.enabled:
 		s.Reason = "contractor disabled"
-	case w.supervisor.contractor != nil && w.provisioner.excluded > 0:
+	case w.provisioner.excluded > 0:
 		s.Reason = "queued project outside contractor profile"
 	case s.Reserved >= w.supervisor.limit:
 		s.Reason = "at capacity"

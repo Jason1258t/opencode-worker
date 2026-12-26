@@ -53,6 +53,7 @@ type Demo struct {
 	Fail, UnknownDelivery bool
 }
 type Execution struct {
+	ProjectsDir string
 	Demo
 	Contractor *runner.Profile
 	Delivery   *delivery.Gate
@@ -66,6 +67,9 @@ type Module struct {
 }
 
 func (c Config) DemoEnabled() bool {
+	if os.Getenv("FS_PROJECTS_DIR") != "" {
+		return false
+	}
 	defaultDemo := c.Tasks.Driver != "postgres"
 	for _, m := range c.Modules {
 		if m.ID == "contractor" {
@@ -83,6 +87,10 @@ func (c Config) Registry() []Module {
 		{"history", c.History.Driver, "1", "ready", "LogStorage, SessionStorage, TaskReports · private"},
 		{"artifacts", c.Artifacts.Driver, "1", "ready", "BlobStore · private, immutable"},
 		{"demo", "Synthetic Contractor", "1", "ready", "Trusted fixture only · no shell, models or project code"},
+	}
+	if os.Getenv("FS_PROJECTS_DIR") != "" {
+		modules[3] = Module{"contractor", "Git Contractor", "1", "ready", "Per-project profiles, demo disabled"}
+		return append(modules, Module{"delivery", "Delivery verification", "1", "ready", "Project chains require local receipts"})
 	}
 	for _, m := range c.Modules {
 		if m.ID == "contractor" && m.Enabled {
@@ -370,6 +378,12 @@ func (c Config) Doctor(injected bool) (Execution, *tls.Config, error) {
 	profile := Execution{Demo: Demo{Version: 1, DurationMS: 1800}}
 	demo := &profile.Demo
 	var problems []error
+	if dir := os.Getenv("FS_PROJECTS_DIR"); dir != "" {
+		if !trustedRoot(dir) {
+			problems = append(problems, errors.New("FS_PROJECTS_DIR requires a private absolute directory owned by the worker (0700), without symlinks"))
+		}
+		profile.ProjectsDir = dir
+	}
 	for role, driver := range map[string]string{"tasks": c.Tasks.Driver, "history": c.History.Driver, "artifacts": c.Artifacts.Driver} {
 		if (role == "tasks" && (injected || driver == "postgres")) || (role == "artifacts" && driver == "supabase-storage") {
 			continue

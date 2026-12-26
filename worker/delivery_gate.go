@@ -24,11 +24,6 @@ func (a *attempt) requiresDelivery() bool {
 	return a.Git != nil && a.Git.DeliveryID != "" && a.Outcome.Status == "done"
 }
 
-func (a *attempt) sameProfile(w *Worker) bool {
-	p, gate := w.supervisor.contractor, w.ports.Delivery
-	return p != nil && p.Digest() == a.Git.ProfileID && gate != nil && gate.Identity() == a.Git.DeliveryID && chainEnabled(gate) == a.Git.Chain
-}
-
 func (a *attempt) interrupt(w *Worker) error {
 	a.Stage = "interrupted"
 	a.Status = "unknown"
@@ -62,11 +57,11 @@ type deliveryWait struct {
 // Only the supervisor touches the checkpoint. A restart can repeat the read,
 // but never the Contractor or a publication. Stop renewal before the supervisor
 // looks up the current grant for Finish.
-func (s *Supervisor) startDelivery(w *Worker, a *attempt, g t.Grant) {
+func (s *Supervisor) startDelivery(w *Worker, a *attempt, g t.Grant, gate DeliveryGate) {
 	ctx, cancel := context.WithDeadline(context.Background(), a.Due)
 	wait := &deliveryWait{cancel: cancel, done: make(chan []st.Receipt, 1)}
 	s.deliveries[g.AttemptID] = wait
-	exec, gate := w.provisioner.execution, w.ports.Delivery
+	exec := w.provisioner.execution
 	identity, sha := a.Git.DeliveryID, a.Git.Result.SHA256
 	kept := make(chan bool, 1)
 	go func() {
@@ -114,13 +109,13 @@ func checkDelivery(ctx context.Context, exec t.Execution, g t.Grant, gate Delive
 	return nil
 }
 
-func (s *Supervisor) pollDelivery(w *Worker, a *attempt) error {
+func (s *Supervisor) pollDelivery(ctx context.Context, w *Worker, a *attempt) error {
 	id := a.Claim.AttemptID
 	wait := s.deliveries[id]
 	select {
 	case receipts := <-wait.done:
 		delete(s.deliveries, id)
-		if !confirmed(id, receipts) || !a.sameProfile(w) || !time.Now().Before(a.Due) {
+		if _, ok := a.binding(ctx, w); !ok || !confirmed(id, receipts) || !time.Now().Before(a.Due) {
 			return a.interrupt(w)
 		}
 		// Freeze evidence and the new immutable report ID before saving it.

@@ -26,35 +26,14 @@ type gitJob struct {
 	Receipts                            []st.Receipt
 }
 
-func (s *Supervisor) allows(ctx context.Context, c t.Catalog, project string) bool {
-	p := s.contractor
-	if p == nil {
-		return true
-	}
-	if p.ProjectID != project {
-		return false
-	}
-	if local, ok := c.(interface {
-		ProjectRoot(context.Context, string) (string, error)
-	}); ok {
-		root, e := local.ProjectRoot(ctx, project)
-		if e != nil {
-			return false
-		}
-		actual, e := filepath.EvalSymlinks(root)
-		return e == nil && actual == p.Repository
-	}
-	// Remote Catalog exposes no machine-local paths. The trusted profile binds them.
-	return true
-}
-
 type process struct {
 	cancel context.CancelFunc
 	done   chan runner.Result
 }
 
 func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.Grant, p runner.Profile) error {
-	if s.contractor == nil || a.Git.ProfileID != s.contractor.Digest() || !s.allows(ctx, w.ports.Tasks, a.Claim.ProjectID) {
+	binding, ok := a.binding(ctx, w)
+	if !ok {
 		return a.hold(w)
 	}
 	card, e := w.ports.Tasks.Get(ctx, a.Claim.Key)
@@ -91,10 +70,17 @@ func (s *Supervisor) launch(ctx context.Context, w *Worker, a *attempt, grant t.
 	}()
 	var confirm func(context.Context) bool
 	if a.Git.Chain {
-		original, gate, id := *s.contractor, w.ports.Delivery, a.Git.DeliveryID
+		original, gate, id := *binding.contractor, binding.gate, a.Git.DeliveryID
 		confirm = func(ctx context.Context) bool {
 			current, ok := chainProfile(ctx, gate, original, "")
-			return ok && gate.Identity() == id && current.Digest() == p.Digest()
+			if !ok || gate.Identity() != id || current.Digest() != p.Digest() {
+				return false
+			}
+			if s.projectsDir != "" {
+				fresh, valid := w.project(ctx, original.ProjectID)
+				return valid && fresh.contractor.Digest() == original.Digest() && fresh.gate != nil && fresh.gate.Identity() == id
+			}
+			return true
 		}
 	}
 	go func() {
