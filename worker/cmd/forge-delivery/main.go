@@ -21,7 +21,8 @@ import (
 const usage = `forge-delivery accept|reject -state DIR -profile FILE -order FILE -actor NAME -package FILE -reason TEXT
 forge-delivery deliver -state DIR -profile FILE -order FILE -actor NAME -package FILE
 forge-delivery reconcile -state DIR -profile FILE -order FILE -actor NAME
-forge-delivery status -state DIR -project ID -acceptance ID`
+forge-delivery status -state DIR -project ID -acceptance ID
+For remote release add -release-endpoint URL [-release-token-env NAME] to deliver and reconcile.`
 
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -120,6 +121,7 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 	flags.SetOutput(diagnostic)
 	flags.Usage = func() { fmt.Fprintln(diagnostic, usage) }
 	var state, profile, order, actor, path, reason, project, acceptance string
+	var endpoint, tokenEnv string
 	flags.StringVar(&state, "state", "", "private journal directory")
 	switch args[0] {
 	case "status":
@@ -134,6 +136,9 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 		}
 		if args[0] == "accept" || args[0] == "reject" {
 			flags.StringVar(&reason, "reason", "", "review reason")
+		} else {
+			flags.StringVar(&endpoint, "release-endpoint", "", "trusted release service URL")
+			flags.StringVar(&tokenEnv, "release-token-env", "", "name of release token variable")
 		}
 	default:
 		flags.Usage()
@@ -168,6 +173,10 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 		}
 		result, err = service.Review(p, o, actor, path, args[0] == "accept", reason)
 	case "deliver", "reconcile":
+		if err = configureRelease(service, p, endpoint, tokenEnv); err != nil {
+			fmt.Fprintln(diagnostic, err)
+			return 4
+		}
 		var o delivery.DeliveryOrder
 		if err = decode(order, &o); err != nil {
 			fmt.Fprintln(diagnostic, err)
@@ -201,4 +210,33 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 	default:
 		return 1
 	}
+}
+
+// Validate the operator's opt-in before any earlier local step can run.
+func configureRelease(s delivery.Service, p delivery.Profile, endpoint, tokenEnv string) error {
+	var remoteTarget string
+	for _, step := range p.Steps {
+		if step.Kind == "release" && strings.Contains(step.Target, "://") {
+			remoteTarget = step.Target
+		}
+	}
+	if endpoint != remoteTarget {
+		return errors.New("release URL must match explicit -release-endpoint")
+	}
+	if endpoint == "" && tokenEnv == "" {
+		return nil
+	}
+	token := ""
+	if tokenEnv != "" {
+		token = os.Getenv(tokenEnv)
+		if token == "" {
+			return errors.New("release credential unavailable")
+		}
+	}
+	remote, err := delivery.NewHTTPRelease(endpoint, token)
+	if err != nil {
+		return err
+	}
+	s.Adapters["release"] = remote
+	return nil
 }

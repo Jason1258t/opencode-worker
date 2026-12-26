@@ -42,7 +42,7 @@ func setup(t *testing.T, steps ...Step) fixture {
 	must(t, os.WriteFile(path, []byte(payload), 0600))
 	expires := time.Now().UTC().Add(time.Hour)
 	sha := sum([]byte(payload))
-	p := Profile{1, "site", "qa", "ops", steps}
+	p := Profile{Version: 1, ProjectID: "site", Reviewer: "qa", Publisher: "ops", Steps: steps}
 	review := AcceptanceOrder{Order{"a1", "site", "qa", expires, sha}, "task", "attempt"}
 	order := DeliveryOrder{Order{"d1", "site", "ops", expires, sha}, "a1", nil}
 	for _, step := range steps {
@@ -373,7 +373,7 @@ func TestCrashBetweenGitWriteAndReceipt(t *testing.T) {
 		child := Service{filepath.Join(dir, "journal"), map[string]Adapter{"branch": crashAfterRef{}}}
 		saved, err := child.Status("site", "a1")
 		must(t, err)
-		p := Profile{1, "site", "qa", "ops", saved.Steps}
+		p := Profile{Version: 1, ProjectID: "site", Reviewer: "qa", Publisher: "ops", Steps: saved.Steps}
 		o := DeliveryOrder{Order{"d1", "site", "ops", saved.Decision.Order.ExpiresAt, saved.Decision.Order.SHA256}, "a1", []string{"branch"}}
 		_, err = child.Deliver(t.Context(), p, o, "ops", filepath.Join(dir, "input"))
 		t.Fatalf("child did not exit inside Apply: %v", err)
