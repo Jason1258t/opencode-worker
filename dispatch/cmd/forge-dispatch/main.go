@@ -151,17 +151,25 @@ func session(ctx context.Context, address, token, project string, d *dispatch.Di
 	}
 	fmt.Fprintln(os.Stderr, "forge-dispatch: connected", project)
 	ctx, stop := context.WithCancel(ctx)
-	receiveBudget, pollBudget := 30*time.Second, 20*time.Second
+	const wait = 30 * time.Second
+	pollBudget := 20 * time.Second
+	take := func() error {
+		work, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+		return bus.Take(work, "delivery", d)
+	}
 	if d.RemoteChain() {
-		receiveBudget, pollBudget = 90*time.Second, 90*time.Second
+		const processing = 90 * time.Second
+		pollBudget = processing
+		take = func() error {
+			return bus.TakeWithTimeouts(ctx, "delivery", d, wait, processing)
+		}
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil && nc.IsConnected() {
-			work, cancel := context.WithTimeout(ctx, receiveBudget)
-			err := bus.Take(work, "delivery", d)
-			cancel()
+			err := take()
 			if err != nil && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				fmt.Fprintln(os.Stderr, "forge-dispatch:", project, "delivery requires reconciliation")
 				select {

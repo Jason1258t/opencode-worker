@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -181,11 +182,36 @@ type Readiness interface {
 // Take processes one message. Unacknowledged messages return to this inbox.
 // If progress becomes uncertain, only a destination receipt can finish it.
 func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
+	return b.take(ctx, dept, d, 0, 0)
+}
+
+// TakeWithTimeouts bounds the pull and processing separately. Neither budget
+// extends ctx. Only read-only reconciliation can run after an order expires.
+func (b *Bus) TakeWithTimeouts(ctx context.Context, dept string, d Destination, wait, processing time.Duration) error {
+	if wait <= 0 || processing <= 0 {
+		return ErrInvalid
+	}
+	return b.take(ctx, dept, d, wait, processing)
+}
+
+func (b *Bus) take(ctx context.Context, dept string, d Destination, wait, processing time.Duration) error {
 	c := b.routes[dept]
 	if c == nil || d == nil {
 		return ErrInvalid
 	}
-	msg, err := c.Next(js.FetchContext(ctx))
+	pull := ctx
+	cancelPull := func() {}
+	if wait > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pull, cancelPull = context.WithTimeout(ctx, wait)
+	}
+	msg, err := c.Next(js.FetchContext(pull))
+	cancelPull()
+	if processing > 0 && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	// JetStream may expire an idle pull just before the local deadline.
 	// Only normalize the initial read, never a timeout after receipt.
 	if errors.Is(err, nats.ErrTimeout) {
@@ -193,6 +219,24 @@ func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
 	}
 	if err != nil {
 		return err
+	}
+	stopProgress := func() {}
+	if processing > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, processing)
+		defer cancel()
+		if processing >= b.retry {
+			stopProgress = progress(ctx, msg, b.retry)
+			defer stopProgress()
+		}
+	}
+	ack := func() error {
+		stopProgress()
+		return msg.DoubleAck(ctx)
+	}
+	nak := func(delay time.Duration) error {
+		stopProgress()
+		return msg.NakWithDelay(delay)
 	}
 	var o Order
 	if json.Unmarshal(msg.Data(), &o) != nil || o.To != dept || !b.valid(o) || msg.Subject() != b.prefix+dept {
@@ -203,7 +247,7 @@ func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
 	if errors.Is(err, js.ErrKeyNotFound) && !time.Now().Before(o.Deadline) {
 		// The maximum execution window has elapsed, even if the worker was
 		// offline beyond the receipt horizon. Never reconstruct an execution.
-		return errors.Join(ErrUncertain, msg.DoubleAck(ctx))
+		return errors.Join(ErrUncertain, ack())
 	}
 	if err != nil {
 		return err
@@ -211,22 +255,33 @@ func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
 	if state.Digest != hash {
 		return ErrConflict
 	}
+	work := ctx
 	switch state.State {
 	case "done", "expired":
-		return msg.DoubleAck(ctx)
+		return ack()
 	case "pending":
 		if !time.Now().Before(o.Deadline) {
 			if _, err = b.markers.Update(ctx, key(o.ID), marker(o, hash, "expired", ""), rev); err != nil {
 				return err
 			}
-			return msg.DoubleAck(ctx)
+			return ack()
+		}
+		var cancel context.CancelFunc
+		work, cancel = context.WithDeadline(ctx, o.Deadline)
+		defer cancel()
+		ready := ctx
+		if processing > 0 {
+			ready = work
 		}
 		if check, ok := d.(Readiness); ok {
-			if e := check.Ready(ctx, o); e != nil {
-				return errors.Join(e, msg.NakWithDelay(min(b.retry, time.Second)))
+			if e := check.Ready(ready, o); e != nil {
+				return errors.Join(e, nak(min(b.retry, time.Second)))
 			}
 		}
-		rev, err = b.markers.Update(ctx, key(o.ID), marker(o, hash, "unknown", ""), rev)
+		if err := ready.Err(); err != nil {
+			return err
+		}
+		rev, err = b.markers.Update(ready, key(o.ID), marker(o, hash, "unknown", ""), rev)
 		if err != nil {
 			return err
 		}
@@ -236,24 +291,50 @@ func (b *Bus) Take(ctx context.Context, dept string, d Destination) error {
 	}
 	var proof string
 	if state.State == "pending" {
-		work, cancel := context.WithDeadline(ctx, o.Deadline)
-		defer cancel()
 		if work.Err() != nil {
 			return work.Err()
 		}
 		proof, err = d.Run(work, o)
+		if processing > 0 && err == nil {
+			// A late return must be reconciled, even if Run ignored cancellation.
+			err = work.Err()
+		}
 	} else {
 		proof, err = d.Lookup(ctx, o)
 		if err == ErrRejected && proof == "" {
 			// Preserve the unknown marker so duplicates cannot rerun the effect.
-			return msg.DoubleAck(ctx)
+			return ack()
 		}
 	}
 	if err != nil || !ref.MatchString(proof) {
-		return errors.Join(ErrUncertain, err, msg.NakWithDelay(b.retry))
+		return errors.Join(ErrUncertain, err, nak(b.retry))
 	}
 	if _, err = b.markers.Update(ctx, key(o.ID), marker(o, hash, "done", proof), rev); err != nil {
 		return err
 	}
-	return msg.DoubleAck(ctx)
+	return ack()
+}
+
+// progress defers redelivery, never authorizes an effect. If a heartbeat
+// is lost, the KV reservation still prevents a duplicate Run. Join before
+// any terminal acknowledgement, including a delayed negative one.
+func progress(ctx context.Context, msg js.Msg, ackWait time.Duration) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(max(ackWait/3, time.Nanosecond))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if msg.InProgress() != nil {
+					return
+				}
+			}
+		}
+	}()
+	return sync.OnceFunc(func() { cancel(); <-done })
 }
