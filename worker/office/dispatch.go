@@ -40,6 +40,7 @@ type Adapter func(context.Context, Job) (Finding, error)
 type DispatchResult struct {
 	Audits    []string `json:"audits,omitempty"`
 	Submitted []string `json:"submitted,omitempty"`
+	Recovered []string `json:"recovered,omitempty"`
 	Unknown   []string `json:"unknown,omitempty"`
 }
 type bindingKey struct{ actor, kind, subject string }
@@ -56,7 +57,7 @@ func (s *Store) validatePlan(principal string, p Plan, adapters map[string]Adapt
 			b.Adapter == "order-audit" && b.Kind != "documentation" {
 			return nil, ErrInvalid
 		}
-		if !refPattern.MatchString(b.Subject) || bindings[k] != nil || adapters[b.Adapter] == nil {
+		if !refPattern.MatchString(b.Subject) || !refPattern.MatchString(b.Adapter) || bindings[k] != nil || adapters[b.Adapter] == nil {
 			return nil, ErrInvalid
 		}
 		var role string
@@ -94,6 +95,11 @@ func (s *Store) Dispatch(ctx context.Context, principal string, p Plan, adapters
 	if err != nil {
 		return result, err
 	}
+	result.Recovered, err = s.recoverReceipts(ctx, p)
+	result.Submitted = append(result.Submitted, result.Recovered...)
+	if err != nil {
+		return result, err
+	}
 	now := s.now()
 	for _, a := range p.Audits {
 		period := int64(a.EverySeconds)
@@ -110,7 +116,7 @@ func (s *Store) Dispatch(ctx context.Context, principal string, p Plan, adapters
 		}
 	}
 	// Persist an unknown receipt before invoking the adapter. If interrupted
-	// at any point, a later pass will not call it again. The operator reconciles.
+	// at any point, a later pass will not call it again.
 	for range 32 {
 		job, adapter, e := s.reserve(ctx, p, bindings)
 		if e != nil {
@@ -129,10 +135,15 @@ func (s *Store) Dispatch(ctx context.Context, principal string, p Plan, adapters
 			e = limited.Err()
 		}
 		cancel()
-		if e == nil && validText(finding.Text, 4096) && refPattern.MatchString(finding.Evidence) && !sensitive.MatchString(finding.Text+"\n"+finding.Evidence) {
-			_, e = s.Do(ctx, job.Actor, Request{Action: "reconcile", Project: p.Project, ID: job.ID, Key: "finish-" + job.Operation, Text: finding.Text, Evidence: finding.Evidence})
-		} else if e == nil {
-			e = ErrInvalid
+		if e == nil {
+			e = s.recordReceipt(ctx, p, job, finding)
+			if e == nil {
+				_, e = s.submitFinding(ctx, job, finding)
+			} else if !errors.Is(e, ErrInvalid) {
+				// Stop admitting work on a journal failure.
+				result.Unknown = append(result.Unknown, job.ID)
+				return result, e
+			}
 		}
 		if e != nil {
 			result.Unknown = append(result.Unknown, job.ID)
@@ -147,6 +158,11 @@ func (s *Store) Dispatch(ctx context.Context, principal string, p Plan, adapters
 }
 
 func (s *Store) reserve(ctx context.Context, p Plan, bindings map[bindingKey]Adapter) (Job, Adapter, error) {
+	release, e := writer(ctx, s.dir)
+	if e != nil {
+		return Job{}, nil, e
+	}
+	defer release()
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return Job{}, nil, e

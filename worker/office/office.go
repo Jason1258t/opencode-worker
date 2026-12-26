@@ -78,12 +78,13 @@ type Request struct {
 }
 
 type Result struct {
-	Context   *Brief  `json:"context,omitempty"`
-	Order     *Order  `json:"order,omitempty"`
-	Inbox     []Order `json:"inbox,omitempty"`
-	Notes     []Note  `json:"notes,omitempty"`
-	Directory string  `json:"directory,omitempty"`
-	Replay    bool    `json:"replay,omitempty"`
+	Recovery  *RecoveryPage `json:"recovery,omitempty"`
+	Context   *Brief        `json:"context,omitempty"`
+	Order     *Order        `json:"order,omitempty"`
+	Inbox     []Order       `json:"inbox,omitempty"`
+	Notes     []Note        `json:"notes,omitempty"`
+	Directory string        `json:"directory,omitempty"`
+	Replay    bool          `json:"replay,omitempty"`
 }
 
 var (
@@ -108,7 +109,9 @@ type Store struct {
 	now func() time.Time
 }
 
-const schema = `
+const schema = coreSchema + receiptSchema
+
+const coreSchema = `
 create table if not exists cache_objects(
  project text, cache text, name text, size integer not null, identity text not null,
  primary key(project,cache,name));
@@ -173,6 +176,15 @@ func Open(dir string, cfg Config) (*Store, error) {
 	if err = privateDir(abs); err != nil {
 		return nil, err
 	}
+	abs, err = filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
+	}
+	release, err := writer(context.Background(), abs)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	path := filepath.Join(abs, "office.db")
 	info, err := os.Lstat(path)
 	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
@@ -190,7 +202,7 @@ func Open(dir string, cfg Config) (*Store, error) {
 			return nil, e
 		}
 	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_txlock=immediate&_pragma=busy_timeout(3000)"}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_txlock=immediate&_pragma=busy_timeout(3000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=fullfsync(ON)"}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, err
@@ -238,7 +250,18 @@ func (s *Store) Do(ctx context.Context, actor string, r Request) (Result, error)
 	if r.Action == "desk" {
 		return s.workspace(r.Project, actor, member, false, nil)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	readOnly := false
+	switch r.Action {
+	case "search", "export", "assignment", "recovery", "context", "inbox", "show":
+		readOnly = true
+	default:
+		release, e := writer(ctx, s.dir)
+		if e != nil {
+			return Result{}, e
+		}
+		defer release()
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: readOnly})
 	if err != nil {
 		return Result{}, err
 	}
@@ -253,6 +276,8 @@ func (s *Store) Do(ctx context.Context, actor string, r Request) (Result, error)
 		}
 	case "assignment":
 		result.Context, err = x.assignment(r.ID)
+	case "recovery":
+		result.Recovery, err = x.recovery(r.ID)
 	case "context":
 		result.Context, err = x.brief()
 	case "inbox":

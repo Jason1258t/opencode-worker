@@ -233,6 +233,21 @@ func (x *session) step(r Request) (*Order, error) {
 		if o.State != "issued" {
 			return nil, ErrConflict
 		}
+		// This check also applies to manual starts. The immediate transaction
+		// holds the write lock until the running state is committed.
+		if o.Kind == "cleanup" || o.Kind == "capability" {
+			var held bool
+			err := x.QueryRow(`select exists(select 1 from orders where project=? and id<>?
+			 and json_extract(body,'$.kind')=? and json_extract(body,'$.subject')=?
+			 and json_extract(body,'$.state') in ('running','unknown'))`,
+				x.project, o.ID, o.Kind, o.Subject).Scan(&held)
+			if err != nil {
+				return nil, err
+			}
+			if held {
+				return nil, ErrConflict
+			}
+		}
 		next = "running"
 	case "deny":
 		if o.State != "issued" && o.State != "running" {

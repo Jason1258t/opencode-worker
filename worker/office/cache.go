@@ -86,6 +86,11 @@ func (s *Store) PutCache(ctx context.Context, project, name string, data []byte)
 	if !ok {
 		return "", ErrDenied
 	}
+	release, e := writer(ctx, s.dir)
+	if e != nil {
+		return "", e
+	}
+	defer release()
 	_, e = s.db.ExecContext(ctx, "insert into cache_objects values(?,?,?,?,?)", project, name, key, len(data), token)
 	return key, e
 }
@@ -156,20 +161,28 @@ func (s *Store) cleanup(ctx context.Context, j Job) (Finding, error) {
 		if errors.Join(re, f.Close()) != nil || n != o.size || fmt.Sprintf("%x", h.Sum(nil)) != o.name {
 			continue
 		}
+		release, e := writer(ctx, s.dir)
+		if e != nil {
+			return Finding{}, e
+		}
 		current, e := os.Lstat(path)
-		if e != nil || !os.SameFile(fi, current) {
+		if e != nil || !os.SameFile(fi, current) || current.Size() != n {
+			release()
 			continue
 		}
-		if _, ok = identity(current); !ok || current.Size() != n {
+		if _, ok = identity(current); !ok {
+			release()
 			continue
 		}
 		if ctx.Err() != nil {
+			release()
 			return Finding{}, ctx.Err()
 		}
-		if e = os.Remove(path); e != nil {
-			return Finding{}, e
+		if e = os.Remove(path); e == nil {
+			_, e = s.db.ExecContext(ctx, "delete from cache_objects where project=? and cache=? and name=?", j.Project, j.Subject, o.name)
 		}
-		if _, e = s.db.ExecContext(ctx, "delete from cache_objects where project=? and cache=? and name=?", j.Project, j.Subject, o.name); e != nil {
+		release()
+		if e != nil {
 			return Finding{}, e
 		}
 		count++
