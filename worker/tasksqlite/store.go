@@ -403,3 +403,10 @@ func (s *subscription) Next(ctx context.Context) (out t.Change, e error) {
 		}
 	}
 }
+
+// ProjectRoot is local metadata, deliberately absent from the shared Catalog.
+func (s *Store) ProjectRoot(ctx context.Context, id string) (string, error) {
+	var root string
+	err := s.db.QueryRowContext(ctx, "SELECT root FROM projects WHERE id=?", id).Scan(&root)
+	return root, err
+}

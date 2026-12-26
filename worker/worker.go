@@ -74,7 +74,7 @@ func Private(path string, kind os.FileMode) error {
 func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	demo, tc, e := c.Doctor(ports.Tasks != nil)
+	profile, tc, e := c.Doctor(ports.Tasks != nil)
 	if e != nil {
 		return nil, fmt.Errorf("%w: %v", ErrConfig, e)
 	}
@@ -185,7 +185,7 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 			return nil, e
 		}
 	}
-	w.supervisor = Supervisor{limit: c.Worker.MaxContractors, demo: demo, enabled: c.DemoEnabled()}
+	w.supervisor = Supervisor{limit: c.Worker.MaxContractors, demo: profile.Demo, contractor: profile.Contractor, jobs: make(map[string]*process), enabled: profile.Contractor != nil || c.DemoEnabled()}
 	w.provisioner = Provisioner{catalog: ports.Tasks, execution: ports.Tasks}
 	if e = w.tick(ctx); e != nil {
 		return nil, e
@@ -194,6 +194,12 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 	return w, nil
 }
 func (w *Worker) Close() {
+	for _, job := range w.supervisor.jobs {
+		job.cancel()
+	}
+	for _, job := range w.supervisor.jobs {
+		<-job.done
+	}
 	for i := len(w.closeFns) - 1; i >= 0; i-- {
 		w.closeFns[i]()
 	}
@@ -288,7 +294,9 @@ func (w *Worker) stateView() State {
 	case s.Paused:
 		s.Reason = "paused"
 	case !w.supervisor.enabled:
-		s.Reason = "demo disabled"
+		s.Reason = "contractor disabled"
+	case w.supervisor.contractor != nil && w.provisioner.excluded > 0:
+		s.Reason = "queued project outside contractor profile"
 	case s.Reserved >= w.supervisor.limit:
 		s.Reason = "at capacity"
 	case s.Blocked > 0:

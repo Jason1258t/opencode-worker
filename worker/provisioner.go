@@ -12,12 +12,12 @@ import (
 // Provisioner scans stable catalog pages. Duplicate observations still have to
 // pass both the local intent checkpoint and the canonical Acquire transaction.
 type Provisioner struct {
-	catalog         t.Catalog
-	execution       t.Execution
-	queued, blocked int
-	offline         bool
-	next            time.Time
-	cursors         map[string]string
+	catalog                   t.Catalog
+	execution                 t.Execution
+	queued, blocked, excluded int
+	offline                   bool
+	next                      time.Time
+	cursors                   map[string]string
 }
 
 func projects(ctx context.Context, c t.Catalog) ([]t.Project, error) {
@@ -111,7 +111,12 @@ func (w *Worker) tick(ctx context.Context) error {
 	if w.durable.Paused || !w.supervisor.enabled {
 		return nil
 	}
+	p.excluded = 0
 	for _, v := range queue {
+		if !w.supervisor.allows(ctx, p.catalog, v.ProjectID) {
+			p.excluded++
+			continue
+		}
 		if w.supervisor.reserved(w.durable.Attempts) >= w.supervisor.limit {
 			break
 		}

@@ -37,12 +37,20 @@ func (a *attempt) record(ctx context.Context, w *Worker, complete bool) error {
 			phase = "failed"
 		}
 	}
+	agent := "demo"
+	if a.Git != nil {
+		agent = "contractor"
+		event.Text = "Contractor: " + a.Git.Commit + " (" + a.Git.Isolation + ")"
+		if complete {
+			event.Text = "Contractor: " + a.Outcome.Status + " (" + a.Git.Result.Reason + ")"
+		}
+	}
 	if e := w.ports.Logs.Append(ctx, event); e != nil {
 		return e
 	}
 	event.EventID = "message"
 	event.Kind = "message"
-	return w.ports.Sessions.Upsert(ctx, st.Line{Event: event, SessionID: a.sessionID(), Agent: "demo", Phase: phase, Position: 1, Revision: rev})
+	return w.ports.Sessions.Upsert(ctx, st.Line{Event: event, SessionID: a.sessionID(), Agent: agent, Phase: phase, Position: 1, Revision: rev})
 }
 func (a *attempt) sessionID() string { return "s" + a.Claim.AttemptID }
 func (a *attempt) allocate(w *Worker) error {
@@ -52,6 +60,9 @@ func (a *attempt) allocate(w *Worker) error {
 		return e
 	}
 	a.Workspace = dir
+	if a.Git != nil {
+		return nil
+	}
 	if e = os.WriteFile(filepath.Join(dir, "fixture.json"), a.manifest(), 0600); e != nil {
 		return e
 	}
