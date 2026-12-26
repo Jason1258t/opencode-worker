@@ -1,0 +1,122 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"forge.local/gateway"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestSavedRouteRelay(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/curl"); err != nil {
+		t.Skip("test CLI requires /usr/bin/curl")
+	}
+	var calls atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Header.Get("x-api-key") != "fake-secret" || r.URL.Path != "/v1/messages" {
+			t.Error("wrong request")
+		}
+		switch calls.Add(1) {
+		case 1:
+			if !strings.Contains(string(body), "first") {
+				t.Error("wrong first model")
+			}
+			w.WriteHeader(429)
+		case 2:
+			if !strings.Contains(string(body), "second") {
+				t.Error("wrong second model")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintln(w, `{"type":"message"}`)
+		default:
+			t.Error("profile budget exceeded")
+		}
+	}))
+	defer mock.Close()
+	root := t.TempDir()
+	path := filepath.Join(root, "routes.db")
+	file := filepath.Join(root, "secret")
+	if err := os.WriteFile(file, []byte("fake-secret\n"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FS_ROUTE_FIXTURE_FILE", file)
+	t.Setenv("FS_ROUTE_FIXTURE_BASE_URL", mock.URL)
+	lib, e := gateway.Open(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, id := range []string{"first", "second"} {
+		_, e = lib.Change(t.Context(), "cli", id, id, gateway.Fields{Name: id, Format: gateway.Messages, Model: id, BaseURL: mock.URL, KeyRef: "env:FS_ROUTE_FIXTURE", Enabled: true}, false)
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	_, e = lib.ChangeRoute(t.Context(), "cli", "profile", gateway.Route{ID: "writer", Harness: "claude-code", Connections: []string{"first", "second"}, FallbackOnLimit: true, MaxCalls: 2, TimeoutSeconds: 30}, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	lib.Close()
+	bin := filepath.Join(root, "cli")
+	script := `#!/bin/sh
+set -eu
+test -z "${FS_ROUTE_FIXTURE_FILE-}"
+test "$ANTHROPIC_API_KEY" != fake-secret
+call() {
+ /usr/bin/curl -q -sS --max-time 3 -o /dev/null -w '%{http_code}' -H "x-api-key: $ANTHROPIC_API_KEY" --data '{"model":"first"}' "$ANTHROPIC_BASE_URL/v1/messages"
+}
+test "$(call)" = 200
+test "$(call)" = 429
+`
+	if e = os.WriteFile(bin, []byte(script), 0700); e != nil {
+		t.Fatal(e)
+	}
+	stdin, oldFlags := os.Stdin, flag.CommandLine
+	original := os.Args
+	defer func() { os.Stdin = stdin; flag.CommandLine = oldFlags; os.Args = original }()
+	args := []string{"forge-harness", "-db", path, "-route", "writer", "-dir", t.TempDir(), "-binary", bin}
+	for _, flags := range [][]string{{"-harness", "claude-code"}, {"-fallback-on-limit=false"}, {"-max-calls", "3"}, {"-timeout", "31s"}} {
+		flag.CommandLine = flag.NewFlagSet("cli", flag.ContinueOnError)
+		os.Args = append(args, flags...)
+		if run() == nil {
+			t.Fatal("accepted overriding profile", flags)
+		}
+	}
+	invoke := func(argv []string, prompt bool) error {
+		t.Helper()
+		r, w, e := os.Pipe()
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer r.Close()
+		defer w.Close()
+		if prompt {
+			fmt.Fprintln(w, "test")
+			w.Close()
+		}
+		os.Stdin = r
+		os.Args = argv
+		flag.CommandLine = flag.NewFlagSet("cli", flag.ContinueOnError)
+		return run()
+	}
+	if e = invoke(append(args, "-timeout", "30ms"), false); !errors.Is(e, context.DeadlineExceeded) || calls.Load() != 0 {
+		t.Fatal(e, calls.Load())
+	}
+	if e = invoke(args, true); e != nil || calls.Load() != 2 {
+		t.Fatal(e, calls.Load())
+	}
+	calls.Store(0)
+	adhoc := []string{"forge-harness", "-db", path, "-harness", "claude-code", "-connection", "first,second", "-fallback-on-limit", "-max-calls", "2", "-binary", bin, "-dir", t.TempDir()}
+	if e = invoke(adhoc, true); e != nil || calls.Load() != 2 {
+		t.Fatal(e, calls.Load())
+	}
+}

@@ -89,8 +89,14 @@ func (c Connection) key() (string, error) {
 	if strings.TrimRight(os.Getenv(name+"_BASE_URL"), "/") != c.BaseURL {
 		return "", ErrKey
 	}
-	k := os.Getenv(name)
-	if k == "" || strings.ContainsAny(k, " \r\n\t") || len(k) > 8192 {
+	k, direct := os.LookupEnv(name)
+	if path, file := os.LookupEnv(name + "_FILE"); file {
+		if direct {
+			return "", ErrKey
+		}
+		k = privateKey(path)
+	}
+	if k == "" || len(k) > 8192 || strings.IndexFunc(k, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
 		return "", ErrKey
 	}
 	return k, nil
@@ -120,6 +126,7 @@ func Open(path string) (*Library, error) {
 	}
 	db.SetMaxOpenConns(1)
 	_, e = db.Exec(`create table if not exists fs_connections (id text primary key, revision integer not null, data blob);
+ create table if not exists fs_routes (id text primary key, revision integer not null, data blob, pins blob);
  create table if not exists fs_changes (actor text, key text, intent text not null,result blob not null, primary key(actor,key));
  create table if not exists fs_health (id text primary key, revision integer, observed integer, result blob);`)
 	if e != nil {
@@ -233,22 +240,37 @@ func (l *Library) Select(ctx context.Context, harness string, ids []string) (Con
 		if e != nil {
 			return Connection{}, e
 		}
-		if !c.Enabled || !slices.Contains(c.Harnesses, harness) {
-			continue
-		}
-		if _, e = c.key(); e != nil {
-			continue
-		}
-		var data []byte
-		e = l.db.QueryRowContext(ctx, "SELECT result FROM fs_health WHERE id=? AND revision=? AND observed>?", id, c.Revision, time.Now().Add(-time.Minute).Unix()).Scan(&data)
-		if e != nil && e != sql.ErrNoRows {
+		ok, e := eligible(ctx, l.db, c, harness)
+		if e != nil {
 			return Connection{}, e
 		}
-		var status Probe
-		if e == nil && json.Unmarshal(data, &status) == nil && slices.Contains([]string{"denied", "rate_limited", "unreachable"}, status.Detail) {
+		if !ok {
 			continue
 		}
 		return c, nil
 	}
 	return Connection{}, errors.New("no enabled compatible route with bound credential and available endpoint")
+}
+
+type querier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func eligible(ctx context.Context, db querier, c Connection, harness string) (bool, error) {
+	if !c.Enabled || !slices.Contains(c.Harnesses, harness) {
+		return false, nil
+	}
+	if _, e := c.key(); e != nil {
+		return false, nil
+	}
+	var data []byte
+	e := db.QueryRowContext(ctx, "SELECT result FROM fs_health WHERE id=? AND revision=? AND observed>?", c.ID, c.Revision, time.Now().Add(-time.Minute).Unix()).Scan(&data)
+	if e != nil && e != sql.ErrNoRows {
+		return false, e
+	}
+	var status Probe
+	if e == nil && json.Unmarshal(data, &status) == nil && slices.Contains([]string{"denied", "rate_limited", "unreachable"}, status.Detail) {
+		return false, nil
+	}
+	return true, nil
 }

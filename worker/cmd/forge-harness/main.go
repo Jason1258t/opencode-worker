@@ -25,6 +25,7 @@ func main() {
 }
 func run() error {
 	path := flag.String("db", "", "connection library path")
+	profile := flag.String("route", "", "saved operator route ID")
 	routes := flag.String("connection", "", "ordered comma-separated connection IDs")
 	id := flag.String("harness", "", "opencode | deepseek | claude-code | codex")
 	fallback := flag.Bool("fallback-on-limit", false, "allow the first request to move to a compatible route after HTTP 429")
@@ -38,44 +39,75 @@ func run() error {
 	budget := flag.Int64("max-calls", 20, "maximum upstream POST requests")
 	skill := flag.String("instructions", "", "trusted instructions file outside project")
 	flag.Parse()
-	if *path == "" || *routes == "" || *id == "" || flag.NArg() != 0 || *timeout <= 0 || *budget < 1 || (*origin != "live" && *origin != "demo" && *origin != "benchmark") || *summary != "" && *analyticsPath == "" {
-		return errors.New("usage: forge-harness -db PATH -connection ID -harness NAME [options] < task.txt")
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["route"] && (*profile == "" || set["connection"] || set["harness"] || set["fallback-on-limit"]) {
+		return errors.New("-route requires a saved ID and excludes -connection, -harness and -fallback-on-limit")
+	}
+	if *path == "" || (*profile == "" && (*routes == "" || *id == "")) || flag.NArg() != 0 || *timeout <= 0 || *budget < 1 || (*origin != "live" && *origin != "demo" && *origin != "benchmark") || *summary != "" && *analyticsPath == "" {
+		return errors.New("usage: forge-harness -db PATH (-route ID | -connection ID -harness NAME) [options] < task.txt")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, *timeout)
-	defer cancel()
+	started := time.Now()
 	lib, err := gateway.Open(*path)
 	if err != nil {
 		return err
 	}
 	defer lib.Close()
-	c, err := lib.Select(ctx, *id, strings.Split(*routes, ","))
-	if err != nil {
-		return err
-	}
-	plan := []gateway.Connection{c}
-	if *fallback {
-		found := false
-		for _, candidate := range strings.Split(*routes, ",") {
-			if candidate == c.ID {
-				found = true
-				continue
-			}
-			if !found {
-				continue
-			}
-			next, e := lib.Get(ctx, candidate)
-			if e != nil {
-				return e
-			}
-			if !next.Enabled || next.Format != c.Format {
-				continue
-			}
-			if next, e = lib.Select(ctx, *id, []string{candidate}); e == nil {
-				plan = append(plan, next)
+	var plan []gateway.Connection
+	if *profile != "" {
+		route, selected, e := lib.ResolveRoute(ctx, *profile)
+		if e != nil {
+			return e
+		}
+		deadline := time.Duration(route.TimeoutSeconds) * time.Second
+		if set["timeout"] && *timeout > deadline || set["max-calls"] && *budget > route.MaxCalls {
+			return errors.New("cannot exceed saved route limits")
+		}
+		if !set["timeout"] {
+			*timeout = deadline
+		}
+		if !set["max-calls"] {
+			*budget = route.MaxCalls
+		}
+		*id = route.Harness
+		plan = selected
+	} else {
+		c, err := lib.Select(ctx, *id, strings.Split(*routes, ","))
+		if err != nil {
+			return err
+		}
+		plan = []gateway.Connection{c}
+		if *fallback {
+			found := false
+			for _, candidate := range strings.Split(*routes, ",") {
+				if candidate == c.ID {
+					found = true
+					continue
+				}
+				if !found {
+					continue
+				}
+				next, e := lib.Get(ctx, candidate)
+				if e != nil {
+					return e
+				}
+				if !next.Enabled || next.Format != c.Format {
+					continue
+				}
+				if next, e = lib.Select(ctx, *id, []string{candidate}); e == nil {
+					plan = append(plan, next)
+				}
 			}
 		}
+
+	}
+	c := plan[0]
+	ctx, cancel := context.WithDeadline(ctx, started.Add(*timeout))
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	var stats *analytics.Store
 	if *analyticsPath != "" {
@@ -89,7 +121,23 @@ func run() error {
 		defer stats.Close()
 	}
 	read := func(r io.Reader) (string, error) {
-		b, e := io.ReadAll(io.LimitReader(r, (1<<20)+1))
+		type result struct {
+			data []byte
+			err  error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			b, e := io.ReadAll(io.LimitReader(r, (1<<20)+1))
+			ch <- result{b, e}
+		}()
+		var b []byte
+		var e error
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case res := <-ch:
+			b, e = res.data, res.err
+		}
 		if e != nil || len(b) > 1<<20 || strings.TrimSpace(string(b)) == "" {
 			return "", errors.New("expected nonempty input of at most 1 MiB")
 		}
