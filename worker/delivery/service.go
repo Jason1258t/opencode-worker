@@ -37,11 +37,12 @@ type Step struct {
 
 // Steps are mandatory and ordered. Omitted kinds are forbidden.
 type Profile struct {
-	Version   int    `json:"version"`
-	ProjectID string `json:"projectId"`
-	Reviewer  string `json:"reviewer"`
-	Publisher string `json:"publisher"`
-	Steps     []Step `json:"steps"`
+	Patch     *PatchPolicy `json:"patch,omitempty"`
+	Version   int          `json:"version"`
+	ProjectID string       `json:"projectId"`
+	Reviewer  string       `json:"reviewer"`
+	Publisher string       `json:"publisher"`
+	Steps     []Step       `json:"steps"`
 }
 
 type Order struct {
@@ -69,6 +70,7 @@ type Decision struct {
 	ProfileSHA256 string          `json:"profileSha256"`
 	Accepted      bool            `json:"accepted"`
 	Reason        string          `json:"reason"`
+	Proof         *PatchProof     `json:"proof,omitempty"`
 	Check         string          `json:"check"`
 	At            time.Time       `json:"at"`
 }
@@ -83,6 +85,8 @@ type Record struct {
 type Request struct {
 	Step
 	OperationID, ProjectID, SHA256 string
+	Patch                          *PatchPolicy
+	Proof                          *PatchProof
 }
 
 // Inspect returns empty evidence only for authoritative absence. Return
@@ -116,7 +120,11 @@ func (p Profile) valid() bool {
 			if step.Ref == "" {
 				return false
 			}
-		case "pr", "merge", "deploy", "terminal":
+		case "merge":
+			if (p.Patch != nil) != (step.Ref != "") {
+				return false
+			}
+		case "pr", "deploy", "terminal":
 			if step.Ref != "" || step.Kind == "terminal" && i != len(p.Steps)-1 {
 				return false
 			}
@@ -128,7 +136,7 @@ func (p Profile) valid() bool {
 		}
 		seen[step.Kind] = true
 	}
-	return true
+	return p.Patch == nil || seen["merge"] && p.Patch.valid()
 }
 
 func (o Order) authorized(p Profile, actor, role string) bool {
@@ -164,11 +172,16 @@ func (s Service) Review(p Profile, o AcceptanceOrder, actor, path string, accept
 	if !o.authorized(p, actor, p.Reviewer) || o.TaskID != "" && !id.MatchString(o.TaskID) || o.AttemptID != "" && !id.MatchString(o.AttemptID) || strings.TrimSpace(reason) == "" || len(reason) > 512 {
 		return Record{}, ErrDenied
 	}
-	if _, err := snapshot(path, o.SHA256); err != nil {
+	data, err := snapshot(path, o.SHA256)
+	if err != nil {
 		return Record{}, err
 	}
 	return s.withRecord(p.ProjectID, o.ID, func(r *Record, save func() error) error {
-		d := Decision{o, p.fingerprint(), accept, reason, "sha256-v1", time.Now().UTC()}
+		d := Decision{Order: o, ProfileSHA256: p.fingerprint(), Accepted: accept, Reason: reason, Check: "sha256-v1", At: time.Now().UTC()}
+		if accept && p.Patch != nil {
+			d.Check = "git-patch-v1"
+			d.Proof = r.Decision.Proof
+		}
 		if r.Decision.Order.ID != "" {
 			d.At = r.Decision.At
 			if !equal(d, r.Decision) {
@@ -178,6 +191,21 @@ func (s Service) Review(p Profile, o AcceptanceOrder, actor, path string, accept
 		}
 		if !d.At.Before(o.ExpiresAt) {
 			return ErrDenied
+		}
+		if accept && p.Patch != nil {
+			ctx, cancel := context.WithDeadline(context.Background(), o.ExpiresAt)
+			defer cancel()
+			i := slices.IndexFunc(p.Steps, func(s Step) bool { return s.Kind == "merge" })
+			req := Request{Step: p.Steps[i], ProjectID: p.ProjectID, SHA256: o.SHA256, Patch: p.Patch}
+			proof, err := preparePatch(ctx, req, data, true)
+			if err != nil {
+				return err
+			}
+			d.Proof = &proof
+			d.At = time.Now().UTC()
+			if !d.At.Before(o.ExpiresAt) {
+				return ErrDenied
+			}
 		}
 		r.Steps = slices.Clone(p.Steps)
 		r.Decision = d
@@ -271,7 +299,11 @@ func (s Service) run(ctx context.Context, p Profile, o DeliveryOrder, actor, pat
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			req := Request{step, receipt.OperationID, p.ProjectID, o.SHA256}
+			req := Request{Step: step, OperationID: receipt.OperationID, ProjectID: p.ProjectID, SHA256: o.SHA256}
+			if step.Kind == "merge" {
+				req.Proof = d.Proof
+				req.Patch = p.Patch
+			}
 			if err := advance(ctx, a, req, receipt, data, expires, save); err != nil {
 				return err
 			}
@@ -303,7 +335,9 @@ func advance(ctx context.Context, a Adapter, req Request, receipt *st.Receipt, d
 		if !time.Now().Before(expires) {
 			return ErrDenied
 		}
-		_ = a.Apply(ctx, req, slices.Clone(data))
+		writeCtx, cancel := context.WithDeadline(ctx, expires)
+		_ = a.Apply(writeCtx, req, slices.Clone(data))
+		cancel()
 		evidence, err = a.Inspect(ctx, req)
 	}
 	switch {

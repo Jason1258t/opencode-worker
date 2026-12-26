@@ -16,7 +16,7 @@ import (
 // LocalAdapters never use a network transport. Git targets are trusted, existing
 // bare repositories. The deploy target is an existing private directory.
 func LocalAdapters() map[string]Adapter {
-	return map[string]Adapter{"branch": LocalGit{}, "release": LocalGit{}, "deploy": Directory{}}
+	return map[string]Adapter{"merge": ProjectGit{}, "branch": LocalGit{}, "release": LocalGit{}, "deploy": Directory{}}
 }
 
 type Directory struct{}
@@ -93,11 +93,16 @@ type repository string
 // Avoid inherited git-dir, alternates, replacement objects, global URL rewrites
 // and hooks. Only plumbing commands against a local directory are used.
 func (repo repository) git(ctx context.Context, in []byte, args ...string) (string, error) {
+	return repo.gitEnv(ctx, nil, in, args...)
+}
+
+func (repo repository) gitEnv(ctx context.Context, env []string, in []byte, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + string(repo), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
 	cmd.Dir = string(repo)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ALLOW_PROTOCOL=", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0"}
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Stdin = bytes.NewReader(in)
 	var out bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &out, left: MaxBytes}
@@ -132,7 +137,7 @@ func openGit(ctx context.Context, r Request) (repository, string, error) {
 	switch r.Kind {
 	case "release":
 		ref = "refs/tags/" + r.Ref
-	case "branch":
+	case "branch", "merge":
 	default:
 		return "", "", ErrDenied
 	}
@@ -161,6 +166,9 @@ func commit(tree, sha string) string {
 }
 
 func (LocalGit) Apply(ctx context.Context, r Request, data []byte) error {
+	if r.Kind == "merge" {
+		return ErrDenied
+	}
 	if sum(data) != r.SHA256 {
 		return ErrDigest
 	}
@@ -193,6 +201,9 @@ func exitCode(err error, n int) bool {
 }
 
 func (LocalGit) Inspect(ctx context.Context, r Request) (string, error) {
+	if r.Kind == "merge" {
+		return "", ErrDenied
+	}
 	repo, ref, err := openGit(ctx, r)
 	if err != nil {
 		return "", err
