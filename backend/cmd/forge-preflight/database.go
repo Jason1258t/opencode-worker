@@ -116,13 +116,19 @@ const roleQuery = `
  FROM pg_roles r CROSS JOIN pg_namespace n WHERE r.rolname=current_user AND n.nspname=$2`
 
 const taskQuery = `
- SELECT count(*)=6 AND bool_and(relrowsecurity AND NOT relforcerowsecurity),
+ SELECT count(*)=6 AND bool_and(relrowsecurity AND NOT relforcerowsecurity
+     AND NOT EXISTS(SELECT FROM pg_policy WHERE polrelid=pg_class.oid)),
    bool_and(NOT has_table_privilege(oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
       AND NOT has_any_column_privilege(oid,'SELECT,INSERT,UPDATE,REFERENCES')),
    (SELECT count(*)=2 AND bool_and(prosecdef AND has_function_privilege(oid,'EXECUTE')
+    AND coalesce('search_path=pg_catalog, forge_tasks, pg_temp'=ANY(proconfig),false)
     AND NOT EXISTS(SELECT FROM aclexplode(coalesce(proacl,acldefault('f',proowner))) WHERE grantee=0))
     FROM pg_proc WHERE oid IN ('forge_tasks.read(text,jsonb)'::regprocedure,
                               'forge_tasks.write(text,text,text,jsonb)'::regprocedure))
+    AND NOT EXISTS(SELECT FROM pg_proc WHERE pronamespace='forge_tasks'::regnamespace
+      AND oid NOT IN ('forge_tasks.read(text,jsonb)'::regprocedure,
+                      'forge_tasks.write(text,text,text,jsonb)'::regprocedure)
+      AND has_function_privilege(oid,'EXECUTE'))
  FROM pg_class WHERE relnamespace='forge_tasks'::regnamespace AND relkind='r'
  AND relname IN ('dataset','bindings','projects','changes','intents','attempts')`
 
@@ -171,8 +177,8 @@ const analyticsQuery = `
     AND NOT has_any_column_privilege(c.oid,'UPDATE,REFERENCES'),
    (SELECT count(*)=2 AND bool_and(polpermissive AND polroles=ARRAY[0::oid] AND
       CASE polcmd
-      WHEN 'r' THEN polname='own_read' AND pg_get_expr(polqual,polrelid)='(producer = CURRENT_USER)'
-      WHEN 'a' THEN polname='own_write' AND pg_get_expr(polwithcheck,polrelid)='(producer = CURRENT_USER)'
+      WHEN 'r' THEN polname='own_read' AND polqual IS NOT NULL AND pg_get_expr(polqual,polrelid)='(producer = CURRENT_USER)'
+      WHEN 'a' THEN polname='own_write' AND polwithcheck IS NOT NULL AND pg_get_expr(polwithcheck,polrelid)='(producer = CURRENT_USER)'
       ELSE false END)
     FROM pg_policy WHERE polrelid=c.oid)
  FROM pg_class c WHERE c.oid='forge_analytics.events'::regclass AND c.relkind='r'`

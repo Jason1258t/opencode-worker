@@ -157,6 +157,19 @@ func TestCluster(t *testing.T) {
  SELECT project,worker_id FROM forge_tasks.bindings WHERE login=session_user;
  GRANT SELECT ON forge_tasks.preflight_bindings TO panel,runner;`)
 	check("ok", "ok", "ok")
+	authority := c.authority
+	c.authority = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	check("authority_mismatch", "authority_mismatch", "ok")
+	c.authority = authority
+	exec("GRANT SELECT ON forge_tasks.bindings TO panel; REVOKE INSERT ON forge_analytics.events FROM stats")
+	check("grants_invalid", "ok", "grants_invalid")
+	exec("REVOKE SELECT ON forge_tasks.bindings FROM panel; GRANT INSERT ON forge_analytics.events TO stats")
+	exec("CREATE POLICY extra ON forge_tasks.changes USING (true); DROP POLICY own_read ON forge_analytics.events; CREATE POLICY own_read ON forge_analytics.events FOR SELECT")
+	check("rls_invalid", "rls_invalid", "rls_invalid")
+	exec("DROP POLICY extra ON forge_tasks.changes; ALTER POLICY own_read ON forge_analytics.events USING (producer=current_user)")
+	exec("GRANT USAGE ON SCHEMA forge_tasks TO anon")
+	check("schema_exposed", "schema_exposed", "ok")
+	exec("REVOKE USAGE ON SCHEMA forge_tasks FROM anon")
 	c.worker = "other"
 	check("ok", "binding_mismatch", "ok")
 	c.worker = "home"
