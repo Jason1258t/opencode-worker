@@ -126,6 +126,8 @@ func (s *Server) Panel() http.Handler {
 			var data any
 			var err error
 			switch op {
+			case "listRepositoryProfiles", "connectRepository":
+				data, err = q.repositories()
 			case "getModelMatrix", "listConnections", "saveConnection", "deleteConnection", "testConnection",
 				"listRoutes", "saveRoute", "deleteRoute", "analyticsSummary", "operationsSummary":
 				data, err = q.modules()
@@ -157,6 +159,8 @@ func (s *Server) Panel() http.Handler {
 			w.Write(b)
 		})
 	}
+	route("GET", "/repository-profiles", "listRepositoryProfiles", "RepositoryProfilePage", 200)
+	route("POST", "/repository-profiles", "connectRepository", "RepositoryProfile", 200)
 	route("GET", "/model-matrix", "getModelMatrix", "ModelMatrix", 200)
 	route("GET", "/connections", "listConnections", "ConnectionPage", 200)
 	route("PUT", "/connections/{connectionId}", "saveConnection", "Connection", 200)
@@ -241,6 +245,8 @@ func (q *request) parse(r *http.Request) error {
 	}
 	model := "TaskFields"
 	switch q.Operation {
+	case "connectRepository":
+		model = "RepositoryInput"
 	case "saveRoute":
 		model = "RouteFields"
 	case "saveConnection":
@@ -255,6 +261,12 @@ func (q *request) parse(r *http.Request) error {
 	q.body, err = decode(data, model)
 	if err != nil {
 		return invalid
+	}
+	if model == "RepositoryInput" {
+		if !safeRepository(q.body) {
+			return invalid
+		}
+		q.Project, q.Route = field(q.body, "projectId"), field(q.body, "route")
 	}
 	if model == "QueueRequest" {
 		q.rev, err = strconv.ParseUint(field(q.body, "expectedRevision"), 10, 64)

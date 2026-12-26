@@ -14,7 +14,13 @@ import (
 
 // Modules are enabled explicitly. Authorize these operations as installation-wide
 // administration, never by granting ordinary access to a project's tasks.
+// Connect owns durable actor/key deduplication, immutable project bindings,
+// current catalog validation and TaskService registration. List is read-only.
 type Modules struct {
+	RepositoryProfiles interface {
+		List(ctx context.Context) (any, error)
+		Connect(ctx context.Context, actor, key string, input map[string]any) (any, error)
+	}
 	Operations    func(context.Context) (any, error)
 	Library       *gateway.Library
 	AnalyticsFile string
