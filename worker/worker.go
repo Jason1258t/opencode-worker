@@ -221,6 +221,13 @@ func Open(ctx context.Context, c config.Config, ports Ports) (*Worker, error) {
 		jobs: make(map[string]*process), deliveries: make(map[string]*deliveryWait),
 		enabled: profile.Contractor != nil || c.DemoEnabled(),
 	}
+	if profile.Contractor != nil && chainEnabled(ports.Delivery) {
+		if _, ok := ports.Delivery.(chainSource); !ok {
+			return nil, fmt.Errorf("%w: missing chain base provider", ErrConfig)
+		}
+		// Hold the one branch slot through delivery and Finish reconciliation.
+		w.supervisor.limit = 1
+	}
 	w.provisioner = Provisioner{catalog: ports.Tasks, execution: ports.Tasks}
 	if e = w.tick(ctx); e != nil {
 		return nil, e

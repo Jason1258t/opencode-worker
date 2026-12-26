@@ -19,6 +19,7 @@ type DeliveryCandidate struct {
 	ArtifactID string    `json:"artifactId"`
 	ProfileID  string    `json:"profileId"`
 	BaseCommit string    `json:"baseCommit"`
+	Tree       string    `json:"tree"`
 	DeliveryID string    `json:"deliveryId"`
 	Due        time.Time `json:"due"`
 }
@@ -30,6 +31,7 @@ type deliveryRead struct {
 	claim     t.Claim
 	fence     string
 	report    st.Report
+	baseID    string
 }
 
 // Called with w.mu held. Never consume a result intended for pollDelivery.
@@ -37,7 +39,8 @@ func (w *Worker) deliveryRead(a *attempt, project string) (deliveryRead, bool) {
 	c, g := a.Claim, a.Git
 	if c.ProjectID != project || c.WorkerID != w.cfg.Worker.ID || a.Stage != "delivering" ||
 		a.Status != "delivering" || a.Cancel || !a.requiresDelivery() || !a.sameProfile(w) ||
-		g.Commit != w.supervisor.contractor.Commit || g.Fence == "" || g.Result.Reason != "passed" ||
+		!g.matchesBase(w.supervisor.contractor.Commit) || g.Fence == "" || g.Result.Reason != "passed" ||
+		!gitOID.MatchString(g.Result.Tree) ||
 		g.Result.SHA256 == "" || g.Result.Size <= 0 || !time.Now().Before(a.Due) ||
 		a.ReportID == "" || a.ReportID != g.PreliminaryID || a.ReportID != a.Outcome.ReportID || len(g.Receipts) != 0 {
 		return deliveryRead{}, false
@@ -47,11 +50,11 @@ func (w *Worker) deliveryRead(a *attempt, project string) (deliveryRead, bool) {
 	}
 	report := a.gitReport()
 	return deliveryRead{
-		claim: c, fence: g.Fence, report: report,
+		claim: c, fence: g.Fence, report: report, baseID: g.BaseID,
 		candidate: DeliveryCandidate{
 			ProjectID: project, TaskID: c.TaskID, AttemptID: c.AttemptID,
 			SHA256: report.PackageID, ArtifactID: report.Artifacts[0].ArtifactID,
-			ProfileID: g.ProfileID, BaseCommit: g.Commit, DeliveryID: g.DeliveryID, Due: a.Due,
+			ProfileID: g.ProfileID, BaseCommit: g.Commit, Tree: g.Result.Tree, DeliveryID: g.DeliveryID, Due: a.Due,
 		},
 	}, true
 }
@@ -112,9 +115,16 @@ func (w *Worker) pendingDeliveries(ctx context.Context, project string) ([]Deliv
 		}
 		// Delivery may already be confirmed before the supervisor polls it.
 		receipts, err := w.ports.Delivery.Check(ctx, project, c.TaskID, c.AttemptID, object.SHA256)
-		if err == nil && receipts == nil {
-			valid[a] = r.Grant.ValidUntil
+		if err != nil || receipts != nil {
+			continue
 		}
+		if read.baseID != "" {
+			base, ok := chainProfile(ctx, w.ports.Delivery, *p, c.AttemptID)
+			if !ok || base.Commit != read.candidate.BaseCommit || base.Digest() != read.baseID {
+				continue
+			}
+		}
+		valid[a] = r.Grant.ValidUntil
 	}
 
 	w.mu.Lock()
