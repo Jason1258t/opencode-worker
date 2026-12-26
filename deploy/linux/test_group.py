@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import runpy
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -340,6 +341,9 @@ class GroupTests(unittest.TestCase):
                 self.assertEqual(runtime.access, {})
                 self.assertFalse(list((runtime.state / "projects").iterdir()))
                 self.assertFalse((runtime.work / "github-issuance").exists())
+                db = sqlite3.connect(runtime.state / "profiles.db")
+                db.executescript(REASON)
+                db.close()
                 starts.append("trial")
             return status()
 
@@ -391,3 +395,77 @@ class GroupTests(unittest.TestCase):
                 self.group.recover()
         self.assertEqual(g["read"](self.group.journal)["phase"], "ready")
         self.assertIsNone(self.group.runtime)
+
+
+# This is the DDL issued by gateway.Open, before SQLite normalizes the prefix.
+REASON = """create table if not exists fs_inference_reason (
+   id text not null, harness text not null, observed integer not null, reason text not null, primary key(id,harness));"""
+
+
+class TrialSchemaTests(unittest.TestCase):
+    def setUp(self):
+        old = os.umask(0o077)
+        self.addCleanup(os.umask, old)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.before = self.root / "cold"
+        self.before.mkdir()
+        for name in ("profiles.db", "data/history.db"):
+            path = self.before / name
+            path.parent.mkdir(exist_ok=True)
+            self.sql(path, "create table fs_inference(id text primary key); insert into fs_inference values ('saved');")
+        self.proof = g["inventory"](self.before)
+
+    def sql(self, path, text):
+        db = sqlite3.connect(path)
+        try:
+            db.executescript(text)
+        finally:
+            db.close()
+
+    def compare(self, name, change):
+        target = self.root / "trial"
+        shutil.copytree(self.before, target)
+        self.sql(target / name, change)
+        schemas = g["inventory"](target)["schemas"]
+        result = g["trial_compatible"](self.before, target, self.proof["schemas"], schemas)
+        self.assertEqual(self.proof, g["inventory"](self.before))
+        return result
+
+    def test_only_empty_reason_table_in_profiles(self):
+        self.assertTrue(self.compare("profiles.db", REASON))
+
+    def test_wrong_database(self):
+        self.assertFalse(self.compare("data/history.db", REASON))
+
+    def test_changed_version(self):
+        self.assertFalse(self.compare("profiles.db", REASON + "pragma user_version=1;"))
+
+    def test_changed_schema(self):
+        self.assertFalse(self.compare("profiles.db", REASON.replace("reason text", "reason blob")))
+
+    def test_changed_primary_key(self):
+        self.assertFalse(self.compare("profiles.db", REASON.replace("id,harness", "harness,id")))
+
+    def test_nonempty_table(self):
+        self.assertFalse(self.compare("profiles.db", REASON + "insert into fs_inference_reason values ('id','cli',1,'x');"))
+
+    def test_additional_index(self):
+        self.assertFalse(self.compare("profiles.db", REASON + "create index extra on fs_inference_reason(reason);"))
+
+    def test_modified_existing_layout(self):
+        self.assertFalse(self.compare("profiles.db", REASON + "alter table fs_inference add column label text;"))
+
+    def test_simultaneous_change_in_other_database(self):
+        target = self.root / "trial"
+        shutil.copytree(self.before, target)
+        self.sql(target / "profiles.db", REASON)
+        self.sql(target / "data/history.db", "pragma user_version=1;")
+        self.assertFalse(g["trial_compatible"](self.before, target, self.proof["schemas"],
+                                                g["inventory"](target)["schemas"]))
+
+    def test_prior_reason_table_keeps_existing_records(self):
+        self.sql(self.before / "profiles.db", REASON + "insert into fs_inference_reason values ('id','cli',1,'x');")
+        self.proof = g["inventory"](self.before)
+        self.assertTrue(self.compare("profiles.db", REASON))
