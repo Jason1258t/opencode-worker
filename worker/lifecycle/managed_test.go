@@ -135,6 +135,10 @@ func TestManagedWorker(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 			must(t, err)
+			wrong := maintenance{c: f.c, manager: child, observedPID: os.Getpid()}
+			if _, err := wrong.state(ctx); err == nil {
+				t.Fatal("accepted wrong socket owner")
+			}
 			if start.Paused != paused {
 				t.Fatal(start)
 			}
@@ -197,6 +201,14 @@ func TestManagedWorker(t *testing.T) {
 			must(t, err)
 			if end.Epoch == start.Epoch || end.Epoch != j.FinalEpoch || end.Paused != paused {
 				t.Fatal(end, j)
+			}
+			if j.Phase == "updated" {
+				// Emulate a crash after returning to the original pause mode, before
+				// recording the final receipt. Recovery must leave the new Worker alone.
+				pending := j
+				pending.Phase = "committing"
+				pending.FinalEpoch = ""
+				must(t, writeJSON(filepath.Join(f.root, "service.json"), pending))
 			}
 			again, err := Manage(ctx, f.path, child, "recover", "")
 			must(t, err)

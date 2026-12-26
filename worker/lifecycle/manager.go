@@ -51,6 +51,10 @@ func (u SystemdUser) PID(ctx context.Context, executable, profile string) (int, 
 	if err != nil {
 		return 0, err
 	}
+	return systemdPID(out, "/proc", executable, profile)
+}
+
+func systemdPID(out, procRoot, executable, profile string) (int, error) {
 	fields := map[string]string{}
 	for line := range strings.SplitSeq(out, "\n") {
 		k, v, _ := strings.Cut(line, "=")
@@ -66,7 +70,7 @@ func (u SystemdUser) PID(ctx context.Context, executable, profile string) (int, 
 	if pid <= 0 || fields["ActiveState"] != "active" {
 		return 0, errors.New("unit transitioning")
 	}
-	proc := filepath.Join("/proc", strconv.Itoa(pid))
+	proc := filepath.Join(procRoot, strconv.Itoa(pid))
 	image, err := os.Stat(filepath.Join(proc, "exe"))
 	if err != nil {
 		return 0, err

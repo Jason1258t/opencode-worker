@@ -25,6 +25,22 @@ func (m *maintenance) control(ctx context.Context, op, key string, args []string
 		return err
 	}
 	defer conn.Close()
+	// Bind each live RPC to the process identified by the manager. A socket
+	// replacement or restart must not redirect a pause or resume command.
+	if m.manager != nil {
+		raw, err := conn.(*net.UnixConn).SyscallConn()
+		if err != nil {
+			return err
+		}
+		var pid int
+		var peerErr error
+		if err = raw.Control(func(fd uintptr) { pid, peerErr = peerPID(int(fd)) }); err != nil {
+			return err
+		}
+		if peerErr != nil || pid <= 0 || pid != m.observedPID {
+			return errors.New("Worker control socket owner changed")
+		}
+	}
 	deadline, _ := ctx.Deadline()
 	if err = conn.SetDeadline(deadline); err != nil {
 		return err
@@ -48,12 +64,21 @@ func (m *maintenance) control(ctx context.Context, op, key string, args []string
 }
 
 func (m *maintenance) state(ctx context.Context) (worker.State, error) {
-	var s worker.State
-	err := m.control(ctx, "status", "", nil, &s)
-	if err == nil && (s.WorkerID != m.c.Worker.ID || s.Epoch == "" || s.Revision == 0 || s.Reason == "task service unavailable") {
-		err = errors.New("unhealthy Worker")
+	var wire struct {
+		worker.State
+		Paused   *bool `json:"paused"`
+		Active   *int  `json:"active"`
+		Reserved *int  `json:"reserved"`
 	}
-	return s, err
+	if err := m.control(ctx, "status", "", nil, &wire); err != nil {
+		return worker.State{}, err
+	}
+	s := wire.State
+	if wire.Paused == nil || wire.Active == nil || wire.Reserved == nil || s.WorkerID != m.c.Worker.ID || s.Epoch == "" || s.Revision == 0 || s.Reason == "task service unavailable" {
+		return worker.State{}, errors.New("unhealthy or incomplete Worker status")
+	}
+	s.Paused, s.Active, s.Reserved = *wire.Paused, *wire.Active, *wire.Reserved
+	return s, nil
 }
 
 func (m *maintenance) command(ctx context.Context, action, epoch string) error {

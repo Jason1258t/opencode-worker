@@ -26,10 +26,11 @@ type Journal struct {
 func (j Journal) done() bool { return j.Phase == "updated" || j.Phase == "rolled-back" }
 
 type maintenance struct {
-	c         config.Config
-	root, exe string
-	manager   Manager
-	j         Journal
+	c           config.Config
+	root, exe   string
+	manager     Manager
+	observedPID int
+	j           Journal
 }
 
 func maintenanceLock(c config.Config) (*os.File, error) {
@@ -127,6 +128,9 @@ func Manage(ctx context.Context, profile string, manager Manager, action, bundle
 			err = errors.New("unknown service operation")
 		}
 	}
+	if err != nil && m.j.Phase == "rolled-back" {
+		err = fmt.Errorf("previous Worker restored: %w", err)
+	}
 	if err != nil && m.j.Phase != "" && !m.j.done() {
 		err = fmt.Errorf("service recover required (%s): %w", m.j.Phase, err)
 	}
@@ -166,7 +170,9 @@ func (m *maintenance) compatible(target Manifest) error {
 }
 
 func (m *maintenance) pid(ctx context.Context) (int, error) {
-	return m.manager.PID(ctx, m.exe, m.j.Profile)
+	pid, err := m.manager.PID(ctx, m.exe, m.j.Profile)
+	m.observedPID = pid
+	return pid, err
 }
 
 func (m *maintenance) update(ctx context.Context, bundle string) error {
@@ -250,6 +256,12 @@ func (m *maintenance) update(ctx context.Context, bundle string) error {
 		return err
 	}
 	j.NewEpoch = now.Epoch
+	if _, err = m.verify(j.After, j.Candidate); err != nil {
+		return err
+	}
+	if err = m.checkIdle(ctx, m.observedPID, now.Epoch, true); err != nil {
+		return err
+	}
 	if err = m.save("committing"); err != nil {
 		return err
 	}
