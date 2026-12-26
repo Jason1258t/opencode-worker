@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"forge.local/backend"
+	"forge.local/backend/operations"
 	t "forge.local/contracts/taskservice/v1"
 	"forge.local/taskpg"
 	"forge.local/worker/localstore"
@@ -54,6 +55,10 @@ func run() error {
 		check(e)
 		defer lib.Close()
 		modules = backend.Modules{Library: lib, AnalyticsFile: path("panel.json")}
+		ops, e := operations.Open("site", path("office"), "../worker/office/example.json", path("worker.yaml"), lib)
+		check(e)
+		defer ops.Close()
+		modules.Operations = ops.Snapshot
 		tasks, err = taskpg.Open(context.Background(), os.Getenv("FS_PANEL_DB"))
 	} else {
 		tasks, err = tasksqlite.Open(path("data/tasks.db"))

@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"forge.local/backend/demo"
 	"os"
 	"path/filepath"
@@ -44,4 +45,25 @@ func TestLibraryAPI(t *testing.T) {
 	p.do("GET", "/analytics", "", "", nil, 503, "")
 	must(t, os.WriteFile(cfg.Modules.AnalyticsFile, []byte(`{"items":[]}`), 0600))
 	p.get("/analytics", "AnalyticsSummary")
+}
+
+func TestOperationsBoundary(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Allow = func(actor string, a Access) bool { return actor == "owner" && (a.Project == "" || a.Project == "site") }
+	summary := object{"generatedAt": "2026-12-26T01:00:00Z", "projectId": "site", "orders": []object{}, "modules": []object{}, "routes": []object{}, "policies": []object{}}
+	cfg.Modules.Operations = func(ctx context.Context) (any, error) { return summary, nil }
+	d := demo.NewTasks()
+	app, e := New(cfg, d, d)
+	must(t, e)
+	defer app.Close()
+	p := panel(t, app)
+	p.get("/operations", "OperationsSummary")
+	if code, _, _ := p.call("observer", origin, "GET", "/operations", "", "", nil); code != 403 {
+		t.Fatal(code)
+	}
+	summary["projectId"] = "other"
+	p.do("GET", "/operations", "", "", nil, 403, "")
+	summary["projectId"] = "site"
+	summary["orders"] = []object{{"id": "job", "state": "unknown", "target": "a", "kind": "cleanup", "deadline": "2026-12-26T01:00:00Z", "text": "private"}}
+	p.do("GET", "/operations", "", "", nil, 503, "")
 }

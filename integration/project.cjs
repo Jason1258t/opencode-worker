@@ -55,6 +55,11 @@ async function browserRun(page) {
     '-name', 'Limited', '-format', 'openai-chat', '-model', 'limited',
     '-url', process.env.FS_FIX_BASE_URL, '-key-ref', 'env:FS_FIX', '-enabled', 'save',
   ])
+  execFileSync(dir + '/library', [
+    '-db', dir + '/profiles.db', '-id', 'coding', '-connections', 'limited,local',
+    '-harness', 'opencode', '-fallback-on-limit', '-max-calls', '3',
+    '-timeout', long ? '100s' : '25s', 'route-save',
+  ])
   await btn('Задачи').click()
   await btn('Новая задача').click()
   await page.getByLabel('Название').fill('Create answer.txt containing ACCEPT')
@@ -95,19 +100,12 @@ modules:
     process.env.FS_OPENCODE,
     '-db',
     dir + '/profiles.db',
-    '-connection',
-    'limited,local',
-    '-fallback-on-limit',
-    '-harness',
-    'opencode',
+    '-route',
+    'coding',
     '-origin',
     'demo',
     '-analytics',
     db,
-    '-max-calls',
-    '3',
-    '-timeout',
-    long ? '100s' : '25s',
   ]
   fs.writeFileSync(
     dir + '/contractor.yaml',
@@ -166,6 +164,21 @@ envAllow: [FS_FIX, FS_FIX_BASE_URL]
     execFileSync('./office-delivery.sh', [
       dir + '/worker.patch', task.taskId, attempt.attemptId, file.sha256,
     ], { cwd: __dirname, stdio: 'inherit' })
+    const overview = await get('/operations')
+    assert.equal(overview.projectId, 'site')
+    assert.deepEqual(overview.orders.map((o) => [o.id, o.state]), [['ship', 'approved'], ['verify', 'approved']])
+    assert.equal(overview.routes[0].id, 'coding')
+    assert.ok(overview.routes[0].fallbackOnLimit)
+    assert.ok(overview.modules.some((m) => m.id === 'contractor' && m.state === 'enabled'))
+    assert.ok(!JSON.stringify(overview).includes('FS_FIX'))
+    console.log('PASS approved orders, configured worker, routing and policy projection')
+    await btn('Офис').click()
+    const orders = page.getByRole('table', { name: 'Реестр ордеров' })
+    await expect(orders).toContainText('ship')
+    await expect(orders).toContainText('verify')
+    await expect(orders).toContainText('Одобрен')
+    await expect(page.getByText('coding', { exact: true })).toBeVisible()
+    console.log('PASS real office orders and stored route in Chromium')
     const analytics = (...args) =>
       execFileSync(dir + '/stats', args, { encoding: 'utf8' })
     // The local reviewer confirmed this exact package. No score from model output.

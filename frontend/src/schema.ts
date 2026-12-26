@@ -52,6 +52,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/operations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["operationsSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/analytics": {
         parameters: {
             query?: never;
@@ -330,6 +346,37 @@ export interface components {
             passed: number;
             failed: number;
         };
+        OperationsSummary: {
+            /** Format: date-time */
+            generatedAt: string;
+            projectId: components["schemas"]["OperationIdentifier"];
+            orders: {
+                id: components["schemas"]["OperationIdentifier"];
+                kind: components["schemas"]["OperationIdentifier"];
+                state: components["schemas"]["OperationIdentifier"];
+                target: components["schemas"]["OperationIdentifier"];
+                /** Format: date-time */
+                deadline: string;
+            }[];
+            modules: {
+                id: components["schemas"]["OperationIdentifier"];
+                version: string;
+                /** @enum {string} */
+                state: "enabled" | "disabled" | "registered";
+            }[];
+            routes: {
+                id: components["schemas"]["OperationIdentifier"];
+                harness: components["schemas"]["OperationIdentifier"];
+                fallbackOnLimit: boolean;
+                connections: components["schemas"]["OperationIdentifier"][];
+            }[];
+            policies: {
+                /** @enum {string} */
+                kind: "capabilities" | "destinations" | "caches";
+                targets: components["schemas"]["OperationIdentifier"][];
+            }[];
+        };
+        OperationIdentifier: string;
         AnalyticsSummary: {
             items: components["schemas"]["AnalyticsItem"][];
         };
@@ -645,6 +692,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProbeResult"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    operationsSummary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationsSummary"];
                 };
             };
             /** @description Error */

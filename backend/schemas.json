@@ -231,6 +231,156 @@
           }
         }
       },
+      "OperationsSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "generatedAt",
+          "projectId",
+          "orders",
+          "modules",
+          "routes",
+          "policies"
+        ],
+        "properties": {
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/OperationIdentifier"
+          },
+          "orders": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "kind",
+                "state",
+                "target",
+                "deadline"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/OperationIdentifier"
+                },
+                "kind": {
+                  "$ref": "#/components/schemas/OperationIdentifier"
+                },
+                "state": {
+                  "$ref": "#/components/schemas/OperationIdentifier"
+                },
+                "target": {
+                  "$ref": "#/components/schemas/OperationIdentifier"
+                },
+                "deadline": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
+          },
+          "modules": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "version",
+                "state"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/OperationIdentifier"
+                },
+                "version": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9._+-]{1,128}$"
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "enabled",
+                    "disabled",
+                    "registered"
+                  ]
+                }
+              }
+            }
+          },
+          "routes": {
+            "type": "array",
+            "maxItems": 1024,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "harness",
+                "connections",
+                "fallbackOnLimit"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/OperationIdentifier"
+                },
+                "harness": {
+                  "$ref": "#/components/schemas/OperationIdentifier"
+                },
+                "fallbackOnLimit": {
+                  "type": "boolean"
+                },
+                "connections": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 128,
+                  "items": {
+                    "$ref": "#/components/schemas/OperationIdentifier"
+                  }
+                }
+              }
+            }
+          },
+          "policies": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "targets"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "capabilities",
+                    "destinations",
+                    "caches"
+                  ]
+                },
+                "targets": {
+                  "type": "array",
+                  "maxItems": 1024,
+                  "items": {
+                    "$ref": "#/components/schemas/OperationIdentifier"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "OperationIdentifier": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+      },
       "AnalyticsSummary": {
         "type": "object",
         "additionalProperties": false,

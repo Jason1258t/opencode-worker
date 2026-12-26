@@ -29,6 +29,11 @@ const kinds = new Map([
   ['acceptance', 'Приёмка'],
   ['delivery', 'Доставка'],
   ['maintenance', 'Обслуживание'],
+  ['cleanup', 'Очистка'],
+  ['capability', 'Доступ к ресурсу'],
+  ['documentation', 'Документация'],
+  ['research', 'Исследование'],
+  ['review', 'Сверка опыта'],
 ])
 const policyNames = new Map([
   ['capabilities', 'Возможности'],
@@ -41,6 +46,10 @@ const orderStates = new Map<string, [string, string, LucideIcon]>([
   ['unknown', ['Исход неизвестен', 'orange', CircleHelp]],
   ['submitted', ['На проверке', 'blue', FileCheck2]],
   ['approved', ['Одобрен', 'green', CircleCheck]],
+  ['denied', ['Отказ', 'orange', CircleDashed]],
+  ['rejected', ['Отклонён', 'orange', CircleDashed]],
+  ['cancelled', ['Отменён', 'muted', CircleDashed]],
+  ['withdrawn', ['Отозван', 'muted', CircleDashed]],
 ])
 const stateLabel = (v: string) => orderStates.get(v)?.[0] ?? v
 const kindLabel = (v: string) => kinds.get(v) ?? v
@@ -284,6 +293,7 @@ function Summary({ data }: { data: Operations }) {
   )
 }
 function moduleLabel(state: string) {
+  if (state === 'registered') return 'Зарегистрирован'
   return state === 'enabled' ? 'Включён' : state === 'disabled' ? 'Выключен' : state
 }
 export function Office() {

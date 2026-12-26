@@ -1,12 +1,6 @@
-// The snapshot is owned by Backend. Keep the four collections together across refreshes.
-export interface Operations {
-  generatedAt: string
-  projectId: string
-  orders: { id: string; kind: string; state: string; target: string; deadline: string }[]
-  modules: { id: string; version: string; state: string }[]
-  routes: { id: string; harness: string; connections: string[]; fallbackOnLimit: boolean }[]
-  policies: { kind: string; targets: string[] }[]
-}
+import type { components } from './schema'
+
+export type Operations = components['schemas']['OperationsSummary']
 
 function timestamp(value: unknown) {
   return (

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,13 @@ def run(root):
                GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="",
                GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     tools = Path.cwd()
+    ledger = root / "office"
+    if len(sys.argv) == 5:
+        folder = Path(sys.argv[1]).resolve().parent
+        check(folder.parent == Path("/tmp").resolve() and folder.name.startswith("forgeproject.") and
+              folder.stat().st_uid == os.getuid() and folder.stat().st_mode & 0o077 == 0,
+              "expected private project test directory")
+        ledger = folder / "office"
 
     def call(*args, stdin=b"", code=0, discard=False, expected_error=None):
         result = subprocess.run(args, cwd=root, env=env, input=stdin,
@@ -45,7 +53,7 @@ def run(root):
         req = dict(project="site", action=action, id=order_id, **kwargs)
         if action != "show":
             req["key"] = f"{order_id}-{action}"
-        data = call(tools / "forge-office", "-dir", root / "office",
+        data = call(tools / "forge-office", "-dir", ledger,
                     "-config", tools / "roster.json", "-actor", actor,
                     stdin=json.dumps(req).encode(), code=code,
                     expected_error=b"office: access denied" if code else None)
@@ -166,6 +174,9 @@ def run(root):
           ["issued", "running", "unknown", "submitted", "approved"]
           and final["history"][-2]["evidence"] == proof, "incorrect order history")
     check(delivery("reconcile", "release", publication)["receipts"] == receipts, "unstable receipts")
+    if external:
+        helper = Path(__file__).with_name("office-stats.py")
+        runpy.run_path(str(helper))["record_approved"](call, check, folder, task, attempt, package, proof)
     print(f"PASS lost reply, three receipts, exact branch + tag + deploy, replay, Git {commit}, patch {package}")
 
 

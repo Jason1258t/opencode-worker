@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"forge.local/backend"
+	"forge.local/backend/operations"
 	"forge.local/blobhttp"
 	ts "forge.local/contracts/taskservice/v1"
 	"forge.local/taskpg"
@@ -31,6 +32,7 @@ import (
 )
 
 type settings struct {
+	officeDir, roster, officeProject, workerProfile                                            string
 	connections, analytics, storage                                                            string
 	data, driver, project, root, worker, addr, origin, grpc, events, ca, cert, key, clientCert string
 	local                                                                                      bool
@@ -55,6 +57,10 @@ func main() {
 	flag.StringVar(&o.connections, "connections", "", "private model connection library path")
 	flag.StringVar(&o.analytics, "analytics", "", "JSON summary exported by forge-analytics")
 	flag.StringVar(&o.storage, "artifacts", "local", "local or supabase-storage")
+	flag.StringVar(&o.officeDir, "office-dir", "", "private office ledger directory")
+	flag.StringVar(&o.roster, "office-roster", "", "trusted office roster JSON")
+	flag.StringVar(&o.officeProject, "office-project", "", "single project authorized for operations")
+	flag.StringVar(&o.workerProfile, "worker-profile", "", "optional local worker YAML for module inventory")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -175,6 +181,14 @@ func (o settings) run(ctx context.Context) error {
 		}
 		defer lib.Close()
 		cfg.Modules.Library = lib
+	}
+	if o.officeDir != "" || o.roster != "" || o.officeProject != "" || o.workerProfile != "" {
+		source, e := operations.Open(o.officeProject, o.officeDir, o.roster, o.workerProfile, cfg.Modules.Library)
+		if e != nil {
+			return e
+		}
+		defer source.Close()
+		cfg.Modules.Operations = source.Snapshot
 	}
 	switch o.storage {
 	case "", "local":

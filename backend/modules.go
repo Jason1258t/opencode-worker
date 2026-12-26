@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	ts "forge.local/contracts/taskservice/v1"
@@ -12,6 +13,7 @@ import (
 // Modules are enabled explicitly. Authorize these operations as installation-wide
 // administration, never by granting ordinary access to a project's tasks.
 type Modules struct {
+	Operations    func(context.Context) (any, error)
 	Library       *gateway.Library
 	AnalyticsFile string
 }
@@ -19,6 +21,27 @@ type Modules struct {
 func OpenConnections(path string) (*gateway.Library, error) { return gateway.Open(path) }
 func (q *request) modules() (any, error) {
 	m := q.cfg.Modules
+	if q.Operation == "operationsSummary" {
+		if m.Operations == nil {
+			return nil, ts.ErrUnavailable
+		}
+		snapshot, err := m.Operations(q.Context)
+		if err != nil {
+			return nil, ts.ErrUnavailable
+		}
+		raw, err := json.Marshal(snapshot)
+		if err != nil || len(raw) > 4<<20 {
+			return nil, ts.ErrUnavailable
+		}
+		v, err := decode(raw, "OperationsSummary")
+		if err != nil {
+			return nil, ts.ErrUnavailable
+		}
+		if !q.allowed(Access{Operation: q.Operation, Project: field(v, "projectId")}) {
+			return nil, denied
+		}
+		return v, nil
+	}
 	if q.Operation == "analyticsSummary" {
 		if m.AnalyticsFile == "" {
 			return nil, ts.ErrUnavailable

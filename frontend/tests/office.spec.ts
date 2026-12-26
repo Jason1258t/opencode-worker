@@ -36,7 +36,7 @@ test('office · inspect demo, filter orders, search policies and follow ordered 
   await page.keyboard.press('/')
   const search = page.getByRole('searchbox', { name: 'Поиск по офису' })
   await expect(search).toBeFocused()
-  await search.fill('cache/tests')
+  await search.fill('cache-tests')
   await expect(page.getByRole('region', { name: 'Политики назначения' })).toContainText('Кеши')
   await expect(table(page)).toHaveCount(0)
   await search.fill('missing')

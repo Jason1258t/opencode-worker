@@ -117,7 +117,7 @@ func (s *Server) Panel() http.Handler {
 			var data any
 			var err error
 			switch op {
-			case "listConnections", "saveConnection", "deleteConnection", "testConnection", "analyticsSummary":
+			case "listConnections", "saveConnection", "deleteConnection", "testConnection", "analyticsSummary", "operationsSummary":
 				data, err = q.modules()
 			case "listProjects", "listTasks", "getTask", "createTask", "replaceTaskFields", "deleteTask", "enqueueTask":
 				data, err = q.tasks()
@@ -151,6 +151,7 @@ func (s *Server) Panel() http.Handler {
 	route("PUT", "/connections/{connectionId}", "saveConnection", "Connection", 200)
 	route("DELETE", "/connections/{connectionId}", "deleteConnection", "", 204)
 	route("POST", "/connections/{connectionId}/test", "testConnection", "ProbeResult", 200)
+	route("GET", "/operations", "operationsSummary", "OperationsSummary", 200)
 	route("GET", "/analytics", "analyticsSummary", "AnalyticsSummary", 200)
 	const tasks = "/projects/{projectId}/tasks"
 	const task = tasks + "/{taskId}"
