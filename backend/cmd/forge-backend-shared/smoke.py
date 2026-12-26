@@ -36,6 +36,10 @@ def run(d):
     addr, grpc, ws = port(), port(), port()
     origin = "http://" + addr
     yaml = (root / "worker/config/local.yaml").read_text()
+    if yaml.splitlines().count("modules: []") != 1:
+        raise ValueError("expected a local profile with no modules")
+    yaml = yaml.replace("modules: []", "modules: [{id: demo, enabled: true, configFile: demo.yaml}]", 1)
+    (d / "demo.yaml").write_text("version: 1\ndurationMs: 1800\n")
     (d / "worker.yaml").write_text(yaml + f"""
 backend:
   grpc: {grpc}
@@ -47,6 +51,8 @@ backend:
     panel = [d / "panel", "-local-user", "-data-dir", d / "data", "-init-project", "site",
              "-worker", "home", "-listen", addr, "-grpc", grpc, "-events", ws,
              "-cert", "server.pem", "-key", "server.key", "-ca", "ca.pem", "-client-cert", "worker.pem"]
+    # Do not inherit a live project registry or worker credentials.
+    env = {"HOME": str(d), "PATH": os.environ["PATH"]}
     processes = []
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -77,16 +83,16 @@ backend:
 
     try:
         tasks = "/projects/site/tasks"
-        processes.append(sp.Popen(panel, cwd=d))
+        processes.append(sp.Popen(panel, cwd=d, env=env))
         wait(tasks, lambda v: not v["items"])
         card = api(tasks, "new", dict(title="smoke", description="", criteria=[], dependsOn=[]))
         path = tasks + "/" + card["taskId"]
         for _ in range(2):
             assert api(path + "/queue", "queue", {"expectedRevision": "1"})["generation"] == 1
         stop()
-        processes.append(sp.Popen(panel, cwd=d))
+        processes.append(sp.Popen(panel, cwd=d, env=env))
         wait(path, lambda v: v["status"] == "queued")
-        processes.append(sp.Popen([d / "worker", "--config", d / "worker.yaml", "serve"], cwd=d))
+        processes.append(sp.Popen([d / "worker", "--config", d / "worker.yaml", "serve"], cwd=d, env=env))
         wait(path, lambda v: v["status"] == "done" and v["revision"] == "4")
         attempts = wait(path + "/attempts", lambda v: v["items"] and v["items"][0]["reportId"])
         attempt, = attempts["items"]
