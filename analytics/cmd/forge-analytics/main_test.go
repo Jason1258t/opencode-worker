@@ -90,3 +90,27 @@ func TestQueueCLI(t *testing.T) {
 		t.Fatal(out.String(), err)
 	}
 }
+
+func TestTaskReplay(t *testing.T) {
+	var out bytes.Buffer
+	db := filepath.Join(t.TempDir(), "evidence.db")
+	cmd := func(input string, op string) error {
+		out.Reset()
+		return run(t.Context(), []string{"-db", db, op}, strings.NewReader(input), &out)
+	}
+	raw, err := os.ReadFile("../../testdata/tasks.ndjson")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd(strings.Replace(string(raw), "benchmark", "live", 1), "task-replay"); err == nil {
+		t.Fatal("live accepted in replay")
+	}
+	for _, op := range []string{"task-replay", "task-record"} {
+		if err = cmd(string(raw), op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = cmd("", "recommend"); err != nil || !strings.Contains(out.String(), `"action":"review_route"`) {
+		t.Fatal(out.String(), err)
+	}
+}

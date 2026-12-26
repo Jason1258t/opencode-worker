@@ -34,17 +34,25 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	maxPending := f.Int("max-pending", 0, "queue only: set persistent local capacity in events (1..1000000)")
 	interval := f.Duration("interval", 30*time.Second, "sync delay between batches (1s..24h)")
 	cycles := f.Int("cycles", 0, "sync cycles before stopping (0 until interrupted)")
+	var search analytics.Search
+	f.StringVar(&search.Project, "project", "", "recommend only: project")
+	f.StringVar(&search.Origin, "origin", "", "recommend only: live, benchmark or demo")
+	f.StringVar(&search.TaskID, "task", "", "recommend only: find peers by project, origin and task")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 1 {
-		return errors.New("usage: forge-analytics -db PATH [-output FILE] [-limit N] record|replay|summary|export|flush|pending|queue|sync, or [-output FILE] postgres-summary|postgres-export")
+		return errors.New("usage: forge-analytics -db PATH [-output FILE] [-limit N] record|replay|task-record|task-replay|recommend|summary|export|flush|pending|queue|sync, or [-output FILE] postgres-summary|postgres-export")
 	}
 	op := f.Arg(0)
 	f.Visit(func(v *flag.Flag) {
 		switch v.Name {
 		case "max-pending":
 			if op != "queue" || *maxPending == 0 {
+				op = ""
+			}
+		case "task", "project", "origin":
+			if op != "recommend" {
 				op = ""
 			}
 		case "interval", "cycles":
@@ -83,7 +91,13 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	defer s.Close()
 	enc := json.NewEncoder(out)
 	switch op {
-	case "record", "replay":
+	case "recommend":
+		reviews, err := s.Recommend(ctx, search)
+		if err != nil {
+			return err
+		}
+		return enc.Encode(reviews)
+	case "record", "replay", "task-record", "task-replay":
 		scan := bufio.NewScanner(in)
 		line := 0
 		for scan.Scan() {
@@ -91,11 +105,14 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			if len(bytes.TrimSpace(scan.Bytes())) == 0 {
 				continue
 			}
+			var task analytics.TaskRecord
 			var event analytics.Event
 			var trace analytics.Trace
 			var v any = &event
 			if op == "replay" {
 				v = &trace
+			} else if op == "task-record" || op == "task-replay" {
+				v = &task
 			}
 			decoder := json.NewDecoder(bytes.NewReader(scan.Bytes()))
 			decoder.DisallowUnknownFields()
@@ -104,6 +121,11 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			}
 			if op == "record" {
 				err = s.Record(ctx, event)
+			} else if op == "task-record" || op == "task-replay" {
+				if op == "task-replay" && task.Origin != "benchmark" {
+					return fmt.Errorf("line %d: only benchmark records allowed", line)
+				}
+				err = s.RecordTask(ctx, task)
 			} else {
 				var result analytics.Result
 				result, err = s.Replay(ctx, trace)

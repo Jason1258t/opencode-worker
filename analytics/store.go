@@ -108,7 +108,7 @@ func Open(path string) (*Store, error) {
  );
  CREATE INDEX IF NOT EXISTS pending ON events(sent);
  CREATE UNIQUE INDEX IF NOT EXISTS request_once ON events(json_extract(payload,'$.requestId')) WHERE json_extract(payload,'$.kind')='request';
- CREATE UNIQUE INDEX IF NOT EXISTS call_once ON events(json_extract(payload,'$.callId')) WHERE json_extract(payload,'$.kind')='call';`)
+ CREATE UNIQUE INDEX IF NOT EXISTS call_once ON events(json_extract(payload,'$.callId')) WHERE json_extract(payload,'$.kind')='call';` + taskSchema)
 	if err != nil {
 		db.Close()
 		return nil, err
