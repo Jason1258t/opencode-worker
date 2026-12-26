@@ -272,6 +272,17 @@ func (s *Store) Finish(ctx context.Context, w t.Write, g t.Grant, o t.Outcome) (
 	}
 	return call[t.Task](ctx, s, "finish", &w, args{"project": g.ProjectID, "task": g.TaskID, "claim": g, "outcome": o})
 }
+
+// FailUnstarted is an optional recovery capability for the exclusive Worker.
+// Only that Worker can establish from its checkpoint that no process started.
+// PostgreSQL verifies the expired admission and can only record failure.
+func (s *Store) FailUnstarted(ctx context.Context, w t.Write, c t.Claim) (t.Task, error) {
+	if s.owner == "" || s.owner != c.WorkerID || w.ActorID != c.WorkerID {
+		return t.Task{}, t.ErrState
+	}
+	return call[t.Task](ctx, s, "fail-unstarted", &w, args{"project": c.ProjectID, "task": c.TaskID, "claim": c})
+}
+
 func (s *Store) Lookup(ctx context.Context, k t.Key, generation uint64, attempt string) (t.Resolution, error) {
 	v, err := call[t.Resolution](ctx, s, "lookup", nil, args{"project": k.ProjectID, "task": k.TaskID, "generation": generation, "attempt": attempt, "owner": s.owner})
 	if err != nil {
