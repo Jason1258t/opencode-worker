@@ -220,6 +220,37 @@ func TestOnlyFirstExplicitRejectionCanFailOver(t *testing.T) {
 	}
 }
 
+func TestBudgetStopOnlyAfterDeniedCall(t *testing.T) {
+	t.Setenv("FS_EGRESS_FILE", "")
+	var posts atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {}\n\ndata: [DONE]\n\n")
+	}))
+	defer mock.Close()
+	c := egressConnection(t, "primary", mock.URL+"/v1")
+	var obs []Observation
+	stops := 0
+	r, err := StartRoutesWithBudgetStop(t.Context(), []Connection{c}, 1, func(o Observation) { obs = append(obs, o) }, func() { stops++ })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if relayCall(r) != 200 || stops != 0 || len(obs) != 1 || obs[0].Outcome != "success" {
+		t.Fatal("last permitted reply must complete without cancellation", stops, obs)
+	}
+	req := httptest.NewRequest("POST", r.BaseURL+"/chat/completions", strings.NewReader(`{"model":"primary"}`))
+	reply := httptest.NewRecorder()
+	r.server.Handler.ServeHTTP(reply, req)
+	if reply.Code != 401 || stops != 0 {
+		t.Fatal("unauthenticated request stopped the CLI", reply.Code, stops)
+	}
+	if relayCall(r) != 429 || stops != 1 || relayCall(r) != 409 || stops != 1 || posts.Load() != 1 || len(obs) != 1 {
+		t.Fatal("local denial must stop once without another call or observation", stops, posts.Load(), obs)
+	}
+}
+
 func TestNoReplayAfterEffectOrPartialReason(t *testing.T) {
 	t.Setenv("FS_EGRESS_FILE", "")
 	for _, scenario := range []string{"after-effect", "partial-429", "partial-206", "malformed-sse", "escaped-tool"} {
