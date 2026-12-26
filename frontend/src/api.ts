@@ -1,3 +1,10 @@
+import {
+  profile,
+  repositoryPage,
+  type RepositoryInput,
+  type RepositoryPage,
+  type RepositoryProfile,
+} from './repository'
 import { modelEntries } from './matrix'
 import { route, routeFields, routePage, type Route, type RouteFields } from './routeSettings'
 import { operationsSnapshot, type Operations } from './operations'
@@ -59,6 +66,8 @@ export const http: Transport = {
       response.status !== (write.method === 'DELETE' ? 204 : 200)
     )
       throw new Problem('outcome_unknown', 'Нет подтверждения изменения маршрута')
+    if (write && path === repositories && response.status !== 200)
+      throw new Problem('outcome_unknown', 'Нет подтверждения привязки')
     if (response.status === 204) return
     return /^\/workers\/[^/]+\/artifacts\/[^/]+\/content$/.test(path) ? response.blob() : response.json()
   },
@@ -134,21 +143,24 @@ export async function send<T>(
   const { key, at } = saved ? JSON.parse(saved) : { key: crypto.randomUUID(), at: Date.now() }
   if (Date.now() - at >= 86400000)
     throw new Error('Ключ старше суток. Сверьте результат с администратором перед новой записью.')
-  const kind = path.startsWith('/routes/')
-    ? 'Маршрут · ' + path.slice(8)
-    : write.method === 'POST' && path.endsWith('/test')
-      ? 'Тест подключения'
-      : path.startsWith('/connections/')
-        ? 'Подключение'
-        : path.startsWith('/workers/') && path.endsWith('/commands')
-          ? 'Команда'
-          : path.endsWith('/queue')
-            ? 'Очередь'
-            : write.method === 'POST'
-              ? 'Создание'
-              : write.method === 'DELETE'
-                ? 'Удаление'
-                : 'Изменение'
+  const kind =
+    path === repositories
+      ? 'Репозиторий'
+      : path.startsWith('/routes/')
+        ? 'Маршрут · ' + path.slice(8)
+        : write.method === 'POST' && path.endsWith('/test')
+          ? 'Тест подключения'
+          : path.startsWith('/connections/')
+            ? 'Подключение'
+            : path.startsWith('/workers/') && path.endsWith('/commands')
+              ? 'Команда'
+              : path.endsWith('/queue')
+                ? 'Очередь'
+                : write.method === 'POST'
+                  ? 'Создание'
+                  : write.method === 'DELETE'
+                    ? 'Удаление'
+                    : 'Изменение'
   localStorage.setItem(slot, JSON.stringify({ key, at, kind }))
   try {
     const result = (await (adapter ?? (await transport)).request(path, write, key)) as T
@@ -174,7 +186,38 @@ const tasks = (p: string) => '/projects/' + id(p) + '/tasks'
 const task = (p: string, t: string) => tasks(p) + '/' + id(t)
 const worker = (w: string) => '/workers/' + id(w)
 export const commandSlot = (w: string) => 'forge:' + mode + worker(w) + '/commands'
+const repositories = '/repository-profiles'
+async function listRepositoryProfiles() {
+  return repositoryPage(await read<RepositoryPage>(repositories))
+}
+
+// Resolve a lost POST from the immutable profile. Only send() owns the original
+// key and clears it after a matching readback. Never replay a POST in the background.
+function connectRepository(body: RepositoryInput) {
+  return send<RepositoryProfile>(
+    repositories,
+    { method: 'POST', body },
+    {
+      ...http,
+      async request(path, write, key) {
+        let receipt: RepositoryProfile | undefined
+        try {
+          receipt = (await (await transport).request(path, write, key)) as RepositoryProfile
+        } catch (error) {
+          if (error instanceof Problem && error.code !== 'outcome_unknown') throw error
+        }
+        const page = await listRepositoryProfiles().catch(() => undefined)
+        const saved = page?.items.find((p) => p.projectId === body.projectId)
+        if (!saved || (receipt && profile(receipt, body).commit !== saved.commit))
+          throw new Error('Не удалось сверить привязку')
+        return profile(saved, body)
+      },
+    },
+  )
+}
 export const api = {
+  listRepositoryProfiles,
+  connectRepository,
   operationsSummary: async () => operationsSnapshot(await read<Operations>('/operations')),
   routes: async () => routePage(await read<S['RoutePage']>('/routes')),
   saveRoute: async (name: string, fields: RouteFields, revision: number) => {

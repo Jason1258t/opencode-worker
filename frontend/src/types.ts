@@ -27,6 +27,7 @@ export type Frame = { scope: Scope } & (
 export type Write = {
   method: 'POST' | 'PUT' | 'DELETE'
   body?:
+    | import('./repository').RepositoryInput
     | S['TaskFields']
     | S['QueueRequest']
     | S['CommandRequest']

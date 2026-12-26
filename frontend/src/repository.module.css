@@ -1,0 +1,28 @@
+.stack,
+.pair,
+.facts {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.pair {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+}
+.pair select {
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  padding: 10px;
+  background: #0f1223;
+  font-size: 14px;
+  width: 100%;
+}
+.facts {
+  grid-template-columns: auto minmax(0, 1fr);
+  margin: 0 0 10px;
+}
+.facts dt {
+  color: var(--muted);
+}
+.facts dd {
+  margin: 0;
+}
