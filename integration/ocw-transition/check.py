@@ -97,8 +97,10 @@ def inventory(db):
         require((queue, project, dev, status) == (data["id"], data["project"], data["devId"], data["status"]))
         require(positive(data["devId"]) and type(data["attempts"]) is list)
         generation = data.get("queueGeneration")
-        require(generation is None or positive(generation))
-        counts["unknownGeneration"] += generation is None
+        # OCW also persisted integer zero before a valid claim generation.
+        # Keep it distinct from null for the exact identity comparison.
+        require(generation is None or (type(generation) is int and generation == 0) or positive(generation))
+        counts["unknownGeneration"] += generation in (None, 0)
         if status in ACTIVE:
             require((project, dev) not in active)
             active.add((project, dev))
@@ -118,7 +120,9 @@ def inventory(db):
             attempts.append(dict(number=n, worktree=worktree, **record))
         queues[queue] = dict(project=project, devId=dev, queueGeneration=generation,
                              status=status, attempts=attempts)
-    require(queues and not records)
+    require(queues)
+    counts["unmappedResults"] = len(records)
+    counts["unmappedReleaseEvidence"] = sum(bool(r["intent"] or r["receipt"]) for r in records.values())
     for (status,) in db.execute("SELECT status FROM outbox"):
         require(status in ("pending", "sent", "dead_letter"))
         counts["unsentEvents"] += status != "sent"
@@ -150,11 +154,14 @@ def main():
     report = dict(startAllowed=False, claimAllowed=False, cutoverAllowed=False)
     stage = "inputs"
     try:
-        require(len(sys.argv) == 2 and set(os.listdir(".")) == FILES)
+        summary = len(sys.argv) == 3 and sys.argv[1] == "--inventory"
+        files = {"queue.snapshot"} if summary else FILES
+        require((summary or len(sys.argv) == 2) and set(os.listdir(".")) == files)
         directory = os.stat(".")
         require(directory.st_uid == os.geteuid() and not directory.st_mode & 0o077)
         stage = "mapping"
-        plan = obj(private_copy("mapping.json", sys.argv[1], 16 << 20).decode("utf-8"))
+        plan = ({"snapshotSha256": sys.argv[2]} if summary else
+                obj(private_copy("mapping.json", sys.argv[1], 16 << 20).decode("utf-8")))
         stage = "snapshot"
         raw = private_copy("queue.snapshot", plan["snapshotSha256"], 512 << 20)
         stage = "inventory"
@@ -162,14 +169,21 @@ def main():
             open_snapshot(db, raw)
             del raw
             queues, pauses, counts = inventory(db)
-        stage = "identity"
-        cards = compare(plan, queues, pauses)
         stage = "recheck"
-        private_copy("mapping.json", sys.argv[1], 16 << 20)
         private_copy("queue.snapshot", plan["snapshotSha256"], 512 << 20)
-        require(set(os.listdir(".")) == FILES)
-        report.update(comparison="matched", mappingSha256=sys.argv[1], snapshotSha256=plan["snapshotSha256"],
-                      cards=cards, queues=len(queues), paused=pauses.get("paused", False), **counts)
+        if not summary:
+            private_copy("mapping.json", sys.argv[1], 16 << 20)
+        require(set(os.listdir(".")) == files)
+        report.update(snapshotSha256=plan["snapshotSha256"], queues=len(queues),
+                      paused=pauses.get("paused", False), **counts)
+        stage = "inventory"
+        if summary:
+            report.update(comparison="not_performed")
+        else:
+            require(not counts["unmappedResults"])
+            stage = "identity"
+            cards = compare(plan, queues, pauses)
+            report.update(comparison="matched", mappingSha256=sys.argv[1], cards=cards)
     except (MemoryError, ValueError, KeyError, TypeError, OSError, sqlite3.Error, RecursionError, AttributeError):
         print(json.dumps(dict(report, comparison="rejected", stage=stage)))
         return 2

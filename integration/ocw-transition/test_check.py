@@ -107,6 +107,21 @@ class Comparison(unittest.TestCase):
         self.assertFalse(result["paused"])
         self.assertEqual(result["releaseReceipts"], 1)
 
+    def test_legacy_zero_is_unknown_and_distinct_from_null(self):
+        self.db.execute("UPDATE tasks SET data=json_set(data,'$.queueGeneration',0) WHERE id=?", (SECOND,))
+        source = self.plan["queues"][SECOND]["source"]
+        source["queueGeneration"] = 0
+        self.copy()
+        self.assertEqual(self.check()["unknownGeneration"], 1)
+        source["queueGeneration"] = None
+        self.pin()
+        self.check("identity")
+        for invalid in ("false", "-1", "0.0"):
+            self.db.execute("UPDATE tasks SET data=json_set(data,'$.queueGeneration',json(?)) WHERE id=?",
+                            (invalid, SECOND))
+            self.copy()
+            self.check("inventory")
+
     def test_unknown_generation_preserved_without_start_or_io(self):
         self.db.execute("UPDATE tasks SET data=json_remove(data,'$.queueGeneration') WHERE id=?", (SECOND,))
         self.plan["queues"][SECOND]["source"]["queueGeneration"] = None
@@ -199,6 +214,24 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.plan["queues"][SECOND]["taskId"] = "other"
         self.pin()
         self.assertEqual(self.check()["cards"], 2)
+
+    def test_read_only_inventory_keeps_unmapped_results_visible(self):
+        self.db.execute("INSERT INTO attempt_results VALUES (?,2,'failed','{}')", (FIRST,))
+        self.copy()
+        self.assertEqual(self.check("inventory")["unmappedResults"], 1)
+        self.mapping.unlink()
+        for pin, code in ((self.plan["snapshotSha256"], 0), ("0"*64, 2)):
+            run = subprocess.run([sys.executable, "-ISB", CHECK, "--inventory", pin], cwd=self.folder,
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, code)
+            self.assertNotIn(SECRET, run.stdout + run.stderr)
+            report = json.loads(run.stdout)
+            self.assertFalse(any(report[key] for key in ("startAllowed", "claimAllowed", "cutoverAllowed")))
+            if not code:
+                self.assertEqual(report["comparison"], "not_performed")
+                self.assertEqual(report["unmappedResults"], 1)
+                self.assertEqual(report["unmappedReleaseEvidence"], 0)
+                self.assertEqual(report["unsentEvents"], 2)
 
     def test_mismatched_row_or_orphan_result(self):
         self.db.execute("UPDATE tasks SET dev_id=9")
