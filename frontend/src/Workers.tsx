@@ -1,10 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, Cpu, ListOrdered, Pause, Play, Square, Radio, Waypoints } from 'lucide-react'
 import { api, commandSlot } from './api'
 import { useStream } from './stream'
 import { active, Badge, clock, Connection, ErrorBox, Loading, Modal, Online, Spirit } from './ui'
-import type { Attempt, S, Task, Worker } from './types'
+import { Problem, type Attempt, type S, type Task, type Worker } from './types'
 import s from './style.module.css'
 
 export function Roster({
@@ -172,7 +172,20 @@ export function WorkerCard({
       return snapshot
     },
   })
+  // A resource may already be included in this cursor but absent from the
+  // earlier project request. The worker stream only replays later changes.
+  const epoch = query.data?.worker.epoch
+  useEffect(() => {
+    if (epoch) void qc.invalidateQueries({ queryKey: ['attempts'] })
+  }, [epoch, id, qc])
   function refresh() {
+    void qc.invalidateQueries({
+      queryKey: ['session', id],
+      predicate: (q) =>
+        q.state.status === 'error' &&
+        q.state.error instanceof Problem &&
+        q.state.error.code === 'not_found',
+    })
     for (const k of ['workers', 'attempts']) void qc.invalidateQueries({ queryKey: [k] })
     for (const k of ['attempt', 'report', 'command']) void qc.invalidateQueries({ queryKey: [k, id] })
   }

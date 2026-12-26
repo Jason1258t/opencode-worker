@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import {
   ArrowLeft,
   ChevronDown,
@@ -475,6 +475,23 @@ export function Detail({
       : undefined
   const sid = a?.sessionIds.find((x) => x === session) ?? a?.sessionIds.at(-1)
   const w = workers.find((x) => x.workerId === a?.workerId)
+  // A machine can publish the first attempt after TaskService announced running.
+  // Subscribe before assignment, without granting cancellation on an unrelated worker.
+  const observed = w ?? (workers.length === 1 && !a ? workers[0] : undefined)
+  const waiting =
+    task.data &&
+    ['running', 'review', 'done', 'failed', 'cancelled'].includes(task.data.status) &&
+    (!list.length || list[0].generation < task.data.generation)
+  const { refetch: readAttempts } = attempts
+  useEffect(() => {
+    if (!waiting || attempts.error) return
+    const timers = [500, 1500, 3500].map((delay) =>
+      window.setTimeout(() => {
+        if (!document.hidden) void readAttempts({ cancelRefetch: false })
+      }, delay),
+    )
+    return () => timers.forEach(clearTimeout)
+  }, [waiting, attempts.error, readAttempts, task.data?.revision])
   const visible = tab ?? (selected ? 'session' : 'about')
   const refresh = useRefresh(p)
   const queue = useMutation({ mutationFn: api.queue, onSuccess: (v) => refresh(v) })
@@ -598,7 +615,10 @@ export function Detail({
         ) : attempts.isLoading || attempt.isLoading ? (
           <Loading />
         ) : !selected ? (
-          <p className={s.empty}>Попыток пока нет</p>
+          <div className={s.empty}>
+            {waiting ? 'Ожидаем данные попытки' : 'Попыток пока нет'}
+            <button onClick={() => void readAttempts()}>Обновить попытки</button>
+          </div>
         ) : !a ? (
           <p className={s.empty}>Данные попытки не совпадают</p>
         ) : visible === 'report' ? (
@@ -642,8 +662,10 @@ export function Detail({
             <NoWorkers />
           ) : (
             <>
-              {w && <WorkerCard id={w.workerId} key={w.workerId} a={a} open={pick} />}
-              <Roster workers={workers} omit={w?.workerId} pick={pick} />
+              {observed && (
+                <WorkerCard id={observed.workerId} key={observed.workerId} a={a} open={pick} />
+              )}
+              <Roster workers={workers} omit={observed?.workerId} pick={pick} />
             </>
           ))}
       </aside>
