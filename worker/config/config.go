@@ -19,7 +19,7 @@ import (
 
 	"forge.local/worker/delivery"
 	"forge.local/worker/internal/runner"
-	"forge.local/worker/internal/strictjson"
+	"forge.local/worker/strictjson"
 	schema "github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 	"go.yaml.in/yaml/v3"

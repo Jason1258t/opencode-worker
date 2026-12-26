@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"forge.local/worker/delivery"
-	"forge.local/worker/internal/strictjson"
+	"forge.local/worker/strictjson"
 )
 
 const usage = `forge-delivery accept|reject -state DIR -profile FILE -order FILE -actor NAME -package FILE -reason TEXT
