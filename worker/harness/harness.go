@@ -245,7 +245,7 @@ func Run(ctx context.Context, c Config, prompt string, stdout, stderr io.Writer)
 	case err = <-done:
 	case <-ctx.Done():
 		// The harness and ordinary child tools share a process group.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killProcessGroup(cmd.Process.Pid)
 		<-done
 		err = ctx.Err()
 	}
