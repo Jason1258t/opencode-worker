@@ -1,4 +1,4 @@
-package main
+package sandboxchildren
 
 import (
 	"os"
@@ -18,7 +18,7 @@ func TestSandboxHelpers(t *testing.T) {
 		}
 		return
 	}
-	if err := adoptSandboxHelpers(); err != nil {
+	if err := Adopt(); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -33,7 +33,7 @@ func TestSandboxHelpers(t *testing.T) {
 		if err := cmd.Run(); err != nil {
 			t.Fatal(err)
 		}
-		if err := collectSandboxHelpers(); (err == nil) != tc.success {
+		if err := Collect(); (err == nil) != tc.success {
 			t.Fatalf("%s: %v", tc.script, err)
 		}
 		if pid, e := unix.Wait4(-1, nil, unix.WNOHANG|unix.WALL, nil); e != unix.ECHILD {
@@ -45,7 +45,7 @@ func TestSandboxHelpers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = live.Process.Kill(); _ = live.Wait() }()
-	if collectSandboxHelpers() == nil {
+	if Collect() == nil {
 		t.Fatal("live child accepted")
 	}
 }

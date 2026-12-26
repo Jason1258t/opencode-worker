@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"forge.local/worker/cmd/internal/sandboxchildren"
 )
 
 const budget = 30 * time.Second
@@ -27,7 +29,11 @@ func main() {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	if err := verify(ctx, os.Args[1:]); err != nil {
+	err := sandboxchildren.Adopt()
+	if err == nil {
+		err = errors.Join(verify(ctx, os.Args[1:]), sandboxchildren.Collect())
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "forge-verify:", err)
 		os.Exit(1)
 	}

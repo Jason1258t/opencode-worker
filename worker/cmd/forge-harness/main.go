@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"forge.local/gateway"
+	"forge.local/worker/cmd/internal/sandboxchildren"
 	"forge.local/worker/harness"
 	"io"
 	"os"
@@ -198,14 +199,14 @@ func run() error {
 	}
 	cfg := harness.Config{Isolate: *isolate, ID: *id, Binary: *binary, Dir: *dir, Model: c.Model, Format: c.Format, BaseURL: relay.BaseURL, APIKey: relay.Token}
 	if cfg.Isolate {
-		if err := adoptSandboxHelpers(); err != nil {
+		if err := sandboxchildren.Adopt(); err != nil {
 			relay.Close()
 			return err
 		}
 	}
 	err = harness.Run(ctx, cfg, prompt, os.Stdout, os.Stderr)
 	if cfg.Isolate {
-		err = errors.Join(err, collectSandboxHelpers())
+		err = errors.Join(err, sandboxchildren.Collect())
 	}
 	relay.Close()
 	if err == nil {

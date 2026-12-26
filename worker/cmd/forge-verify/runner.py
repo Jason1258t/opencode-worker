@@ -8,6 +8,9 @@ receipt = os.dup(1)
 os.dup2(2, 1)
 challenge = sys.stdin.buffer.read()
 filename = os.path.abspath(sys.argv[1])
+# -I omits the project. Expose only the read-only snapshot, after the
+# standard library, without inheriting the caller's PYTHONPATH.
+sys.path.append(os.getcwd())
 sys.argv = [filename]
 module = types.ModuleType("__main__")
 module.__file__ = filename

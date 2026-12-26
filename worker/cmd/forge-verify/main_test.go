@@ -185,3 +185,30 @@ func TestText(t *testing.T) {
 		}
 	}
 }
+
+func TestUnitImportsSnapshot(t *testing.T) {
+	requireSandbox(t)
+	t.Chdir(t.TempDir())
+	t.Setenv("PYTHONPATH", t.TempDir())
+	put(t, "project_lib.py", "answer = 42\n")
+	put(t, "fractions.py", "raise RuntimeError('stdlib shadowed')\n")
+	put(t, "test_imports.py", `import pathlib, unittest, sys
+from fractions import Fraction
+from project_lib import answer
+class ReadCopy(unittest.TestCase):
+ def test_value(self):
+  self.assertTrue(sys.flags.isolated)
+  self.assertEqual(answer, Fraction(84, 2))
+  self.assertEqual(pathlib.Path(sys.modules["project_lib"].__file__).parent, pathlib.Path.cwd())
+  with self.assertRaises(OSError):
+   pathlib.Path("project_lib.py").write_text("answer = 0")
+`)
+	args := []string{"-check", "python-unittest", "-path", "test_imports.py"}
+	if err := verify(t.Context(), args); err != nil {
+		t.Fatal(err)
+	}
+	put(t, "project_lib.py", "answer = 41\n")
+	if err := verify(t.Context(), args); err == nil {
+		t.Fatal("wrong project result accepted")
+	}
+}
