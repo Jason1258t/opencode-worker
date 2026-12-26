@@ -1,0 +1,13 @@
+{
+  "uid": -1,
+  "project": "site",
+  "supervisor": "supervisor",
+  "bindings": [
+    {"actor": "alice", "kind": "documentation", "subject": "health", "adapter": "order-audit"},
+    {"actor": "janitor", "kind": "cleanup", "subject": "cache", "adapter": "cache-cleanup"}
+  ],
+  "periodic": [
+    {"id": "hourly-review", "actor": "alice", "kind": "documentation", "subject": "health", "everySeconds": 3600},
+    {"id": "daily-sweep", "actor": "janitor", "kind": "cleanup", "subject": "cache", "everySeconds": 86400}
+  ]
+}
