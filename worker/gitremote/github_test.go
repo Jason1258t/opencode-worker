@@ -1,7 +1,6 @@
 package gitremote
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -50,7 +49,7 @@ func TestScopeAndRef(t *testing.T) {
 
 func TestReadAfterLostPR(t *testing.T) {
 	a := Access{Alias: Alias{"selected", "https://github.com/demo/fixture.git", true}, APISocket: "/unused"}
-	b := Binding{Project: "demo", Head: "forge/test", Base: "main"}
+	b := Binding{Project: "demo", Head: "forge/test", Base: "main", Initial: strings.Repeat("c", 40)}
 	commit := strings.Repeat("a", 40)
 	var remote []pull
 	posts := 0
@@ -66,6 +65,7 @@ func TestReadAfterLostPR(t *testing.T) {
 			p.Base.Repo.FullName = a.slug()
 			p.Head.Repo.FullName = a.slug()
 			p.Base.Ref = b.Base
+			p.Base.SHA = b.Initial
 			p.Head.Ref = b.Head
 			p.Head.SHA = commit
 			remote = []pull{p}
@@ -77,13 +77,44 @@ func TestReadAfterLostPR(t *testing.T) {
 		data, _ := json.Marshal(append([]pull{}, remote...))
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 	})}
-	act := func(write bool) (string, error) { return a.pull(context.Background(), c, b, commit, write) }
+	source := b.Initial
+	release := publication{access: a, binding: b, client: c, git: func(args ...string) (string, error) {
+		if strings.Join(args, " ") != "ls-remote --heads @remote refs/heads/main refs/heads/forge/test" {
+			t.Fatalf("unexpected command: %v", args)
+		}
+		refs := commit + "\trefs/heads/forge/test"
+		if source != "" {
+			refs += "\n" + source + "\trefs/heads/main"
+		}
+		return refs, nil
+	}}
+	act := func(write bool) (string, error) { return release.pullRequest(t.Context(), b.Initial, commit, write) }
+	for _, moved := range []string{"", strings.Repeat("d", 40)} {
+		source = moved
+		if _, e := act(true); !errors.Is(e, ErrConflict) || posts != 0 {
+			t.Fatal("PR created on changed or missing base")
+		}
+	}
+	source = b.Initial
 	if _, e := act(true); e == nil || posts != 1 {
 		t.Fatal(e)
 	}
 	if evidence, e := act(false); e != nil || evidence != "https://github.com/demo/fixture/pull/12 "+commit || posts != 1 {
 		t.Fatal(e, evidence)
 	}
+	for _, moved := range []string{"", strings.Repeat("d", 40)} {
+		remote[0].Base.SHA = b.Initial
+		source = moved
+		if _, e := act(false); !errors.Is(e, ErrConflict) || posts != 1 {
+			t.Fatal("confirmed stale API data against changed Git refs")
+		}
+		source = b.Initial
+		remote[0].Base.SHA = moved
+		if _, e := act(false); !errors.Is(e, ErrConflict) || posts != 1 {
+			t.Fatal("confirmed PR with missing or different base")
+		}
+	}
+	remote[0].Base.SHA = b.Initial
 	remote[0].Head.SHA = strings.Repeat("b", 40)
 	if _, e := act(true); e == nil || posts != 1 {
 		t.Fatal("stale PR")
@@ -97,6 +128,16 @@ func TestReadAfterLostPR(t *testing.T) {
 	remote[0].Head.Repo.FullName = "wrong/repo"
 	if _, e := act(true); !errors.Is(e, ErrConflict) || posts != 1 {
 		t.Fatal("foreign PR")
+	}
+	next := strings.Repeat("e", 40)
+	remote[0].Head.Repo.FullName = a.slug()
+	remote[0].Head.SHA = next
+	if evidence, e := release.pullRequest(t.Context(), commit, next, true); e != nil || evidence != "https://github.com/demo/fixture/pull/12 "+next || posts != 1 {
+		t.Fatal("chain failed to reuse existing PR", e)
+	}
+	remote = nil
+	if _, e := release.pullRequest(t.Context(), commit, next, true); !errors.Is(e, ErrConflict) || posts != 1 {
+		t.Fatal("missing PR replaced on a later delivery")
 	}
 }
 
@@ -114,5 +155,84 @@ func TestDeliveryPinnedToOriginalRegistration(t *testing.T) {
 	b.Repository = "https://github.com/acme/other.git"
 	if b.registered(dir) {
 		t.Fatal("substituted destination")
+	}
+}
+
+func TestPushRequiresPinnedBase(t *testing.T) {
+	initial, first, next, other := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
+	b := Binding{Project: "demo", Head: "forge/test", Base: "main", Initial: initial}
+	a := Access{Alias: Alias{"selected", "https://github.com/demo/fixture.git", true}, APISocket: "/unused"}
+	for _, tc := range []struct {
+		name, parent, commit, source, afterRead string
+		wantPush                                bool
+	}{
+		{"initial", initial, first, initial, initial, true},
+		{"continued", first, next, initial, initial, true},
+		{"moved", initial, first, other, other, false},
+		{"deleted", first, next, "", "", false},
+		{"moved during PR read", first, next, initial, other, false},
+		{"deleted during PR read", initial, first, initial, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, head := tc.source, tc.parent
+			if head == initial {
+				head = ""
+			}
+			pushes := 0
+			c := &http.Client{Transport: appTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method != "GET" {
+					t.Fatal("unexpected API write")
+				}
+				prs := []pull{}
+				if head != "" {
+					pr := pull{Number: 12, State: "open"}
+					pr.Head.Ref, pr.Head.SHA, pr.Head.Repo.FullName = b.Head, head, a.slug()
+					pr.Base.Ref, pr.Base.SHA, pr.Base.Repo.FullName = b.Base, initial, a.slug()
+					prs = append(prs, pr)
+				}
+				source = tc.afterRead
+				data, _ := json.Marshal(prs)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+			})}
+			p := publication{access: a, binding: b, client: c, git: func(args ...string) (string, error) {
+				switch args[0] {
+				case "ls-remote":
+					var lines []string
+					if source != "" {
+						lines = append(lines, source+"\trefs/heads/main")
+					}
+					if head != "" {
+						lines = append(lines, head+"\trefs/heads/forge/test")
+					}
+					return strings.Join(lines, "\n"), nil
+				case "rev-parse":
+					return tc.parent, nil
+				case "-c":
+					if args[2] != "push" || args[len(args)-1] != tc.commit+":refs/heads/forge/test" {
+						t.Fatalf("unexpected push: %v", args)
+					}
+					pushes++
+					head = tc.commit
+					return "", io.ErrUnexpectedEOF
+				}
+				t.Fatalf("unexpected command: %v", args)
+				return "", nil
+			}}
+			_, err := p.branch(t.Context(), tc.parent, tc.commit, true)
+			if !tc.wantPush {
+				if !errors.Is(err, ErrConflict) || pushes != 0 {
+					t.Fatal("base drift must stop push", err, pushes)
+				}
+				return
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) || pushes != 1 {
+				t.Fatal(err, pushes)
+			}
+			source = other // an unrelated later change cannot erase an observed push
+			got, err := p.branch(t.Context(), tc.parent, tc.commit, false)
+			if err != nil || got != "refs/heads/forge/test "+tc.commit || pushes != 1 {
+				t.Fatal(got, err, pushes)
+			}
+		})
 	}
 }

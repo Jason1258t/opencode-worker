@@ -198,24 +198,63 @@ func (a Access) Fetch(ctx context.Context, repo, branch string) error {
 	return e
 }
 
-func (a Access) branch(ctx context.Context, repo string, b Binding, base, commit string, apply bool) (string, error) {
+// A publication uses a single trusted repository and the same bounded context
+// for Git and the pull request API. Initial pins the target of the PR, whereas
+// the parent of a later work commit is the previous delivery on Head.
+type publication struct {
+	access  Access
+	binding Binding
+	git     func(...string) (string, error)
+	client  *http.Client
+}
+
+func (p publication) refs() (base, head string, err error) {
+	source, target := "refs/heads/"+p.binding.Base, "refs/heads/"+p.binding.Head
+	out, err := p.git("ls-remote", "--heads", "@remote", source, target)
+	if err != nil {
+		return "", "", err
+	}
+	if out == "" {
+		return "", "", ErrConflict
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		oid, name, ok := strings.Cut(line, "\t")
+		if !ok || !sha.MatchString(oid) {
+			return "", "", ErrConflict
+		}
+		switch {
+		case name == source && base == "":
+			base = oid
+		case name == target && head == "":
+			head = oid
+		default:
+			return "", "", ErrConflict
+		}
+	}
+	return base, head, nil
+}
+
+func (p publication) branch(ctx context.Context, base, commit string, apply bool) (string, error) {
+	b := p.binding
 	target := "refs/heads/" + b.Head
-	out, e := a.git(ctx, repo, "ls-remote", "--heads", "@remote", target)
+	source, head, e := p.refs()
 	if e != nil {
 		return "", e
 	}
-	if out == commit+"\t"+target {
+	// An observed push remains a fact even if the PR base subsequently moves.
+	// The PR step independently requires the original base.
+	if head == commit {
 		return target + " " + commit, nil
 	}
-	if base == b.Initial && out != "" || base != b.Initial && out != base+"\t"+target {
+	if source != b.Initial || base == b.Initial && head != "" || base != b.Initial && head != base {
 		return "", ErrConflict
 	}
-	if parent, e := a.git(ctx, repo, "rev-parse", "--verify", commit+"^"); e != nil || parent != base {
+	if parent, e := p.git("rev-parse", "--verify", commit+"^"); e != nil || parent != base {
 		return "", ErrConflict
 	}
 	// Pin the advertised old value in a pre-push check. The ordinary Git push
 	// itself is fast-forward only and the server atomically checks the old ref.
-	prior, e := a.pull(ctx, a.client(), b, base, false)
+	prior, e := p.pull(ctx, base, false)
 	if e != nil {
 		return "", e
 	}
@@ -243,7 +282,16 @@ exit 0
 	if os.WriteFile(filepath.Join(hooks, "pre-push"), []byte(script), 0700) != nil {
 		return "", unavailable
 	}
-	_, e = a.git(ctx, repo, "-c", "core.hooksPath="+hooks, "push", "--porcelain", "--recurse-submodules=no", "@remote", commit+":"+target)
+	// The API read above may have taken time. Recheck both refs immediately
+	// before pushing. Git's pre-push check additionally pins the old head.
+	source, current, e := p.refs()
+	if e != nil {
+		return "", e
+	}
+	if source != b.Initial || current != head {
+		return "", ErrConflict
+	}
+	_, e = p.git("-c", "core.hooksPath="+hooks, "push", "--porcelain", "--recurse-submodules=no", "@remote", commit+":"+target)
 	return "", e
 }
 
@@ -318,7 +366,37 @@ func (a Access) api(ctx context.Context, c *http.Client, query string, body []by
 	}
 	return nil
 }
-func (a Access) pull(ctx context.Context, c *http.Client, b Binding, commit string, apply bool) (string, error) {
+
+func (p publication) checkPRRefs(commit string) error {
+	source, head, err := p.refs()
+	if err != nil {
+		return err
+	}
+	if source != p.binding.Initial || head != commit {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (p publication) pullRequest(ctx context.Context, base, commit string, apply bool) (string, error) {
+	// Only the first delivery may create a PR. A retargeted or missing
+	// PR on an existing chain requires an operator decision.
+	evidence, err := p.pull(ctx, commit, apply && base == p.binding.Initial)
+	if err == nil && evidence == "" && base != p.binding.Initial {
+		return "", ErrConflict
+	}
+	if err == nil && !apply {
+		// The API may still show the previous base after a branch change.
+		// Confirm live Git refs both before reserving a write and on readback.
+		if err = p.checkPRRefs(commit); err != nil {
+			return "", err
+		}
+	}
+	return evidence, err
+}
+
+func (p publication) pull(ctx context.Context, commit string, create bool) (string, error) {
+	a, b, c := p.access, p.binding, p.client
 	owner, _, _ := strings.Cut(a.slug(), "/")
 	q := url.Values{"head": {owner + ":" + b.Head}, "base": {b.Base}, "state": {"all"}, "per_page": {"2"}}
 	var prs []pull
@@ -330,8 +408,11 @@ func (a Access) pull(ctx context.Context, c *http.Client, b Binding, commit stri
 	}
 	var pr pull
 	if len(prs) == 0 {
-		if !apply {
+		if !create {
 			return "", nil
+		}
+		if err := p.checkPRRefs(commit); err != nil {
+			return "", err
 		}
 		data, _ := json.Marshal(map[string]string{"title": "Forge Spirits · " + b.Project, "head": b.Head, "base": b.Base, "body": "Automated delivery for " + b.Project + ". Subsequent verified commits continue on this branch."})
 		if e := a.api(ctx, c, "", data, &pr); e != nil {
@@ -340,7 +421,7 @@ func (a Access) pull(ctx context.Context, c *http.Client, b Binding, commit stri
 	} else {
 		pr = prs[0]
 	}
-	if pr.Number <= 0 || pr.State != "open" || pr.Head.Ref != b.Head || pr.Head.Repo.FullName != a.slug() || pr.Base.Ref != b.Base || pr.Base.Repo.FullName != a.slug() {
+	if pr.Number <= 0 || pr.State != "open" || pr.Head.Ref != b.Head || pr.Head.Repo.FullName != a.slug() || pr.Base.Ref != b.Base || pr.Base.SHA != b.Initial || pr.Base.Repo.FullName != a.slug() {
 		return "", ErrConflict
 	}
 	if pr.Head.SHA != commit {
@@ -382,11 +463,15 @@ func Run(ctx context.Context, action, project, repo, head, base, commit string, 
 	if e != nil || !a.CanPublish {
 		return "", unavailable
 	}
+	p := publication{
+		access: a, binding: b, client: a.client(),
+		git: func(args ...string) (string, error) { return a.git(ctx, repo, args...) },
+	}
 	switch action {
 	case "branch":
-		return a.branch(ctx, repo, b, base, commit, apply)
+		return p.branch(ctx, base, commit, apply)
 	case "pull_request":
-		return a.pull(ctx, a.client(), b, commit, apply)
+		return p.pullRequest(ctx, base, commit, apply)
 	}
 	return "", fmt.Errorf("%w: invalid action", ErrConflict)
 }
