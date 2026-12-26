@@ -1,0 +1,84 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+const catalogFreshness = time.Minute
+
+// ModelMatrixItem describes one configured connection, not a successful inference.
+type ModelMatrixItem struct {
+	ConnectionID string     `json:"connectionId"`
+	Model        string     `json:"model"`
+	Harnesses    []string   `json:"harnesses"`
+	Enabled      bool       `json:"enabled"`
+	Status       string     `json:"status"`
+	Detail       string     `json:"detail"`
+	ObservedAt   *time.Time `json:"observedAt"`
+}
+
+// ModelMatrix reads a single SQLite snapshot. Never resolve credentials or
+// probe a provider when a panel refreshes the matrix.
+func (l *Library) ModelMatrix(ctx context.Context) ([]ModelMatrixItem, error) {
+	rows, err := l.db.QueryContext(ctx, `
+SELECT c.data, CAST(coalesce(h.observed, 0) AS INTEGER), h.result
+FROM fs_connections c LEFT JOIN fs_health h ON h.id=c.id AND h.revision=c.revision
+WHERE c.data IS NOT NULL ORDER BY c.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ModelMatrixItem{}
+	now := time.Now()
+	for rows.Next() {
+		var data, result []byte
+		var observed int64
+		if err := rows.Scan(&data, &observed, &result); err != nil {
+			return nil, err
+		}
+		c, err := decode(data)
+		if err != nil {
+			return nil, err
+		}
+		status, detail, at := catalogStatus(now, observed, result)
+		if !c.Enabled {
+			status, detail = "disabled", "disabled"
+		}
+		items = append(items, ModelMatrixItem{
+			ConnectionID: c.ID, Model: c.Model, Harnesses: c.Harnesses, Enabled: c.Enabled,
+			Status: status, Detail: detail, ObservedAt: at,
+		})
+	}
+	return items, rows.Err()
+}
+
+// Share the exclusion rule between the panel, explicit selection and pinned
+// routes. Only known reason codes may cross the API boundary.
+func catalogStatus(now time.Time, observed int64, data []byte) (string, string, *time.Time) {
+	if observed == 0 && len(data) == 0 {
+		return "unknown", "not_checked", nil
+	}
+	var p Probe
+	if observed <= 0 || observed > now.Unix() || json.Unmarshal(data, &p) != nil || p.OK != (p.Detail == "model_listed") {
+		return "unknown", "invalid_observation", nil
+	}
+	status := "unknown"
+	switch p.Detail {
+	case "model_listed":
+		status = "listed"
+	case "model_not_listed", "denied", "egress_denied", "rate_limited", "unreachable":
+		status = "unavailable"
+	case "catalog_unsupported", "catalog_error", "invalid_catalog", "missing_key_or_binding", "invalid_url":
+		// Inconclusive catalog or local probe setup. The execution process
+		// independently checks its own credential binding before dispatch.
+	default:
+		return "unknown", "invalid_observation", nil
+	}
+	at := time.Unix(observed, 0).UTC()
+	if now.Sub(at) >= catalogFreshness {
+		status = "stale"
+	}
+	return status, p.Detail, &at
+}

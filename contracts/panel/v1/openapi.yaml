@@ -9,6 +9,20 @@ servers:
 security:
 - SessionCookie: []
 paths:
+  /model-matrix:
+    get:
+      operationId: getModelMatrix
+      description: Read saved catalog observations with listConnections permission. This makes no provider requests.
+      parameters: []
+      responses:
+        '200':
+          description: Configured models and CLI compatibility, one row per connection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelMatrix'
+        default:
+          $ref: '#/components/responses/Error'
   /connections:
     get:
       operationId: listConnections
@@ -716,6 +730,38 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
   schemas:
+    ModelMatrix:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelMatrixItem'
+    ModelMatrixItem:
+      type: object
+      additionalProperties: false
+      required: [connectionId, model, harnesses, enabled, status, detail, observedAt]
+      properties:
+        connectionId: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$'}
+        model: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9_./:+@~-]{0,199}$'}
+        harnesses:
+          type: array
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+        enabled: {type: boolean}
+        status:
+          type: string
+          enum: [listed, unavailable, unknown, stale, disabled]
+        detail:
+          type: string
+          description: Operator-facing explanation from a fixed set of messages.
+          minLength: 1
+          maxLength: 256
+        observedAt:
+          type: [string, 'null']
+          format: date-time
     ConnectionFields:
       type: object
       additionalProperties: false

@@ -182,6 +182,19 @@
     ],
     "artifacts": []
   },
+  "ModelMatrix": {
+    "items": [
+      {
+        "connectionId": "primary",
+        "model": "tiny",
+        "harnesses": ["opencode", "deepseek"],
+        "enabled": true,
+        "status": "listed",
+        "detail": "Модель есть в каталоге. Генерация и остаток квоты не проверялись.",
+        "observedAt": "2026-01-01T10:00:00Z"
+      }
+    ]
+  },
   "RouteFields": {
     "harness": "opencode",
     "connections": ["primary", "backup"],

@@ -96,6 +96,19 @@ func (q *request) modules() (any, error) {
 		}
 		in.ID, in.Revision = q.Route, int64(q.rev)
 		out, err = m.Library.ChangeRoute(q, q.actor, q.key, in, q.Operation == "deleteRoute")
+	case "getModelMatrix":
+		items, e := m.Library.ModelMatrix(q)
+		if e != nil {
+			return nil, ts.ErrUnavailable
+		}
+		visible := items[:0]
+		for _, item := range items {
+			if q.allowed(Access{Operation: "listConnections", Connection: item.ConnectionID}) {
+				item.Detail = matrixDetail(item)
+				visible = append(visible, item)
+			}
+		}
+		out = object{"items": visible}
 	case "listConnections":
 		items, e := m.Library.List(q)
 		err = e
@@ -124,4 +137,38 @@ func (q *request) modules() (any, error) {
 		return nil, invalid
 	}
 	return out, err
+}
+
+// The panel renders detail as text. Never forward a provider response or an
+// unrecognized diagnostic from the library.
+func matrixDetail(item gateway.ModelMatrixItem) string {
+	if item.Status == "stale" {
+		return "С проверки прошла минута или больше. Результат больше не влияет на выбор."
+	}
+	switch item.Detail {
+	case "disabled":
+		return "Подключение выключено и пропускается при выборе."
+	case "not_checked":
+		return "Для текущей версии подключения ещё нет проверки каталога."
+	case "model_listed":
+		return "Модель есть в каталоге. Генерация и остаток квоты не проверялись."
+	case "model_not_listed":
+		return "Модель отсутствует в ответе каталога. Подключение временно исключено."
+	case "denied":
+		return "Провайдер отклонил доступ к каталогу. Подключение временно исключено."
+	case "egress_denied":
+		return "Сетевая политика не разрешила запрос каталога. Подключение временно исключено."
+	case "rate_limited":
+		return "Провайдер ограничил частоту запросов. Подключение временно исключено."
+	case "unreachable":
+		return "Не удалось связаться с провайдером. Подключение временно исключено."
+	case "missing_key_or_binding":
+		return "Для проверки нет ключа, привязанного к адресу провайдера."
+	case "catalog_unsupported":
+		return "Провайдер не поддерживает запрос каталога. Доступность модели неизвестна."
+	case "invalid_catalog", "catalog_error", "invalid_url":
+		return "Не удалось получить корректный каталог. Доступность модели неизвестна."
+	default:
+		return "Не удалось подтвердить результат проверки каталога."
+	}
 }

@@ -115,14 +115,18 @@ func (s *Server) Panel() http.Handler {
 				fail(w, err)
 				return
 			}
-			if !q.allowed(q.Access) {
+			access := q.Access
+			if op == "getModelMatrix" {
+				access.Operation = "listConnections"
+			}
+			if !q.allowed(access) {
 				fail(w, denied)
 				return
 			}
 			var data any
 			var err error
 			switch op {
-			case "listConnections", "saveConnection", "deleteConnection", "testConnection",
+			case "getModelMatrix", "listConnections", "saveConnection", "deleteConnection", "testConnection",
 				"listRoutes", "saveRoute", "deleteRoute", "analyticsSummary", "operationsSummary":
 				data, err = q.modules()
 			case "listProjects", "listTasks", "getTask", "createTask", "replaceTaskFields", "deleteTask", "enqueueTask":
@@ -153,6 +157,7 @@ func (s *Server) Panel() http.Handler {
 			w.Write(b)
 		})
 	}
+	route("GET", "/model-matrix", "getModelMatrix", "ModelMatrix", 200)
 	route("GET", "/connections", "listConnections", "ConnectionPage", 200)
 	route("PUT", "/connections/{connectionId}", "saveConnection", "Connection", 200)
 	route("DELETE", "/connections/{connectionId}", "deleteConnection", "", 204)
