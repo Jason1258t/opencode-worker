@@ -164,14 +164,25 @@ func run() error {
 	}
 	stats := startAnalytics(*analyticsPath, *summary, *origin, *id, c.Model)
 	defer stats.finish()
+	// The relay serializes observations across all routes, including failover.
+	var calls int64
+	var answered bool
 	observe := func(o gateway.Observation) {
-		// The relay permanently blocks this session after an uncertain
-		// response. Don't let a retrying CLI hold the slot or report success.
-		if o.Outcome == "unknown" {
-			defer cancel()
-		}
-		if o.Outcome != "success" {
-			fmt.Fprintf(os.Stderr, "gateway call %s outcome=%s http=%d\n", o.CallID, o.Outcome, o.HTTPStatus)
+		calls++
+		if o.Outcome == "success" {
+			answered = true
+		} else {
+			// Only a complete initial 429 can still have an approved fallback.
+			// Stop the CLI before a slow observation write allows it to carry on
+			// after a truncated response or a provider error inside HTTP 200.
+			terminal := answered || o.Outcome == "unknown" || o.HTTPStatus != 429
+			if terminal {
+				cancel()
+			}
+			fmt.Fprintf(os.Stderr, "gateway call %s outcome=%s http=%d calls=%d/%d\n", o.CallID, o.Outcome, o.HTTPStatus, calls, *budget)
+			if terminal {
+				fmt.Fprintln(os.Stderr, "gateway session stopped. Please verify tool effects before retrying.")
+			}
 		}
 		// Record even a cancelled or truncated call, independently of analytics.
 		saveCtx, cancelSave := context.WithTimeout(context.Background(), 2*time.Second)
