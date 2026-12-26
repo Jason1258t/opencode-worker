@@ -47,7 +47,8 @@ jobs:
           uv run contracts/check.py
           echo "$(pg_config --bindir)" >> "$GITHUB_PATH"
           test -x "$(pg_config --bindir)/initdb"
-          go install github.com/nats-io/nats-server/v2@v2.15.4
+          # Only the disposable broker requires the newer compiler.
+          GOTOOLCHAIN=go1.27.5 go install github.com/nats-io/nats-server/v2@v2.15.4
           test -x "$(go env GOPATH)/bin/nats-server"
           echo "FS_TEST_NATS_SERVER=$(go env GOPATH)/bin/nats-server" >> "$GITHUB_ENV"
           echo "FS_TEST_INITDB=1" >> "$GITHUB_ENV"

@@ -38,11 +38,14 @@ mkdir "$bundle"
 # Never bundle untracked operator profiles or the host's data directory.
 cp -R deploy "$bundle/"
 cp README.md "$bundle/"
-mkdir "$bundle/docs" "$bundle/worker"
-cp docs/release-1.0.0.md docs/preview.md "$bundle/docs/"
-cp worker/README.md worker/contractor.md "$bundle/worker/"
+# Include user and operations guides with their relative paths intact.
+find . -type f -name '*.md' ! -name AGENTS.md ! -name SKILL.md -print >"$tmp/guides"
+while IFS= read -r guide; do
+  mkdir -p "$bundle/$(dirname "$guide")"
+  cp "$guide" "$bundle/$guide"
+done <"$tmp/guides"
 export GOOS=${target%-*} GOARCH=${target#*-} CGO_ENABLED=0 GOWORK=off
-export GOFLAGS="-p=1 -ldflags=-w"
+export GOFLAGS="-p=1 -ldflags=-s"
 scripts/build.sh "$bundle/bin"
 test -x "$bundle/bin/forge-spirits"
 test -x "$bundle/bin/forge-dispatch"
